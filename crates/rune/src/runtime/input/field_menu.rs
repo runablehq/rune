@@ -135,7 +135,7 @@ impl RuntimeCore {
             .item(PopupItem::new("cut", label(Label::Cut)).enabled(selected && !read_only))
             .item(PopupItem::new("copy", label(Label::Copy)).enabled(selected))
             .item(PopupItem::new("paste", label(Label::Paste)).enabled(!read_only));
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos") || self.host.text_menus || self.touch_controls() {
             menu = menu.item(PopupItem::new("select-all", label(Label::SelectAll)));
         }
         let toggle = (!read_only).then_some(toggle).flatten();
@@ -204,7 +204,7 @@ impl RuntimeCore {
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
-        let select_word = self.host.text_menus;
+        let select_word = self.host.text_menus || self.pointer.touching();
         if access(app.states()).is_none() { return false; }
         let focus_changed = self.kbd.focus.path() != Some(path.as_str());
         if focus_changed {
@@ -264,7 +264,7 @@ impl RuntimeCore {
             }
             return false;
         };
-        if self.host.text_menus {
+        if select_word {
             self.edit.bump_touch_selection_rev();
         }
         one.commit = one.commit.instant();

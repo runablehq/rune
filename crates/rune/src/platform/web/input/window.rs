@@ -15,6 +15,9 @@ impl Running {
         if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
+        // Whether a finger's selection had a range before the lift: a double tap that gave it one
+        // opens its row of actions as a long press does.
+        let mut tap_ranged = None;
         let (mut immediate, mut is_key_down) = (false, false);
         match event {
             WindowEvent::ModifiersChanged(mods) => {
@@ -36,6 +39,7 @@ impl Running {
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
                 immediate = true;
+                if *state == ElementState::Pressed { self.input.touch_selection = false; }
                 let mapped_button = crate::window::pointer_button(*button);
                 // Off the pointer map's plane, or with no pointer, only a release is handled.
                 let off_plane = self.app.has_pointer_map() && self.app.rt().pointer_left();
@@ -131,15 +135,18 @@ impl Running {
             // On a canvas as tall as its content the browser takes vertical pans and cancels the
             // touch; taps and horizontal drags stay Rune's.
             WindowEvent::Touch(touch) => {
+                if matches!(touch.phase, TouchPhase::Started) { self.input.touch_selection = !self.input.document; }
                 let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
                 let event_time = web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
-                let ended_in_menu = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_in_menu();
+                let ended = matches!(touch.phase, TouchPhase::Ended);
+                let ended_in_menu = ended && self.app.rt().touch_in_menu();
+                tap_ranged = ended.then(|| super::ranged(self.app.rt()));
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
                 // A tap is a user activation: links, the clipboard and focus act before the handler
                 // returns. Lifting the finger after a long press opened a menu leaves DOM focus in
                 // the menu; in a page only a tap that left something focused needs activation.
-                if matches!(touch.phase, TouchPhase::Ended) {
+                if ended {
                     activate = crate::input::host_events::web_touch_end_activate(
                         self.app.rt(),
                         self.input.document,
@@ -156,6 +163,11 @@ impl Running {
             self.app.frame(0.0);
             if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
             self.commit_requests(window);
+            if tap_ranged == Some(false) && self.input.touch_selection
+                && self.app.rt().popup_menu().is_none() && super::ranged(self.app.rt())
+            {
+                self.app.open_selection_text_menu();
+            }
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
             let rt = self.app.rt();

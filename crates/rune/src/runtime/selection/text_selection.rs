@@ -373,6 +373,11 @@ impl Heard {
 }
 
 impl crate::runtime::selection::caret::TextInputState {
+    /// A press is dragging the selection, or a finger holds one of its touch handles.
+    pub(super) fn selection_dragging(&self) -> bool {
+        self.selectable.phase.dragging() || self.handle_drag.is_selectable()
+    }
+
     /// With nothing selected the basis reads ends of 0: nothing that compares it can change its
     /// answer, since any selection made since differs in its path.
     fn same_selection_basis(&self, commits: u64, from: &Basis) -> bool {
@@ -383,7 +388,7 @@ impl crate::runtime::selection::caret::TextInputState {
             && from.2 == sel.map_or(0, |s| s.anchor)
             && from.3 == sel.map_or(0, |s| s.focus)
             && from.4.as_deref() == sel.and_then(|s| s.far.as_ref()).map(|f| f.path.as_str())
-            && from.5 == phase.dragging()
+            && from.5 == self.selection_dragging()
     }
 
     fn selection_basis(&self, commits: u64) -> Basis {
@@ -395,7 +400,7 @@ impl crate::runtime::selection::caret::TextInputState {
             sel.map_or(0, |s| s.anchor),
             sel.map_or(0, |s| s.focus),
             sel.and_then(|s| s.far.as_ref()).map(|f| f.path.clone()),
-            phase.dragging(),
+            self.selection_dragging(),
         )
     }
 
@@ -466,8 +471,10 @@ impl crate::runtime::RuntimeCore {
         if self.edit.sel_heard.from.as_ref().is_some_and(|f| self.edit.same_selection_basis(self.commit.commits, f)) {
             return Vec::new();
         }
-        // A release is heard by whoever holds the selection, though it didn't change.
-        let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
+        // A release, or a finger grabbing a selection handle, is heard by whoever holds the
+        // selection, though it didn't change.
+        let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selection_dragging());
+        let grabbed = self.edit.sel_heard.from.as_ref().is_some_and(|f| !f.5 && self.edit.handle_drag.is_selectable());
         self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
         if self.edit.sel_heard.by_path.is_empty()
             && !self.tree.nodes.iter().any(|n| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some()))
@@ -548,13 +555,13 @@ impl crate::runtime::RuntimeCore {
                 (None, None) => true,
                 _ => false,
             };
-            if !same || (released && now.is_some()) {
+            if !same || ((released || grabbed) && now.is_some()) {
                 let (selection, lazy) = match &now {
                     Some(HeardSelection::Full(s, v)) => (Some(s.clone()), v.clone()),
                     Some(HeardSelection::Lazy(v)) => (None, Some(v.clone())),
                     None => (None, None),
                 };
-                let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
+                let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selection_dragging() };
                 out.push(crate::runtime::Action::SelectionChange(path.to_string(), change));
             }
             if let Some(now) = now {

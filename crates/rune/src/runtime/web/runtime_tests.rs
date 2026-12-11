@@ -886,3 +886,33 @@ fn web_key_reports_consumed_for_editing_and_app_handled_chords_but_not_unhandled
     rt.frame(0.0);
     assert!(!rt.core_mut().take_key_consumed(), "declined Cmd/Ctrl+R must remain unconsumed");
 }
+
+#[test]
+fn the_fields_echo_of_a_synced_caret_keeps_a_fingers_double_tap() {
+    fn view(edit: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
+        crate::text_input(edit, crate::TextStyle::new(14.0, 400.0)).key("input").label("Prompt")
+            .on_edit(|e: &mut crate::TextEdit| e).size(280.0, 40.0)
+    }
+    let mut edit = crate::TextEdit::new("alpha beta gamma");
+    edit.set_caret(16);
+    let mut rt = Runtime::new(edit, view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("input")).unwrap();
+    let (key, r) = (rt.tree.nodes[i].path.clone(), rt.tree.nodes[i].target);
+    rt.set_focus(Some(key.to_string()), true);
+    rt.frame(0.0);
+    let (x, y) = (r[0] + 4.0, r[1] + r[3] * 0.5);
+    rt.touch(1, crate::TouchPhase::Started, x, y, 1.0);
+    rt.touch(1, crate::TouchPhase::Ended, x, y, 1.05);
+    rt.frame(0.05);
+    let (caret, end) = rt.state.range();
+    assert!(caret == end && caret < 5, "the first tap moves the caret into the word, got {caret}..{end}");
+    let mut mirror = Mirror::default();
+    let echo = json!({"kind":"selection", "key":&*key, "base":0, "expected":"alpha beta gamma", "anchor":caret, "focus":caret});
+    rt.web_edit(&echo, &mut mirror);
+    rt.touch(2, crate::TouchPhase::Started, x + 6.0, y, 1.2);
+    rt.touch(2, crate::TouchPhase::Ended, x + 6.0, y, 1.25);
+    rt.frame(0.05);
+    let (a, b) = rt.state.range();
+    assert_eq!(rt.state.text[a..b].trim_end(), "alpha", "the second tap still selects the word");
+}

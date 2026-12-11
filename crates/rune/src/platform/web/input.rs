@@ -63,6 +63,10 @@ extern "C" {
     fn show_menu(handle: &JsValue, json: &str, x: f32, y: f32, min_width: f32, dark: bool);
     #[wasm_bindgen(js_name = hideMenu)]
     pub(super) fn hide_menu(handle: &JsValue);
+    #[wasm_bindgen(js_name = showTextPill)]
+    fn show_text_pill(handle: &JsValue, json: &str, rect: &[f32], dark: bool);
+    #[wasm_bindgen(js_name = syncTouchSelection)]
+    fn sync_touch_selection(handle: &JsValue, json: &str);
     #[wasm_bindgen(js_name = performanceNow)]
     fn performance_now() -> f64;
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
@@ -121,6 +125,18 @@ pub(super) struct Bridge {
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
+    /// The last press was a finger's: a focused field's or selectable text's selection gets
+    /// handles and its text menu opens as a row of actions over it.
+    pub(super) touch_selection: bool,
+    /// The handles `bridge.js` last drew, as `syncTouchSelection` JSON (empty for none).
+    handles: String,
+    /// The open menu is a finger's text menu drawn as a row of actions (`showTextPill`).
+    pub(super) pill: bool,
+}
+
+/// Whether a focused field or selectable text holds a non-empty selection a finger can grab.
+pub(super) fn ranged(rt: &crate::runtime::RuntimeCore) -> bool {
+    rt.touch_selection_snapshot().is_some_and(|s| s.kind != crate::runtime::selection::touch_ui::TouchSelectionKind::FieldCaret)
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.
@@ -155,15 +171,41 @@ impl Bridge {
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
-            preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
+            preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
+            touch_selection: false, handles: String::new(), pill: false }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
     pub(super) fn presented(&self) { presented_js(&self.handle); }
 
-    /// Opens `show` as the page's own menu, its top-left at its window point.
-    pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
-        show_menu(&self.handle, &show.menu.to_json().to_string(), show.at.0, show.at.1, show.min_width, dark);
+    /// Opens `show` as the page's own menu, its top-left at its window point. A finger's text
+    /// menu, a field's or selectable text's, opens as a row of actions over the selection instead.
+    pub(super) fn show_menu(&mut self, show: &crate::popup_menu::Show, rt: &crate::runtime::RuntimeCore) {
+        let json = show.menu.to_json().to_string();
+        let dark = rt.surface_dark();
+        let snap = rt.touch_selection_snapshot().filter(|_| show.text_menu && self.touch_selection);
+        self.pill = snap.is_some();
+        match snap {
+            Some(snap) => show_text_pill(&self.handle, &json, &snap.content_rect, dark),
+            None => show_menu(&self.handle, &json, show.at.0, show.at.1, show.min_width, dark),
+        }
+    }
+
+    /// Draws the selection handles of a field's or selectable text's range a finger selected, or
+    /// takes them down. A field's bare caret has none: a tap moves it.
+    pub(super) fn sync_handles(&mut self, rt: &crate::runtime::RuntimeCore) {
+        use crate::runtime::selection::touch_ui::TouchSelectionKind;
+        let snap = rt.touch_selection_snapshot().filter(|s| self.touch_selection && s.kind != TouchSelectionKind::FieldCaret);
+        let next = snap.map_or_else(String::new, |snap| {
+            let end = snap.end.unwrap_or(snap.start);
+            let anchor = |a: crate::runtime::selection::touch_ui::HandleAnchor| [a.x, a.top, a.bottom, if a.visible { 1.0 } else { 0.0 }];
+            let color = rt.touch_selection_color(snap.kind).filter(|c| c.r + c.g + c.b < 2.7).map(|c| c.hex());
+            serde_json::json!({ "start": anchor(snap.start), "end": anchor(end), "rect": snap.content_rect, "color": color }).to_string()
+        });
+        if next != self.handles {
+            sync_touch_selection(&self.handle, &next);
+            self.handles = next;
+        }
     }
 
     pub(super) fn sync_mirror(&self) {
@@ -285,6 +327,7 @@ impl Running {
             }
             self.input.scroll_x = next;
         }
+        self.input.sync_handles(self.app.rt());
         if focus { activate(&self.input.handle); }
         self.sync_pointer_lock();
     }

@@ -275,7 +275,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
                 TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
-                TouchEffect::BeginTouchSelectionDrag { origin: (x, y) } => self.begin_touch_selection_drag(x, y),
+                TouchEffect::SlideOffScroll { origin: (x, y) } => self.slide_off_scroll(x, y),
                 TouchEffect::CommitTap((x, y)) => self.commit_touch_tap(app, x, y),
                 TouchEffect::CommitWindowDragTap { origin: (x, y) } => {
                     if self.kbd.focus.path().is_some()
@@ -507,21 +507,16 @@ impl RuntimeCore {
     /// Whether the held press is on an `El::touch_drags_at_once` element (`on_drag` or payload source).
     fn press_drags_at_once(&self) -> bool { self.press_drag_source().is_some_and(|(h, _)| h.touch_at_once) }
 
-    /// A non-scrollable finger crossed `TOUCH_SLOP` off any `on_drag` control: start selection
-    /// dragging only if it landed on selectable text (cancelling a dragged press on a text input
-    /// so it neither steals focus nor fires a press).
-    fn begin_touch_selection_drag(&mut self, x: f32, y: f32) {
+    /// A non-scrollable finger crossed `TOUCH_SLOP` off any `on_drag` control. A finger's slide
+    /// never selects text, as in touch browsers: a long press, a double tap or a selection
+    /// handle does. A slide that began on a text input cancels its press, so it neither steals
+    /// focus nor fires a press.
+    fn slide_off_scroll(&mut self, x: f32, y: f32) {
         if self.pointer.app_drag.is_pending() { return; }
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_some() {
             if let Some(held) = self.pointer.press.held_mut() { held.hit = held.hit.step(capture::HitEvent::Cancel); }
             self.sync_pressing_observer(false);
-            return;
-        }
-        if !target.is_some_and(|t| self.press_keeps_selection(t))
-            && (self.selectable_at(x, y).is_some() || self.marker_anchor_at(x, y).is_some())
-        {
-            self.press_selection(target, x, y);
         }
     }
 

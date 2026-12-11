@@ -428,3 +428,169 @@ fn host_text_menus_precedence_long_press_blank_paste_and_cut_paste_flow() {
     }
     assert_eq!(rt.state.app_picks, [Some("one".to_owned())]);
 }
+
+#[derive(Default)]
+struct Heard {
+    changes: Vec<(String, bool)>,
+}
+
+fn heard_view(_: &Heard, _: &mut Cx<Heard>) -> El {
+    col().size(300.0, 200.0).child(
+        col().key("grp").selection_group(true).w_full()
+            .on_selection_change(|s: &mut Heard, change: &crate::SelectionChange, _: &mut Tx| {
+                s.changes.push((change.selection().map(|sel| sel.text().to_owned()).unwrap_or_default(), change.dragging()));
+            })
+            .child(text("alpha beta gamma").font(TextStyle::new(14.0, 400.0)).key("l1").selectable(true))
+            .child(text("delta epsilon zeta").font(TextStyle::new(14.0, 400.0)).key("l2").selectable(true)),
+    )
+}
+
+#[test]
+fn a_finger_slide_selects_nothing_and_a_long_press_offers_copy_and_select_all() {
+    let mut rt = Runtime::new(Heard::default(), heard_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let l1 = rt.presented("l1").unwrap().0;
+    let y = l1[1] + l1[3] * 0.5;
+
+    rt.touch(1, TouchPhase::Started, l1[0] + 4.0, y, 0.0);
+    rt.touch(1, TouchPhase::Moved, l1[0] + 60.0, y, 0.05);
+    rt.touch(1, TouchPhase::Moved, l1[0] + 120.0, y, 0.1);
+    rt.touch(1, TouchPhase::Ended, l1[0] + 120.0, y, 0.15);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "a finger's slide must not select text");
+    assert!(rt.popup_menu().is_none());
+
+    rt.touch(2, TouchPhase::Started, l1[0] + 4.0, y, 1.0);
+    rt.frame(1.6);
+    rt.touch(2, TouchPhase::Ended, l1[0] + 4.0, y, 1.6);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha"));
+    let menu = rt.popup_menu().expect("text menu");
+    assert!(menu.find("copy").is_some_and(|i| i.is_enabled()));
+    assert!(menu.find("select-all").is_some_and(|i| i.is_enabled()));
+    assert!(rt.core().touch_selection_snapshot().is_some_and(|snap| snap.can_select_all));
+
+    rt.resolve_popup(Some("select-all")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha beta gamma\ndelta epsilon zeta"));
+}
+
+#[test]
+fn a_held_selection_handle_reports_dragging_until_its_release() {
+    let mut rt = Runtime::new(Heard::default(), heard_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_text("l1", 0..5));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.changes.last(), Some(&("alpha".to_owned(), false)));
+
+    let snap = rt.core().touch_selection_snapshot().expect("selectable snapshot");
+    let mid = (snap.start.top + snap.start.bottom) * 0.5;
+    assert!(rt.core_mut().touch_handle_grab(Handle::End, snap.end.unwrap().x, mid));
+    rt.frame(0.0);
+    assert_eq!(rt.state.changes.last(), Some(&("alpha".to_owned(), true)), "a grab hides a toolbar before the first move");
+
+    let l2 = rt.presented("l2").unwrap().0;
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.touch_handle_drag(&mut app, l2[0] + 40.0, l2[1] + l2[3] * 0.5));
+    }
+    rt.frame(0.0);
+    let (text, dragging) = rt.state.changes.last().cloned().unwrap();
+    assert!(dragging && text.starts_with("alpha beta gamma\ndel"), "got {text:?}");
+
+    rt.core_mut().touch_handle_release();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.changes.last(), Some(&(text, false)), "the release is heard over the grown selection");
+}
+
+fn composer(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+    col().size(300.0, 200.0).child(
+        text_input(edit, TextStyle::new(14.0, 400.0))
+            .key("prompt")
+            .on_edit(|e: &mut TextEdit| e)
+            .size(200.0, 120.0),
+    )
+}
+
+fn composer_rt() -> (Runtime<TextEdit>, [f32; 4]) {
+    let mut rt = Runtime::new(TextEdit::new("alpha beta gamma delta epsilon zeta eta theta"), composer, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_touch_controls(true);
+    rt.frame(0.0);
+    let r = rt.presented("prompt").unwrap().0;
+    (rt, r)
+}
+
+fn menu_ids(rt: &mut Runtime<TextEdit>) -> Vec<String> {
+    let req = rt.core_mut().host.popups.front().map(|r| (r.menu.clone(), r.text_menu)).expect("a text menu");
+    assert!(req.1, "a finger's field menu is a text menu");
+    ["cut", "copy", "paste", "select-all"].into_iter().filter(|id| req.0.find(id).is_some_and(|i| i.is_enabled())).map(str::to_owned).collect()
+}
+
+#[test]
+fn a_finger_double_tap_in_a_field_selects_the_word_with_handles() {
+    let (mut rt, r) = composer_rt();
+    let (x, y) = (r[0] + 4.0, r[1] + 9.0);
+    rt.touch(1, TouchPhase::Started, x, y, 1.0);
+    rt.touch(1, TouchPhase::Ended, x, y, 1.05);
+    rt.frame(0.1);
+    // A fingertip lands its second tap wider than a mouse clicks.
+    rt.touch(2, TouchPhase::Started, x + 12.0, y + 6.0, 1.2);
+    rt.touch(2, TouchPhase::Ended, x + 12.0, y + 6.0, 1.25);
+    rt.frame(0.05);
+    let (a, b) = rt.state.range();
+    assert_eq!(&rt.state.text[a..b].trim_end(), &"alpha", "a double tap selects the tapped word");
+    let snap = rt.core().touch_selection_snapshot().expect("handles");
+    assert_eq!(snap.kind, TouchSelectionKind::FieldRange);
+    assert!(snap.start.visible && snap.end.unwrap().visible && snap.editable && snap.can_copy);
+}
+
+#[test]
+fn a_finger_long_press_in_a_field_selects_the_word_and_offers_cut_copy_paste_select_all() {
+    let (mut rt, r) = composer_rt();
+    let (x, y) = (r[0] + 52.0, r[1] + 9.0);
+    rt.touch(1, TouchPhase::Started, x, y, 1.0);
+    rt.frame(1.6);
+    rt.touch(1, TouchPhase::Ended, x, y, 1.6);
+    rt.frame(1.61);
+    let (a, b) = rt.state.range();
+    assert_eq!(&rt.state.text[a..b], "beta", "a long press selects the pressed word");
+    assert_eq!(menu_ids(&mut rt), ["cut", "copy", "paste", "select-all"]);
+    assert_eq!(rt.core().touch_selection_snapshot().map(|s| s.kind), Some(TouchSelectionKind::FieldRange));
+}
+
+#[test]
+fn a_field_handle_drags_across_wrapped_lines_and_a_finger_slide_selects_nothing() {
+    let (mut rt, r) = composer_rt();
+    let (x, y) = (r[0] + 4.0, r[1] + 9.0);
+    rt.touch(9, TouchPhase::Started, r[0] + r[2] - 4.0, r[1] + r[3] - 4.0, 0.5);
+    rt.touch(9, TouchPhase::Ended, r[0] + r[2] - 4.0, r[1] + r[3] - 4.0, 0.55);
+    rt.frame(0.6);
+    assert!(rt.state.focused, "a tap focuses the field");
+    rt.touch(1, TouchPhase::Started, x, y, 1.0);
+    for step in 1..=8u8 {
+        rt.touch(1, TouchPhase::Moved, x + 18.0 * f32::from(step), y, 1.0 + 0.02 * f64::from(step));
+    }
+    rt.touch(1, TouchPhase::Ended, x + 144.0, y, 1.2);
+    rt.frame(1.21);
+    let (a, b) = rt.state.range();
+    assert_eq!(a, b, "a finger's slide over a field never selects");
+
+    rt.update(|e, _| e.set_selection(0, 5));
+    rt.frame(1.3);
+    let snap = rt.core().touch_selection_snapshot().unwrap();
+    let end = snap.end.unwrap();
+    assert!(rt.core_mut().touch_handle_grab(Handle::End, end.x, (end.top + end.bottom) * 0.5));
+    let line = end.bottom - end.top;
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.touch_handle_drag(&mut app, r[0] + 30.0, end.top + line * 1.5));
+    }
+    rt.core_mut().touch_handle_release();
+    rt.frame(1.4);
+    let (a, b) = rt.state.range();
+    let after = rt.core().touch_selection_snapshot().unwrap().end.unwrap();
+    assert_eq!(a, 0);
+    assert!(b > 20 && after.top > end.top, "the End handle carried the selection onto the next line: {:?}", &rt.state.text[a..b]);
+}

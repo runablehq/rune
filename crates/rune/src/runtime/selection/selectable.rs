@@ -535,8 +535,14 @@ impl RuntimeCore {
         true
     }
 
+    /// Text `i` or an element around it opted out of Rune's text menu
+    /// ([`El::text_menu`](crate::El::text_menu)`(false)`).
+    pub(in crate::runtime) fn text_menu_off(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|p| self.tree.nodes[p].handlers.no_text_menu)
+    }
+
     /// A secondary click on selectable text `path` without its own `on_secondary_press` opens the
-    /// Copy menu. On macOS, and for a finger's long press anywhere, it selects the word under the
+    /// Copy menu, with Select All for a finger. On macOS, and for a finger's long press anywhere, it selects the word under the
     /// pointer first when the click is outside the selection, as AppKit text and touch browsers
     /// do; elsewhere a mouse leaves the selection as it is, as Chromium's does on Windows and
     /// Linux. Under an [`El::text_menu`](crate::El::text_menu)`(false)` it opens no menu. False
@@ -555,17 +561,18 @@ impl RuntimeCore {
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
         }
-        let no_menu = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|p| self.tree.nodes[p].handlers.no_text_menu);
-        if no_menu { return true; }
+        if self.text_menu_off(i) { return true; }
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
-        let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
+        let Some(mut menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
             image: None,
             selectable: true,
             copy_enabled: text.is_some(),
         }) else { return false };
+        if touch && self.can_select_all_text() {
+            menu = menu.item(crate::PopupItem::new("select-all", crate::labels::label(crate::Label::SelectAll)));
+        }
         log_event!(self, "selection menu {path}");
         self.host.popups.push_back(crate::popup_menu::Request {
             menu,

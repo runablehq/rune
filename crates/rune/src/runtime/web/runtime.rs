@@ -618,6 +618,17 @@ impl RuntimeCore {
         let number = |key: &str| event[key].as_u64().and_then(|n| usize::try_from(n).ok());
         let Some(base) = number("base") else { return };
         let Some(expected) = event["expected"].as_str() else { return };
+        // The field's `select` event lands after the sync that set it, repeating the selection
+        // Rune already has: an echo leaves the edit and a tap's run of presses alone, so the
+        // second tap of a double tap that moved the caret still counts as the second.
+        if event["kind"] == "selection"
+            && let Some(access) = self.focused_input().and_then(|i| i.access.clone())
+            && let Some(edit) = access(app.states())
+        {
+            let tail = edit.text.get(base..).filter(|s| s.starts_with(expected));
+            let at = |key: &str| tail.zip(number(key)).and_then(|(s, n)| byte_at(s, n)).map(|b| base + b);
+            if tail.is_some() && at("anchor") == Some(edit.anchor) && at("focus") == Some(edit.focus) { return; }
+        }
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
         let changed = self.with_focused(app, |edit| {

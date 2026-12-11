@@ -8739,3 +8739,91 @@ test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch
         bridge.destroy(h);
     }
 });
+
+test('syncTouchSelection draws two touch handles whose one captured drag drives grab, move and release', async () => {
+    const { body, events, h } = setup({ coarse: true });
+    const spec = { start: [40, 100, 120, 1], end: [140, 130, 150, 1], rect: [40, 100, 140, 150], color: '#0a84ffff' };
+    bridge.syncTouchSelection(h, JSON.stringify(spec));
+    const handles = body.children.filter(n => n.hasAttribute('data-rune-handle'));
+    assert.deepEqual(handles.map(n => n.getAttribute('data-rune-handle')), ['start', 'end']);
+    for (const n of handles) {
+        assert.match(n.style.cssText, /touch-action:none/);
+        assert.match(n.style.cssText, /user-select:none/);
+        assert.equal(n.style.visibility, 'visible');
+        assert.ok(parseFloat(n.style.height) >= 44, 'hit target is at least 44px tall');
+    }
+    const [start, end] = handles;
+    const captured = [];
+    end.setPointerCapture = id => captured.push(id);
+    const stopped = [];
+    const pointer = (type, clientX, clientY, pointerId = 7) => ({
+        type, pointerId, pointerType: 'touch', button: 0, clientX, clientY,
+        preventDefault() { stopped.push(`${type}:default`); },
+        stopPropagation() { stopped.push(`${type}:propagation`); },
+    });
+    events.length = 0;
+    end.dispatchEvent(pointer('pointerdown', 150, 170));
+    start.dispatchEvent(pointer('pointerdown', 50, 110, 8));
+    end.dispatchEvent(pointer('pointermove', 180, 200));
+    start.dispatchEvent(pointer('pointerup', 50, 110, 8));
+    end.dispatchEvent(pointer('pointerup', 180, 200));
+    end.dispatchEvent(pointer('lostpointercapture', 180, 200));
+    assert.deepEqual(captured, [7]);
+    assert.ok(stopped.includes('pointerdown:default') && stopped.includes('pointerdown:propagation'));
+    assert.deepEqual(events.map(e => [e.kind, e.handle, e.phase]), [
+        ['touch_handle', 'end', 'grab'],
+        ['touch_handle', 'end', 'move'],
+        ['touch_handle', 'end', 'release'],
+    ]);
+    assert.deepEqual([events[0].x, events[0].y], [140, 140], 'the grab lands on the caret, not under the finger');
+    assert.deepEqual([events[1].x, events[1].y], [170, 170], 'a move keeps the finger\'s offset from the caret');
+
+    bridge.syncTouchSelection(h, JSON.stringify({ ...spec, end: [140, 130, 150, 0] }));
+    assert.equal(end.style.visibility, 'hidden', 'a handle scrolled out of sight hides');
+
+    events.length = 0;
+    start.dispatchEvent(pointer('pointerdown', 50, 110, 9));
+    start.dispatchEvent(pointer('pointercancel', 50, 110, 9));
+    start.dispatchEvent(pointer('pointerdown', 50, 110, 10));
+    bridge.syncTouchSelection(h, '');
+    assert.equal(body.children.filter(n => n.hasAttribute('data-rune-handle')).length, 0);
+    await Promise.resolve();
+    assert.deepEqual(events.map(e => [e.handle, e.phase]), [['start', 'grab'], ['start', 'cancel'], ['start', 'grab'], ['start', 'cancel']],
+        'a cancelled touch, and a selection cleared under a held handle, end the drag without a release');
+});
+
+test('showTextPill opens enabled actions in one row and answers Select All', () => {
+    const { doc, body, events, h } = setup({ coarse: true });
+    const json = JSON.stringify({ items: [
+        { id: 'copy', title: 'Copy', enabled: true },
+        { id: 'select-all', title: 'Select All', enabled: true },
+        { id: 'paste', title: 'Paste', enabled: false },
+    ] });
+    bridge.showTextPill(h, json, [40, 300, 200, 320], false);
+    const pill = body.children.find(n => n.hasAttribute('data-rune-text-menu'));
+    assert.ok(pill);
+    assert.deepEqual(pill.children.map(n => n.getAttribute('data-rune-item')), ['copy', 'select-all']);
+    assert.equal(pill.style.visibility, 'visible');
+    const [, , y] = pill.style.transform.match(/translate\(([-\d.]+)px,([-\d.]+)px\)/).map(Number);
+    assert.ok(y + 80 <= 300, 'the pill sits above the selection');
+    events.length = 0;
+    pill.children[1].dispatchEvent({ type: 'click', preventDefault() {} });
+    assert.deepEqual(events.map(e => [e.kind, e.id]), [['menu', 'select-all']]);
+    assert.equal(body.children.includes(pill), false);
+
+    bridge.showTextPill(h, json, [40, 300, 200, 320], false);
+    const again = body.children.find(n => n.hasAttribute('data-rune-text-menu'));
+    events.length = 0;
+    doc.dispatchEvent({ type: 'pointerdown', target: again.children[0], button: 2, preventDefault() {} });
+    assert.deepEqual(events.map(e => [e.kind, e.id]), [['menu', null]], 'a right-click on the pill dismisses it');
+    assert.equal(body.children.includes(again), false);
+    assert.equal(h.menu, null);
+});
+
+test('showTextPill flips below a selection at the top of the screen', () => {
+    const { body, h } = setup({ coarse: true });
+    bridge.showTextPill(h, JSON.stringify({ items: [{ id: 'copy', title: 'Copy', enabled: true }] }), [40, 10, 200, 30], false);
+    const pill = body.children.find(n => n.hasAttribute('data-rune-text-menu'));
+    const y = Number(pill.style.transform.match(/,([-\d.]+)px\)/)[1]);
+    assert.ok(y >= 30, 'the pill drops below the selection');
+});

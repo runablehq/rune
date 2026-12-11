@@ -26,9 +26,12 @@ impl RuntimeCore {
     /// Where Cmd+A goes: the selection's group, else the last picked while it's mounted, else
     /// the only one in the window.
     fn select_all_target(&self) -> Option<usize> {
-        if let Some(host) = self.caret_browsing_focused_host() {
-            return Some(host);
-        }
+        self.caret_browsing_focused_host().or_else(|| self.selection_unit())
+    }
+
+    /// The selection's group, else the last picked while it's mounted, else the only one in the
+    /// window.
+    fn selection_unit(&self) -> Option<usize> {
         if let Some(h) = self.selection_holder_end() {
             return match h {
                 selectable::virtual_selection::EndRef::Mounted(i) => Some(self.select_unit(i)),
@@ -50,14 +53,25 @@ impl RuntimeCore {
     }
 
     /// Whether `select_all_key` has a mounted selectable target.
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(in crate::runtime) fn can_select_all_text(&self) -> bool {
         self.select_all_target().is_some()
     }
 
     /// Cmd+A when nothing else took it: selects all of `select_all_target`.
     pub(in crate::runtime) fn select_all_key(&mut self, app: &dyn ViewDriver) -> bool {
-        let selected = self.select_all_inner(app);
+        let target = self.select_all_target();
+        self.select_all_of(app, target)
+    }
+
+    /// A text menu's Select All over a finger's selection: all of the selection's own group, even
+    /// while a caret-browsing host elsewhere holds focus.
+    pub(in crate::runtime) fn select_all_of_selection(&mut self, app: &dyn ViewDriver) -> bool {
+        let target = self.selection_unit();
+        self.select_all_of(app, target)
+    }
+
+    fn select_all_of(&mut self, app: &dyn ViewDriver, target: Option<usize>) -> bool {
+        let selected = self.select_all_inner(app, target);
         #[cfg(any(target_os = "linux", test))]
         if selected && self.has_nonempty_selection() {
             self.primary_selection_changed();
@@ -65,7 +79,7 @@ impl RuntimeCore {
         selected
     }
 
-    fn select_all_inner(&mut self, app: &dyn ViewDriver) -> bool {
+    fn select_all_inner(&mut self, app: &dyn ViewDriver, target: Option<usize>) -> bool {
         if let Some(h @ selectable::virtual_selection::EndRef::Offscreen(vi, _)) = self.selection_holder_end() {
             match self.end_group_path(h).map(str::to_owned) {
                 None => {
@@ -88,7 +102,7 @@ impl RuntimeCore {
                 Some(_) => {}
             }
         }
-        let Some(u) = self.select_all_target() else { return false };
+        let Some(u) = target else { return false };
         if self.tree.nodes[u].selection_group()
             && let Some((first, last)) = self.virtual_span_under(app, u)
         {

@@ -225,9 +225,24 @@ impl RuntimeCore {
             content_rect,
             editable: false,
             can_copy: true,
-            can_select_all: false,
+            can_select_all: self.can_select_all_text(),
             revision: self.edit.touch_selection_rev,
         })
+    }
+
+    /// The selection highlight of the focused field or `El::selectable` text a snapshot of `kind`
+    /// shows, opaque, for a host that draws its handles in the same colour.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn touch_selection_color(&self, kind: TouchSelectionKind) -> Option<crate::Color> {
+        let i = match kind {
+            TouchSelectionKind::FieldCaret | TouchSelectionKind::FieldRange => self.focused_index()?,
+            TouchSelectionKind::SelectableRange => {
+                let EndRef::Mounted(i) = self.selection_holder_end()? else { return None };
+                i
+            }
+        };
+        let spec = self.tree.nodes[i].text_spec()?;
+        Some(crate::Color { a: 1.0, ..spec.cold.selection })
     }
 
     fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: parley::Affinity) -> HandleAnchor {
@@ -356,7 +371,7 @@ impl RuntimeCore {
     /// reopening the Android floating `ActionMode` after a handle drag, Select All, or tapping
     /// the caret handle.
     pub(crate) fn open_selection_text_menu(&mut self, app: &mut dyn AppDriver) -> bool {
-        if self.front_is_text_menu() {
+        if self.host.popups.front().is_some_and(|r| r.text_menu) {
             // Can't fail: a front menu is open (no `NotOpen`) and a cancel picks no item.
             self.resolve_popup(app, None).ok();
         }
@@ -378,10 +393,15 @@ impl RuntimeCore {
             });
             return true;
         }
+        if let Some(EndRef::Mounted(i)) = self.selection_holder_end()
+            && self.text_menu_off(i)
+        {
+            return false;
+        }
         let Some((text, html)) = self.copy_content(app) else {
             return false;
         };
-        let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
+        let Some(mut menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
             image: None,
@@ -390,6 +410,9 @@ impl RuntimeCore {
         }) else {
             return false;
         };
+        if self.can_select_all_text() {
+            menu = menu.item(crate::PopupItem::new("select-all", crate::labels::label(crate::Label::SelectAll)));
+        }
         self.host.popups.push_back(crate::popup_menu::Request {
             menu,
             anchor: crate::PopupAnchor::Point(0.0, 0.0),

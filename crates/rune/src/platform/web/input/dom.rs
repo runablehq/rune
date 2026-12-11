@@ -296,9 +296,29 @@ impl Running {
                 a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom" | "a11y_value"));
                 flush_a11y = true;
             }
-            // The page's menu (`showMenu`) was picked from or dismissed.
+            // The page's menu (`showMenu`) was picked from or dismissed. A finger's Select All
+            // keeps the row of actions up over the grown selection.
             Some("menu") => {
-                if self.app.resolve_popup(event["id"].as_str()).is_err() { self.app.resolve_popup(None).ok(); }
+                let id = event["id"].as_str();
+                let pill = std::mem::take(&mut self.input.pill);
+                let resolved = self.app.resolve_popup(id).is_ok();
+                if !resolved { self.app.resolve_popup(None).ok(); }
+                if pill && resolved && id == Some("select-all") && self.input.touch_selection {
+                    self.app.open_selection_text_menu();
+                }
+            }
+            // A finger on a selection handle (`syncTouchSelection`), at its caret in window points.
+            Some("touch_handle") => {
+                use crate::runtime::selection::touch_ui::Handle;
+                let x = event["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = event["y"].as_f64().unwrap_or(0.0) as f32;
+                let handle = if event["handle"].as_str() == Some("start") { Handle::Start } else { Handle::End };
+                let moved = match event["phase"].as_str() {
+                    Some("grab") => self.app.touch_handle_grab(handle, x, y),
+                    Some("move") => self.app.touch_handle_drag(x, y),
+                    phase => self.app.touch_handle_release(phase == Some("release")),
+                };
+                if !moved && event["phase"].as_str() == Some("move") { return false; }
             }
             // The browser's menu takes this right-click (bridge.js): its release opens none of Rune's.
             Some("secondary_browser") => { self.app.rt_mut().secondary_abandon(); return false; }

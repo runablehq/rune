@@ -224,6 +224,10 @@ pub(crate) struct Show {
     pub min_width: f32,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub element: Option<[f32; 4]>,
+    /// Rune's text menu: Copy for `El::selectable` text, or a field's Cut, Copy, Paste and
+    /// Select All.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub text_menu: bool,
 }
 
 impl Show {
@@ -240,7 +244,7 @@ impl Show {
             PopupAnchor::Point(..) => ((x, y), 0.0),
         };
         let element = matches!(anchor, PopupAnchor::Key(_)).then_some(rect);
-        Self { menu, at, positioned, min_width, element }
+        Self { menu, at, positioned, min_width, element, text_menu: false }
     }
 }
 

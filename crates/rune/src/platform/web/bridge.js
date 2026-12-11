@@ -2821,6 +2821,187 @@ export function hideMenu(h) {
     closeMenu(h, false);
 }
 
+// A finger's selection of selectable text: a handle at each end, and Rune's text menu as a row
+// of actions over the selection. Points are the canvas's window points.
+const HANDLE_HIT = 44;
+const HANDLE_KNOB = 12;
+const HANDLE_REACH = 30;
+const PILL_GAP = 30;
+
+function makeHandle(h, which) {
+    const el = document.createElement('div');
+    el.setAttribute('data-rune-handle', which);
+    el.setAttribute('aria-hidden', 'true');
+    el.style.cssText = `position:fixed;left:0;top:0;width:${HANDLE_HIT}px;z-index:2147483646;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;visibility:hidden`;
+    const bar = document.createElement('div');
+    const knob = document.createElement('div');
+    bar.style.cssText = `position:absolute;left:${HANDLE_HIT / 2 - 1}px;width:2px;border-radius:1px;pointer-events:none`;
+    knob.style.cssText = `position:absolute;left:${(HANDLE_HIT - HANDLE_KNOB) / 2}px;width:${HANDLE_KNOB}px;height:${HANDLE_KNOB}px;border-radius:50%;pointer-events:none`;
+    el.append(bar, knob);
+    const owns = event => h.handleGrab?.which === which && h.handleGrab.id === event.pointerId;
+    const at = event => {
+        const box = h.canvas.getBoundingClientRect();
+        return { x: event.clientX - box.left + h.handleGrab.dx, y: event.clientY - box.top + h.handleGrab.dy };
+    };
+    const release = phase => event => {
+        if (!owns(event)) return;
+        h.handleGrab = null;
+        h.send({ kind: 'touch_handle', handle: which, phase, x: 0, y: 0 });
+    };
+    // A mouse over a handle reaches the canvas under it, as it would with no handle drawn.
+    el.addEventListener('pointerover', event => {
+        if (event.pointerType === 'mouse') el.style.pointerEvents = 'none';
+    });
+    el.addEventListener('pointerdown', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const anchor = h.touchSelection?.[which];
+        if (!anchor || h.handleGrab || event.button !== 0) return;
+        const box = h.canvas.getBoundingClientRect();
+        h.handleGrab = { which, id: event.pointerId, dx: anchor[0] - (event.clientX - box.left), dy: (anchor[1] + anchor[2]) / 2 - (event.clientY - box.top) };
+        el.setPointerCapture?.(event.pointerId);
+        h.send({ kind: 'touch_handle', handle: which, phase: 'grab', ...at(event) });
+    });
+    el.addEventListener('pointermove', event => {
+        if (!owns(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        h.send({ kind: 'touch_handle', handle: which, phase: 'move', ...at(event) });
+    });
+    el.addEventListener('pointerup', release('release'));
+    el.addEventListener('pointercancel', release('cancel'));
+    el.addEventListener('lostpointercapture', release('cancel'));
+    document.body.append(el);
+    return { el, bar, knob };
+}
+
+function placeHandle(h, handle, which, [x, top, bottom, visible], color) {
+    const box = h.canvas.getBoundingClientRect();
+    const line = Math.max(1, bottom - top);
+    const above = which === 'start' ? HANDLE_REACH : 0;
+    const below = which === 'end' ? HANDLE_REACH : 0;
+    handle.el.style.height = `${above + line + below}px`;
+    handle.el.style.transform = `translate(${box.left + x - HANDLE_HIT / 2}px,${box.top + top - above}px)`;
+    handle.el.style.visibility = visible ? 'visible' : 'hidden';
+    handle.bar.style.top = `${above}px`;
+    handle.bar.style.height = `${line}px`;
+    handle.bar.style.background = color;
+    handle.knob.style.top = which === 'start' ? `${above - HANDLE_KNOB + 2}px` : `${above + line - 2}px`;
+    handle.knob.style.background = color;
+}
+
+// Draws the handles at the ends of a finger's selection (`json` from `sync_handles`), or takes
+// them and the selection's row of actions down when it is empty. A handle a finger still holds
+// is cancelled first, so Rune stops dragging a selection that is gone.
+export function syncTouchSelection(h, json) {
+    const spec = json ? JSON.parse(json) : null;
+    h.touchSelection = spec;
+    if (!spec) {
+        const grab = h.handleGrab;
+        h.handleGrab = null;
+        if (grab) queueMicrotask(() => h.send({ kind: 'touch_handle', handle: grab.which, phase: 'cancel', x: 0, y: 0 }));
+        h.unfollowTouchSelection?.();
+        h.unfollowTouchSelection = null;
+        for (const handle of Object.values(h.handles ?? {})) handle.el.remove();
+        h.handles = null;
+        const pill = h.menu?.pill;
+        if (pill) queueMicrotask(() => pill.answer(null));
+        return;
+    }
+    if (!h.handles) {
+        h.handles = { start: makeHandle(h, 'start'), end: makeHandle(h, 'end') };
+        // The canvas moves with a scrolled page or a pinch-zoomed viewport without Rune hearing.
+        const follow = () => placeTouchSelection(h);
+        window.addEventListener('scroll', follow, { capture: true, passive: true });
+        window.visualViewport?.addEventListener('scroll', follow);
+        window.visualViewport?.addEventListener('resize', follow);
+        h.unfollowTouchSelection = () => {
+            window.removeEventListener('scroll', follow, { capture: true });
+            window.visualViewport?.removeEventListener('scroll', follow);
+            window.visualViewport?.removeEventListener('resize', follow);
+        };
+    }
+    placeTouchSelection(h);
+}
+
+function placeTouchSelection(h) {
+    const spec = h.touchSelection;
+    if (!spec || !h.handles) return;
+    const color = typeof spec.color === 'string' && /^#[0-9a-f]{6,8}$/i.test(spec.color) ? spec.color : '#0a84ff';
+    placeHandle(h, h.handles.start, 'start', spec.start, color);
+    placeHandle(h, h.handles.end, 'end', spec.end, color);
+    h.menu?.pill?.place(spec.rect);
+}
+
+// Opens Rune's text menu for a finger's selection as a row of actions centred over `rect`
+// (`[left, top, right, bottom]`), below it when the top has no room.
+export function showTextPill(h, json, rect, dark) {
+    closeMenu(h, false);
+    const spec = JSON.parse(json);
+    const colors = dark
+        ? { bg: '#212121', fg: '#ededed', line: 'rgba(255,255,255,.05)', hover: 'rgba(255,255,255,.06)' }
+        : { bg: '#ffffff', fg: '#0d0d0d', line: 'rgba(0,0,0,.05)', hover: 'rgba(0,0,0,.04)' };
+    const pill = document.createElement('div');
+    pill.setAttribute('data-rune-menu', '');
+    pill.setAttribute('data-rune-text-menu', '');
+    pill.setAttribute('role', 'menu');
+    pill.setAttribute('aria-orientation', 'horizontal');
+    pill.style.cssText = `position:fixed;left:0;top:0;z-index:2147483647;display:flex;gap:2px;box-sizing:border-box;padding:5px;margin:0;background:${colors.bg};color:${colors.fg};border:1px solid ${colors.line};border-radius:12px;box-shadow:0 1px 2px rgba(0,0,0,.06),0 8px 24px rgba(0,0,0,.12);font:500 12px/16px var(--rune-sans,system-ui,sans-serif);letter-spacing:.16px;white-space:nowrap;user-select:none;-webkit-user-select:none;touch-action:manipulation;visibility:hidden`;
+    let answered = false;
+    const answer = id => {
+        if (answered) return;
+        answered = true;
+        closeMenu(h, id !== null);
+        h.send({ kind: 'menu', id });
+    };
+    for (const entry of spec.items) {
+        if (entry.separator || entry.menu || entry.enabled === false) continue;
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitem');
+        item.setAttribute('data-rune-item', entry.id);
+        item.textContent = entry.title;
+        item.style.cssText = 'display:flex;align-items:center;height:32px;padding:0 12px;margin:0;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;cursor:default';
+        item.addEventListener('pointerdown', event => {
+            event.preventDefault();
+            item.style.background = colors.hover;
+        });
+        item.addEventListener('click', event => {
+            event.preventDefault();
+            answer(entry.id);
+        });
+        pill.append(item);
+    }
+    document.body.append(pill);
+    const place = ([left, top, right, bottom]) => {
+        if (right <= left && bottom <= top) { pill.style.visibility = 'hidden'; return; }
+        const box = h.canvas.getBoundingClientRect();
+        const vp = visualViewportBox();
+        const size = pill.getBoundingClientRect();
+        const x = Math.min(Math.max(box.left + (left + right) / 2 - size.width / 2, vp.left + 8), vp.right - 8 - size.width);
+        const up = box.top + top - PILL_GAP - size.height;
+        const y = up >= vp.top + 8 ? up : Math.min(box.top + bottom + PILL_GAP, vp.bottom - 8 - size.height);
+        pill.style.transform = `translate(${Math.max(vp.left + 8, x)}px,${Math.max(vp.top + 8, y)}px)`;
+        pill.style.visibility = 'visible';
+    };
+    place(Array.from(rect));
+    const onDown = event => { if (!pill.contains(event.target) || event.button !== 0) answer(null); };
+    const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); answer(null); } };
+    const onBlur = () => answer(null);
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onBlur);
+    h.menu = {
+        pill: { answer, place },
+        done: () => {
+            document.removeEventListener('pointerdown', onDown, true);
+            document.removeEventListener('keydown', onKey, true);
+            window.removeEventListener('blur', onBlur);
+            pill.remove();
+        },
+    };
+}
+
 // Whether Rune pinched something with the Ctrl+wheel it just heard.
 export function syncWheel(h, used) {
     h.wheelUsed = used;
@@ -4963,6 +5144,8 @@ export function destroy(h) {
     h.cancelFilePicker?.();
     exitPointerLock(h);
     closeMenu(h, false);
+    h.handleGrab = null;
+    syncTouchSelection(h, '');
     h.disposed = true;
     h.image = undefined;
     h.fileDragActive = false;
