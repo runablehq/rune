@@ -389,6 +389,16 @@ impl RuntimeCore {
             && self.focused_input().is_some_and(|i| i.access.is_some())
     }
 
+    /// Whether the focused field takes typing and any of its caret shows in the view where the
+    /// last frame drew it, so a resize that covers it can bring it back without reeling in a
+    /// field the person scrolled away from.
+    pub(crate) fn web_caret_shown(&self) -> bool {
+        self.web_has_editable_focus()
+            && self.focused_index()
+                .and_then(|i| self.caret_rect(&self.tree.nodes, i))
+                .is_some_and(|r| r[1] + r[3] > 0.0 && r[1] < self.viewport.1)
+    }
+
     fn focused_input_test_id(&self) -> &str {
         self.focused_index()
             .and_then(|idx| self.tree.nodes.get(idx))

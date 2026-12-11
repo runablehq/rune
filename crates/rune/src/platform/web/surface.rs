@@ -91,7 +91,15 @@ impl Running {
             if self.size != next { self.last_presented = None; }
             self.size = next;
         }
+        let before = self.app.rt().window_viewport().1;
+        let full_window = !self.embedded && !self.document;
+        let shown = full_window && super::hover_none() && self.app.rt().web_caret_shown();
         self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
+        // A phone's keyboard under `interactive-widget=resizes-content` shortens the layout
+        // viewport instead of the visual one: follow a caret it may cover, as `set_keyboard_inset` does.
+        if shown && self.app.rt().window_viewport().1 < before - 0.5 {
+            self.app.rt_mut().request_caret_follow();
+        }
     }
 
     /// Puts a page's canvas where the band it just drew starts in the document. The browser's
