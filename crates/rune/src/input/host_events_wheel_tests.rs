@@ -954,3 +954,59 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
     assert!((rt.state.magnified[1].0 - 0.15).abs() < 1e-5);
     assert!((rt.state.magnified[4].0 - 0.15).abs() < 1e-5);
 }
+
+#[test]
+fn web_sideways_swipe_nothing_takes_is_left_to_the_browser_for_its_whole_gesture() {
+    #[derive(Default)]
+    struct S { heard: usize }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(300.0, 300.0)
+            .child(col().key("list").size(300.0, 100.0).scroll(crate::ScrollSpec::default()).child(el().size(300.0, 900.0)))
+            .child(col().key("strip").size(300.0, 100.0).scroll_x().child(el().size(900.0, 100.0)))
+            .child(el().key("hears").size(300.0, 100.0).on_wheel(|s: &mut S, _, _| {
+                s.heard += 1;
+                false
+            }))
+    }
+    let swipe = |rt: &mut Runtime<S>, dx: f32, dy: f32| {
+        let input = WheelInput {
+            dx, dy, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
+            phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false,
+        };
+        web_wheel(rt.core_mut(), input, false, false)
+    };
+    let mut rt = Runtime::new(S::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Over a list that only scrolls down, a sideways swipe is the browser's, and so is the
+    // rest of its gesture, even a delta that turns mostly vertical.
+    rt.pointer_move(150.0, 50.0);
+    assert_eq!(swipe(&mut rt, -30.0, 2.0), (false, Some(false)));
+    assert_eq!(swipe(&mut rt, -4.0, -12.0), (false, Some(false)));
+    rt.frame(DT);
+    assert_eq!(scroll_offset(&rt, "list"), (0.0, 0.0), "a swipe left to the browser scrolls nothing");
+
+    // A gesture Rune is scrolling keeps a sideways delta, and so does a mouse's notch.
+    rt.frame(1.0);
+    assert_eq!(swipe(&mut rt, 0.0, -30.0).1, None);
+    assert_eq!(swipe(&mut rt, -30.0, 0.0).1, None);
+    rt.frame(1.0);
+    let notched = WheelInput {
+        dx: -40.0, dy: 0.0, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
+    };
+    assert_eq!(web_wheel(rt.core_mut(), notched, false, false).1, None);
+
+    // A strip that scrolls across keeps the swipe, even at its start.
+    rt.frame(1.0);
+    rt.pointer_move(150.0, 150.0);
+    assert_eq!(swipe(&mut rt, 30.0, 0.0).1, None);
+
+    // So does an element that hears the wheel.
+    rt.frame(1.0);
+    rt.pointer_move(150.0, 250.0);
+    assert_eq!(swipe(&mut rt, -30.0, 0.0).1, None);
+    rt.frame(DT);
+    assert_eq!(rt.state.heard, 1);
+}

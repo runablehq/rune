@@ -229,6 +229,11 @@ pub(crate) fn web_wheel(
     if fit_height && input.dx.abs() <= input.dy.abs() {
         return (false, None);
     }
+    // A trackpad's plain sideways swipe nothing here takes is the browser's Back or Forward.
+    let swipe = !input.notch && input.mods == crate::Mods::default() && !document && !fit_height;
+    if swipe && rt.wheel_leaves_page(x, y, input.dx, input.dy) {
+        return (false, Some(false));
+    }
     let outcome = wheel_core(rt, WheelInput { pinch: false, ..input });
     (outcome != WheelOutcome::Ignored, None)
 }

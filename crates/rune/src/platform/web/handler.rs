@@ -104,7 +104,9 @@ impl ApplicationHandler<Wake> for Browser {
                 document.set_title(app.title);
                 if let Some(body) = document.body() {
                     let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior", "none")] {
+                    // Up and down never pulls to refresh or rubber-bands the page; across stays the
+                    // browser's, whose trackpad swipe goes Back and Forward.
+                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
                         style.set_property(name, value).ok();
                     }
                 }

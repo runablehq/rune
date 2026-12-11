@@ -1451,18 +1451,17 @@ test('syncA11y mirrors radiogroup container with child radios and determinate/in
     bridge.destroy(h);
 });
 
-test('keydown forwards non-browser function keys on focused textarea and password fields', () => {
+test('keydown forwards function keys from focused textarea and password fields and leaves them to the browser unless Rune takes them', () => {
     const { events, h } = setup();
 
     bridge.sync(h, 'field', 'hello', 0, 5, 5, false);
     bridge.activate(h);
 
-    // Every F1–F24 except browser-reserved F5 and F12 is prevented and forwarded.
+    // F1–F24 (Help, Find next, address bar, full screen, reload, DevTools) are the browser's.
     for (let n = 1; n <= 24; n++) {
-        if (n === 5 || n === 12) continue;
         const name = `F${n}`;
         events.length = 0;
-        assert.equal(dispatchKeydown(h.textarea, { key: name, code: name }), true, `${name} should be prevented`);
+        assert.equal(dispatchKeydown(h.textarea, { key: name, code: name }), false, `${name} should stay with the browser`);
         assert.deepEqual(events, [{
             kind: 'key',
             key: name,
@@ -1477,48 +1476,28 @@ test('keydown forwards non-browser function keys on focused textarea and passwor
 
     // Shift/Alt modifiers and repeat pass through for non-chord function keys.
     events.length = 0;
-    assert.equal(dispatchKeydown(h.textarea, { key: 'F10', code: 'F10', shiftKey: true }), true);
-    assert.equal(dispatchKeydown(h.textarea, { key: 'F8', code: 'F8', altKey: true, repeat: true }), true);
+    assert.equal(dispatchKeydown(h.textarea, { key: 'F10', code: 'F10', shiftKey: true }), false);
+    assert.equal(dispatchKeydown(h.textarea, { key: 'F8', code: 'F8', altKey: true, repeat: true }), false);
     assert.deepEqual(events, [
         { kind: 'key', key: 'F10', code: 'F10', shift: true, ctrl: false, alt: false, meta: false, repeat: false },
         { kind: 'key', key: 'F8', code: 'F8', shift: false, ctrl: false, alt: true, meta: false, repeat: true },
     ]);
 
-    // Focused password fields forward non-browser function keys too.
+    // Focused password fields forward function keys too.
     events.length = 0;
     bridge.sync(h, 'secret', '', 0, 0, 0, true);
     bridge.activate(h);
-    assert.equal(dispatchKeydown(h.password, { key: 'F8', code: 'F8' }), true);
-    assert.deepEqual(events, [{
-        kind: 'key',
-        key: 'F8',
-        code: 'F8',
-        shift: false,
-        ctrl: false,
-        alt: false,
-        meta: false,
-        repeat: false,
-    }]);
+    assert.equal(dispatchKeydown(h.password, { key: 'F8', code: 'F8' }), false);
+    assert.deepEqual(events.map(e => e.key), ['F8']);
 
     bridge.destroy(h);
 });
 
-test('keydown leaves browser-reserved function keys, non-function keys, and composing function keys untouched', () => {
+test('keydown leaves non-function keys and composing function keys untouched', () => {
     const { events, h } = setup();
 
     bridge.sync(h, 'field', 'hello', 0, 5, 5, false);
     bridge.activate(h);
-
-    // Browser-reserved F5 and F12 stay un-prevented and unforwarded on both fields.
-    for (const key of ['F5', 'F12']) {
-        assert.equal(dispatchKeydown(h.textarea, { key, code: key }), false);
-        assert.equal(dispatchKeydown(h.textarea, { key, code: key, shiftKey: true }), false);
-    }
-    bridge.sync(h, 'secret', '', 0, 0, 0, true);
-    bridge.activate(h);
-    for (const key of ['F5', 'F12']) {
-        assert.equal(dispatchKeydown(h.password, { key, code: key }), false);
-    }
 
     // Out-of-range F-names and regular keys must not be intercepted.
     bridge.sync(h, 'field', 'hello', 0, 5, 5, false);
@@ -4836,12 +4815,12 @@ test('keydown forwards Space, sibling control keys, printable shortcuts, and Cmd
             }
             assert.deepEqual(events.map(e => e.key), ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowDown', 'Insert', 'j', 'v']);
 
-            // Browser shortcuts stay un-prevented when !h.key (F5/F12 untouched; Ctrl+R forwarded un-prevented).
+            // Browser shortcuts stay un-prevented when !h.key, forwarded so Rune may take them.
             events.length = 0;
             assert.equal(dispatchKeydown(field, { key: 'F5', code: 'F5' }), false);
             assert.equal(dispatchKeydown(field, { key: 'F12', code: 'F12' }), false);
             assert.equal(dispatchKeydown(field, { key: 'r', code: 'KeyR', ctrlKey: true }), false);
-            assert.deepEqual(events.map(e => e.key), ['r']);
+            assert.deepEqual(events.map(e => e.key), ['F5', 'F12', 'r']);
         }
     } finally {
         bridge.destroy(h);
@@ -5042,6 +5021,20 @@ test('keydown leaves browser shortcuts un-prevented in focused text inputs unles
             { key: 'I', code: 'KeyI', ctrlKey: true, shiftKey: true },
             { key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true },
             { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true },
+            { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true },
+            { key: 'p', code: 'KeyP', ctrlKey: true },
+            { key: 's', code: 'KeyS', ctrlKey: true },
+            { key: 'd', code: 'KeyD', ctrlKey: true },
+            { key: 'h', code: 'KeyH', ctrlKey: true },
+            { key: 'j', code: 'KeyJ', ctrlKey: true },
+            { key: 'k', code: 'KeyK', ctrlKey: true },
+            { key: 'o', code: 'KeyO', ctrlKey: true },
+            { key: '1', code: 'Digit1', ctrlKey: true },
+            { key: '9', code: 'Digit9', ctrlKey: true },
+            { key: 'Tab', code: 'Tab', ctrlKey: true },
+            { key: 'Tab', code: 'Tab', ctrlKey: true, shiftKey: true },
+            { key: 'PageDown', code: 'PageDown', ctrlKey: true },
+            { key: 'F11', code: 'F11' },
         ];
         for (const { field, args } of activeConfigs) {
             bridge.sync(h, ...args);
@@ -5059,7 +5052,8 @@ test('keydown leaves browser shortcuts un-prevented in focused text inputs unles
 
             // When an app handler explicitly consumes a browser shortcut (e.g. in-app Cmd/Ctrl+F or zoom),
             // syncKey(h, true) prevents the browser's default action.
-            consumeKeys = new Set(['f', 'l', '+', '0']);
+            consumeKeys = new Set(['f', 'l', '+', '0', 'f8']);
+            assert.equal(dispatchKeydown(field, { key: 'F8', code: 'F8' }), true);
             assert.equal(dispatchKeydown(field, { key: 'f', code: 'KeyF', ctrlKey: true }), true);
             assert.equal(dispatchKeydown(field, { key: 'l', code: 'KeyL', ctrlKey: true }), true);
             assert.equal(dispatchKeydown(field, { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true }), true);
@@ -5078,9 +5072,11 @@ test('keydown leaves browser shortcuts un-prevented in focused text inputs unles
                 { key: 'b', code: 'KeyB', ctrlKey: true },
                 { key: 'i', code: 'KeyI', ctrlKey: true },
                 { key: 'u', code: 'KeyU', ctrlKey: true },
-                { key: 'k', code: 'KeyK', ctrlKey: true },
                 { key: 'w', code: 'KeyW', ctrlKey: true, altKey: true },
                 { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+                { key: 'Backspace', code: 'Backspace', ctrlKey: true },
+                { key: 'Delete', code: 'Delete', ctrlKey: true, shiftKey: true },
+                { key: 'End', code: 'End', ctrlKey: true },
                 { key: 'Enter', code: 'Enter', ctrlKey: true },
             ];
             for (const chord of editingChords) {
@@ -8826,4 +8822,100 @@ test('showTextPill flips below a selection at the top of the screen', () => {
     const pill = body.children.find(n => n.hasAttribute('data-rune-text-menu'));
     const y = Number(pill.style.transform.match(/,([-\d.]+)px\)/)[1]);
     assert.ok(y >= 30, 'the pill drops below the selection');
+});
+
+test('keydown leaves Back and Forward chords to the browser unless Rune consumes them', () => {
+    const origNav = globalThis.navigator;
+    const { canvas, h } = setup();
+    const platform = value => Object.defineProperty(globalThis, 'navigator', { value: { ...origNav, platform: value }, configurable: true });
+    try {
+        const cases = [
+            ['MacIntel', { key: '[', code: 'BracketLeft', metaKey: true }, true],
+            ['MacIntel', { key: ']', code: 'BracketRight', metaKey: true }, true],
+            ['MacIntel', { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true }, true],
+            ['MacIntel', { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }, false],
+            ['MacIntel', { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, shiftKey: true }, false],
+            ['Win32', { key: 'ArrowRight', code: 'ArrowRight', altKey: true }, true],
+            ['Win32', { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true }, false],
+        ];
+        for (const [name, props, browsers] of cases) {
+            platform(name);
+            bridge.syncKey(h, false);
+            assert.equal(dispatchKeydown(canvas, props), !browsers, `${name} ${JSON.stringify(props)} unhandled`);
+            bridge.syncKey(h, true);
+            assert.equal(dispatchKeydown(canvas, props), true, `${name} ${JSON.stringify(props)} consumed`);
+        }
+
+        // In a field, Cmd+Left moves the caret on macOS; Cmd+[ stays Back.
+        platform('MacIntel');
+        bridge.sync(h, 'field', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        assert.equal(dispatchKeydown(h.textarea, { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true }), true);
+        assert.equal(dispatchKeydown(h.textarea, { key: '[', code: 'BracketLeft', metaKey: true }), false);
+    } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('keydown leaves every browser chord to the browser unless Rune takes it, and keeps text editing', () => {
+    const origNav = globalThis.navigator;
+    const { canvas, h } = setup();
+    const platform = value => Object.defineProperty(globalThis, 'navigator', { value: { ...origNav, platform: value }, configurable: true });
+    try {
+        const cases = [
+            ['MacIntel', { key: 'p', code: 'KeyP', metaKey: true }, true],
+            ['MacIntel', { key: 's', code: 'KeyS', metaKey: true }, true],
+            ['MacIntel', { key: 'd', code: 'KeyD', metaKey: true }, true],
+            ['MacIntel', { key: 'y', code: 'KeyY', metaKey: true }, true],
+            ['MacIntel', { key: '1', code: 'Digit1', metaKey: true }, true],
+            ['MacIntel', { key: ']', code: 'BracketRight', metaKey: true, shiftKey: true }, true],
+            ['MacIntel', { key: 'ArrowRight', code: 'ArrowRight', metaKey: true, altKey: true }, true],
+            ['MacIntel', { key: 'Backspace', code: 'Backspace', metaKey: true, shiftKey: true }, true],
+            ['MacIntel', { key: 'Tab', code: 'Tab', ctrlKey: true }, true],
+            ['MacIntel', { key: 'a', code: 'KeyA', metaKey: true }, false],
+            ['MacIntel', { key: 'Z', code: 'KeyZ', metaKey: true, shiftKey: true }, false],
+            ['MacIntel', { key: 'x', code: 'KeyX', metaKey: true }, false],
+            ['MacIntel', { key: 'a', code: 'KeyA', ctrlKey: true }, false],
+            ['MacIntel', { key: 'k', code: 'KeyK', ctrlKey: true }, false],
+            ['MacIntel', { key: 'Backspace', code: 'Backspace', metaKey: true }, false],
+            ['Win32', { key: 'p', code: 'KeyP', ctrlKey: true }, true],
+            ['Win32', { key: 'h', code: 'KeyH', ctrlKey: true }, true],
+            ['Win32', { key: 'j', code: 'KeyJ', ctrlKey: true }, true],
+            ['Win32', { key: 'PageUp', code: 'PageUp', ctrlKey: true }, true],
+            ['Win32', { key: 'd', code: 'KeyD', altKey: true }, true],
+            ['Win32', { key: 'Home', code: 'Home', altKey: true }, true],
+            ['Win32', { key: 'ArrowUp', code: 'ArrowUp', altKey: true }, false],
+            ['Win32', { key: 'y', code: 'KeyY', ctrlKey: true }, false],
+            ['Win32', { key: 'v', code: 'KeyV', ctrlKey: true }, false],
+            ['Win32', { key: 'p', code: 'KeyP', metaKey: true }, false],
+        ];
+        for (const [name, props, browsers] of cases) {
+            platform(name);
+            bridge.syncKey(h, false);
+            assert.equal(dispatchKeydown(canvas, props), !browsers, `${name} ${JSON.stringify(props)} unhandled`);
+            bridge.syncKey(h, true);
+            assert.equal(dispatchKeydown(canvas, props), true, `${name} ${JSON.stringify(props)} consumed`);
+        }
+    } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('a plain wheel is prevented unless Rune leaves it to the browser', () => {
+    const { canvas, h } = setup();
+    const wheel = props => {
+        let prevented = false;
+        canvas.dispatchEvent({ type: 'wheel', target: canvas, deltaX: -30, deltaY: 0, deltaMode: 0, ctrlKey: false, preventDefault() { prevented = true; }, ...props });
+        return prevented;
+    };
+    try {
+        assert.equal(wheel({}), true, 'unsaid, a wheel is Rune\'s');
+        bridge.syncWheel(h, false);
+        assert.equal(wheel({}), false, 'a sideways swipe Rune leaves goes Back or Forward');
+        assert.equal(wheel({}), true, 'the verdict is for one wheel only');
+    } finally {
+        bridge.destroy(h);
+    }
 });

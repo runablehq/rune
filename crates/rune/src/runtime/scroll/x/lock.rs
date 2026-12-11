@@ -45,6 +45,8 @@ pub(in crate::runtime) struct WheelLock {
     vertical: Option<VerticalRun>,
     /// Whether the current run of deltas is a notched wheel's.
     kind: DeltaKind,
+    /// When the last delta of a gesture left to the browser came (`RuntimeCore::wheel_leaves_page`).
+    left: Option<f64>,
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -458,6 +460,25 @@ impl WheelLock {
         across.is_some()
     }
 
+    /// Whether a delta at `now` starts a new gesture by its timing: the platform ended the last,
+    /// or none came within the idle time.
+    fn idle(&self, now: f64) -> bool {
+        let idle = if self.phase.phased() { PHASED_IDLE } else { WHEEL_IDLE };
+        self.phase.ended().is_some() || self.phase.at().is_none_or(|a| now - a > idle)
+    }
+
+    /// Whether a delta at `now` starts a gesture with none of Rune's under way, or continues one
+    /// left to the browser: `None` when Rune's gesture is still running.
+    pub(in crate::runtime) fn leaving(&self, now: f64) -> Option<bool> {
+        if self.left.is_some_and(|at| now - at <= WHEEL_IDLE) { return Some(true); }
+        self.idle(now).then_some(false)
+    }
+
+    /// The delta at `now` was left to the browser, or (`false`) was Rune's.
+    pub(in crate::runtime) fn set_left(&mut self, now: f64, left: bool) {
+        self.left = left.then_some(now);
+    }
+
     /// A delta arrived at `now`, on (dx, dy) points: a gesture idle too long, ended, with
     /// different modifiers, or wholly on the other axis (Shift let go, a tilt, a second wheel),
     /// is over, and this delta starts the next.
@@ -470,7 +491,6 @@ impl WheelLock {
         pending: Option<Attempt>,
     ) -> bool {
         let phased = self.phase.phased();
-        let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
         let flipped = !phased
             && self
                 .run
@@ -479,8 +499,7 @@ impl WheelLock {
                 .is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
         let mods_changed = !phased && self.mods.is_some_and(|m| m != mods);
         let ended = self.phase.ended().is_some();
-        let stale =
-            ended || self.phase.at().is_none_or(|a| now - a > idle) || flipped || mods_changed;
+        let stale = self.idle(now) || flipped || mods_changed;
         if stale {
             if phased || ended || mods_changed {
                 self.vertical = None;

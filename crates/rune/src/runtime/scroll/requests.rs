@@ -186,6 +186,16 @@ impl ScrollTables {
     }
 
     #[inline]
+    pub(in crate::runtime) fn wheel_leaving(&self, now: f64) -> Option<bool> {
+        self.wheel_lock.leaving(now)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_left(&mut self, now: f64, left: bool) {
+        self.wheel_lock.set_left(now, left);
+    }
+
+    #[inline]
     pub(in crate::runtime) fn wheel_owner(&self) -> &scroll_x::WheelOwner {
         self.wheel_lock.owner()
     }
