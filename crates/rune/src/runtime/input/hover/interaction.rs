@@ -142,7 +142,7 @@ impl RuntimeCore {
             let tracked = self.within_tracked();
             if tracked { self.within_next(top, &mut within); }
             let captured = self.hover_captured_path();
-            let hovered = (!self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
+            let hovered = self.pointer.hovers().then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
             let held = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
             self.pointer.hover_hold.within = within;
             active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);

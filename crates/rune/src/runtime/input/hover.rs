@@ -169,9 +169,9 @@ impl RuntimeCore {
         self.pointer.hover_dirty = true;
     }
 
-    /// The topmost hover hit under the pointer, while it's in the window.
+    /// The topmost hover hit under the pointer, while it can hover.
     fn pos_top(&self) -> Option<usize> {
-        (!self.pointer.left()).then_some(self.pointer.pos).flatten().and_then(|(x, y)| self.top_hover_hit(x, y))
+        self.pointer.hovers().then_some(self.pointer.pos).flatten().and_then(|(x, y)| self.top_hover_hit(x, y))
     }
 
     fn apply_hovered(&mut self, mut hovered: Option<usize>, held: bool) {
@@ -289,9 +289,9 @@ impl RuntimeCore {
             return;
         }
         let pressing = self.pointer.any_button_down();
-        // Touch has no hover: an active finger never starts a link hover and ends any
-        // mouse-driven link hover that was open before the touch landed.
-        let next = if self.pointer.is_touch_input() || self.pointer.left() {
+        // An active finger never starts a link hover and ends any mouse-driven link hover
+        // that was open before the touch landed.
+        let next = if !self.pointer.hovers() {
             None
         } else if held {
             self.pointer.link_hover.as_deref().and_then(|cur| {

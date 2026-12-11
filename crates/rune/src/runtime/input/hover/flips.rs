@@ -122,7 +122,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn pointer_hovers(&self, i: usize, top: Option<usize>) -> bool {
-        if self.pointer.left() { return false; }
+        if !self.pointer.hovers() { return false; }
         let Some((x, y)) = self.pointer.pos else { return false };
         match top {
             Some(t) if self.node_holds(i, t) => true,
