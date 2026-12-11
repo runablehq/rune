@@ -184,7 +184,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
         on_middle_press, on_any_press, on_pressing_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
-        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
+        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, no_text_menu, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
         on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
@@ -226,6 +226,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_f32_bits(a.drag_threshold, *drag_threshold)
         && opt_f32_bits(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once
+        && a.no_text_menu == *no_text_menu
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
         && match (&a.edge_drags, edge_drags) {

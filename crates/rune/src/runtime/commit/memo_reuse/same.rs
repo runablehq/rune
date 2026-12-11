@@ -427,6 +427,7 @@ fn same_handlers_rare(
         drag_threshold,
         click_slop,
         touch_at_once,
+        no_text_menu,
         touch_drag_axis,
         claims_drag_axis,
         edge_drags,
@@ -505,6 +506,7 @@ fn same_handlers_rare(
         && a.drag_threshold == *drag_threshold
         && a.click_slop.map(f32::to_bits) == click_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
+        && a.no_text_menu == *no_text_menu
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
         && match (&a.edge_drags, edge_drags) {

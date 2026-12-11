@@ -18,6 +18,7 @@ pub(super) mod select_all;
 pub(crate) mod selectable;
 pub(super) mod text_marks;
 pub(crate) mod touch_ui;
+mod touch_word;
 pub(super) mod visibility;
 
 #[cfg(test)]

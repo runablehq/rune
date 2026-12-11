@@ -536,21 +536,28 @@ impl RuntimeCore {
     }
 
     /// A secondary click on selectable text `path` without its own `on_secondary_press` opens the
-    /// Copy menu. On macOS it selects the word under the pointer first when the click is outside
-    /// the selection, as AppKit text does; elsewhere the selection stays as it is, as Chromium's
-    /// does on Windows and Linux. False when the app's handler should run instead.
+    /// Copy menu. On macOS, and for a finger's long press anywhere, it selects the word under the
+    /// pointer first when the click is outside the selection, as AppKit text and touch browsers
+    /// do; elsewhere a mouse leaves the selection as it is, as Chromium's does on Windows and
+    /// Linux. Under an [`El::text_menu`](crate::El::text_menu)`(false)` it opens no menu. False
+    /// when the app's handler should run instead.
     pub(in crate::runtime) fn selection_menu(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32) -> bool {
         let Some(i) = self.live(path) else { return false };
         if !self.is_selectable(i) || self.tree.nodes[i].handlers.on_secondary_press.is_some() { return false; }
-        if (SECONDARY_SELECTS_WORD || self.host.text_menus)
-            && let Some(at) = self.text_index_at(i, x, y)
+        let touch = self.pointer.is_touch_input();
+        let at = if touch { self.text_char_at(i, x, y) } else { (SECONDARY_SELECTS_WORD || self.host.text_menus).then(|| self.text_index_at(i, x, y)).flatten() };
+        if let Some(at) = at
             && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)
+            && let (a, b) = self.unit_in(i, at, Unit::Word)
+            && (!touch || self.content_of(i).get(a..b).is_some_and(|word| !word.is_empty()))
         {
             let content = self.content_of(i).to_owned();
-            let (a, b) = self.unit_in(i, at, Unit::Word);
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
         }
+        let no_menu = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+            .any(|p| self.tree.nodes[p].handlers.no_text_menu);
+        if no_menu { return true; }
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,

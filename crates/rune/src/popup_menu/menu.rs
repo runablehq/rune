@@ -221,7 +221,11 @@ impl PopupMenu {
         let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
             PopupEntry::Item(item) => {
                 let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
-                if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
+                if let Some(shortcut) = &item.key_equivalent {
+                    let canonical = shortcut.to_string();
+                    v["keyLabel"] = crate::Chord::parse(&canonical).map_or_else(|_| canonical.clone(), |chord| chord.label()).into();
+                    v["keyEquivalent"] = canonical.into();
+                }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
                 if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }
                 v
