@@ -109,6 +109,7 @@ pub struct ViewState {
     modifiers: Cell<Modifiers>,
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
+    moves_area: RefCell<Option<Retained<AnyObject>>>,
     ime: Cell<MacosIme>,
     input_source: RefCell<String>,
 
@@ -166,6 +167,17 @@ declare_class!(
             };
             assert_ne!(tracking_rect, 0, "failed adding tracking rect");
             self.ivars().tracking_rect.set(Some(tracking_rect));
+
+            if let Some(area) = self.ivars().moves_area.take() {
+                let _: () = unsafe { objc2::msg_send![self, removeTrackingArea: &*area] };
+            }
+            let options: NSUInteger = 0x02 | 0x20 | 0x200;
+            let area: Retained<AnyObject> = unsafe {
+                let made: objc2::rc::Allocated<AnyObject> = msg_send_id![objc2::class!(NSTrackingArea), alloc];
+                msg_send_id![made, initWithRect: NSRect::ZERO, options: options, owner: self, userInfo: ptr::null::<AnyObject>()]
+            };
+            let _: () = unsafe { objc2::msg_send![self, addTrackingArea: &*area] };
+            self.ivars().moves_area.replace(Some(area));
         }
 
         #[method(frameDidChange:)]
@@ -1016,6 +1028,7 @@ impl WinitView {
             modifiers: Default::default(),
             phys_modifiers: Default::default(),
             tracking_rect: Default::default(),
+            moves_area: Default::default(),
             ime: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),

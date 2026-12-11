@@ -56,6 +56,44 @@ fn a_promise_is_named_for_its_type() {
 }
 
 #[test]
+fn a_promise_wins_over_a_file_url_beside_it() {
+    let Some(pb) = board(&[&[
+        (FILE_URL, b"file:///tmp/TemporaryItems/NSIRD_screencaptureui_abc/Screenshot.png"),
+        ("com.apple.NSFilePromiseItemMetaData", b"x"),
+        (PROMISED_TYPE, b"public.png"),
+    ]]) else { return };
+    assert_eq!(found(&pb), [Item::Promise(Some("png"))]);
+}
+
+#[test]
+fn unresolvable_file_url_falls_back_to_image() {
+    let Some(pb) = board(&[&[(FILE_URL, b"https://example.com/a.png"), ("public.png", &png())]]) else { return };
+    assert_eq!(found(&pb), [Item::Image("public.png", "png")]);
+}
+
+#[test]
+fn ephemeral_drop_paths_are_detected_and_snapshotted() {
+    assert!(is_ephemeral_file(Path::new("/tmp/TemporaryItems/NSIRD_screencaptureui_123/Screenshot.png")));
+    assert!(is_ephemeral_file(Path::new("/tmp/NSIRD_preview_xyz/Shot.png")));
+    assert!(!is_ephemeral_file(Path::new("/tmp/Desktop/Screenshot.png")));
+
+    let staging = drop_dir().unwrap().join("NSIRD_screencaptureui_test");
+    std::fs::create_dir_all(&staging).unwrap();
+    let src = staging.join("Screenshot 2026-11-27 at 1.00.00\u{202F}AM.png");
+    let data = png();
+    std::fs::write(&src, &data).unwrap();
+
+    let dest_dir = drop_dir().unwrap();
+    let kept = snapshot_ephemeral(&src, &dest_dir).expect("ephemeral file snapshots into drop_dir");
+    assert_eq!(kept.file_name(), src.file_name());
+    std::fs::remove_file(&src).unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), data);
+
+    std::fs::remove_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[test]
 fn hover_paths_stand_in_for_files_to_come() {
     assert_eq!(Item::File("/tmp/a.txt".into()).hover_path(), PathBuf::from("/tmp/a.txt"));
     assert_eq!(Item::Promise(Some("png")).hover_path(), PathBuf::from("File.png"));

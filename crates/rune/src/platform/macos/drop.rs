@@ -37,8 +37,8 @@ use staging::{
 };
 use staging::{
     Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
-    items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
-    stage_image, text_from_pasteboard,
+    is_ephemeral_file, items, materialize_entries, plain_file_paths, registered_types,
+    snapshot_ephemeral, spawn_image_drop_with, stage_image, text_from_pasteboard,
 };
 
 struct Dest {
@@ -378,8 +378,16 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
             let items = items(&pb);
             let mut entries = Vec::with_capacity(items.len());
             let (mut has_images, mut promised) = (false, false);
+            let mut kept_dir: Option<PathBuf> = None;
             for (item, found) in &items {
                 match found {
+                    Item::File(path) if is_ephemeral_file(path) => {
+                        if kept_dir.is_none() {
+                            kept_dir = drop_dir();
+                        }
+                        let kept = kept_dir.as_deref().and_then(|d| snapshot_ephemeral(path, d));
+                        entries.push(StagedEntry::File(kept.unwrap_or_else(|| path.clone())));
+                    }
                     Item::File(path) => entries.push(StagedEntry::File(path.clone())),
                     Item::Image(kind, ext) => if let Some(staged) = stage_image(item, kind, ext) {
                         entries.push(StagedEntry::Image(staged));

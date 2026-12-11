@@ -99,6 +99,8 @@ fn promise_types() -> Vec<Retained<NSString>> {
 }
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
+/// File promises take precedence over `public.file-url` so a source that places both a promise
+/// and a transient staging URL still delivers through `NSFilePromiseReceiver`.
 pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
     if list.is_empty() {
@@ -112,11 +114,15 @@ pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)
         .filter_map(|item| {
             let types = item.types();
             let has = |needle: &NSString| types.iter().any(|x| &*x == needle);
-            let found = if has(&file_url) {
-                file_path(&*item.stringForType(&file_url)?).map(Item::File)
-            } else if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
+            let found = if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
                 let uti = item.stringForType(&promised_type).map(|s| s.to_string());
                 Some(Item::Promise(uti.as_deref().and_then(extension)))
+            } else if let Some(path) = has(&file_url)
+                .then(|| item.stringForType(&file_url))
+                .flatten()
+                .and_then(|url| file_path(&url))
+            {
+                Some(Item::File(path))
             } else {
                 image_types
                     .iter()
@@ -176,6 +182,42 @@ pub(super) fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         }
     }
     path
+}
+
+/// Whether `path` sits inside a macOS drag-staging temporary folder (`TemporaryItems` or an
+/// `NSIRD_*` item-provider folder) that the drag source deletes once `-performDragOperation:`
+/// returns `YES`.
+pub(super) fn is_ephemeral_file(path: &Path) -> bool {
+    path.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        name == "TemporaryItems" || name.starts_with("NSIRD_")
+    })
+}
+
+/// Keeps an ephemeral dragged file alive in `dir` before `-performDragOperation:` returns,
+/// preserving its filename. Hard-links on the same volume to avoid copying bytes, falling back
+/// to a copy for regular files across volumes.
+pub(super) fn snapshot_ephemeral(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy();
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+        _ => (name.as_ref(), ""),
+    };
+    let target = if ext.is_empty() {
+        (1..).map(|i| dir.join(if i == 1 { stem.to_owned() } else { format!("{stem} {i}") }))
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| dir.join(stem))
+    } else {
+        free_name(dir, stem, ext)
+    };
+    std::fs::hard_link(path, &target)
+        .or_else(|_| std::fs::copy(path, &target).map(|_| ()))
+        .ok()
+        .map(|()| target)
 }
 
 /// The name an image takes from the URL it came from, if the item has one (a browser's image).
