@@ -6,7 +6,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
 use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
-use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
+use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PINCH, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
 // Direct typed numeric bridge tags matching `platform/web/bridge.js`.
@@ -27,6 +27,12 @@ pub(super) struct FastViewport {
     h: f32,
     insets: [f32; 4],
     visual: Option<web_math::viewport_keyboard::WebVisualViewport>,
+    pinch: f32,
+}
+
+/// The browser's pinch zoom in quarter steps, 1 unzoomed or unknown.
+fn pinch_steps(pinch: Option<f64>) -> f32 {
+    (pinch.filter(|p| p.is_finite()).unwrap_or(1.0).max(1.0) as f32 * 4.0).round() / 4.0
 }
 
 fn parse_opt_nonneg_f32(token: &str) -> Option<f32> {
@@ -53,7 +59,11 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
     if parts.next().is_some() {
         return None;
     }
-    let visual_str = rest.strip_suffix('}')?;
+    let rest = rest.strip_suffix('}')?;
+    let (visual_str, pinch) = match rest.rsplit_once(r#","pinch":"#) {
+        Some((visual, pinch)) => (visual, pinch_steps(Some(pinch.parse::<f64>().ok()?))),
+        None => (rest, 1.0),
+    };
     let visual = if visual_str == "null" {
         None
     } else {
@@ -71,7 +81,7 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
         }
         web_math::viewport_keyboard::resolve_scaled_visual_viewport(top, bottom, layout_h, scale)
     };
-    Some(FastViewport { h, insets, visual })
+    Some(FastViewport { h, insets, visual, pinch })
 }
 
 impl Running {
@@ -80,6 +90,7 @@ impl Running {
         insets: [f32; 4],
         h: f32,
         parsed: Option<web_math::viewport_keyboard::WebVisualViewport>,
+        pinch: f32,
         window: &Arc<Window>,
     ) -> bool {
         let visual_moved = self.input.visual_viewport != parsed;
@@ -91,7 +102,8 @@ impl Running {
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
-        if !insets_moved && !moved {
+        let pinched = PINCH.replace(pinch) != pinch;
+        if !insets_moved && !moved && !pinched {
             if !visual_moved && !applied.needs_frame { return false; }
             let displaced_unzoomed = parsed.is_some_and(|v| !v.zoomed && v.displaced);
             if !displaced_unzoomed && (applied.needs_frame || text_focused) { return true; }
@@ -107,7 +119,8 @@ impl Running {
             }
             return applied.needs_frame || text_focused;
         }
-        if moved { self.resize_surface(window, phys, scale); }
+        if pinched && let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
+        if moved || pinched { self.resize_surface(window, phys, scale); }
         self.app.rt_mut().invalidate();
         true
     }
@@ -116,14 +129,14 @@ impl Running {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
         let parsed = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
-        self.apply_viewport_values(insets, h, parsed, window)
+        self.apply_viewport_values(insets, h, parsed, pinch_steps(event["pinch"].as_f64()), window)
     }
 
     /// Dispatches a stack-parsed `viewport` event without `serde_json::Value` allocations.
     pub(super) fn apply_fast_viewport(&mut self, vp: FastViewport, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
         self.frame_touch.mark_full();
-        self.apply_viewport_values(vp.insets, vp.h, vp.visual, window)
+        self.apply_viewport_values(vp.insets, vp.h, vp.visual, vp.pinch, window)
     }
 
     fn apply_mods_bits(&mut self, bits: u32) -> bool {

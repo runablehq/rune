@@ -939,6 +939,7 @@ test('viewport startup microtask emits one combined init snapshot, respects disp
         h: 844,
         insets: [12, 0, 34, 0],
         visual: [0, 844, 844],
+        pinch: 1,
         reduced: true,
         reducedTransparency: true,
         hover: false,

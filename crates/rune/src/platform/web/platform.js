@@ -1036,6 +1036,7 @@ export function viewport(canvas, callback, embedded) {
             h: largestHeight || innerHeight,
             insets,
             visual,
+            pinch: scale,
         };
     };
     let disposed = false;

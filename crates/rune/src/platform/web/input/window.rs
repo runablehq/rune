@@ -52,6 +52,9 @@ impl Running {
         };
         if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
+        // winit's positions are device pixels at the device's scale; a pinch-zoomed canvas draws
+        // at more of them per point (`pinched_scale`).
+        let pinch = f64::from(self.app.rt().window_scale()) / window.scale_factor();
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
         let mut touch_end_range_before: Option<(bool, Option<u64>, bool)> = None;
@@ -60,7 +63,7 @@ impl Running {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
+                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x * pinch, position.y * pinch);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -204,7 +207,8 @@ impl Running {
                     touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
                 }
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
-                self.app.touch_at_with(touch, event_time, telemetry);
+                let location = winit::dpi::PhysicalPosition::new(touch.location.x * pinch, touch.location.y * pinch);
+                self.app.touch_at_with(&winit::event::Touch { location, ..*touch }, event_time, telemetry);
                 self.sync_touch_hold();
                 let now_select_drag = self.app.rt().touch_in_select_drag();
                 if !was_select_drag && now_select_drag {
