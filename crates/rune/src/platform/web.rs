@@ -49,6 +49,8 @@ thread_local! {
     /// The largest viewport's height in CSS points (`100lvh`): a page's band is sized from it so
     /// a phone's toolbar coming and going never changes the band.
     static LARGE_VIEWPORT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// The browser's pinch zoom (`visualViewport.scale`), in quarter steps, 1 unzoomed.
+    static PINCH: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     /// The page's primary pointer can't hover (CSS `(hover: none)`): a phone's or tablet's touch screen.
     static PRIMARY_POINTER: std::cell::Cell<PrimaryPointer> = const { std::cell::Cell::new(PrimaryPointer::Hover) };
 }

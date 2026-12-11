@@ -11,7 +11,7 @@ use winit::{
 };
 use crate::time::Instant;
 use super::{
-    Browser, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, PrimaryPointer, Start, Wake,
+    Browser, INSETS, LARGE_VIEWPORT, PINCH, PRIMARY_POINTER, PrimaryPointer, Start, Wake,
     cpu_first_asked, error, gpu, page, panic_hook, platform, warn_native_window, web_math,
 };
 
@@ -481,6 +481,7 @@ impl ApplicationHandler<Wake> for Browser {
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);
+        PINCH.set(1.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
         super::windows::clear_wake();
         page::vacate();

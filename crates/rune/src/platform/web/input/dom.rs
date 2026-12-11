@@ -6,7 +6,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
 use super::{hide_menu, sync_gesture, sync_key, sync_visual_viewport, sync_wheel};
-use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
+use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PINCH, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
 impl Running {
@@ -23,7 +23,9 @@ impl Running {
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
-        if !insets_moved && !moved {
+        let pinch = (event["pinch"].as_f64().filter(|p| p.is_finite()).unwrap_or(1.0).max(1.0) as f32 * 4.0).round() / 4.0;
+        let pinched = PINCH.replace(pinch) != pinch;
+        if !insets_moved && !moved && !pinched {
             if !visual_moved && !applied.needs_frame { return false; }
             if text_focused && visual_moved && applied.has_visual_band { self.app.rt_mut().request_caret_follow(); }
             if applied.needs_frame || text_focused { return true; }
@@ -39,7 +41,8 @@ impl Running {
             }
             return false;
         }
-        if moved { self.resize_surface(window, phys, scale); }
+        if pinched && let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
+        if moved || pinched { self.resize_surface(window, phys, scale); }
         self.app.rt_mut().invalidate();
         true
     }

@@ -14,6 +14,9 @@ impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
         if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
+        // winit's positions are device pixels at the device's scale; a pinch-zoomed canvas draws
+        // at more of them per point (`pinched_scale`).
+        let pinch = f64::from(self.app.rt().window_scale()) / window.scale_factor();
         let mut activate = crate::input::host_events::WebActivate::Never;
         // Whether a finger's selection had a range before the lift: a double tap that gave it one
         // opens its row of actions as a long press does.
@@ -24,7 +27,7 @@ impl Running {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
+                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x * pinch, position.y * pinch);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -141,7 +144,8 @@ impl Running {
                 let ended = matches!(touch.phase, TouchPhase::Ended);
                 let ended_in_menu = ended && self.app.rt().touch_in_menu();
                 tap_ranged = ended.then(|| super::ranged(self.app.rt()));
-                self.app.touch_at_with(touch, event_time, telemetry);
+                let location = winit::dpi::PhysicalPosition::new(touch.location.x * pinch, touch.location.y * pinch);
+                self.app.touch_at_with(&winit::event::Touch { location, ..*touch }, event_time, telemetry);
                 self.sync_touch_hold();
                 // A tap is a user activation: links, the clipboard and focus act before the handler
                 // returns. Lifting the finger after a long press opened a menu leaves DOM focus in

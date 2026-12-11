@@ -837,6 +837,7 @@ export function viewport(canvas, callback, embedded) {
             h: largestHeight || innerHeight,
             insets: embedded ? [0, 0, 0, 0] : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat),
             visual,
+            pinch: scale,
         };
     };
     let disposed = false;

@@ -13,6 +13,10 @@ const SKIRT: f32 = 256.0;
 /// The largest texture side a canvas may have before a GPU says: WebGPU's default limit.
 pub(super) const CPU_MAX_DIM: u32 = 8192;
 
+/// The most physical pixels a pinch-zoomed canvas draws (4096²), so a deep pinch on a large window
+/// stays within GPU memory; past it the canvas is as sharp as this allows.
+const PINCH_PIXELS_MAX: f32 = 16_777_216.0;
+
 /// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
 pub(super) struct ResizeRedraw {
     proxy: EventLoopProxy<Wake>,
@@ -58,8 +62,25 @@ impl Running {
         self.draw.gpu().map_or(CPU_MAX_DIM, |side| side.gpu.device.limits().max_texture_dimension_2d.max(1))
     }
 
+    /// The scale a full-window GPU canvas draws at under the browser's pinch zoom: the device's
+    /// times the pinch, within `PINCH_PIXELS_MAX` and the GPU's texture limit. The browser only
+    /// magnifies the canvas's pixels, so drawing more of them keeps text and edges sharp. A CPU
+    /// canvas, an island and a page band keep the device's scale.
+    fn pinched_scale(&self, window: &Window, scale: f32, max_dim: u32) -> f32 {
+        let pinch = super::PINCH.get();
+        let full_window_gpu = !self.embedded && !self.document && self.draw.gpu().is_some();
+        if pinch <= 1.0 || !full_window_gpu { return scale; }
+        let Some(canvas) = window.canvas() else { return scale };
+        let rect = canvas.get_bounding_client_rect();
+        let (w, h) = (rect.width() as f32, rect.height() as f32);
+        if w <= 0.0 || h <= 0.0 { return scale; }
+        let fits = (PINCH_PIXELS_MAX / (w * h)).sqrt().min(max_dim as f32 / w.max(h));
+        (scale * pinch).min(fits).max(scale)
+    }
+
     pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
         let max_dim = self.max_dim();
+        let scale = self.pinched_scale(window, scale, max_dim);
         if self.document {
             // The canvas covers a band of the page: size it before the box is measured.
             let (view, band) = band_css(window, scale, max_dim);
