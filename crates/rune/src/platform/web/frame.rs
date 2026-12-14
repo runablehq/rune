@@ -299,12 +299,15 @@ impl FrameHost for WebFrameHost<'_> {
         // that asked has laid out what it anchors to.
         if !self.r.app.rt().popup_waits_for_layout() {
             match self.r.app.rt_mut().take_popup() {
-                Some(Some(show)) => self.r.input.show_menu(&show, self.r.app.rt()),
+                Some(Some(show)) => {
+                    let rt = self.r.app.rt();
+                    self.r.input.show_menu(&show, rt.surface_dark());
+                }
                 Some(None) => { self.r.app.resolve_popup(None).ok(); }
                 None => {}
             }
         }
-        if !self.tick && self.pose_plan.is_none() { self.r.sync_input(false); } else { self.r.input.sync_handles(self.r.app.rt()); }
+        if !self.tick && self.pose_plan.is_none() { self.r.sync_input(false); }
         let rt = self.r.app.rt();
         if !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
         #[cfg(not(feature = "web-video"))]
