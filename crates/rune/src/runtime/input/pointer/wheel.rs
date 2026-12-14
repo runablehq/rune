@@ -203,27 +203,6 @@ impl RuntimeCore {
         )
     }
 
-    /// Whether a browser's wheel delta (dx, dy) at (x, y) is the browser's to swipe Back or
-    /// Forward with, as a page with nothing to scroll sideways gives a trackpad's sideways swipe to
-    /// the browser: a gesture that starts mostly across, with no modal open and nothing under it
-    /// that scrolls across (even at its end, so a carousel never swipes the page away) or hears
-    /// the wheel, and every later delta of that gesture.
-    pub(crate) fn wheel_leaves_page(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        let now = self.now_clock();
-        let leaves = match self.scroll.wheel_leaving(now) {
-            Some(true) => true,
-            Some(false) => {
-                dx.abs() > dy.abs()
-                    && self.active_modal().is_none()
-                    && self.scroll_at_axis(x, y, true).is_none()
-                    && self.gesture_chain(x, y, |g| g.wheel.is_some()).is_empty()
-            }
-            None => false,
-        };
-        self.scroll.set_wheel_left(now, leaves);
-        leaves
-    }
-
     /// Horizontal intent needs room in its direction; the caller resolves opening slop.
     pub(in crate::runtime) fn wheel_x_target(
         &self,
@@ -501,6 +480,42 @@ impl RuntimeCore {
         }
     }
 
+    fn stick_bottom_rearm_target(
+        &self,
+        x: f32,
+        y: f32,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> Option<(NodeId, usize)> {
+        let at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let id = self.scroll_in_chain(at, false, |st| {
+            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
+        })?;
+        let &i = self.tree.node_index.get(&id)?;
+        self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
+    }
+
+    /// Whether a vertical wheel delta that cannot scroll further still triggers an edge hook
+    /// (cancelling an active glide/pending reveal or re-arming a detached `stick_bottom` viewport).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn has_vertical_wheel_edge_hook(
+        &self,
+        x: f32,
+        y: f32,
+        dy: f32,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> bool {
+        if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
+            let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+            if self.scroll.requests.has_reveal_for_viewport(id, path) {
+                return true;
+            }
+        }
+        dy < 0.0 && self.stick_bottom_rearm_target(x, y, start).is_some()
+    }
+
     /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
     /// scroll chaining), re-arms `stick_bottom` follow on the innermost detached viewport sitting
     /// at its bottom under `(x, y)`.
@@ -510,23 +525,13 @@ impl RuntimeCore {
         y: f32,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
-        let at = match start {
-            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
-        };
-        let Some(id) = self.scroll_in_chain(at, false, |st| {
-            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
-        }) else {
+        let Some((id, i)) = self.stick_bottom_rearm_target(x, y, start) else {
             return;
         };
-        if let Some(&i) = self.tree.node_index.get(&id)
-            && self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)
-        {
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                st.pin();
-            }
-            self.disarm_stop_if_past(i);
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.pin();
         }
+        self.disarm_stop_if_past(i);
     }
 
     /// Whether a platform-phased trackpad scroll or its OS momentum phase is actively in flight.

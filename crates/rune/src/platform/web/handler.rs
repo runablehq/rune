@@ -11,7 +11,7 @@ use winit::{
 };
 use crate::time::Instant;
 use super::{
-    Browser, INSETS, LARGE_VIEWPORT, PINCH, PRIMARY_POINTER, PrimaryPointer, Start, Wake,
+    Browser, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, PrimaryPointer, Start, Wake,
     cpu_first_asked, error, gpu, page, panic_hook, platform, warn_native_window, web_math,
 };
 
@@ -185,8 +185,6 @@ impl ApplicationHandler<Wake> for Browser {
                 document.set_title(app.title);
                 if let Some(body) = document.body() {
                     let style = body.style();
-                    // Up and down never pulls to refresh or rubber-bands the page; across stays the
-                    // browser's, whose trackpad swipe goes Back and Forward.
                     for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
                         style.set_property(name, value).ok();
                     }
@@ -786,7 +784,6 @@ impl ApplicationHandler<Wake> for Browser {
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);
-        PINCH.set(1.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
         super::windows::clear_wake();
         super::memory::clear_all();

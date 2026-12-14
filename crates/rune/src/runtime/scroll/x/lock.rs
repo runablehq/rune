@@ -45,8 +45,6 @@ pub(in crate::runtime) struct WheelLock {
     vertical: Option<VerticalRun>,
     /// Whether the current run of deltas is a notched wheel's.
     kind: DeltaKind,
-    /// When the last delta of a gesture left to the browser came (`RuntimeCore::wheel_leaves_page`).
-    left: Option<f64>,
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -67,16 +65,21 @@ enum DeltaKind {
 }
 
 impl DeltaKind {
-    /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
-    fn step(&mut self, now: f64, whole: bool) -> bool {
-        let notched = match *self {
+    /// Read-only preview of [`Self::step`] without mutating the run's delta kind.
+    fn preview(self, now: f64, whole: bool) -> bool {
+        match self {
             DeltaKind::Notched { at } | DeltaKind::Precise { at } if now - at > RUN_IDLE => whole,
             // A fraction ends a run of whole lines' easing: a touchpad swipe whose first delta was
             // exactly a line is precise from its first fraction on.
             DeltaKind::Notched { .. } => whole,
             DeltaKind::Precise { .. } => false,
             DeltaKind::Idle => whole,
-        };
+        }
+    }
+
+    /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
+    fn step(&mut self, now: f64, whole: bool) -> bool {
+        let notched = self.preview(now, whole);
         *self = if notched {
             DeltaKind::Notched { at: now }
         } else {
@@ -186,7 +189,7 @@ impl Default for WheelOwner {
 
 impl WheelOwner {
     /// Horizontal (`true`) or vertical, once a delta picked an axis.
-    fn horizontal(&self) -> Option<bool> {
+    pub(in crate::runtime) fn horizontal(&self) -> Option<bool> {
         match self {
             WheelOwner::Vertical => Some(false),
             WheelOwner::Horizontal(_) => Some(true),
@@ -300,6 +303,12 @@ impl WheelLock {
     /// Whether a delta at `now` that is whole lines (`whole`) is a notch: the run it belongs to decides.
     pub(in crate::runtime) fn notched(&mut self, now: f64, whole: bool) -> bool {
         self.kind.step(now, whole)
+    }
+
+    /// Read-only preview of [`Self::notched`] so web wheel claim checks do not mutate `DeltaKind`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn would_be_notched(&self, now: f64, whole: bool) -> bool {
+        self.kind.preview(now, whole)
     }
 
     /// Who has the gesture arriving now: deltas of older gestures don't reach it.
@@ -460,25 +469,6 @@ impl WheelLock {
         across.is_some()
     }
 
-    /// Whether a delta at `now` starts a new gesture by its timing: the platform ended the last,
-    /// or none came within the idle time.
-    fn idle(&self, now: f64) -> bool {
-        let idle = if self.phase.phased() { PHASED_IDLE } else { WHEEL_IDLE };
-        self.phase.ended().is_some() || self.phase.at().is_none_or(|a| now - a > idle)
-    }
-
-    /// Whether a delta at `now` starts a gesture with none of Rune's under way, or continues one
-    /// left to the browser: `None` when Rune's gesture is still running.
-    pub(in crate::runtime) fn leaving(&self, now: f64) -> Option<bool> {
-        if self.left.is_some_and(|at| now - at <= WHEEL_IDLE) { return Some(true); }
-        self.idle(now).then_some(false)
-    }
-
-    /// The delta at `now` was left to the browser, or (`false`) was Rune's.
-    pub(in crate::runtime) fn set_left(&mut self, now: f64, left: bool) {
-        self.left = left.then_some(now);
-    }
-
     /// A delta arrived at `now`, on (dx, dy) points: a gesture idle too long, ended, with
     /// different modifiers, or wholly on the other axis (Shift let go, a tilt, a second wheel),
     /// is over, and this delta starts the next.
@@ -490,8 +480,24 @@ impl WheelLock {
         mods: crate::Mods,
         pending: Option<Attempt>,
     ) -> bool {
+        self.delta_with_flip(now, dx, dy, mods, pending, true)
+    }
+
+    /// Variant of [`Self::delta`] that suppresses unphased perpendicular-axis resets when
+    /// `allow_flip` is false (continuous web trackpad wobble during a claimed swipe).
+    pub(super) fn delta_with_flip(
+        &mut self,
+        now: f64,
+        dx: f32,
+        dy: f32,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+        allow_flip: bool,
+    ) -> bool {
         let phased = self.phase.phased();
-        let flipped = !phased
+        let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
+        let flipped = allow_flip
+            && !phased
             && self
                 .run
                 .arriving()
@@ -499,7 +505,8 @@ impl WheelLock {
                 .is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
         let mods_changed = !phased && self.mods.is_some_and(|m| m != mods);
         let ended = self.phase.ended().is_some();
-        let stale = self.idle(now) || flipped || mods_changed;
+        let stale =
+            ended || self.phase.at().is_none_or(|a| now - a > idle) || flipped || mods_changed;
         if stale {
             if phased || ended || mods_changed {
                 self.vertical = None;
@@ -618,6 +625,15 @@ impl WheelLock {
             from,
             cancelled,
         };
+    }
+
+    /// Restarts an unphased gesture at `now` with `mods` (e.g. a discrete perpendicular notch
+    /// or vertical edge reversal after an unclaimed web wheel gesture).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn restart_unphased(&mut self, now: f64, mods: crate::Mods, pending: Option<Attempt>) {
+        self.restart(pending);
+        self.mods = Some(mods);
+        self.phase = WheelPhase::Unphased { at: Some(now) };
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.

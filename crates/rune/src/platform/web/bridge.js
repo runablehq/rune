@@ -120,68 +120,71 @@ function domToRaw(offset, crlfs) {
     return offset + lo;
 }
 
-function isPlainCopyChord(event) {
-    const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-    return chord && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
+function isPrimaryShortcut(event, mac = isMac()) {
+    if (event.getModifierState?.('AltGraph')) return false;
+    return mac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
 }
 
-// Whether a key is the browser's own, as on any site: Rune still sees it first and keeps it only
-// when a handler takes it (`shouldPreventKeydown`). The app keeps text editing: select all, cut,
-// paste, undo and redo, and a chord on a caret or deletion key.
+function isPlainCopyChord(event) {
+    return isPrimaryShortcut(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
+}
+
 function browserShortcut(event, inField = false) {
-    if (FUNCTION_KEY.test(event.key) || BROWSER_NAV_KEYS.includes(event.key)) return true;
-    if (historyShortcut(event, inField)) return true;
+    if (event.key === 'F5' || event.key === 'F12' || BROWSER_NAV_KEYS.includes(event.key)) return true;
+    if (!inField && FUNCTION_KEY.test(event.key)) return true;
     if (event.getModifierState?.('AltGraph')) return false;
     const mac = isMac();
-    // Ctrl+Tab and Ctrl+PageUp/PageDown switch tabs, on macOS too.
-    if (event.ctrlKey && !event.altKey && ['Tab', 'PageUp', 'PageDown'].includes(event.key)) return true;
-    const editing = EDITING_KEYS.includes(event.key);
-    // macOS's Control letters edit text (Emacs keys), so only Command is the browser's. Off macOS
-    // Alt+D, Alt+F and Alt+Home are the address bar, the menu and the home page.
-    if (!(mac ? event.metaKey : event.ctrlKey)) {
-        return !mac && event.altKey && !event.ctrlKey && !event.metaKey && (!editing || event.key === 'Home') && event.key !== 'Tab';
+    const k = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+    const code = event.code ?? '';
+    const digit = /^[1-9]$/.test(event.key) || /^Digit[1-9]$/.test(code);
+    // Cross-platform tab cycling (Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp/PageDown).
+    if (event.ctrlKey && !event.metaKey && !event.altKey
+        && (event.key === 'Tab' || event.key === 'PageUp' || event.key === 'PageDown')) {
+        return !appWindow();
     }
-    if (editing) {
-        // Cmd+Option+Left/Right switch tabs on macOS; Cmd/Ctrl+Shift+Delete clears browsing data.
-        if (mac && event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return true;
-        return !inField && event.shiftKey && (event.key === 'Delete' || event.key === 'Backspace');
+    // Non-macOS Alt browser shortcuts: Alt+Left/Right/Home navigation, and outside text fields
+    // Alt+D (address bar) and Alt+1..9 (Firefox tab switching).
+    if (!mac && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home') return true;
+        if (!inField && (k === 'd' || digit)) return true;
+        return false;
     }
-    const k = event.key.toLowerCase();
-    // With Alt only the developer tools' chords are the browser's: Ctrl+Alt+W and the like are
-    // the app's (its Close tab, where the browser keeps Ctrl+W). On macOS Option+I/J/U/C can
-    // produce Dead or accented glyphs in `event.key`, so fall back to `event.code`.
+    if (!isPrimaryShortcut(event, mac)) return false;
+    // With Alt/Option only DevTools and macOS Downloads / tab-switching chords are the browser's:
+    // Ctrl+Alt+W and the like stay the app's. On macOS Option+I/J/U/C/L can produce Dead or
+    // accented glyphs in `event.key`, so fall back to `event.code`.
     if (event.altKey) {
         if (['i', 'j', 'u'].includes(k)) return true;
         if (mac) {
-            if (k === 'c') return true;
-            if (!/^[a-z]$/i.test(event.key) && ['KeyI', 'KeyJ', 'KeyU', 'KeyC'].includes(event.code)) return true;
+            if (k === 'c' || k === 'l') return true;
+            if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !appWindow()) return true;
+            if (!/^[a-z]$/i.test(event.key) && ['KeyI', 'KeyJ', 'KeyU', 'KeyC', 'KeyL'].includes(code)) return true;
         }
         return false;
     }
-    // DevTools chords with Shift: Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS.
-    if (event.shiftKey && (k === 'c' || (!mac && ['i', 'j'].includes(k)))) return true;
+    // Shift chords: DevTools (Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS), bookmarks/downloads
+    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management outside PWAs.
+    if (event.shiftKey) {
+        if (k === 'c' || (!mac && ['i', 'j'].includes(k))) return true;
+        if (['b', 'o', 'j'].includes(k)) return true;
+        if (['t', 'w', 'n'].includes(k)) return !appWindow();
+        return ['r', 'g', '=', '+'].includes(k);
+    }
     // An installed app's window gives the page every key first (Chromium: "In Apps mode, no keys
     // are reserved"), and closes itself on a Ctrl+W the page lets through: there the tab, window
     // and new-session keys are the app's, as in its desktop build.
-    if (['t', 'w', 'n'].includes(k) && appWindow()) return false;
+    if (['t', 'w', 'n'].includes(k) || digit) return !appWindow();
     // Outside focused text fields, leave copy ('c') un-prevented so the browser fires its
     // synchronous `copy` event for read-only `El::selectable` selections. Inside a focused text
     // field, plain Cmd/Ctrl+C is a text-editing command handled by Rune.
     if (k === 'c') return !inField;
-    // Cmd+Y is History on macOS, where redo is Cmd+Shift+Z. In a field Bold, Italic and Underline
-    // are the field's, whatever its app makes of them.
-    if (['a', 'x', 'v', 'z'].includes(k) || (k === 'y' && !mac)) return false;
-    return !(inField && ['b', 'i', 'u'].includes(k));
-}
-
-// The browser's Back and Forward keys: Alt+Left and Alt+Right off macOS; Cmd+[ and Cmd+] on
-// macOS, and Cmd+Left and Cmd+Right outside a field, where they move the caret.
-function historyShortcut(event, inField) {
-    const arrow = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
-    const only = (mod) => ['altKey', 'ctrlKey', 'metaKey', 'shiftKey'].every(name => !!event[name] === (name === mod));
-    if (!isMac()) return arrow && only('altKey');
-    if (!only('metaKey')) return false;
-    return event.code === 'BracketLeft' || event.code === 'BracketRight' || (arrow && !inField);
+    if (['r', 'l', 'f', 'g', '=', '+', '-', '0', 'p', 's', 'd', 'o', 'j', 'h'].includes(k)) return true;
+    if (mac) {
+        if (['[', ']', 'y', ',', 'm', 'q'].includes(k)) return true;
+        if (!inField && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return true;
+        return false;
+    }
+    return !inField && ['u', 'b'].includes(k);
 }
 
 function shouldPreventKeydown(event, inField, used, copyText) {
@@ -202,9 +205,15 @@ const FUNCTION_KEY = /^F([1-9]|1\d|2[0-4])$/;
 // Hardware media transport keys Rune parses when opted in via `App::media_keys`.
 const MEDIA_KEYS = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaTrackNext', 'MediaTrackPrevious', 'MediaStop', 'MediaFastForward', 'MediaRewind'];
 // Dedicated browser/history navigation keys; left un-prevented unless a Rune handler consumes them.
-const BROWSER_NAV_KEYS = ['BrowserBack', 'BrowserForward'];
-// Caret and deletion keys: with Cmd or Ctrl they edit text, so the chord stays the app's.
-const EDITING_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Backspace', 'Delete', 'Enter', ' '];
+const BROWSER_NAV_KEYS = [
+    'BrowserBack',
+    'BrowserForward',
+    'BrowserHome',
+    'BrowserRefresh',
+    'BrowserSearch',
+    'BrowserFavorites',
+    'BrowserStop',
+];
 
 const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -541,7 +550,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
-        lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
+        lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false, wheelUsed: null,
         visualViewport: null, appHandlesKeyboard: false, viewportDisplaced: false, keyboardShiftY: 0, resettingScroll: false, realignRaf: 0, realignTimer: 0, realignExhausted: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gesture: { kind: 'idle' }, gestureQueue: [], syntheticGestureWheel: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
@@ -1582,8 +1591,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if (field.selectionStart === 0 && field.selectionEnd === 0) editing.push('Backspace');
                 if (field.selectionStart === field.value.length && field.selectionEnd === field.value.length) editing.push('Delete');
             }
-            // Function keys reach Rune from a field as from the canvas.
-            const functionKey = FUNCTION_KEY.test(event.key);
+            // Forward function keys other than F5/F12 (which stay browser-reserved on fields) so
+            // focused fields receive them as canvas focus does; outside fields, browserShortcut
+            // leaves unhandled function keys un-prevented unless Rune consumes them.
+            const functionKey = FUNCTION_KEY.test(event.key) && event.key !== 'F5' && event.key !== 'F12';
             const mediaKey = h.mediaKeys && MEDIA_KEYS.includes(event.key);
             const browserNavKey = BROWSER_NAV_KEYS.includes(event.key);
             // When no Rune text field is active, single printable characters are control/shortcut
@@ -1996,6 +2007,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // deltas to Rune before checking wheelUsed / preventDefault.
     const forwardPageWheel = event => {
         if (event.deltaMode !== 2) return;
+        h.wheelUsed = null;
         send({
             kind: 'wheel_page',
             dx: -event.deltaX,
@@ -2013,6 +2025,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // `stopImmediatePropagation()` before winit saw the event).
     listen(canvas, 'wheel', event => {
         if (h.syntheticGestureWheel) return;
+        h.wheelUsed = null;
         const source = h.forwardedWheelSource;
         h.forwardedWheelSource = null;
         // Suppress Safari's concurrent Ctrl+wheel directly at DOM capture while trackpad
@@ -2025,15 +2038,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         recordWheelMeta(h, source ?? event, event);
     }, { capture: true, passive: fitHeight });
     if (!fitHeight) {
-        // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
-        // it, and a sideways swipe Rune has no use for is the browser's Back or Forward: Rune hears
-        // the wheel first (winit's listener is older) and says so (`syncWheel`).
+        // Rune hears each wheel first (winit's listener is older, and DOM_DELTA_PAGE runs via
+        // `forwardPageWheel` above) and reports whether it claimed the gesture (`syncWheel`).
+        // Unclaimed Ctrl+wheel stays with browser zoom; unclaimed scroll/swipes (`used === false`)
+        // stay with the browser (e.g. sideways trackpad Back/Forward navigation).
         listen(canvas, 'wheel', event => {
             if (h.syntheticGestureWheel) return;
             markWheelMetaReached(h, event);
             forwardPageWheel(event);
             const used = h.wheelUsed;
-            h.wheelUsed = undefined;
+            h.wheelUsed = null;
             if (h.clickThroughEmpty && !h.forwarding) {
                 if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
                     h.ctClientX = event.clientX;
@@ -2044,8 +2058,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     return;
                 }
             }
-            const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
-            if ((plain && used === false) || (event.ctrlKey && !event.altKey && !used && h.gesture.kind !== 'forwarding')) return;
+            if (event.ctrlKey && !event.altKey && used !== true && h.gesture.kind !== 'forwarding') return;
+            if (used === false) return;
             event.preventDefault();
         }, { passive: false });
         // Safari/WebKit trackpad and touchscreen pinch/rotation: leave browser zoom alone in
@@ -3447,10 +3461,9 @@ export function hideMenu(h) {
     closeMenu(h, false);
 }
 
-// Whether Rune used the wheel it just heard: a Ctrl+wheel it pinched with, or (`false`) a sideways
-// swipe it leaves to the browser. Unsaid, a plain wheel is Rune's.
+// Whether Rune claimed the wheel or trackpad gesture it just heard.
 export function syncWheel(h, used) {
-    h.wheelUsed = used;
+    h.wheelUsed = Boolean(used);
 }
 
 // Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta

@@ -5,10 +5,11 @@ use std::ptr;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,
+    NSViewFrameDidChangeNotification,
     NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -109,7 +110,6 @@ pub struct ViewState {
     modifiers: Cell<Modifiers>,
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
-    moves_area: RefCell<Option<Retained<AnyObject>>>,
     ime: Cell<MacosIme>,
     input_source: RefCell<String>,
 
@@ -160,17 +160,6 @@ define_class!(
             };
             assert_ne!(tracking_rect, 0, "failed adding tracking rect");
             self.ivars().tracking_rect.set(Some(tracking_rect));
-
-            if let Some(area) = self.ivars().moves_area.take() {
-                let _: () = unsafe { objc2::msg_send![self, removeTrackingArea: &*area] };
-            }
-            let options: NSUInteger = 0x02 | 0x20 | 0x200;
-            let area: Retained<AnyObject> = unsafe {
-                let made: objc2::rc::Allocated<AnyObject> = msg_send![objc2::class!(NSTrackingArea), alloc];
-                msg_send![made, initWithRect: NSRect::ZERO, options: options, owner: self, userInfo: ptr::null::<AnyObject>()]
-            };
-            let _: () = unsafe { objc2::msg_send![self, addTrackingArea: &*area] };
-            self.ivars().moves_area.replace(Some(area));
         }
 
         #[unsafe(method(frameDidChange:))]
@@ -1018,7 +1007,6 @@ impl WinitView {
             modifiers: Default::default(),
             phys_modifiers: Default::default(),
             tracking_rect: Default::default(),
-            moves_area: Default::default(),
             ime: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
@@ -1041,6 +1029,20 @@ impl WinitView {
                 Some(&this),
             )
         }
+
+        // Keep delivering `mouseMoved:` to `WinitView` even when a hosted child `NSView`
+        // (for example `WKWebView` or `NSTextField`) becomes the window's first responder and
+        // swallows responder-chain `mouseMoved:` events.
+        let tracking_area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                mouse_moved_tracking_options(),
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&tracking_area);
 
         // The input source is not read here: making the view's input context and asking the
         // keyboard's input source took about 8,500 µs of a first window's creation. It is
@@ -1573,6 +1575,12 @@ fn cursor_rect_action(
     Some((CursorRectKind::Custom, rect))
 }
 
+fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {
+    NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect
+}
+
 #[inline]
 fn physical_position_key(position: PhysicalPosition<f64>) -> (u64, u64) {
     (position.x.to_bits(), position.y.to_bits())
@@ -1724,5 +1732,14 @@ mod tests {
         assert!(should_emit_synthetic_mouse_motion(cached, p2));
         // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
         assert!(should_emit_synthetic_mouse_motion(None, p0));
+    }
+
+    #[test]
+    fn mouse_moved_tracking_options_tracks_visible_rect_always() {
+        let opts = mouse_moved_tracking_options();
+        assert!(opts.contains(NSTrackingAreaOptions::MouseMoved));
+        assert!(opts.contains(NSTrackingAreaOptions::ActiveAlways));
+        assert!(opts.contains(NSTrackingAreaOptions::InVisibleRect));
+        assert!(!opts.contains(NSTrackingAreaOptions::ActiveWhenFirstResponder));
     }
 }

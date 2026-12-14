@@ -963,6 +963,11 @@ export function systemHourCycle() {
 
 const activeViewportDisposers = new Set();
 
+export function visualViewportScale() {
+    const s = globalThis.window?.visualViewport?.scale;
+    return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : 1;
+}
+
 export function disposeAllViewports() {
     for (const dispose of Array.from(activeViewportDisposers)) {
         try {
@@ -1036,7 +1041,6 @@ export function viewport(canvas, callback, embedded) {
             h: largestHeight || innerHeight,
             insets,
             visual,
-            pinch: scale,
         };
     };
     let disposed = false;

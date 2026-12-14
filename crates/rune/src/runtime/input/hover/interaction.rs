@@ -274,7 +274,7 @@ impl RuntimeCore {
             }
         }
         let held = held.unwrap_or_else(|| {
-            if self.pointer.is_touch_input() || !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
+            if !self.pointer.hovers() || !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
             let top = top_cached.unwrap_or_else(|| self.pos_top());
             self.pointer.hover_hold.active_tracks = std::mem::take(&mut active_tracks);
             let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
@@ -315,7 +315,7 @@ impl RuntimeCore {
             self.pointer.hover_hold.active_alone.filter(|&id| {
                 self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
             })
-        } else if self.pointer.is_touch_input() { None } else { next_alone };
+        } else if !self.pointer.hovers() { None } else { next_alone };
         self.pointer.hover_hold.active_tracks = active_tracks;
         self.pointer.hover_hold.flips = flips;
         self.pointer.hover_hold.candidates = candidates;

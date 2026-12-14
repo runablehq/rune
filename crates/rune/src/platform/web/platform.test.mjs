@@ -939,7 +939,6 @@ test('viewport startup microtask emits one combined init snapshot, respects disp
         h: 844,
         insets: [12, 0, 34, 0],
         visual: [0, 844, 844],
-        pinch: 1,
         reduced: true,
         reducedTransparency: true,
         hover: false,
@@ -3074,4 +3073,22 @@ test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers befo
         if (origClipItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipItem);
         else delete globalThis.ClipboardItem;
     }
+});
+
+test('visualViewportScale reads live finite positive scale and defaults to 1', () => {
+    const { win } = installDom({ width: 800, height: 600 });
+    win.visualViewport = { scale: 2.25 };
+    assert.equal(platform.visualViewportScale(), 2.25);
+
+    win.visualViewport = { scale: 0 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: -1.5 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: Number.NaN };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = null;
+    assert.equal(platform.visualViewportScale(), 1);
 });
