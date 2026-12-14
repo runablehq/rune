@@ -10,10 +10,11 @@
 //! [`DragOutcome::NotAccepted`] (or [`DragOutcome::Cancelled`] where the platform does not
 //! distinguish an unaccepted drop from Escape) and the image slides back.
 //!
-//! macOS runs the session with `NSDraggingSource`, Windows with OLE's `DoDragDrop` and the shell's
-//! drag image (`windows`), Wayland with `wl_data_source` sharing `platform::wayland::drop`'s
-//! per-display `wl_data_device` (`platform::wayland::drag_source`), and X11 (with the `x11`
-//! feature) with XDND v5 over `x11rb` (`platform::x11::drag_source`).
+//! macOS runs the session with `NSDraggingSource`, iOS with `UIDragInteraction`, Windows with
+//! OLE's `DoDragDrop` and the shell's drag image (`windows`), Wayland with `wl_data_source`
+//! sharing `platform::wayland::drop`'s per-display `wl_data_device`
+//! (`platform::wayland::drag_source`), and X11 (with the `x11` feature) with XDND v5 over
+//! `x11rb` (`platform::x11::drag_source`).
 //!
 //! Windows start the session from the mouse-dragged event AppKit is delivering. Overlay panels
 //! track the pointer by polling, so there may be no such event; the overlay then builds a
@@ -42,9 +43,7 @@ pub mod windows_promise;
 pub use promise::PromisedFile;
 mod png_enc;
 #[doc(hidden)]
-pub use png_enc::encode_png;
-#[cfg(test)]
-pub(crate) use png_enc::encode_png_stored;
+pub use png_enc::{encode_png, encode_png_stored};
 mod drag_image;
 pub use drag_image::DragImage;
 #[cfg(test)]
@@ -56,7 +55,7 @@ pub use operation::{DragOperation, DragOperations};
 /// Wayland `wl_data_source`; non-Wayland desktop Unix uses X11 XDND v5 when built with `x11`).
 #[cfg(not(target_arch = "wasm32"))]
 pub const fn supported(wayland: bool) -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows"))
+    cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
         || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
             && (wayland || cfg!(x11)))
 }
@@ -503,10 +502,10 @@ pub struct DragOutStart {
     /// The element's visible drawn rect in window points: x, y, w, h.
     pub rect: [f32; 4],
     /// The element's whole drawn rect, before scroll clipping.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub bounds: [f32; 4],
     /// Where the pointer went down, in window points.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub press: (f32, f32),
 }
 

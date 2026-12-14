@@ -293,18 +293,43 @@ pub(crate) fn prepare_gpu_resources_with(
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     #[cfg(feature = "media")]
     if async_surfaces {
-        renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
+        crate::runtime::hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
     }
     before_surfaces(renderer, rt);
     #[cfg(feature = "media")]
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+    crate::runtime::hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
     #[cfg(not(feature = "media"))]
     let _ = size;
     sync_effect_slices(renderer, rt);
-    renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
+    crate::runtime::hooks::set_sync_element_shaders(renderer, rt.has_pending_frame_captures());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
+    watch_element_shaders(renderer, gpu, rt);
+}
+
+/// Polls settled async element-shader compilations on `renderer` and syncs their statuses into
+/// `rt` before a frame's view runs. Returns `true` when at least one shader watched by the last
+/// committed view changed status (marking `rt` dirty and disabling loop-only stepping).
+#[inline]
+pub(crate) fn flush_element_shader_statuses(
+    renderer: &mut Renderer,
+    gpu: &Gpu,
+    rt: &mut RuntimeCore,
+) -> bool {
+    crate::runtime::hooks::flush_element_shader_statuses(renderer, gpu, rt)
+}
+
+/// Registers `rt`'s watched shader hashes on `renderer` so queued or in-flight background
+/// prewarm compiles wake `rt.live_wake()` on settlement, and notifies `rt` immediately if any
+/// newly watched shader is already cached (`Ready`) or known `Failed`.
+#[inline]
+pub(crate) fn watch_element_shaders(
+    renderer: &mut Renderer,
+    gpu: &Gpu,
+    rt: &mut RuntimeCore,
+) {
+    crate::runtime::hooks::watch_element_shaders(renderer, gpu, rt);
 }
 
 /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices from
@@ -319,6 +344,7 @@ pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
         rt.layer_drop_shadows(),
         rt.backdrop_filters(),
     );
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
 }
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when
@@ -334,15 +360,28 @@ pub(crate) fn prepare_gpu_resources(
     prepare_gpu_resources_with(renderer, gpu, rt, size, async_surfaces, |_, _| {});
 }
 
-/// Intel PCI vendor ID (`0x8086`), skipped on D3D12 to avoid Iris Xe's post-poll cost.
+/// Intel PCI vendor ID (`0x8086`), polled periodically on D3D12 to avoid Iris Xe's per-frame
+/// post-poll cost while still bounding deferred `wgpu-core` resource retirement.
 #[cfg(not(target_arch = "wasm32"))]
 const INTEL_VENDOR_ID: u32 = 0x8086;
+
+/// Frame cadence for periodic non-blocking `Device::poll(Poll)` on Intel D3D12 (`0x8086`): pays
+/// zero poll overhead on 59/60 frames while guaranteeing bounded `LifetimeTracker` retirement
+/// across sustained motion, tab switches, and sidebar toggles.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const INTEL_DX12_POLL_INTERVAL: u32 = 60;
 
 /// When [`create_frame_encoder`] runs a non-blocking `Device::poll(Poll)` relative to
 /// `Device::create_command_encoder`.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EncoderPoll { Skip, BeforeCreate, AfterCreate }
+pub(crate) enum EncoderPoll {
+    Skip,
+    BeforeCreate,
+    AfterCreate,
+    /// Polls once before encoder creation every `N`th submitted frame (`N >= 1`).
+    Periodic(u32),
+}
 
 /// Selects the per-frame `Device::poll(Poll)` order for `(backend, vendor)`.
 ///
@@ -351,37 +390,22 @@ pub(crate) enum EncoderPoll { Skip, BeforeCreate, AfterCreate }
 /// binding-table pool without NVIDIA Vulkan churn). Live non-Intel D3D12 polls *before*
 /// `create_command_encoder` so frame `N - 1`'s allocator returns to `free_encoders` before frame
 /// `N` pops, keeping NVIDIA's monotonic `WC32` pool bounded and separate from `PendingWrites`.
-/// Intel D3D12 (`0x8086`), Metal, GL, WebGPU, Noop, and lost devices skip polling.
+/// Live Intel D3D12 (`0x8086`) polls once every [`INTEL_DX12_POLL_INTERVAL`] frames before
+/// creation, paying zero overhead on 59/60 frames while preventing unbounded deferred destruction
+/// buildup. Metal, GL, WebGPU, Noop, and lost devices skip polling.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost: bool) -> EncoderPoll {
     if lost { return EncoderPoll::Skip; }
     match backend {
         wgpu::Backend::Vulkan => EncoderPoll::AfterCreate,
-        wgpu::Backend::Dx12 if vendor != INTEL_VENDOR_ID => EncoderPoll::BeforeCreate,
+        wgpu::Backend::Dx12 if vendor == INTEL_VENDOR_ID => {
+            EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL)
+        }
+        wgpu::Backend::Dx12 => EncoderPoll::BeforeCreate,
         _ => EncoderPoll::Skip,
     }
 }
-
-/// Caches the PCI vendor ID for a D3D12 adapter by its boot-unique `LUID` (no per-frame alloc).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 {
-    thread_local! {
-        static LAST: std::cell::Cell<Option<(i32, u32, u32)>> = const { std::cell::Cell::new(None) };
-    }
-    // SAFETY: `as_hal` borrows the live D3D12 device; `GetAdapterLuid` reads its immutable LUID.
-    let luid = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12>().map(|h| h.raw_device().GetAdapterLuid()) };
-    if let Some(l) = luid && let Some((hi, lo, v)) = LAST.get() && hi == l.HighPart && lo == l.LowPart {
-        return v;
-    }
-    let vendor = gpu.adapter.get_info().vendor;
-    if let Some(l) = luid { LAST.set(Some((l.HighPart, l.LowPart, vendor))); }
-    vendor
-}
-
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 { gpu.adapter.get_info().vendor }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -389,6 +413,7 @@ fn create_frame_encoder_with<E>(
     backend: wgpu::Backend,
     vendor: u32,
     lost: bool,
+    counter: &std::sync::atomic::AtomicU32,
     create: impl FnOnce() -> E,
     poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
     mark_lost: impl FnOnce(),
@@ -404,20 +429,35 @@ fn create_frame_encoder_with<E>(
             if matches!(poll(), Err(rune_gpu::health::PollFailed::Lost)) { mark_lost(); }
             encoder
         }
+        EncoderPoll::Periodic(interval) => {
+            let tick = counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            if interval > 0
+                && tick % interval == 0
+                && matches!(poll(), Err(rune_gpu::health::PollFailed::Lost))
+            {
+                mark_lost();
+            }
+            create()
+        }
     }
 }
 
 /// Creates a frame command encoder and runs a non-blocking `Device::poll(Poll)` on live Vulkan
-/// (after creation) and non-Intel D3D12 (before creation) to recycle completed allocators.
+/// (after creation), non-Intel D3D12 (before creation), and Intel D3D12 (every
+/// [`INTEL_DX12_POLL_INTERVAL`] frames before creation) to recycle completed allocators and
+/// bound deferred destruction retirement.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
     let (backend, lost) = (gpu.backend(), gpu.is_lost());
-    let vendor = if !lost && matches!(backend, wgpu::Backend::Dx12) { cached_adapter_vendor(gpu) } else { 0 };
+    let vendor = gpu.vendor();
     create_frame_encoder_with(
         backend,
         vendor,
         lost,
+        gpu.encoder_poll_counter(),
         || gpu.device.create_command_encoder(&Default::default()),
         || rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
         || gpu.mark_lost(),

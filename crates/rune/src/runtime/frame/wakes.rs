@@ -10,13 +10,10 @@ impl RuntimeCore {
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
-    /// Clock seconds stamped on memo entries as they go cold, for native age expiry on
-    /// `RestEffect::TrimUnused`; `NaN` (never stamped) on `wasm32`, which has no such sweep.
+    /// Clock seconds stamped on memo entries as they go cold for age expiry on
+    /// `RestEffect::TrimUnused`.
     #[inline]
     pub(in crate::runtime) fn memo_cold_clock(&self) -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        return f64::NAN;
-        #[cfg(not(target_arch = "wasm32"))]
         self.now_clock()
     }
 
@@ -72,6 +69,10 @@ impl RuntimeCore {
         let fixed_h_same = self.host.content_sizing.fits_height() || viewport.1 == self.viewport.1;
         if self.host.content_sizing.fits_any() && fixed_w_same && fixed_h_same && scale == self.env.scale {
             self.viewport = viewport;
+            if self.window_size_moved() {
+                self.commit.relayout = true;
+                return true;
+            }
             return false;
         }
         let scale_changed = scale != self.env.scale;
@@ -143,6 +144,7 @@ impl RuntimeCore {
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
                 if self.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_focus(focused, &mut one))) {
                         Ok(()) => { self.finish_update(app, stall, one, true, false); }
                         Err(payload) => {
@@ -187,6 +189,45 @@ impl RuntimeCore {
         changed
     }
 
+    /// Delivers a browser history URL change (`popstate` / `hashchange`): updates
+    /// [`Cx::current_url`](crate::Cx::current_url) and invokes
+    /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs
+    /// from the current URL. Consecutive identical URLs (such as a `popstate` + `hashchange`
+    /// double-fire for the same navigation) are deduplicated and return `false`.
+    pub(crate) fn notify_url_change(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
+        if url.is_empty() || !self.host.set_current_url(Some(url)) {
+            return false;
+        }
+        if self.host.syncs_live_page_url
+            && crate::platform::web_history::live_page_url().as_deref() == Some(url)
+        {
+            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+        }
+        self.commit.dirty = true;
+        if app.has_on_url_change() {
+            let (mut one, stall) = self.begin_update(app);
+            if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    app.on_url_change(url, &mut one);
+                })) {
+                    Ok(()) => {
+                        self.finish_update(app, stall, one, true, false);
+                    }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("on_url_change");
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    }
+                }
+            } else {
+                app.on_url_change(url, &mut one);
+                self.finish_update(app, stall, one, true, false);
+            }
+        }
+        true
+    }
+
     /// Whether stale held modifiers, keys, or queued keyboard/physical events remain that a
     /// repeat `keys_lost()` / `window_focus(false)` still needs to clear via `FocusLost`.
     fn has_unfocused_keys_to_clear(&self) -> bool {
@@ -213,6 +254,15 @@ impl RuntimeCore {
     /// The last focus change the window reported was a gain.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
+
+    /// Clears the tracked native focus state when a window hides, closes, or is replaced
+    /// without delivering a blur, so a reopened or replacement window starts unfocused and
+    /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_window_focus(&mut self) {
+        self.host.window_focused = None;
+        self.pointer.hover_paused = false;
+    }
 
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
@@ -271,14 +321,19 @@ impl RuntimeCore {
         self.frame.schedule_pending_wakes_from(now);
     }
 
-    /// Schedules both unkeyed and keyed wakes drained from `tx` relative to `self.clock`.
+    /// Schedules unkeyed, wall-clock, and keyed wakes drained from `tx` relative to `self.clock`.
     pub(in crate::runtime) fn schedule_tx_wakes(&mut self, tx: &mut Tx) {
         let now = self.clock;
         if !tx.wakes.is_empty() {
             self.frame.schedule_wakes_from(now, tx.wakes.drain(..));
         }
-        if let Some(cold) = tx.cold.as_deref_mut() && !cold.keyed_wakes.is_empty() {
-            self.frame.schedule_keyed_wakes_from(now, cold.keyed_wakes.drain(..));
+        if let Some(cold) = tx.cold.as_deref_mut() {
+            if !cold.wall_wakes.is_empty() {
+                self.frame.schedule_wall_wakes(cold.wall_wakes.drain(..));
+            }
+            if !cold.keyed_wakes.is_empty() {
+                self.frame.schedule_keyed_wakes_from(now, cold.keyed_wakes.drain(..));
+            }
         }
     }
 
@@ -349,19 +404,33 @@ impl RuntimeCore {
     /// The next due timer of `poll`'s (or an armed touch hold or waiting tooltip), on
     /// `wake_deadline`'s clock.
     pub(crate) fn poll_wake_deadline(&self) -> Option<f64> {
-        self.poll_wake_deadline_with(self.frame.next_wake_deadline())
+        self.poll_wake_deadline_with(self.frame.next_wake_deadline(self.clock))
     }
 
     fn poll_wake_deadline_with(&self, next_frame_wake: Option<f64>) -> Option<f64> {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.touch_press_delay_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
             .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
+    }
+
+    fn covered_a11y_deadline(&self) -> Option<f64> {
+        if self.live_visible()
+            || self.host.a11y.is_none()
+            || !self.host.system_screen_reader
+            || self.host.covered_a11y_commit != self.commit.commits
+            || !(self.needs_commit() || self.commit.commits == 0)
+        {
+            return None;
+        }
+        self.host.covered_a11y.deadline()
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next
@@ -369,6 +438,44 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn motion_wake_deadline(&self) -> Option<f64> {
         self.motion.loop_wake().map(|w| w.0)
+    }
+
+    /// Delivers a system clock, time-zone, or sleep/wake change notification: increments
+    /// `Cx::clock_generation`, invalidates views and memos so local-time formatting re-runs,
+    /// invokes `on_clock_change` if registered, and schedules any wakes requested by the hook so
+    /// wall-clock deadlines immediately re-evaluate.
+    pub(crate) fn notify_clock_change_with_driver(
+        &mut self,
+        app: &mut dyn AppDriver,
+        kind: crate::ClockChangeKind,
+    ) {
+        let next_gen = self.host.clock_generation.get().wrapping_add(1);
+        self.host.clock_generation.set(next_gen);
+        self.commit.dirty = true;
+        self.commit.clear_memo();
+        self.cancel_timer_frame();
+        if app.has_on_clock_change() && !self.is_panicked() {
+            let (mut one, stall) = self.begin_update(app);
+            if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    app.on_clock_change(kind, &mut one);
+                })) {
+                    Ok(()) => {
+                        _ = self.finish_update(app, stall, one, true, false);
+                    }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("on_clock_change");
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    }
+                }
+            } else {
+                app.on_clock_change(kind, &mut one);
+                _ = self.finish_update(app, stall, one, true, false);
+            }
+        }
+        self.schedule_pending_wakes();
     }
 }
 
@@ -379,3 +486,7 @@ mod tests;
 #[cfg(test)]
 #[path = "wakes_focus_tests.rs"]
 mod focus_tests;
+
+#[cfg(test)]
+#[path = "wall_wakes_tests.rs"]
+mod wall_tests;

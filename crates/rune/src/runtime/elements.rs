@@ -4,12 +4,14 @@ use super::*;
 
 pub(crate) mod inspect;
 mod occluders;
+mod overflow;
 mod queries;
 mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
+pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
@@ -204,18 +206,19 @@ pub struct MatchedHandover {
 pub struct Pose {
     rotation: f32,
     rotate_y: f32,
+    rotate_x: f32,
     scale: f32,
     shadows: Vec<crate::el::Shadow>,
     moving: bool,
 }
 
 impl Pose {
-    /// The element's own presented `El::rotate`, in radians clockwise. Ancestors' turns are not
-    /// included.
+    /// Own presented `El::rotate`, in radians clockwise (excluding ancestors).
     pub fn rotation(&self) -> f32 { self.rotation }
-    /// The element's own presented `El::rotate_y` (or `El::live_rotate_y`), in radians
-    /// right-handed about the vertical axis. Ancestors' turns are not included.
+    /// Own presented `El::rotate_y` / `El::live_rotate_y`, in radians about Y (excluding ancestors).
     pub fn rotate_y(&self) -> f32 { self.rotate_y }
+    /// Own presented `El::rotate_x` / `El::live_rotate_x`, in radians about X (excluding ancestors).
+    pub fn rotate_x(&self) -> f32 { self.rotate_x }
     /// Effective uniform scale, ancestors included (as [`ElementInfo::scale`]).
     pub fn scale(&self) -> f32 { self.scale }
     /// The element's presented shadows: `El::box_shadow` at their current sprung geometry and
@@ -287,25 +290,9 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            let offset_y = match st.drawn {
-                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
-                other => other.y() as f32,
-            };
-            out.push(crate::motion_gate::check::ScrollSample {
-                path: n.path.to_string(),
-                offset_y,
-                max_y: st.max as f32,
-                pinned: st.pinned(),
-            });
-        }
-        out
+        self.rich_scroll_samples()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {
@@ -314,7 +301,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::RotateX | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -322,7 +309,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
         let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
@@ -344,26 +331,9 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) {
-                    let dest_top = n.parent()
-                        .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(n.target[1], |h| {
-                            let c = self.paint.inh_cold_of(h);
-                            let (k, a, ato) = c.still;
-                            let dy = h.dy - c.cover[1];
-                            ato[1] + (n.target[1] + dy - a[1]) * k
-                        });
-                    let mut clip = self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP);
-                    let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
-                    let parent_paint_top = n.parent()
-                        .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(parent_clip_top, |h| self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top));
-                    if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
-                        clip[1] = clip[1].max(parent_paint_top);
-                    }
-                    clip
-                } else {
-                    flight.map_or_else(|| self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| { let c = self.screen_clip_of_parent(n.parent()); if self.paint.has_active_retained_layers() { self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s) } else { c } }), |f| f.clip.map(|v| v * s))
+                let clip = match flight {
+                    Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
+                    _ => self.presented_node_clip_px(i, rect[1]),
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
@@ -628,40 +598,21 @@ impl RuntimeCore {
             tx.live_only = false;
             tx.local_only = false;
             let mut ran_cb = false;
-            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let picked = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
-                },
-                crate::el::PickRead::Stack { within, x, y, pick, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
-                },
-                crate::el::PickRead::TextOffset { key, x, y, f } => if let Some(f) = f.take() {
-                    ran_cb = true;
-                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
-                    let offset = this.text_offset_at(&key, x, y);
-                    f(app.states(), offset, out);
-                },
-                crate::el::PickRead::TextLine { key, byte, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let line = this.text_line(&key, byte); f(app.states(), line, out);
-                },
-                crate::el::PickRead::Elements { f } => if let Some(f) = f.take() {
-                    ran_cb = true; let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out);
-                },
-                crate::el::PickRead::FrameDamage { f } => if let Some(f) = f.take() {
-                    ran_cb = true; let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out);
-                },
-                crate::el::PickRead::Layout { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let rect = this.window_layout_now(&key); f(app.states(), rect, out);
-                },
-                crate::el::PickRead::Presented { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let drawn = this.presented(&key); f(app.states(), drawn, out);
-                },
-                crate::el::PickRead::RevealCaret { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let rect = this.reveal_caret(&key); f(app.states(), rect, out);
-                },
-                crate::el::PickRead::Anchor { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out);
-                },
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                use crate::el::PickRead as P;
+                match read {
+                    P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
+                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
+                    P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
+                    P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
+                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
+                    P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.snapshot_static_html(opts); f(app.states(), v, out); },
+                }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);
@@ -769,6 +720,7 @@ impl RuntimeCore {
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
             rotate_y: presented_rotate_y(&self.scene, n),
+            rotate_x: presented_rotate_x(&self.scene, n),
             scale: self.paint.inh_scratch.get(i)?.scale,
             shadows,
             moving,
@@ -786,14 +738,10 @@ impl RuntimeCore {
 }
 
 #[cfg(test)]
-thread_local! {
-    static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
+thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 pub(crate) fn count_elements_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
-    let count = ELEMENTS_BUILDS.with(|c| c.get());
-    (out, count)
+    (out, ELEMENTS_BUILDS.with(|c| c.get()))
 }

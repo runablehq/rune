@@ -43,8 +43,9 @@ pub(crate) enum Gate {
     /// Resting window or overlay woken only by a due timer: step first, and skip acquisition
     /// and presentation when nothing visible changed.
     QuietTimer,
-    /// Multi-window tooling host whose runtime step already ran before compositing visible
-    /// windows in z-order.
+    /// Runtime step already ran before acquiring the surface drawable: either a multi-window
+    /// tooling host stepping before compositing visible windows in z-order, or an embedded Apple
+    /// `CAMetalLayer` host stepping before waiting on `nextDrawable()`.
     PreStepped(StepInfo),
 }
 
@@ -72,7 +73,7 @@ pub(crate) enum Acquire<D> {
 pub(crate) enum ReacquireReason {
     /// Native system materials (e.g. macOS visual effect views) turned on during the step; the
     /// host rebuilds with native materials enabled before re-acquiring.
-    #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     NativeMaterials,
     /// A handler changed `Tx::set_srgb_blend`; the surface and renderer reconfigure for the new
     /// target format before re-acquiring.

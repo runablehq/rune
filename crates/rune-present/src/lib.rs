@@ -42,7 +42,6 @@ pub mod virtual_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
-#[doc(hidden)]
 pub mod pacing;
 #[doc(hidden)]
 pub mod timing;
@@ -122,6 +121,8 @@ pub use pose::PoseFastPathEvent;
 pub use pose::PoseFastPathState;
 pub use pose::PoseFrameInput;
 pub use pose::PosePlan;
+pub use pose::PoseDirtySubreason;
+pub use pose::PoseNoArmedReason;
 pub use pose::PoseRejectReason;
 pub use pose::PoseSubmit;
 pub use pose::PoseTelemetry;
@@ -150,10 +151,23 @@ pub use threaded::SubmitError;
 pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
-pub use timing::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
-pub use timing::fast_paths::{
-    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
-    UploadRejectCounts,
+pub use timing::encoded::{
+    CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
+    FramePacingCode, FrameSkip,
+};
+pub use timing::fast_paths::CrossBoundaryCounts;
+pub use timing::fast_paths::FrameFastPaths;
+pub use timing::fast_paths::PacingFastPathSnapshot;
+pub use timing::fast_paths::PaintKeepFastPathSnapshot;
+pub use timing::fast_paths::PaintKeepMissReason;
+pub use timing::fast_paths::PoseFastPathSnapshot;
+pub use timing::fast_paths::RemountBlockerCounts;
+pub use timing::fast_paths::RemountFastPathSnapshot;
+pub use timing::fast_paths::UploadFastPathSnapshot;
+pub use timing::fast_paths::UploadRejectCounts;
+pub use timing::gpu::{
+    CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
+    damage_area_pct,
 };
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
@@ -187,4 +201,5 @@ pub use types::TargetId;
 pub use types::composite_isolated_premul;
 pub use virtual_window::POSE_MAX_REARM_COMMITS;
 pub use virtual_window::POSE_VIRTUAL_REBASE_LIMIT_PT;
+pub use virtual_window::ScrollThresholdBounds;
 pub use virtual_window::VirtualWindowCertificate;

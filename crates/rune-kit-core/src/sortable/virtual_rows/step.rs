@@ -4,9 +4,9 @@
 
 use super::super::announce::{AnnounceKind, format_announcement, format_cancel_announcement};
 use super::super::labels::LabelsFn;
-use super::super::layout::{ResolvedDragTarget, destination_index_to_gap};
+use super::super::layout::{ResolvedDragTarget, destination_index_to_gap, intersect_x_bounds, rect_x_bounds};
 use super::super::machine::{DragSource, SortableState};
-use super::super::types::{ReleaseGuard, SortableMove, SortablePhase, SortableTarget};
+use super::super::types::{ReleaseGuard, SortableHitPolicy, SortableMove, SortablePhase, SortableTarget};
 use super::measure::{VirtualDragSnapshot, VirtualMeasure};
 
 pub(super) struct VirtualDragSource<'a> {
@@ -17,6 +17,16 @@ pub(super) struct VirtualDragSource<'a> {
 impl DragSource for VirtualDragSource<'_> {
     fn viewport_rect(&self) -> Option<[f32; 4]> {
         self.snap.viewport_rect
+    }
+
+    fn horizontal_bounds(&self) -> Option<[f32; 2]> {
+        let list_x = self
+            .snap
+            .list_rect
+            .and_then(rect_x_bounds)
+            .or_else(|| rect_x_bounds(self.vm.body_rect().get()));
+        let vp_x = self.snap.viewport_rect.and_then(rect_x_bounds);
+        intersect_x_bounds(list_x, vp_x)
     }
 
     fn scroll_offset(&self) -> f32 {
@@ -39,6 +49,7 @@ impl DragSource for VirtualDragSource<'_> {
         dragged_ids: &[String],
         pointer_y: f32,
         check_drop_onto: bool,
+        hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget {
         self.vm.resolve_drag_target(
             from_index,
@@ -47,6 +58,7 @@ impl DragSource for VirtualDragSource<'_> {
             self.snap.viewport_rect,
             pointer_y,
             check_drop_onto,
+            hit_policy,
         )
     }
 }

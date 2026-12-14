@@ -27,13 +27,18 @@ pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+pub(crate) mod mobile;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) mod writer;
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 mod background_tests;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mobile_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -274,6 +279,9 @@ impl VirtualClock {
 pub(crate) struct HostInspectState {
     pub(crate) last_down: (f32, f32),
     pub(crate) drag_target: Option<(f32, f32)>,
+    /// Starting logical viewport captured on the opening `(0, 0)` step of an eased `resize`
+    /// gesture so subsequent cumulative offsets apply relative to the gesture origin.
+    pub(crate) resize_from: Option<(f32, f32)>,
     pub(crate) virtual_clock: VirtualClock,
     pub(crate) semantic: semantic::SemanticTracker,
     /// Keeps this window non-activating under `--inspect-background` until explicitly promoted

@@ -220,6 +220,8 @@ fn populate_preview_scene(
         if rot != 0.0 { scene.set(n.id, prop::ROTATION, rot); }
         let ry = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_ROTATE_Y)).unwrap_or(n.vis.rotate_y);
         if ry != 0.0 { scene.set(n.id, P_ROTATE_Y, ry); }
+        let rx = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_ROTATE_X)).unwrap_or(n.vis.rotate_x);
+        if rx != 0.0 { scene.set(n.id, P_ROTATE_X, rx); }
         let blur = live_presented.map_or(n.vis.blur, |p| p.blur);
         if blur != 0.0 { scene.set(n.id, prop::BLUR, blur); }
         let fill = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_FILL)).unwrap_or(n.vis.fill);
@@ -235,6 +237,8 @@ fn populate_preview_scene(
             scene.set(n.id, P_TEXT, tc);
         }
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
+        if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
+        if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
     }
     let _ = scene.frame();
     scene
@@ -295,7 +299,7 @@ impl RuntimeCore {
         let (empty_index, empty_committed, empty_lists) = (NodeIndex::default(), HashMap::default(), HashMap::default());
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
-            committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, retained: None,
+            committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, parked: None, retained: None,
             pending: Vec::new(), reused: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables,
             foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
@@ -307,12 +311,16 @@ impl RuntimeCore {
         );
         taffy.finish_flatten();
 
-        let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
+        let mut solve_room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
         let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &tables, &mut self.text, scale);
-        text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, &tables, &mut self.text, scale, &trailing);
+        text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         if w_auto && self.viewport.0 > 0.0 && taffy.box_layout(root_id).size().width > self.viewport.0 {
-            let wrapped = Size { width: AvailableSpace::Definite(self.viewport.0), ..room };
-            text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped, &nodes, &tables, &mut self.text, scale, &trailing);
+            solve_room.width = AvailableSpace::Definite(self.viewport.0);
+            text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
+        }
+        for _ in 0..3 {
+            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing) { break; }
+            text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
         let mut node_index = NodeIndex::default();
@@ -672,8 +680,8 @@ impl RuntimeCore {
             } else { raw_edges };
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let own_rotate_y = presented_rotate_y(&self.scene, n);
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
+            let (own_rotate_x, own_rotate_y) = (presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n));
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_x == 0.0 && own_rotate_y == 0.0 && !n.vis.has_transform_3d() && !n.vis.has_layer_affine();
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let mut r = if can_snap && unscaled { r_exact.map(f32::round) } else { r_exact };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
@@ -684,7 +692,7 @@ impl RuntimeCore {
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
-            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s);
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
@@ -721,7 +729,7 @@ impl RuntimeCore {
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
-                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, turned_layer_idx,
+                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
                 paint_state_hash: 0, glyph_count, clip: &mut clip, fade: &mut fade,
                 fade_origin: &mut fade_origin, rounded: &mut rounded, isolate: &mut isolate,
@@ -736,7 +744,7 @@ impl RuntimeCore {
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
-                    draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
+                    draw: p.draw, m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
                     scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
                     primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,

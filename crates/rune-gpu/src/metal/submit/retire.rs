@@ -2,7 +2,7 @@
 //! idle waits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use wgpu::custom::BufferMapCallback;
@@ -10,7 +10,13 @@ use wgpu::custom::BufferMapCallback;
 #[cfg(test)]
 use super::super::Obj;
 use super::super::Shared;
-use super::{Callback, Keep, Pending, SPARE_KEEPS, State, completed, failed};
+use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
+
+static SHARED_TEXTURE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub(in super::super) fn shared_texture_waits() -> u64 {
+    SHARED_TEXTURE_WAITS.load(Ordering::Relaxed)
+}
 
 /// Decrements `State::running` when a dispatched callback returns or unwinds.
 struct RunningCallback<'a>(&'a Shared);
@@ -62,17 +68,17 @@ impl Shared {
     ///
     /// Returns `false` immediately without waiting when any reference is held outside submitted
     /// work (an open encoder, finished-unsubmitted command buffer, or queued `Uploads` blit).
-    pub(in super::super) fn wait_texture_idle(&self, uses: &Arc<AtomicUsize>) -> bool {
-        if uses.load(Ordering::Acquire) == 0 {
+    pub(in super::super) fn wait_texture_idle(&self, uses: &Arc<TextureUses>) -> bool {
+        if uses.active() == 0 {
             return true;
         }
         self.reap();
-        if uses.load(Ordering::Acquire) == 0 {
+        if uses.active() == 0 {
             return true;
         }
         let target = {
             let mut st = self.lock();
-            let total = uses.load(Ordering::Acquire);
+            let total = uses.active();
             if total == 0 {
                 return true;
             }
@@ -127,9 +133,10 @@ impl Shared {
                 value
             }
         };
+        SHARED_TEXTURE_WAITS.fetch_add(1, Ordering::Relaxed);
         self.wait_cbs_through(target);
         self.retire_inner(true, false);
-        uses.load(Ordering::Acquire) == 0
+        uses.active() == 0
     }
 
     /// The front command buffer, taken off once complete (`check_unsignaled`: see
@@ -186,7 +193,7 @@ impl Shared {
             // Drop the completed command buffer before any object it referenced without retaining.
             drop(cb);
             drop(drawable);
-            keep.clear_for_reuse();
+            keep.clear_for_reuse_with_pool(Some(&self.pool));
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
@@ -294,7 +301,11 @@ impl Shared {
                     self.trim_spares(false);
                     return Err(wgpu::PollError::Timeout);
                 }
-                self.trim_spares(submission_index.is_none());
+                let force_idle = submission_index.is_none();
+                self.trim_spares(force_idle);
+                if force_idle {
+                    self.trim_submit_pool();
+                }
                 let st = self.lock();
                 return Ok(if st.queue_empty() {
                     wgpu::PollStatus::QueueEmpty
@@ -314,7 +325,11 @@ impl Shared {
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         self.wait_cbs_through(target);
         self.retire_inner(true, true);
-        self.trim_spares(submission_index.is_none());
+        let force_idle = submission_index.is_none();
+        self.trim_spares(force_idle);
+        if force_idle {
+            self.trim_submit_pool();
+        }
         let st = self.lock();
         Ok(if st.queue_empty() {
             wgpu::PollStatus::QueueEmpty

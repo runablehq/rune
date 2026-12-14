@@ -370,6 +370,17 @@ export async function encodePngAsync(width, height, bytes, premul, maxBytes) {
 // CompressionStream('deflate') on Chrome 80+, Firefox 113+, Safari 16.4+; time-sliced
 // CompressionStream when CSP blocks blob: workers; legacy main-thread Rust encoder where
 // CompressionStream is absent).
+const activeClipboardCancels = new Set();
+
+// Cancels any deferred `writeClipboardImage` encode timers and mutes in-flight async PNG encodes
+// during fatal panic teardown or `rune::web::shutdown()` so Rust closures never fire after release.
+export function disposeAllClipboardWrites() {
+    for (const cancel of Array.from(activeClipboardCancels)) {
+        try { cancel(); } catch {}
+    }
+    activeClipboardCancels.clear();
+}
+
 export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     const clipboard = navigator.clipboard;
     if (!clipboard || typeof clipboard.write !== 'function') {
@@ -433,9 +444,11 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     });
     const cancel = () => {
         settled = true;
+        activeClipboardCancels.delete(cancel);
         if (timerId !== null) { clearTimeout(timerId); timerId = null; }
         blobPromise.catch(() => {});
     };
+    activeClipboardCancels.add(cancel);
     try {
         const writePromise = clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
         return writePromise.then(
@@ -449,6 +462,19 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
 }
 
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
+const MAX_TRANSCODE_PIXELS = 4_000_000;
+
+function fitTranscodeSize(w, h, maxPixels = MAX_TRANSCODE_PIXELS) {
+    if (w * h <= maxPixels) return [w, h];
+    const scale = Math.sqrt(maxPixels / (w * h));
+    let tw = Math.max(1, Math.floor(w * scale));
+    let th = Math.max(1, Math.floor(h * scale));
+    if (tw * th > maxPixels) {
+        if (tw >= th) tw = Math.max(1, Math.floor(maxPixels / th));
+        else th = Math.max(1, Math.floor(maxPixels / tw));
+    }
+    return [tw, th];
+}
 
 function isRasterImageType(type) {
     if (typeof type !== 'string') return false;
@@ -457,7 +483,8 @@ function isRasterImageType(type) {
 }
 
 // Decodes a non-PNG raster image blob (JPEG, WebP, GIF, AVIF, BMP, etc.) via `createImageBitmap`
-// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes.
+// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes, proportionally scaling
+// images above `MAX_TRANSCODE_PIXELS` and retrying once at 0.5x if the PNG still exceeds `max`.
 async function transcodeImageToPng(blob, max) {
     if (typeof globalThis.createImageBitmap !== 'function') return undefined;
     let bitmap;
@@ -466,39 +493,62 @@ async function transcodeImageToPng(blob, max) {
     } catch {
         return undefined;
     }
+    let canvas;
     try {
         const w = bitmap.width | 0, h = bitmap.height | 0;
         if (w <= 0 || h <= 0 || w * h > MAX_IMAGE_PIXELS) return undefined;
-        let canvas, ctx;
-        if (typeof globalThis.OffscreenCanvas === 'function') {
-            canvas = new globalThis.OffscreenCanvas(w, h);
-            ctx = canvas.getContext('2d');
-        } else if (typeof globalThis.document?.createElement === 'function') {
-            canvas = globalThis.document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            ctx = canvas.getContext('2d');
-        }
-        if (!ctx) return undefined;
-        ctx.drawImage(bitmap, 0, 0);
-        if (typeof canvas.convertToBlob === 'function') {
-            const out = await canvas.convertToBlob({ type: 'image/png' });
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof canvas.toBlob === 'function') {
-            const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof ctx.getImageData === 'function') {
-            const data = ctx.getImageData(0, 0, w, h)?.data;
-            if (!data) return undefined;
-            const res = await encodePngAsync(w, h, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
-            return res?.png;
-        }
-        return undefined;
+        const [tw, th] = fitTranscodeSize(w, h);
+        const encode = async (ew, eh) => {
+            if (!canvas) {
+                if (typeof globalThis.OffscreenCanvas === 'function') {
+                    canvas = new globalThis.OffscreenCanvas(ew, eh);
+                } else if (typeof globalThis.document?.createElement === 'function') {
+                    canvas = globalThis.document.createElement('canvas');
+                    canvas.width = ew;
+                    canvas.height = eh;
+                }
+            } else {
+                canvas.width = ew;
+                canvas.height = eh;
+            }
+            const ctx = canvas?.getContext('2d');
+            if (!ctx) return { done: true, bytes: undefined };
+            ctx.drawImage(bitmap, 0, 0, ew, eh);
+            if (typeof canvas.convertToBlob === 'function') {
+                const out = await canvas.convertToBlob({ type: 'image/png' });
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof canvas.toBlob === 'function') {
+                const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof ctx.getImageData === 'function') {
+                const data = ctx.getImageData(0, 0, ew, eh)?.data;
+                if (!data) return { done: true, bytes: undefined };
+                const res = await encodePngAsync(ew, eh, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
+                if (res?.png) return { done: true, bytes: res.png };
+                return res?.code === 'too_large'
+                    ? { done: false, bytes: undefined }
+                    : { done: true, bytes: undefined };
+            }
+            return { done: true, bytes: undefined };
+        };
+        const first = await encode(tw, th);
+        if (first.done) return first.bytes;
+        const rw = Math.max(1, Math.floor(tw * 0.5));
+        const rh = Math.max(1, Math.floor(th * 0.5));
+        if (rw === tw && rh === th) return undefined;
+        return (await encode(rw, rh)).bytes;
     } catch {
         return undefined;
     } finally {
+        if (canvas) { try { canvas.width = 0; canvas.height = 0; } catch {} }
         bitmap.close?.();
     }
 }
@@ -560,6 +610,106 @@ export function resolveLink(url) {
 
 export function assignLink(href) {
     location.assign(href);
+}
+
+// Active location watchers updated whenever `pushUrl` / `replaceUrl` or `syncLocation` observes a
+// programmatic history mutation, so subsequent Back/Forward `popstate` + `hashchange` events
+// compare against the post-navigation URL and double-fires for one navigation deliver once.
+const locationWatchers = new Set();
+
+function syncLocationWatchers(href) {
+    for (const sync of locationWatchers) sync(href);
+}
+
+// Current page URL (`window.location.href`), or '' when unavailable.
+export function currentUrl() {
+    try {
+        const href = globalThis.window?.location?.href ?? globalThis.location?.href;
+        return typeof href === 'string' ? href : '';
+    } catch {
+        return '';
+    }
+}
+
+function resolveSameOriginHistoryUrl(url) {
+    const base = currentUrl() || globalThis.document?.baseURI;
+    if (!base) throw new Error('Page location is unavailable.');
+    const parsed = new URL(url, base);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Unsupported history URL scheme.');
+    }
+    const pageOrigin = globalThis.window?.location?.origin ?? globalThis.location?.origin;
+    if (pageOrigin && parsed.origin !== pageOrigin) {
+        throw new Error('History URL must match the page origin.');
+    }
+    return parsed.href;
+}
+
+function updateHistory(url, replace) {
+    const href = resolveSameOriginHistoryUrl(url);
+    const hist = globalThis.window?.history ?? globalThis.history;
+    const method = replace ? 'replaceState' : 'pushState';
+    if (!hist || typeof hist[method] !== 'function') {
+        throw new Error('Browser history API is unavailable.');
+    }
+    const beforeHref = currentUrl();
+    try {
+        if (replace) hist.replaceState(null, '', href);
+        else hist.pushState(null, '', href);
+    } catch (err) {
+        throw new Error(err?.message || String(err));
+    }
+    const afterHref = currentUrl();
+    const next = (afterHref && afterHref !== beforeHref) ? afterHref : href;
+    syncLocationWatchers(next);
+    return next;
+}
+
+// Pushes a same-origin URL via `history.pushState`, catching `SecurityError` cleanly and
+// returning the resolved absolute URL.
+export function pushUrl(url) {
+    return updateHistory(url, false);
+}
+
+// Replaces the current same-origin URL via `history.replaceState`, catching `SecurityError`
+// cleanly and returning the resolved absolute URL.
+export function replaceUrl(url) {
+    return updateHistory(url, true);
+}
+
+// Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
+// (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
+export function syncLocation() {
+    const href = currentUrl();
+    if (href) syncLocationWatchers(href);
+    return href;
+}
+
+// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
+// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
+// dispose callback that removes both listeners.
+export function watchLocation(callback) {
+    let disposed = false;
+    let lastHref = currentUrl();
+    const sync = href => { lastHref = href; };
+    locationWatchers.add(sync);
+    const notify = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href || href === lastHref) return;
+        lastHref = href;
+        callback(href);
+    };
+    const target = globalThis.window ?? globalThis;
+    target.addEventListener('popstate', notify);
+    target.addEventListener('hashchange', notify);
+    return () => {
+        if (disposed) return;
+        disposed = true;
+        locationWatchers.delete(sync);
+        target.removeEventListener('popstate', notify);
+        target.removeEventListener('hashchange', notify);
+    };
 }
 
 export function objectUrl(bytes, type) {
@@ -796,6 +946,31 @@ export function preferredLanguages() {
     return raw.filter(tag => typeof tag === 'string' && tag.trim().length > 0);
 }
 
+// Browser resolved hour cycle (`"h11"`, `"h12"`, `"h23"`, `"h24"`, or `""` when unavailable).
+// `{ hour: 'numeric' }` is required by ECMA-402 so `resolvedOptions()` includes `hourCycle`/`hour12`.
+export function systemHourCycle() {
+    try {
+        const opts = new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions();
+        if (typeof opts.hourCycle === 'string' && opts.hourCycle.length > 0) {
+            return opts.hourCycle;
+        }
+        if (typeof opts.hour12 === 'boolean') {
+            return opts.hour12 ? 'h12' : 'h23';
+        }
+    } catch {}
+    return '';
+}
+
+const activeViewportDisposers = new Set();
+
+export function disposeAllViewports() {
+    for (const dispose of Array.from(activeViewportDisposers)) {
+        try {
+            dispose();
+        } catch {}
+    }
+}
+
 export function viewport(canvas, callback, embedded) {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
@@ -815,43 +990,100 @@ export function viewport(canvas, callback, embedded) {
     // distortion and spurious relayouts; instead report the visual viewport's vertical band
     // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
     // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
-    const readViewport = () => {
+    const readOrientation = () => {
+        const type = globalThis.screen?.orientation?.type;
+        if (typeof type === 'string' && type.length > 0) return type;
+        const angle = globalThis.screen?.orientation?.angle;
+        if (typeof angle === 'number' && Number.isFinite(angle)) return angle;
+        return typeof window.orientation === 'number' && Number.isFinite(window.orientation)
+            ? window.orientation
+            : null;
+    };
+    const readInsets = () => {
+        if (embedded) return [0, 0, 0, 0];
         const s = getComputedStyle(probe);
+        return [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat);
+    };
+    let cachedInsets = null;
+    let cachedInsetWidth = null;
+    let cachedOrientation = readOrientation();
+    const readViewport = (freshInsets = false) => {
+        const layoutW = Number.isFinite(innerWidth) && innerWidth > 0 ? innerWidth : 0;
+        const orientation = readOrientation();
+        const rotated = cachedInsetWidth !== layoutW || cachedOrientation !== orientation;
+        const insets = freshInsets || cachedInsets === null || rotated
+            ? (cachedInsetWidth = layoutW, cachedOrientation = orientation, cachedInsets = readInsets())
+            : cachedInsets;
         const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
         const v = window.visualViewport;
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
         if (!embedded && v && layoutH > 0) {
-            const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+            const rawTop = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? v.offsetTop : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
             if (scale > 1.01) {
                 // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
                 // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                const top = Math.max(0, rawTop);
                 visual = [top, top + vh, layoutH, scale];
-            } else {
-                const bottom = Math.min(layoutH, top + vh);
-                if (bottom > top) visual = [top, bottom, layoutH];
+            } else if (vh > 0) {
+                // Emit signed `rawTop` and unclamped `rawTop + vh` so Rust reads exact
+                // `vh = bottom - top` and distinguishes stuck closed-keyboard pan from an open keyboard.
+                visual = [rawTop, rawTop + vh, layoutH];
             }
         }
         return {
             h: largestHeight || innerHeight,
-            insets: embedded ? [0, 0, 0, 0] : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat),
+            insets,
             visual,
         };
     };
     let disposed = false;
-    const update = () => {
+    let visualRaf = null;
+    const cancelVisualRaf = () => {
+        if (visualRaf !== null) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(visualRaf);
+            visualRaf = null;
+        }
+    };
+    // Emit a viewport snapshot without re-reading `documentElement.fontSize` (already watched by
+    // `textScaleObserver` and re-checked on `window.resize` / foreground visibility).
+    const emitViewport = (freshInsets = false) => {
         if (disposed) return;
+        cancelVisualRaf();
         checkDpr();
         if (disposed) return;
-        textScale();
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport(freshInsets) }));
+    };
+    // Coalesce `visualViewport` `resize` + `scroll` bursts into one rAF pass per vsync so iOS
+    // Safari keyboard animations and URL-bar collapse never run style reads + JSON serialization
+    // twice per frame.
+    const onVisualViewport = () => {
         if (disposed) return;
-        callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+        if (typeof requestAnimationFrame !== 'function') {
+            emitViewport(false);
+            return;
+        }
+        if (visualRaf !== null) return;
+        visualRaf = requestAnimationFrame(() => {
+            visualRaf = null;
+            emitViewport(false);
+        });
+    };
+    const onInsetsResize = () => emitViewport(true);
+    const onOrientationChange = () => {
+        cachedInsets = null;
+        emitViewport(true);
     };
     const onWindowResize = () => {
         if (disposed) return;
         largestHeight = largest.offsetHeight || 0;
-        update();
+        cancelVisualRaf();
+        checkDpr();
+        if (disposed) return;
+        textScale();
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport(true) }));
     };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
@@ -903,13 +1135,51 @@ export function viewport(canvas, callback, embedded) {
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
-    const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+    let lastHourCycle = null;
+    const languageChange = () => {
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+        const hourCycle = systemHourCycle();
+        if (hourCycle && hourCycle !== lastHourCycle) {
+            lastHourCycle = hourCycle;
+            callback(JSON.stringify({ kind: 'hour_cycle', hourCycle }));
+        }
+    };
+    const CLOCK_DRIFT_THRESHOLD_MS = 2000;
+    const sampleClock = () => ({
+        wallMs: Date.now(),
+        monoMs: performance.now(),
+        tzOffsetMin: new Date().getTimezoneOffset(),
+    });
+    let lastClockSample = sampleClock();
+    const checkClockChange = () => {
+        if (disposed) return;
+        const now = sampleClock();
+        const prev = lastClockSample;
+        lastClockSample = now;
+        const tzChanged = now.tzOffsetMin !== prev.tzOffsetMin;
+        const wallDelta = now.wallMs - prev.wallMs;
+        const monoDelta = now.monoMs - prev.monoMs;
+        const drift = Math.abs(wallDelta - monoDelta);
+        if (tzChanged) {
+            callback(JSON.stringify({ kind: 'clock_change', change: 'time_zone' }));
+        } else if (Number.isFinite(drift) && drift >= CLOCK_DRIFT_THRESHOLD_MS) {
+            callback(JSON.stringify({
+                kind: 'clock_change',
+                change: wallDelta < 0 ? 'system_clock' : 'significant_time',
+            }));
+        }
+    };
     const emitVisibility = (visible, focused = document.hasFocus()) => {
         if (disposed) return;
         if (visible) {
+            checkClockChange();
+            if (disposed) return;
             checkDpr();
             if (disposed) return;
             textScale();
+        } else {
+            lastClockSample = sampleClock();
         }
         if (disposed) return;
         callback(JSON.stringify({ kind: 'visibility', visible, focused }));
@@ -954,13 +1224,16 @@ export function viewport(canvas, callback, embedded) {
         emitDpr(dpr);
     }
     watchDpr(lastDpr);
-    window.visualViewport?.addEventListener('resize', update);
-    window.visualViewport?.addEventListener('scroll', update);
+    const screenOrientation = globalThis.screen?.orientation;
+    window.visualViewport?.addEventListener('resize', onVisualViewport);
+    window.visualViewport?.addEventListener('scroll', onVisualViewport);
     window.addEventListener('resize', onWindowResize);
-    // The safe area can change with no resize (Safari settles nv() after a rotation's resize;
+    window.addEventListener('orientationchange', onOrientationChange);
+    screenOrientation?.addEventListener?.('change', onOrientationChange);
+    // The safe area can change with no resize (Safari settles env() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
-    const insets = new ResizeObserver(update);
+    const insets = new ResizeObserver(onInsetsResize);
     insets.observe(probe, { box: 'border-box' });
     const largestObserver = new ResizeObserver((entries) => {
         if (disposed) return;
@@ -977,7 +1250,7 @@ export function viewport(canvas, callback, embedded) {
         }
         if (next === largestHeight) return;
         largestHeight = next;
-        update();
+        emitViewport(false);
     });
     largestObserver.observe(largest, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
@@ -1010,10 +1283,11 @@ export function viewport(canvas, callback, embedded) {
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
         if (disposed) return;
+        cancelVisualRaf();
         lastTextScale = readTextScale();
         callback(JSON.stringify({
             kind: 'init',
-            ...readViewport(),
+            ...readViewport(true),
             reduced: motion.matches,
             reducedTransparency: transparency.matches,
             hover: !hoverNone.matches,
@@ -1026,15 +1300,20 @@ export function viewport(canvas, callback, embedded) {
         }));
         checkDpr();
     });
-    return () => {
+    const dispose = () => {
+        if (disposed) return;
         disposed = true;
+        cancelVisualRaf();
+        activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
         dprMedia = null;
         dprObserver?.disconnect();
         dprObserver = null;
-        window.visualViewport?.removeEventListener('resize', update);
-        window.visualViewport?.removeEventListener('scroll', update);
+        window.visualViewport?.removeEventListener('resize', onVisualViewport);
+        window.visualViewport?.removeEventListener('scroll', onVisualViewport);
         window.removeEventListener('resize', onWindowResize);
+        window.removeEventListener('orientationchange', onOrientationChange);
+        screenOrientation?.removeEventListener?.('change', onOrientationChange);
         insets.disconnect();
         largestObserver.disconnect();
         textScaleObserver.disconnect();
@@ -1056,6 +1335,8 @@ export function viewport(canvas, callback, embedded) {
         largest.remove();
         textScaleProbe.remove();
     };
+    activeViewportDisposers.add(dispose);
+    return dispose;
 }
 
 const AUTO_HEIGHT = new Set(['auto', 'initial', 'unset', 'revert', 'revert-layer']);
@@ -1069,7 +1350,7 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     const props = [
         ['display', 'block'],
         ['width', '100%'],
-        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'pinch-zoom'],
+        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'none'],
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
@@ -1431,4 +1712,28 @@ export function disposePageLifecycle(handle) {
     state.entries.delete(handle);
     syncWindowBeforeUnload(state);
     detachWindowLifecycleListenersIfEmpty(state);
+}
+
+// Bounded `localStorage` helpers for runtime `[data-rune-static]` first-frame snapshots.
+export function writeStaticSnapshot(key, value) {
+    const storage = globalThis.localStorage;
+    if (!storage) throw new Error('localStorage unavailable');
+    storage.setItem(key, value);
+}
+
+export function readStaticSnapshot(key) {
+    try {
+        const storage = globalThis.localStorage;
+        if (!storage) return undefined;
+        const value = storage.getItem(key);
+        return value === null ? undefined : value;
+    } catch {
+        return undefined;
+    }
+}
+
+export function clearStaticSnapshot(key) {
+    try {
+        globalThis.localStorage?.removeItem(key);
+    } catch {}
 }

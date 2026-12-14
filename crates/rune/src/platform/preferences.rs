@@ -126,17 +126,29 @@ pub(crate) fn reduced_motion() -> bool {
     CACHED_REDUCED_MOTION.get_or_init_notifying(read_reduced_motion_fallback, redraw_fallback_windows)
 }
 
-/// Default double-click interval (milliseconds) when the Linux desktop reports none.
+/// Default double-click interval (milliseconds) when the desktop reports none.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
-/// Default double-click interval (seconds) when the Linux desktop reports none.
-#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
-pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = DEFAULT_DOUBLE_CLICK_MS as f64 / 1000.0;
+/// Default double-click interval (seconds) when the platform reports none or headless.
+pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = 0.5;
+/// Sane OS bounds for a double-click interval in seconds (matching `50..=5000` ms).
+pub(crate) const MIN_DOUBLE_CLICK_SECS: f64 = 0.05;
+pub(crate) const MAX_DOUBLE_CLICK_SECS: f64 = 5.0;
 /// Bounds for a Linux desktop's reported double-click interval (milliseconds).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_DOUBLE_CLICK_MS: u32 = 50;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_DOUBLE_CLICK_MS: u32 = 5000;
+
+/// Sanitizes a double-click interval in seconds: finite values in `0.05..=5.0` s pass through,
+/// while NaN, infinite, non-positive, or out-of-range values fall back to `0.5` s.
+pub(crate) fn sanitize_double_click_interval(secs: f64) -> f64 {
+    if secs.is_finite() && (MIN_DOUBLE_CLICK_SECS..=MAX_DOUBLE_CLICK_SECS).contains(&secs) {
+        secs
+    } else {
+        DEFAULT_DOUBLE_CLICK_SECS
+    }
+}
 
 /// Clamps a positive millisecond double-click interval to `MIN_DOUBLE_CLICK_MS..=MAX_DOUBLE_CLICK_MS`,
 /// returning `None` for zero.
@@ -145,17 +157,42 @@ pub(crate) fn clamp_double_click_ms(ms: u32) -> Option<u32> {
     (ms > 0).then(|| ms.clamp(MIN_DOUBLE_CLICK_MS, MAX_DOUBLE_CLICK_MS))
 }
 
+/// The macOS configured double-click interval in seconds (`NSEvent.doubleClickInterval`),
+/// falling back to `0.5` s if non-finite or outside `0.05..=5.0` s.
+#[cfg(target_os = "macos")]
+pub(crate) fn double_click_interval() -> f64 {
+    sanitize_double_click_interval(crate::window::chrome::mac::double_click_interval())
+}
+
+/// The Windows configured double-click interval in seconds (`GetDoubleClickTime`), falling back
+/// to `0.5` s if zero or outside `0.05..=5.0` s.
+#[cfg(target_os = "windows")]
+pub(crate) fn double_click_interval() -> f64 {
+    // SAFETY: `GetDoubleClickTime` takes no arguments and reads the system setting.
+    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    sanitize_double_click_interval(f64::from(ms) / 1000.0)
+}
+
 /// The Linux desktop's configured double-click interval in seconds: from the XDG Settings portal
 /// (`org.gnome.desktop.peripherals.mouse` `double-click`), falling back off the UI thread to
 /// `kdeglobals` or GSettings, or `0.5` s when none answers.
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) fn double_click_interval() -> f64 {
-    crate::platform::portal_appearance::double_click_interval().unwrap_or(DEFAULT_DOUBLE_CLICK_SECS)
+    crate::platform::portal_appearance::double_click_interval()
+        .map_or(DEFAULT_DOUBLE_CLICK_SECS, sanitize_double_click_interval)
 }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 pub(crate) fn double_click_interval() -> f64 {
-    CACHED_DOUBLE_CLICK.get_or_init_notifying(read_double_click_fallback, redraw_fallback_windows)
+    sanitize_double_click_interval(
+        CACHED_DOUBLE_CLICK.get_or_init_notifying(read_double_click_fallback, redraw_fallback_windows),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn double_click_interval() -> f64 {
+    DEFAULT_DOUBLE_CLICK_SECS
 }
 
 #[cfg(target_os = "ios")]
@@ -164,6 +201,10 @@ unsafe extern "C" {
     fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
     fn UIAccessibilityDarkerSystemColorsEnabled() -> objc2::runtime::Bool;
     fn UIAccessibilityIsReduceTransparencyEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsBoldTextEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityButtonShapesEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityShouldDifferentiateWithoutColor() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsInvertColorsEnabled() -> objc2::runtime::Bool;
 }
 
 #[cfg(target_os = "ios")]
@@ -276,6 +317,93 @@ pub(crate) fn reduced_transparency() -> bool {
     #[cfg(target_os = "android")]
     { transparency::read_android() }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "linux", target_os = "android")))]
+    { false }
+}
+
+/// Whether the system requests Bold Text (iOS Settings > Accessibility > Display & Text Size >
+/// Bold Text, `UIAccessibilityIsBoldTextEnabled`). Returns `false` on platforms without this setting.
+pub(crate) fn bold_text() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::bold_text() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityIsBoldTextEnabled` is a standard UIKit C function taking no arguments.
+        unsafe { UIAccessibilityIsBoldTextEnabled().as_bool() }
+    }
+    #[cfg(not(target_os = "ios"))]
+    { false }
+}
+
+/// Whether the system requests Button Shapes (iOS `UIAccessibilityButtonShapesEnabled`, macOS
+/// `NSWorkspace.accessibilityDisplayShouldShowButtonShapes` when exposed by AppKit). Returns
+/// `false` on platforms without this setting.
+pub(crate) fn button_shapes() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::button_shapes() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityButtonShapesEnabled` is a standard UIKit C function (iOS 14+).
+        unsafe { UIAccessibilityButtonShapesEnabled().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        // SAFETY: `NSWorkspace` is a live AppKit singleton; guard with `respondsToSelector:` so
+        // macOS versions without `accessibilityDisplayShouldShowButtonShapes` safely return false.
+        unsafe {
+            let responds: objc2::runtime::Bool = objc2::msg_send![
+                &*ws,
+                respondsToSelector: objc2::sel!(accessibilityDisplayShouldShowButtonShapes)
+            ];
+            if responds.as_bool() {
+                let enabled: objc2::runtime::Bool = objc2::msg_send![
+                    &*ws,
+                    accessibilityDisplayShouldShowButtonShapes
+                ];
+                enabled.as_bool()
+            } else {
+                false
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    { false }
+}
+
+/// Whether the system asks apps to Differentiate Without Color (iOS
+/// `UIAccessibilityShouldDifferentiateWithoutColor`, macOS
+/// `NSWorkspace.accessibilityDisplayShouldDifferentiateWithoutColor`). Returns `false` elsewhere.
+pub(crate) fn differentiate_without_color() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::differentiate_without_color() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityShouldDifferentiateWithoutColor` is a standard UIKit C function (iOS 13+).
+        unsafe { UIAccessibilityShouldDifferentiateWithoutColor().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldDifferentiateWithoutColor()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    { false }
+}
+
+/// Whether system Invert Colors / Smart Invert is active (iOS `UIAccessibilityIsInvertColorsEnabled`,
+/// macOS `NSWorkspace.accessibilityDisplayShouldInvertColors`). Returns `false` elsewhere.
+pub(crate) fn invert_colors() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::invert_colors() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityIsInvertColorsEnabled` is a standard UIKit C function (iOS 4+).
+        unsafe { UIAccessibilityIsInvertColorsEnabled().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldInvertColors()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     { false }
 }
 
@@ -432,6 +560,7 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     #[cfg(target_os = "windows")]
     windows_dark::follow(window);
     crate::platform::text_scale::follow(window);
+    crate::platform::hour_cycle::follow(window);
     crate::platform::accent::follow(window);
     crate::platform::scroll_bars::follow(window);
     #[cfg(target_os = "linux")]

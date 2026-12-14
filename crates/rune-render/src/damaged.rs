@@ -15,28 +15,40 @@
 //! (`ActivePass::borrowed_within`), so what lands there is exactly what a whole frame draws there.
 
 mod arm;
+pub mod copy_ring;
 pub mod cull;
 mod draw_armed;
 pub mod hazards;
 pub mod restore;
 pub mod retained;
+pub mod scroll_blit;
 pub mod trim;
+pub use copy_ring::{CopyPlan, CopyRing, CopyRingTarget};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use scroll_blit::ScrollBlitPath;
+pub use scroll_blit::{
+    SCROLL_BACK_IDLE_FRAMES, SCROLL_BACK_MAX_BYTES, ScrollBack, ScrollBlit, ScrollBlitRecord,
+    scroll_blit_fits,
+};
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
 pub use retained::{
     ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES,
     APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear, ClearQuadCache,
-    IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
-    TbdrDamageGate, USE_TBDR_RETAINED_GATE, armed_rect_pixels,
+    OffsetBlit,
+    IS_APPLE_SILICON_TBDR, LOW_FILL_RATE_UMA_GATE_MIN_BYTES, Retained, RetainedDamagePolicy,
+    RetainedEffect, RetainedEvent, RetainedSpec, RetainedState, TbdrDamageGate,
+    USE_TBDR_RETAINED_GATE, armed_rect_pixels, is_intel_pre_xe_integrated_device_id,
+    is_low_fill_rate_uma,
 };
-pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
-#[cfg(not(target_arch = "wasm32"))]
+pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
-pub use restore::restore_via_copy;
+pub use restore::{restore_via_copy, supports_scroll_blit};
+pub use cull::{gather_bounds, patched_bounds};
 #[cfg(not(target_arch = "wasm32"))]
-pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, loop_instance_geom_changed, patch_loop_units, patched_bounds, units};
+pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, loop_instance_geom_changed, patch_loop_units, units};
 
 use super::*;
 
@@ -249,7 +261,10 @@ pub type PaintCache<T> = Option<(PaintKey, T)>;
 /// The renderer's side of a partial frame.
 pub struct DamageState {
     pub retained: RetainedState,
+    /// Adapter-aware retained-damage gating policy (Apple TBDR, low-fill-rate UMA, or Standard).
+    pub policy: RetainedDamagePolicy,
     pub blit: Option<Blit>,
+    pub offset_blit: Option<OffsetBlit>,
     pub clear_transparent: Option<Clear>,
     pub armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only
@@ -270,6 +285,12 @@ pub struct DamageState {
     pub clear: [f32; 4],
     pub drawn: Option<Drawn>,
     pub last_restore: restore::RestoreRecord,
+    pub copy_ring: CopyRing,
+    pub copy_ring_target: CopyRingTarget,
+    pub last_copy_plan: copy_ring::CopyPlanRecord,
+    /// Optional validated GPU scroll-blit shift armed alongside `armed` dirty strips for this frame.
+    pub scroll_blit: Option<ScrollBlit>,
+    pub last_scroll_blit: ScrollBlitRecord,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
     #[cfg(not(target_arch = "wasm32"))]
     pub looped: bool,
@@ -299,13 +320,21 @@ pub enum Slots { #[default] Off, Armed, Unchanged }
 /// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
 pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
     let mut retired = None;
+    let mut retired_scroll = None;
     let guard = damage.lock().unwrap_or_else(|poisoned| {
         let mut d = poisoned.into_inner();
-        retired = d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1;
+        retired_scroll = d.retained.take_scroll_back();
+        let policy = d.policy;
+        retired = d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1;
         d.armed.clear(); d.hazard_scratch.reset_armed();
         d.scratch.clear_units_cache();
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
+        d.copy_ring.reset();
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.last_copy_plan = Default::default();
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); d.filtered_patched.clear(); }
@@ -313,9 +342,10 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         damage.clear_poison();
         d
     });
-    if retired.is_some() {
+    if retired.is_some() || retired_scroll.is_some() {
         drop(guard);
         drop(retired);
+        drop(retired_scroll);
         return lock(damage);
     }
     guard
@@ -361,14 +391,27 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let loop_units_changed = false;
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.scroll_blit = None;
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
-        let retired = if drawn.is_err() {
+        let (retired, retired_scroll) = if drawn.is_err() {
+            d.copy_ring.reset();
             d.clear_quad_cache.invalidate();
-            d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1
+            let policy = d.policy;
+            let retired = d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1;
+            // Preserve `ScrollBack` across transient whole-frame transitions to `Behind` while
+            // `Retained` remains allocated at the matching `(size, format)`, retiring only via
+            // idle grace or when `Retained` itself is released/trimmed/resized.
+            let scroll = if retired.is_none() {
+                d.retained.tick_scroll_back_idle()
+            } else {
+                None
+            };
+            (retired, scroll)
         } else {
-            None
+            (None, None)
         };
-        if retired.is_some() || loop_units_changed { d.sync_gauge(); }
+        if retired.is_some() || retired_scroll.is_some() || loop_units_changed { d.sync_gauge(); }
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
             drawn.is_ok() && self.in_place_besides_effects().is_ok(),
@@ -378,15 +421,16 @@ impl Renderer {
         let _ = slots;
         drop(d);
         drop(retired);
+        drop(retired_scroll);
         #[cfg(not(target_arch = "wasm32"))]
         drop(stale);
         drawn
     }
 
     /// Disarms any pending partial-damage rectangles before encoding a forced whole-frame draw
-    /// (such as Win32 drag-resize into a shared target) without advancing `RetainedState::Behind`
-    /// frame expiry — the completed frame still reports once via [`Self::damage_drawn`].
-    #[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+    /// (such as Win32 drag-resize into a shared target or a compositor target/clear mismatch)
+    /// without advancing `RetainedState::Behind` frame expiry — the completed frame still reports
+    /// once via [`Self::damage_drawn`].
     pub fn disarm_damage(&self) {
         let mut d = lock(&self.damage);
         d.armed.clear();
@@ -399,12 +443,45 @@ impl Renderer {
         d.layers_reached = false;
         d.drawn = None;
         d.slots = Slots::Off;
+        d.copy_ring.reset();
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
+        let retired_scroll = d.retained.take_scroll_back();
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
             d.looped = false;
         }
         d.sync_gauge();
+        drop(d);
+        drop(retired_scroll);
+    }
+
+    /// Disarms any pending partial-damage rectangles when armed for a different `viewport` or
+    /// `clear` colour (for example when a compositor mutates `Frame::size` after `Frame::prepare_ui`
+    /// and then calls `Frame::draw_ui`).
+    pub fn disarm_damage_if_target_differs(&self, viewport: (u32, u32), clear: [f32; 4]) {
+        let matches = {
+            let d = lock(&self.damage);
+            if d.armed.is_empty() {
+                true
+            } else {
+                let armed_size = d
+                    .retained
+                    .priming_spec()
+                    .map(|s| s.size)
+                    .or_else(|| {
+                        d.retained
+                            .as_allocated()
+                            .map(|k| (k.texture.width(), k.texture.height()))
+                    });
+                armed_size == Some(viewport) && d.clear == clear
+            }
+        };
+        if !matches {
+            self.disarm_damage();
+        }
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.
@@ -458,6 +535,13 @@ impl Renderer {
         ready
             && self.in_place_besides_effects().is_ok()
             && backdrop_effects_fit_present(&self.effects, present, size)
+    }
+
+    /// Declares whether the current frame's presentation target preserves back-buffer contents
+    /// across swap-chain flips (`CopyRingTarget::Preserving`) or must always receive a full-frame
+    /// copy (`CopyRingTarget::NonPreserving`). Cleared back to `NonPreserving` in `damage_drawn`.
+    pub fn set_damage_copy_target(&self, target: CopyRingTarget) {
+        lock(&self.damage).copy_ring_target = target;
     }
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).

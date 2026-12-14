@@ -62,6 +62,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
         "rune-spell",
         "rune-edit",
         "rune-highlights",
+        "rune-mermaid",
         "rune-kit-core",
     ];
     for name in crates {
@@ -80,6 +81,10 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
     assert!(
         !spell.contains(r#"any(target_os = "linux", target_arch = "wasm32")"#),
         "crates/rune-spell/Cargo.toml must scope wasm32 hunspell deps to target_os = \"unknown\"",
+    );
+    assert!(
+        spell.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
+        "crates/rune-spell/Cargo.toml must keep spellbook on Linux only (offloaded to lazy spell.wasm on browser wasm32)",
     );
 
     let kit_core = read_crate_file("rune-kit-core", "Cargo.toml");
@@ -116,6 +121,7 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
         "src/latest.rs",
         "src/marks.rs",
         "src/prefs.rs",
+        "src/prefs/storage.rs",
         "src/prefs/store.rs",
         "src/task.rs",
         "src/task/queue.rs",
@@ -203,6 +209,18 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
     );
 
     assert_no_bare_wasm32_cfgs(
+        "rune-spell",
+        &[
+            "src/lib.rs",
+            "src/hunspell.rs",
+            "src/web.rs",
+            "src/wasm_host.rs",
+            "src/wasm_state.rs",
+            "src/wire.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
         "rune-highlights",
         &[
             "src/lib.rs",
@@ -213,6 +231,25 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/wasm_host.rs",
             "src/web_state.rs",
             "src/web_state_tests.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-mermaid",
+        &[
+            "src/lib.rs",
+            "src/error.rs",
+            "src/style.rs",
+            "src/wasm_host.rs",
+            "src/web_state.rs",
+            "src/web_state_tests.rs",
+            "src/wire/mod.rs",
+            "src/wire/tests.rs",
+            "src/canvas/mod.rs",
+            "src/canvas/model.rs",
+            "src/canvas/drawing.rs",
+            "src/canvas/scene.rs",
+            "src/canvas/scenes.rs",
         ],
     );
 
@@ -228,6 +265,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/avif/mod.rs",
             "src/cache.rs",
             "src/decode.rs",
+            "src/exr/mod.rs",
             "src/from_url.rs",
             "src/header.rs",
             "src/image.rs",

@@ -19,22 +19,69 @@ unicode-segmentation = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 miniz_oxide = { workspace = true, optional = true }
 skrifa = { workspace = true, optional = true }
-tiny-skia = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tiny-skia = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "ErrorEvent", "Headers", "MessageEvent", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "Response", "Url", "Window", "Worker"] }
+web-sys = { workspace = true, optional = true, features = [
+    "AbortController",
+    "AbortSignal",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "CanvasWindingRule",
+    "Document",
+    "Element",
+    "ErrorEvent",
+    "Headers",
+    "HtmlCanvasElement",
+    "ImageData",
+    "MessageEvent",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "Path2d",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "RequestInit",
+    "Response",
+    "Url",
+    "Window",
+    "Worker",
+] }
 
 [features]
 default = ["syntax"]
-# Authoring and studio components (`ansi_log`, `chart`, `code_editor`, `media_viewer`,
-# `node_graph`, `number_pad`, `sortable`, `swipe_row`, `timeline`, `wheel_picker`, `zoom_pan`).
-# Off by default here; always enabled by the `rune-kit` compatibility facade.
-studio = []
+# Individual authoring and studio components (off by default here; bundled by `studio` and enabled
+# by default on the `rune-kit` compatibility facade, opt-out via `default-features = false`).
+ansi-log = []
+chart = []
+code-editor = []
+media-viewer = ["timeline", "zoom-pan"]
+node-graph = ["zoom-pan", "rune-headless/node-graph"]
+number-pad = []
+sortable = []
+swipe-row = []
+timeline = ["zoom-pan"]
+wheel-picker = []
+zoom-pan = []
+# Convenience bundle enabling every authoring and studio component.
+studio = [
+    "ansi-log",
+    "chart",
+    "code-editor",
+    "media-viewer",
+    "node-graph",
+    "number-pad",
+    "sortable",
+    "swipe-row",
+    "timeline",
+    "wheel-picker",
+    "zoom-pan",
+]
 # Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.

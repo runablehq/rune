@@ -9,9 +9,11 @@ mkdir -p "$O"
 # Absolute: the gate scenarios run inside `cargo test`, whose working directory is the package's.
 O=$(CDPATH= cd -P -- "$O" && pwd)
 MOTION_GATE_OUT="$O/live-tail.gate.txt" sh scripts/motion-audit/scenarios/live-tail.sh
+MOTION_GATE_OUT="$O/matched-crop.gate.txt" sh scripts/motion-audit/scenarios/matched-crop.sh
 MOTION_GATE_OUT="$O/matched-offset.gate.txt" sh scripts/motion-audit/scenarios/matched-offset.sh
 MOTION_GATE_OUT="$O/matched-rotation.gate.txt" sh scripts/motion-audit/scenarios/matched-rotation.sh
 MOTION_GATE_OUT="$O/essential-loops.gate.txt" sh scripts/motion-audit/scenarios/essential-loops.sh
+MOTION_GATE_OUT="$O/zero-reveal.gate.txt" sh scripts/motion-audit/scenarios/zero-reveal.sh
 cargo build --release -p todo -p settings -p kit-gallery -p odometer -p matched -p playground
 cargo build --release -p rune-kit --features rune/tooling --example shell --example tab_strip
 cargo build --release -p rune --features tooling --example growth_reorder --example keep_stuck --example sticky --example scroll_keys --example scroll_anchor --example text_glide --example one_snap --example matched_zoom --example hold_layout
@@ -39,6 +41,7 @@ run gallery-combobox  3.0 $B/kit-gallery --scene rune-combobox--searchable --scr
 run gallery-combobox-animated 3.0 $B/kit-gallery --scene rune-combobox--animated-filter --script examples/kit-gallery/scripts/combobox-animated-filter.json
 run gallery-scroll-bar 4.0 $B/kit-gallery --scene rune-scroll-bar--basic --script $S/gallery-scroll-bar.json
 run gallery-scroll-bar-hover 3.2 $B/kit-gallery --scene rune-scroll-bar--basic --script $S/gallery-scroll-bar-hover.json
+run gallery-menu-submenu 2.0 $B/kit-gallery --scene ui-menu--with-submenu --script $S/gallery-menu-submenu.json
 run gallery-scroll-bar-grow 2.4 $B/kit-gallery --scene rune-scroll-bar--grow --scroll-bars always --script $S/gallery-scroll-bar-grow.json
 run gallery-modal     5.5 $B/kit-gallery --scene motion-focus-modal --script examples/kit-gallery/scripts/motion-focus-modal.json
 run gallery-stagger-list 3.0 $B/kit-gallery --scene motion-stagger-list --script examples/kit-gallery/scripts/motion-stagger-list.json
@@ -77,3 +80,18 @@ run playground-loops-press 4.6 $B/playground --size 960x560 --playground "Contro
 run playground-live-tail 1.2 $B/playground --size 1100x560 --playground "Lists/Live tail growth"
 run hold-layout       3.5 $B/examples/hold_layout --script $S/hold-layout.json
 ls "$O"
+
+gate_failed=0
+for gate in "$O"/*.gate.txt; do
+  [ -f "$gate" ] || continue
+  if [ -s "$gate" ]; then
+    echo "motion_gate findings in $gate:" >&2
+    cat "$gate" >&2
+    gate_failed=1
+  fi
+done
+if [ "$gate_failed" -ne 0 ]; then
+  exit 1
+fi
+
+python3 scripts/motion-audit/analyze.py "$O"/*.jsonl --fail

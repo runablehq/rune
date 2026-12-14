@@ -108,7 +108,7 @@ impl Old {
 
 fn drive(requests: &mut Requests, input: Input) -> Placement {
     let anchor = |v: &str, p: &str, header: Option<&str>| Keep { path: p.into(), viewport: v.into(), was: 7.0, virtual_row: None,
-        hold: header.map(|h| Hold { path: h.into(), inset: 1.0 }), fallbacks: Vec::new(), explicit: false };
+        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false };
     let effects = match input {
         CaptureKey { viewport, virtualized, header } => requests.step(Event::Arrive(Request::Capture(Keep { virtual_row:
             virtualized.then(|| ("list".into(), "row".into(), 3.0)), ..anchor(viewport, "item", header) }))),
@@ -371,7 +371,7 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
 fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
     use std::borrow::Cow;
     use crate::el::{col, el, text};
-    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
 
     const DT: f64 = 1.0 / 60.0;
 
@@ -381,7 +381,7 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
                 .key("vp")
                 .size(300.0, 200.0)
                 .scroll(ScrollSpec::default())
-                .child(col().key("list").w_full().virtual_overscan(0.5, 0.25).virtual_rows(
+                .child(col().key("list").w_full().growth(GrowthSpec::default()).virtual_overscan(0.5, 0.25).virtual_rows(
                     120,
                     30.0, // estimate intentionally differs from actual 44/52pt heights
                     |_: &(), i| Cow::Owned(format!("r{i}")),
@@ -400,6 +400,11 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
 
     let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    for _ in 0..8 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
     assert_eq!(scroll_offset(&rt), 0.0);
 
     // 1. `unless_visible` on an already-mounted visible row does 0 commits and 0 movement.
@@ -576,7 +581,7 @@ fn stick_bottom_long_jump_reveal_lands_handles_new_tail_and_repins() {
 fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without_snap_back() {
     use std::borrow::Cow;
     use crate::el::{col, el, row, text};
-    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
 
     const DT: f64 = 1.0 / 60.0;
 
@@ -590,6 +595,7 @@ fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without
                     col()
                         .key("list")
                         .w_full()
+                        .growth(GrowthSpec::default())
                         .virtual_overscan(0.5, 0.25)
                         .virtual_rows(
                             120,
@@ -694,7 +700,7 @@ fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without
 fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
     use std::borrow::Cow;
     use crate::el::{col, el, text};
-    use crate::{Cx, Env, Runtime, ScrollSpec};
+    use crate::{Cx, Env, GrowthSpec, Runtime, ScrollSpec};
 
     const DT: f64 = 1.0 / 60.0;
 
@@ -711,6 +717,7 @@ fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
                             col()
                                 .key("list")
                                 .w_full()
+                                .growth(GrowthSpec::default())
                                 .virtual_overscan(0.5, 0.25)
                                 .virtual_rows(
                                     80,
@@ -725,6 +732,11 @@ fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
+        for _ in 0..8 {
+            if !rt.frame(DT) {
+                break;
+            }
+        }
         let commits0 = rt.stats.commits;
         rt.update_if(|_, tx| {
             tx.scroll_center_in("vp", "r60");

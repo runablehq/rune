@@ -26,7 +26,7 @@ impl El {
     /// [`El::selectable`] in place.
     pub fn set_selectable(&mut self, on: bool) -> &mut Self {
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted { return self; }
+            if self.cold.input.is_some() || t.redacted || t.has_text_path() { return self; }
             t.selectable = on;
             if on && self.handlers.cursor.is_none() {
                 // Keep `handlers` unallocated (864 B `Rc<Handlers>`); cursor hit-testing
@@ -290,21 +290,6 @@ impl El {
             i.selection_inked = true;
         }
         if let Some(t) = &mut self.text { t.cold.selection = color; }
-        self
-    }
-    /// Pass `false` so a secondary click or a finger's long press on [`El::selectable`] text in
-    /// this element or anything inside it opens no Copy menu, for an app that shows its own
-    /// toolbar over a selection. The long press still selects the word under the finger.
-    ///
-    /// ```
-    /// use rune::{col, text};
-    ///
-    /// let _list = col().text_menu(false).child(text("Long press a word").selectable(true));
-    /// ```
-    pub fn text_menu(mut self, on: bool) -> Self {
-        if !on || self.handlers.get().is_some_and(|h| h.no_text_menu) {
-            self.handlers.no_text_menu = !on;
-        }
         self
     }
 }

@@ -31,7 +31,7 @@ use crate::machine::Effects;
 use crate::time::Instant;
 
 /// How long a window or overlay draws nothing before it gives back what its screen doesn't use.
-pub(crate) const REST_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const REST_AFTER: Duration = Duration::from_secs(2);
 /// The same while the system says memory is low.
 pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
 /// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic
@@ -78,6 +78,7 @@ pub(crate) enum RestEffect {
 
 impl Rest {
     /// When the loop must wake to give back.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
             Rest::Drawing { due, .. } => Some(due),
@@ -164,6 +165,7 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
 /// Whether the operating system currently reports low memory or memory pressure (macOS
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Linux `/proc/pressure/memory` & `/proc/meminfo` /
 /// cgroup v2 limits, and Windows `LowMemoryResourceNotification`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn low_memory() -> bool {
     crate::platform::memory_pressure::low_memory()
 }
@@ -175,10 +177,26 @@ pub(crate) fn low_memory() -> bool {
 /// until the next submit or poll, and polling on macOS is a non-blocking shared-event read
 /// with no DX12 post-poll penalty. Elsewhere, poll only when recyclable oversized staging
 /// chunks are in flight (avoiding the 4–9 ms Intel Iris Xe DX12 post-poll cost).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight: bool) -> bool {
     is_macos || oversized_in_flight
 }
 
+/// Whether `give_back(false)` or `trim_unused` should issue one non-blocking
+/// `Device::poll(Poll)` *after* trimming renderer caches so dropped GPU textures and buffers
+/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` (and `gpu-allocator` block release)
+/// immediately on any DX12 or Vulkan adapter (Intel, NVIDIA, AMD, software) without adding polls
+/// on Metal/GL/WebGPU or on empty rests / no-op trims where `dropped_resources == false`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn should_poll_after_resource_drop(
+    backend: wgpu::Backend,
+    _vendor: u32,
+    dropped_resources: bool,
+) -> bool {
+    matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) && dropped_resources
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use super::heap_trim::{
     maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,
@@ -196,9 +214,9 @@ mod tests {
         let mut state = Rest::default();
         assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
 
-        // Continuous drawing every 5 s keeps resetting the 10 s idle timer, never going Idle.
+        // Continuous drawing every 1 s keeps resetting the 2 s idle timer, never going Idle.
         let mut trims = Vec::new();
-        for sec in (5..=95).step_by(5) {
+        for sec in 1..=95 {
             let now = t0 + Duration::from_secs(sec);
             let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
             if !eff.is_empty() {
@@ -233,7 +251,7 @@ mod tests {
             step(&mut state, RestEvent::Unseen).into_iter().collect::<Vec<_>>(),
             vec![RestEffect::GiveBackAll],
         );
-        let resume = t0 + Duration::from_secs(25);
+        let resume = t0 + Duration::from_secs(29);
         assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
         assert!(step(&mut state, RestEvent::Woke { now: t0 + SUSTAINED_TRIM_AFTER }).is_empty());
 
@@ -290,7 +308,7 @@ mod tests {
         // Resuming starts a fresh SUSTAINED_TRIM_AFTER window while drawing keeps due sliding.
         let resume = idle_at + Duration::from_secs(10);
         assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
-        for sec in [8, 16, 24] {
+        for sec in 1..30 {
             let t = resume + Duration::from_secs(sec);
             assert!(step(&mut state, RestEvent::Woke { now: t }).is_empty());
             assert!(step(&mut state, RestEvent::Drew { now: t, low: false }).is_empty());
@@ -419,8 +437,8 @@ mod tests {
             "all frames within one second must share one WaitUntil deadline",
         );
 
-        // Also exercise the due > soft_due branch (22 s of drawing pushes due past 30 s anchor).
-        let late = t0 + Duration::from_secs(22);
+        // Also exercise the due > soft_due branch (29 s of drawing pushes due past 30 s anchor).
+        let late = t0 + Duration::from_secs(29);
         let mut late_distinct = Vec::new();
         for frame in 1..=60u64 {
             let now = late + Duration::from_millis(frame * 16);
@@ -448,5 +466,35 @@ mod tests {
             Some(pressed_at + PRESSED_AFTER),
             "low-memory deadline must remain exact",
         );
+    }
+
+    #[test]
+    fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resources_dropped() {
+        use super::should_poll_after_resource_drop;
+        let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
+        let nvidia = 0x10DE_u32;
+        let amd = 0x1002_u32;
+        for backend in [wgpu::Backend::Dx12, wgpu::Backend::Vulkan] {
+            for vendor in [intel, nvidia, amd, 0x1414, 0] {
+                assert!(
+                    should_poll_after_resource_drop(backend, vendor, true),
+                    "{backend:?} vendor {vendor:#x} must poll after dropping GPU resources",
+                );
+                assert!(
+                    !should_poll_after_resource_drop(backend, vendor, false),
+                    "{backend:?} vendor {vendor:#x} must skip post-drop poll when nothing dropped",
+                );
+            }
+        }
+        for backend in [
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(!should_poll_after_resource_drop(backend, intel, true));
+            assert!(!should_poll_after_resource_drop(backend, nvidia, true));
+            assert!(!should_poll_after_resource_drop(backend, amd, true));
+        }
     }
 }

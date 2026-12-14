@@ -44,7 +44,9 @@ use rune_motion::{NodeId, Presented, Rect};
 use crate::runtime::HashMap;
 
 mod edges;
+mod layer;
 mod rigid;
+use layer::{IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine, far, reach, scale_map};
 use edges::{resting, snap_with_shift_cap, start};
 #[cfg(test)]
 use edges::snap_with;
@@ -238,7 +240,9 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) self_delta: [f32; 2],
     pub(in crate::runtime) off_d_rest: [f32; 2],
     pub(in crate::runtime) off_d_now: [f32; 2],
+    pub(in crate::runtime) off_travel: [f32; 2],
     pub(in crate::runtime) parent_off_shift: [f32; 2],
+    pub(in crate::runtime) parent_off_travel: [f32; 2],
     pub(in crate::runtime) cap_thin: bool,
 }
 
@@ -275,6 +279,7 @@ pub(in crate::runtime) struct Glides {
     size: [f32; 2],
     /// A layer's or rigid glide's correction still has a visible way to go.
     easing: bool,
+    snapped_y_this_frame: bool,
     /// This paint is settling (`Tx::settle` / `settle_all`): scaled layers and rigid glides land without easing.
     settled: bool,
     /// System/app Reduce Motion is enabled: rigid glides land immediately at rest.
@@ -291,116 +296,6 @@ const KEEP: u32 = 120;
 /// Seconds a still scaled layer's correction to the grid takes to ease in.
 pub(in crate::runtime) const SETTLE: f64 = 0.1;
 
-/// A scaled layer's drawn rect (device px, less its rigid translation) and composed scale.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LayerPose { rect: [f32; 4], sc: f32 }
-
-/// A node with its own scale, which heads a scaled layer.
-#[derive(Clone, Copy)]
-struct Layer {
-    pose: LayerPose,
-    seen: u32,
-    phase: LayerPhase,
-    /// Rests it has left, each its pose there and the weight its correction was drawn with
-    /// when the layer left it: the two heaviest, fading out.
-    outs: [(LayerPose, f32); 2],
-}
-
-/// Whether a scaled layer moves or holds, and since when.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LayerPhase {
-    /// It moved, last at `last`: no correction to the grid.
-    Moving { last: f64 },
-    /// It holds where it came to rest at `since`, its correction easing in over `SETTLE`.
-    Rest { since: f64 },
-}
-
-/// A scaled layer's snapping this frame, handed down its subtree.
-#[derive(Clone, Copy)]
-struct LayerSnap {
-    /// Weight of the snap where the layer is now: 0 while it moves, easing to 1 once it holds.
-    to: f32,
-    /// Weight of the snap to the unscaled grid: 1 while the scale moves the layer's edges and
-    /// points of the window by no more than 1/16 px, fading out over the pixel before, so a
-    /// scale settling at 1 lands without a jump.
-    near: f32,
-    /// The corrections drawn at rests the layer left, fading out: each maps a device px
-    /// coordinate now to where it was at that rest (`x * a + b` per axis), with its weight.
-    outs: [([f32; 4], f32); 2],
-    /// The layer's rigid translation (device px).
-    rigid: [f32; 2],
-    /// Effective rigid shift (device px) recorded when this layer opened.
-    shift: [f32; 2],
-    /// Integer vertical scroll-reflow wrap shift (device px) subtracted from `cur` in `layer`.
-    shift_y: f32,
-}
-
-impl LayerSnap {
-    #[inline]
-    fn is_settled(&self) -> bool {
-        self.to == 1.0 && self.outs[0].1 == 0.0 && self.outs[1].1 == 0.0
-    }
-
-    #[inline]
-    fn eq_bits(&self, other: &Self) -> bool {
-        self.to.to_bits() == other.to.to_bits()
-            && self.near.to_bits() == other.near.to_bits()
-            && self.rigid.map(f32::to_bits) == other.rigid.map(f32::to_bits)
-            && self.shift.map(f32::to_bits) == other.shift.map(f32::to_bits)
-            && self.shift_y.to_bits() == other.shift_y.to_bits()
-            && self.outs[0].1.to_bits() == other.outs[0].1.to_bits()
-            && self.outs[1].1.to_bits() == other.outs[1].1.to_bits()
-            && self.outs[0].0.map(f32::to_bits) == other.outs[0].0.map(f32::to_bits)
-            && self.outs[1].0.map(f32::to_bits) == other.outs[1].0.map(f32::to_bits)
-    }
-
-    #[inline]
-    fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
-        for v in [self.to, self.near, self.rigid[0], self.rigid[1], self.shift[0], self.shift[1], self.shift_y] {
-            h.write_u32(v.to_bits());
-        }
-        for (map, w) in self.outs {
-            for v in map {
-                h.write_u32(v.to_bits());
-            }
-            h.write_u32(w.to_bits());
-        }
-    }
-}
-
-const IDENTITY: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
-
-const NO_LAYER: LayerSnap = LayerSnap { to: 0.0, near: 0.0, outs: [(IDENTITY, 0.0); 2], rigid: [0.0; 2], shift: [0.0; 2], shift_y: 0.0 };
-
-/// The largest distance between matching edges.
-fn far(a: [f32; 4], b: [f32; 4]) -> f32 {
-    (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)
-}
-
-/// The map `x * a + b` per axis that takes `from`'s edges to `to`'s, falling back to
-/// `to.sc / from.sc` on degenerate (`|w| <= 1e-3`) axes so zero-size wrappers track scale moves.
-fn affine(from: LayerPose, to: LayerPose) -> [f32; 4] {
-    let mut map = IDENTITY;
-    for a in 0..2 {
-        let (w, to_w) = (from.rect[a + 2] - from.rect[a], to.rect[a + 2] - to.rect[a]);
-        let k = if w.abs() > 1e-3 { to_w / w } else if from.sc > 1e-6 && to.sc.is_finite() { to.sc / from.sc } else { 1.0 };
-        (map[a * 2], map[a * 2 + 1]) = (k, (f64::from(to.rect[a]) - f64::from(from.rect[a]) * f64::from(k)) as f32);
-    }
-    map
-}
-
-/// The map `x * a + b` per axis from `unscaled` to `r` under uniform scale `sc`.
-fn scale_map(unscaled: [f32; 4], r: [f32; 4], sc: f32) -> [f32; 4] {
-    if !sc.is_finite() { return IDENTITY; }
-    let (k, mid) = (f64::from(sc), |e: [f32; 4], a: usize| 0.5 * (f64::from(e[a]) + f64::from(e[a + 2])));
-    [sc, (mid(r, 0) - mid(unscaled, 0) * k) as f32, sc, (mid(r, 1) - mid(unscaled, 1) * k) as f32]
-}
-
-/// How far `map` moves a point of a window `size` across at most (device px).
-fn reach(map: [f32; 4], size: [f32; 2]) -> f32 {
-    (0..2).map(|a| map[a * 2 + 1].abs().max(((map[a * 2] - 1.0) * size[a] + map[a * 2 + 1]).abs())).fold(0.0, f32::max)
-}
-
 impl Glides {
     /// Called once before each paint pass, at animation time `t`, in a window `size` across
     /// (device px).
@@ -409,8 +304,7 @@ impl Glides {
         (self.t, self.size) = (t, size);
         std::mem::swap(&mut self.now, &mut self.prev_now);
         self.now.clear();
-        self.easing = false;
-        self.settled = false;
+        (self.easing, self.settled, self.snapped_y_this_frame) = (false, false, false);
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -425,7 +319,8 @@ impl Glides {
     }
 
     /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
-    /// advancing `frame` or pruning glide tracks.
+    /// advancing `frame`, pruning glide tracks, or clearing `snapped_y_this_frame` (so a retry
+    /// still observes scrollports that snapped on this frame).
     #[inline]
     pub(in crate::runtime) fn reset_pass(&mut self) {
         self.now.clear();
@@ -468,14 +363,37 @@ impl Glides {
         self.gliding & glide_bit(id) != 0 && self.glides.contains_key(&id)
     }
 
-    /// Hashes every field of `layer`'s [`LayerSnap`] into `h` for `PaintKeep`'s inherited key.
+    /// Hashes non-horizontal fields of `layer`'s [`LayerSnap`] into `h` for `inh_base`.
+    #[inline]
+    pub(in crate::runtime) fn hash_layer_snap_base(&self, layer: u32, h: &mut impl std::hash::Hasher) {
+        match layer.checked_sub(1).and_then(|i| self.now.get(i as usize)) {
+            Some(l) => { h.write_u8(1); l.hash_base_bits(h); }
+            None => h.write_u8(0),
+        }
+    }
+
+    /// Horizontal `[rigid[0], shift[0]]` of `layer` (or `[0.0; 2]` when unlayered) for `inh_full`.
+    #[inline]
+    pub(in crate::runtime) fn layer_snap_x(&self, layer: u32) -> [f32; 2] {
+        layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map_or([0.0; 2], |l| [l.rigid[0], l.shift[0]])
+    }
+
+    /// Settled on both frames with identical non-X snap state and rigid X either steady or shifted by `ddx_px`.
+    #[inline]
+    pub(in crate::runtime) fn layer_horizontal_shift_ok(&self, layer: u32, ddx_px: f32) -> bool {
+        if !ddx_px.is_finite() || ddx_px != ddx_px.trunc() { return false; }
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => cur.horizontal_shift_ok(prev, ddx_px),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn hash_layer_snap(&self, layer: u32, h: &mut impl std::hash::Hasher) {
         match layer.checked_sub(1).and_then(|i| self.now.get(i as usize)) {
-            Some(l) => {
-                h.write_u8(1);
-                l.hash_bits(h);
-            }
+            Some(l) => { h.write_u8(1); l.hash_bits(h); }
             None => h.write_u8(0),
         }
     }
@@ -674,12 +592,12 @@ impl Glides {
             out[k] += (at[k] - r[k]) * to_w;
             left = left.max((at[k] - r[k]).abs() * (1.0 - l.to) * (1.0 - weight));
         }
-        self.easing |= left > 1.0 / 128.0;
+        self.easing |= left > 1.0 / 128.0 || (l.to < 1.0 && left > 0.0);
         (out, rest)
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift, cap_thin } = snap_ctx;
+        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -721,19 +639,20 @@ impl Glides {
                     }
                     None => {
                         let off_shift = [quantize_px(off_d_now[0] - off_d_rest[0]), quantize_px(off_d_now[1] - off_d_rest[1])];
+                        let off_tr = [quantize_px(off_travel[0]), quantize_px(off_travel[1])];
                         let p_off_shift = [quantize_px(parent_off_shift[0]), quantize_px(parent_off_shift[1])];
-                        let r_start = if off_shift == [0.0; 2] {
-                            r
-                        } else {
-                            [r[0] + off_shift[0], r[1] + off_shift[1], r[2] + off_shift[0], r[3] + off_shift[1]]
+                        let p_off_tr = [quantize_px(parent_off_travel[0]), quantize_px(parent_off_travel[1])];
+                        let r_start = if off_shift == [0.0; 2] && off_tr == [0.0; 2] { r } else {
+                            let d = [off_shift[0] - off_tr[0], off_shift[1] - off_tr[1]];
+                            [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]
                         };
                         let p_now = parent.map(|p| {
-                            if r_prev == rigid && p_off_shift == [0.0; 2] {
+                            if r_prev == rigid && p_off_shift == [0.0; 2] && p_off_tr == [0.0; 2] {
                                 p.now
                             } else {
                                 Rest {
-                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2]),
-                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2]))),
+                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2] - p_off_tr[k % 2]),
+                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2])) - p_off_tr[k % 2]),
                                 }
                             }
                         });
@@ -786,3 +705,11 @@ mod thin_sticky_tests;
 #[cfg(test)]
 #[path = "rigid_glide_tests.rs"]
 mod rigid_glide_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_wheel_tests.rs"]
+mod rigid_wheel_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_target_tests.rs"]
+mod rigid_target_tests;

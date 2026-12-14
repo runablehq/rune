@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
-use winit::raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle};
 
 use crate::platform::win32::is_live_hwnd;
 
@@ -65,6 +65,9 @@ pub(crate) struct Backend {
     clip_hwnd: HWND,
     container_hwnd: HWND,
     attached_parent: Cell<Option<HWND>>,
+    dcomp_visual: Cell<*mut std::ffi::c_void>,
+    dcomp_device: Cell<*mut std::ffi::c_void>,
+    dcomp_gen: Cell<u64>,
     last_region: Cell<Option<RoundRegionSpec>>,
     last_clip_region: RefCell<Option<WinClipRegion>>,
     state: Rc<SlotWndState>,
@@ -141,6 +144,9 @@ impl Backend {
             clip_hwnd,
             container_hwnd,
             attached_parent: Cell::new(None),
+            dcomp_visual: Cell::new(ptr::null_mut()),
+            dcomp_device: Cell::new(ptr::null_mut()),
+            dcomp_gen: Cell::new(0),
             last_region: Cell::new(None),
             last_clip_region: RefCell::new(None),
             state,
@@ -158,6 +164,9 @@ impl Backend {
             clip_hwnd: ptr::null_mut(),
             container_hwnd: ptr::null_mut(),
             attached_parent: Cell::new(None),
+            dcomp_visual: Cell::new(ptr::null_mut()),
+            dcomp_device: Cell::new(ptr::null_mut()),
+            dcomp_gen: Cell::new(0),
             last_region: Cell::new(None),
             last_clip_region: RefCell::new(None),
             state,
@@ -176,10 +185,76 @@ impl Backend {
     }
 
     pub(crate) fn in_window(&self) -> bool {
+        if current_thread_id() != self.owner_thread {
+            return false;
+        }
+        if self.dcomp_gen.get() != 0 && !self.dcomp_visual.get().is_null() {
+            return true;
+        }
         if !self.is_backed() {
             return false;
         }
         self.attached_parent.get().is_some_and(|parent| self.is_in_parent(parent))
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_visual(&self) -> Option<*mut std::ffi::c_void> {
+        if current_thread_id() != self.owner_thread || self.dcomp_gen.get() == 0 {
+            return None;
+        }
+        let ptr = self.dcomp_visual.get();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_device(&self) -> Option<*mut std::ffi::c_void> {
+        if current_thread_id() != self.owner_thread || self.dcomp_gen.get() == 0 {
+            return None;
+        }
+        let ptr = self.dcomp_device.get();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    #[inline]
+    pub(crate) fn dcomp_generation(&self) -> u64 {
+        if current_thread_id() != self.owner_thread {
+            return 0;
+        }
+        self.dcomp_gen.get()
+    }
+
+    pub(super) fn set_dcomp_binding(
+        &self,
+        visual: *mut std::ffi::c_void,
+        device: *mut std::ffi::c_void,
+        generation: u64,
+    ) -> bool {
+        if current_thread_id() != self.owner_thread
+            || visual.is_null()
+            || device.is_null()
+            || generation == 0
+        {
+            self.clear_dcomp_binding();
+            return false;
+        }
+        self.dcomp_visual.set(visual);
+        self.dcomp_device.set(device);
+        self.dcomp_gen.set(generation);
+        true
+    }
+
+    pub(super) fn clear_dcomp_binding(&self) {
+        self.dcomp_visual.set(ptr::null_mut());
+        self.dcomp_device.set(ptr::null_mut());
+        self.dcomp_gen.set(0);
+    }
+
+    /// Clears the DirectComposition binding only if its current generation equals `expected_gen`,
+    /// so tearing down an old window's host never wipes a newer binding after reparenting.
+    pub(super) fn clear_dcomp_binding_if_gen(&self, expected_gen: u64) {
+        if expected_gen != 0 && self.dcomp_gen.get() == expected_gen {
+            self.clear_dcomp_binding();
+        }
     }
 
     pub(crate) fn has_subviews(&self) -> bool {
@@ -188,6 +263,11 @@ impl Backend {
         }
         // SAFETY: `container_hwnd` is a live thread-owned window verified by `is_backed()`.
         unsafe { !GetWindow(self.container_hwnd, GW_CHILD).is_null() }
+    }
+
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
     }
 
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -202,6 +282,16 @@ impl Backend {
         // verified both liveness and thread ownership); `WindowHandle` borrows `&self`, and
         // `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
+        // SAFETY: `WindowsDisplayHandle` carries no raw pointer and `is_backed()` verified thread
+        // ownership and window liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     pub(super) fn set_inbox(&self, inbox: Weak<FocusInbox>) {
@@ -477,6 +567,7 @@ impl Drop for Backend {
         self.alive.set(false);
         *self.state.inbox.borrow_mut() = None;
         self.attached_parent.set(None);
+        self.clear_dcomp_binding();
         if current_thread_id() == self.owner_thread {
             if self.state.clip_alive.get() && is_live_hwnd(self.clip_hwnd) {
                 // SAFETY: `clip_alive` confirms `clip_hwnd` has not received `WM_NCDESTROY`

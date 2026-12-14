@@ -672,6 +672,7 @@ impl super::Device {
                 format.theoretical_memory_footprint(size),
             ),
             plane_slice_override: None,
+            copy_subrects: super::empty_copy_subrects(),
         }
     }
 
@@ -794,6 +795,7 @@ impl crate::Device for super::Device {
             sample_count: desc.sample_count,
             allocation,
             plane_slice_override: None,
+            copy_subrects: super::empty_copy_subrects(),
         })
     }
 
@@ -910,25 +912,37 @@ impl crate::Device for super::Device {
 
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
         if view.handle_srv.is_some() || view.handle_uav.is_some() {
-            let mut pool = self.srv_uav_pool.lock();
-            if let Some(handle) = view.handle_srv {
-                pool.free_handle(handle);
+            let mut retired = descriptor::RetiredHeaps::default();
+            {
+                let mut pool = self.srv_uav_pool.lock();
+                if let Some(handle) = view.handle_srv {
+                    pool.free_handle_into(handle, &mut retired);
+                }
+                if let Some(handle) = view.handle_uav {
+                    pool.free_handle_into(handle, &mut retired);
+                }
             }
-            if let Some(handle) = view.handle_uav {
-                pool.free_handle(handle);
-            }
+            drop(retired);
         }
         if let Some(handle) = view.handle_rtv {
-            self.rtv_pool.lock().free_handle(handle);
+            let retired = {
+                let mut pool = self.rtv_pool.lock();
+                pool.free_handle(handle)
+            };
+            drop(retired);
         }
         if view.handle_dsv_ro.is_some() || view.handle_dsv_rw.is_some() {
-            let mut pool = self.dsv_pool.lock();
-            if let Some(handle) = view.handle_dsv_ro {
-                pool.free_handle(handle);
+            let mut retired = descriptor::RetiredHeaps::default();
+            {
+                let mut pool = self.dsv_pool.lock();
+                if let Some(handle) = view.handle_dsv_ro {
+                    pool.free_handle_into(handle, &mut retired);
+                }
+                if let Some(handle) = view.handle_dsv_rw {
+                    pool.free_handle_into(handle, &mut retired);
+                }
             }
-            if let Some(handle) = view.handle_dsv_rw {
-                pool.free_handle(handle);
-            }
+            drop(retired);
         }
 
         self.counters.texture_views.sub(1);

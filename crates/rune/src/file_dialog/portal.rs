@@ -55,7 +55,7 @@ fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDi
     if let Some(bytes) = options.directory.as_deref().and_then(path_bytes) {
         map.insert("current_folder", Value::from(bytes));
     }
-    if multiple && kind == FileDialogKind::Open { map.insert("multiple", Value::from(true)); }
+    if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) { map.insert("multiple", Value::from(true)); }
     if kind == FileDialogKind::Folder { map.insert("directory", Value::from(true)); }
     if kind == FileDialogKind::Save && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty()) {
         map.insert("current_name", Value::from(name));
@@ -83,16 +83,39 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
     show_outcome(FileDialogKind::Open, true, options).await.map(DialogAnswer::into_many)
 }
 
+pub(super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesResult {
+    show_outcome(FileDialogKind::Folder, true, options).await.map(DialogAnswer::into_many)
+}
+
 pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
     show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
 }
 
-pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+async fn show_outcome_with_parent(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    parent: String,
+) -> DialogOutcome {
     let (reply, result) = async_channel::bounded(1);
-    let wayland = crate::platform::wayland::foreign::wire::parent();
-    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
     portal::spawn(move || run(kind, multiple, options, parent, reply)).map_err(FileDialogError)?;
     result.recv().await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
+}
+
+pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+    let wayland = crate::platform::wayland::foreign::wire::parent();
+    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
+    show_outcome_with_parent(kind, multiple, options, parent).await
+}
+
+/// Presents a standalone portal FileChooser with an empty `parent_window` (`""`) so a floating
+/// overlay never attaches the dialog to (or raises/unminimizes) a background main window.
+pub(super) async fn show_standalone_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+    show_outcome_with_parent(kind, multiple, options, standalone_parent_window()).await
+}
+
+fn standalone_parent_window() -> String {
+    String::new()
 }
 
 async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, parent: String, reply: async_channel::Sender<DialogOutcome>) {
@@ -138,7 +161,7 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
     match response {
         Ok((status, results)) => {
             let reply_uris = uris(&results);
-            let answer = if multiple && kind == FileDialogKind::Open {
+            let answer = if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) {
                 outcome_many(status, &reply_uris).map(DialogAnswer::Many)
             } else if kind == FileDialogKind::Save {
                 let selected = current_filter(&results);
@@ -213,11 +236,17 @@ mod tests {
         let allow_dirs = options.clone().allow_directories(true);
         let open_allow_dirs = request_options(FileDialogKind::Open, true, &allow_dirs, "t6");
         assert!(!open_allow_dirs.contains_key("directory"));
-        let folder = request_options(FileDialogKind::Folder, true, &options, "t4");
+        let folder = request_options(FileDialogKind::Folder, false, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));
         assert!(!folder.contains_key("multiple"));
         assert_eq!(folder.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        let folder_many = request_options(FileDialogKind::Folder, true, &options, "t4m");
+        assert_eq!(folder_many.get("directory"), Some(&Value::from(true)));
+        assert_eq!(folder_many.get("multiple"), Some(&Value::from(true)));
+        assert!(!folder_many.contains_key("filters"));
+        assert!(!folder_many.contains_key("current_name"));
+        assert_eq!(folder_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         let save = request_options(FileDialogKind::Save, true, &options, "t2");
         assert_eq!(save.get("current_name"), Some(&Value::from("export.csv")));
         assert!(!save.contains_key("multiple"));
@@ -237,6 +266,7 @@ mod tests {
             (FileDialogKind::Open, false),
             (FileDialogKind::Open, true),
             (FileDialogKind::Folder, false),
+            (FileDialogKind::Folder, true),
             (FileDialogKind::Save, false),
         ] {
             let map = request_options(kind, multiple, &labeled, "t7");
@@ -267,5 +297,12 @@ mod tests {
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), unavailable());
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), unavailable());
         assert_ne!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), unavailable());
+    }
+    #[test]
+    fn standalone_parent_window_is_always_empty() {
+        assert_eq!(standalone_parent_window(), "");
+        assert_eq!(parent_window(0, None), "");
+        assert_ne!(parent_window(0x1234, None), "");
+        assert_ne!(parent_window(0, Some("wayland:handle")), "");
     }
 }

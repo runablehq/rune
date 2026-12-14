@@ -46,7 +46,10 @@
 pub mod android;
 #[cfg(any(target_os = "android", test))]
 mod android_format;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple_media;
 mod dispatch;
+mod image;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(any(target_os = "ios", test))]
@@ -68,11 +71,17 @@ mod windows;
 mod windows_format;
 
 mod permission;
-pub use model::{Click, Identity, Notification};
+mod settings;
+pub use image::{MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, NotificationImage};
+pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
 pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
 pub use permission::{Permission, on_permission_change, permission, request_permission};
+pub use settings::{
+    MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
+    take_open_settings_requests,
+};
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub(crate) use permission::permission_from_un_authorization_status;
 
@@ -240,6 +249,71 @@ pub fn remove(ids: &[&str]) {
     web::remove(ids);
     #[cfg(target_os = "windows")]
     windows::remove(ids);
+}
+
+/// Lists the app's notifications currently delivered in the system's notification center and
+/// passes their metadata to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it). Reports an empty list when not [`available`].
+///
+/// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`.
+/// - **Windows:** queries `ToastNotificationManager::History()::GetHistoryWithId`.
+/// - **Android:** queries `NotificationManager.getActiveNotifications()` (API 23+).
+/// - **Linux:** returns the active notifications tracked in-process (neither
+///   `org.freedesktop.Notifications` nor `org.freedesktop.portal.Notification` exposes a D-Bus
+///   listing query).
+/// - **Web:** returns tracked page `Notification` handles, merged with
+///   `ServiceWorkerRegistration.getNotifications()` when a service worker registration is active.
+/// - **Elsewhere:** reports an empty list.
+pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    if !available() {
+        cb(Vec::new());
+        return;
+    }
+    #[cfg(target_os = "android")]
+    android::delivered(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    apple::delivered(cb);
+    #[cfg(target_os = "linux")]
+    linux::delivered(cb);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::delivered(cb);
+    #[cfg(target_os = "windows")]
+    cb(windows::delivered());
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
+    cb(Vec::new());
+}
+
+/// Takes all of the app's delivered notifications belonging to `group` (`Notification::group`)
+/// out of the system's notification center. Does nothing when `group` is empty or the app is not
+/// [`available`].
+///
+/// - **macOS & iOS:** queries delivered and pending notifications matching `threadIdentifier`
+///   and removes them by identifier.
+/// - **Windows:** calls `ToastNotificationHistory::RemoveGroupWithId` and detaches tracked
+///   in-process `Activated` handlers for that group.
+/// - **Android:** cancels every active notification whose `Notification.getGroup()` matches
+///   `group` (API 23+).
+/// - **Linux:** closes/removes all in-process tracked notifications posted with `group`.
+/// - **Web:** closes tracked page notifications in `group` (and any matching
+///   `ServiceWorkerRegistration` notifications when available).
+pub fn remove_group(group: &str) {
+    if group.is_empty() || !available() {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    android::remove_group(group);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    apple::remove_group(group);
+    #[cfg(target_os = "linux")]
+    linux::remove_group(group);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::remove_group(group);
+    #[cfg(target_os = "windows")]
+    windows::remove_group(group);
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
+    drop(group);
 }
 
 /// The click a notification link stands for, when `url` is one of this app's
@@ -439,6 +513,55 @@ pub fn app_focused() -> bool {
     }
 }
 
+/// Opens the operating system's notification settings page for this app so the person can
+/// re-enable notifications when [`permission`] reports [`Permission::Denied`].
+///
+/// - **macOS 13+:** opens **System Settings › Notifications › `<app>`** via
+///   `NSWorkspace.openURL:` with
+///   `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle_id>`
+///   (reading `NSBundle.mainBundle.bundleIdentifier` and falling back to the Notifications pane
+///   when unbundled or if the app-specific URL is refused).
+/// - **Windows:** opens **Settings › System › Notifications** (`ms-settings:notifications`) via
+///   `ShellExecuteW`.
+/// - **iOS:** opens the app's notification settings in Settings via UIKit
+///   (`UIApplicationOpenNotificationSettingsURLString` on iOS 16+, falling back to
+///   `UIApplicationOpenSettingsURLString`).
+/// - **Linux, web, Android, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is
+///   no shared system notification settings page); check [`open_settings_supported`] beforehand to
+///   hide the button on unsupported platforms.
+/// - **Headless / memory mode** (automatically engaged by any Rune headless run or
+///   `App::headless_runtime`, or via [`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
+///   request (readable via [`take_open_settings_requests`]) and returns `Ok(())` without
+///   launching system settings.
+///
+/// Blocks briefly while handing off to the OS; call off the UI thread or from a button action.
+pub fn open_settings() -> Result<(), OpenSettingsError> {
+    if settings::is_headless() {
+        settings::record_open_settings_request();
+        return Ok(());
+    }
+    open_settings_system()
+}
+
+fn open_settings_system() -> Result<(), OpenSettingsError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::open_settings()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_settings()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        ios::open_settings()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    {
+        Err(settings::unsupported_for_platform())
+    }
+}
+
 /// Brings the app's main window forward and focuses it, restoring it if minimized (on macOS,
 /// out of the Dock; on web, calls `window.focus()`). Call it on the main thread (from `poll`),
 /// say after a click.
@@ -454,7 +577,11 @@ pub fn bring_to_front() {
 #[cfg(test)]
 mod android_tests;
 #[cfg(test)]
+mod image_tests;
+#[cfg(test)]
 mod ios_tests;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

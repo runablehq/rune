@@ -24,12 +24,12 @@ impl Renderer {
         blur_out: &mut OwnerResidency,
     ) {
         self.collect_layer_pool_residency(tally, blur_out);
-        if let Some((dmg_bytes, current)) = self.retained_damage_residency() {
+        if let Some((dmg_bytes, dmg_count, current)) = self.retained_damage_residency_with_count() {
             let used = if current { dmg_bytes } else { 0 };
             if current && cfg!(target_arch = "wasm32") {
-                tally.add_pinned(C::RetainedDamage, dmg_bytes, used, 1);
+                tally.add_pinned(C::RetainedDamage, dmg_bytes, used, dmg_count);
             } else {
-                tally.add_evictable(C::RetainedDamage, dmg_bytes, used, 1);
+                tally.add_evictable(C::RetainedDamage, dmg_bytes, used, dmg_count);
             }
         }
     }
@@ -100,6 +100,7 @@ impl Renderer {
                 blur_out.add_evictable(pool_bytes, 0, pool_allocs);
             }
         }
+        active_count = active_count.saturating_add(self.layers.blur_atlas.collect_residency(tally));
         let sfb = &self.layers.scroll_fade_blur;
         active_count = active_count.saturating_add(
             tally.attribute(C::ScrollFadeBlur, |l| sfb.collect_residency(l, blur_out)),
@@ -158,6 +159,7 @@ impl Renderer {
         for t in &self.layers.spare {
             add_target(K::LayerTargetsSpare, t);
         }
+        self.layers.blur_atlas.collect_gpu_resources(out);
         let pool_bytes = self.layers.blur_pool.bytes();
         if pool_bytes > 0 {
             out.kind_mut(K::LayerBlurScratch)
@@ -172,6 +174,9 @@ impl Renderer {
         }
         if let Some(m) = &self.layers.mask {
             out.kind_mut(K::UniformBuffers).add(m.uniform_bytes(), 1);
+        }
+        if let Some(c) = &self.layers.cutout {
+            out.kind_mut(K::UniformBuffers).add(c.uniform_bytes(), 1);
         }
         if let Some(mb) = &self.layers.motion_blur {
             out.kind_mut(K::UniformBuffers).add(mb.uniform_bytes(), 1);

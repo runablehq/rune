@@ -93,6 +93,27 @@ fn motion_contrast_languages_and_focus_short_circuit_unchanged_values() {
     assert!(!apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": [" fr-FR ", "", "en-US", "fr-FR"] })));
     assert!(apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": ["de-DE"] })));
 
+    assert_eq!(parse_hour_cycle(&json!("h23")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h24")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h11")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("h12")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("unknown")), None);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h12" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h11" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H24);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h24" })));
+    // A second unseeded runtime still sees its first languagechange transition even after another
+    // runtime already updated the process cache, while an explicit override keeps winning.
+    let (mut unseeded, _, _) = test_runtime();
+    assert!(apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H24);
+    unseeded.set_system_hour_cycle(crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H12);
+
     // Focus transitions None -> Some(true) once, then no-ops on duplicate true, then flips to false.
     {
         let (core, mut app) = rt.split_mut();
@@ -290,6 +311,18 @@ fn apply_init_decides_commit_noop_or_hidden_across_startup_states() {
         }
     );
     assert!(hidden_shared.is_visible());
+
+    // Starting with shared.set_visible(false) already synced from document.hidden must still yield
+    // CommitHidden on the startup init snapshot.
+    let (mut pre_hidden_rt, pre_hidden_shared, _) = test_runtime();
+    pre_hidden_shared.set_visible(false);
+    let pre_hidden_outcome = {
+        let (core, mut app) = pre_hidden_rt.split_mut();
+        apply_init(core, &mut app, &pre_hidden_shared, &hidden_init, true, false)
+    };
+    assert_eq!(pre_hidden_outcome.action, InitAction::CommitHidden);
+    assert!(pre_hidden_outcome.clear_presented);
+    assert!(!pre_hidden_shared.is_visible());
 }
 
 #[test]
@@ -439,9 +472,45 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
 
     let handler = include_str!("../web/handler.rs");
-    assert!(!handler.contains("touch-action:none"));
-    assert!(handler.contains("touch-action:pinch-zoom"));
-    assert!(handler.contains("touch-action:pan-y pinch-zoom"));
+    let doc_start = handler
+        .find("if self.document {")
+        .expect("handler.rs must branch on self.document");
+    let embedded_start = doc_start
+        + handler[doc_start..]
+            .find("} else if self.embedded {")
+            .expect("handler.rs must branch on self.embedded");
+    let click_through_start = embedded_start
+        + handler[embedded_start..]
+            .find("} else if self.click_through_empty {")
+            .expect("handler.rs must branch on self.click_through_empty");
+    let fullscreen_start = click_through_start
+        + handler[click_through_start..]
+            .find("} else {")
+            .expect("handler.rs must have non-document full-viewport branch");
+    let fullscreen_end = fullscreen_start
+        + handler[fullscreen_start..]
+            .find("let asked = cpu_first_asked();")
+            .expect("end of canvas style branches in handler.rs");
+
+    let doc_branch = &handler[doc_start..embedded_start];
+    let click_through_branch = &handler[click_through_start..fullscreen_start];
+    let fullscreen_branch = &handler[fullscreen_start..fullscreen_end];
+
+    assert!(
+        doc_branch.contains("touch-action:pan-y pinch-zoom")
+            && !doc_branch.contains("touch-action:none"),
+        "document canvas branch must allow pan-y pinch-zoom and never set touch-action:none",
+    );
+    assert!(
+        click_through_branch.contains("touch-action:none")
+            && !click_through_branch.contains("touch-action:pan-y pinch-zoom"),
+        "click-through canvas branch must set touch-action:none",
+    );
+    assert!(
+        fullscreen_branch.contains("touch-action:none")
+            && !fullscreen_branch.contains("touch-action:pan-y pinch-zoom"),
+        "non-document full-viewport canvas branch must set touch-action:none",
+    );
 }
 
 #[test]

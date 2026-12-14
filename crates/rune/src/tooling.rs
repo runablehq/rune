@@ -19,6 +19,14 @@ pub struct AppSpec<S: 'static> {
     pub size: (f32, f32),
     /// The smallest window the user can resize to, in points (None: 420×400).
     pub min_size: Option<(f32, f32)>,
+    /// Stateless initial-state constructor.
+    ///
+    /// Use [`AppSpec::with_init`], [`AppSpec::with_state`],
+    /// [`App::new_with`](crate::App::new_with), [`App::init`](crate::App::init), or
+    /// [`App::with_state`](crate::App::with_state) when initial state must capture pre-launch
+    /// handles (such as channels, observers, or [`AppHandle`](crate::AppHandle)s) without
+    /// thread-local globals; pair with [`AppSpec::without_init`] when `S` has no stateless
+    /// constructor.
     pub init: fn() -> S,
     pub view: fn(&S, &mut Cx<S>) -> El,
     /// Named states for snapshots: each modifies the initial state.
@@ -68,6 +76,44 @@ impl<S: 'static> AppSpec<S> {
             on_key: None,
         }
     }
+
+    /// Like [`Self::new`], for state types initialized via a capturing closure or pre-built value
+    /// ([`Self::with_init`], [`Self::with_state`], [`App::new_with`](crate::App::new_with),
+    /// [`App::init`](crate::App::init), or [`App::with_state`](crate::App::with_state)) rather
+    /// than a stateless `fn() -> S`.
+    ///
+    /// Launching the resulting spec without supplying an initializer panics with guidance pointing
+    /// to those methods.
+    pub fn without_init(title: &'static str, size: (f32, f32), view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        Self::new(title, size, missing_spec_init::<S>, view)
+    }
+
+    /// Converts this spec into an [`App`](crate::App) whose initial state is built by `init`
+    /// instead of [`Self::init`], allowing callers to move pre-launch handles into `S` without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// Equivalent to [`App::new_with(self, init)`](crate::App::new_with).
+    pub fn with_init(self, init: impl FnOnce() -> S + 'static) -> crate::App<S> {
+        crate::App::new_with(self, init)
+    }
+
+    /// Converts this spec into an [`App`](crate::App) seeded with an already-constructed `state`
+    /// instead of calling [`Self::init`]. Scenes (`--scene`) and saved-state restoration still
+    /// apply on top.
+    ///
+    /// Equivalent to `App::new(self).with_state(state)`.
+    pub fn with_state(self, state: S) -> crate::App<S> {
+        crate::App::new(self).with_state(state)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_spec_init<S>() -> S {
+    panic!(
+        "AppSpec::without_init requires a state initializer: supply one with \
+         AppSpec::with_init, AppSpec::with_state, App::new_with, App::init, or App::with_state"
+    );
 }
 
 type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
@@ -186,7 +232,7 @@ fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
     slot.get().map(String::as_str)
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", desktop_embed, test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f32), env: Env, waker: Waker) -> Runtime<S> {
     *runtime_for_configured(spec, Box::new(state), size, env, waker, None)
 }
@@ -239,13 +285,15 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         }
         crate::marks::mark("app.setup");
         let ((), setup, scene_windows) = crate::with_scene_setup_windows(|| {
-            crate::text::lend(&mut rt.text, || {
-                #[cfg(feature = "hot")]
-                if crate::hot::enabled() {
-                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
-                    return;
-                }
-                f(&mut rt.state, waker);
+            rt.in_turn_scope(|rt| {
+                crate::text::lend(&mut rt.text, || {
+                    #[cfg(feature = "hot")]
+                    if crate::hot::enabled() {
+                        crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                        return;
+                    }
+                    f(&mut rt.state, waker);
+                })
             })
         });
         rt.core_mut().frame.merge_scene_setup(setup);
@@ -295,7 +343,7 @@ mod strip;
 #[path = "tooling/trace.rs"]
 mod trace;
 
-pub use app_args::extra_args;
+pub use app_args::{extra_args, set_extra_args};
 pub(crate) use app_args::{ExtraArgsGuard, set_process_extra_args};
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
@@ -411,6 +459,7 @@ pub(crate) enum StartError {
     Headless(String),
     #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
     CheckFailed(String),
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     Help,
 }
 
@@ -457,7 +506,10 @@ pub(crate) fn finish_start(result: Result<(), StartError>) {
 pub(crate) fn finish_start(result: Result<(), StartError>) {
     match result {
         Ok(()) => {}
+        #[cfg(feature = "tooling")]
         Err(StartError::Help) => eprintln!("{}", *args::HELP),
+        #[cfg(not(feature = "tooling"))]
+        Err(StartError::Help) => {}
         Err(error) => started(Err(error.message())),
     }
 }
@@ -474,6 +526,7 @@ pub(crate) fn finish_try_start_report(result: Result<Option<&'static HeadlessRun
     match result {
         Ok(report) => Ok(report),
         Err(StartError::Help) => {
+            #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
             eprintln!("{}", *args::HELP);
             Ok(None)
         }
@@ -511,16 +564,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
-            let headless = match scope {
-                RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
-                RunScope::Process => {
-                    #[cfg(all(not(test), feature = "media"))]
-                    crate::audio::set_headless_audio(true);
-                    #[cfg(all(test, feature = "media"))]
-                    crate::audio::set_headless_audio_for_thread(Some(true));
-                    None
-                }
-            };
+            let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
             let _opened = OpenedGuard::new();
             let script = try_read_script(&args).map_err(StartError::Headless)?;
@@ -528,6 +572,8 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
             headless_window(factory(&displays), &displays, args, options, cpu_first)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
@@ -647,15 +693,15 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
     let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
         Some((w, h)) => Ok((f64::from(w), f64::from(h))),
         None => {
-            #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+            #[cfg(feature = "png")]
             {
                 let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
-            #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+            #[cfg(not(feature = "png"))]
             {
                 let _ = (path, scale);
-                Err("desktop backdrop images require native or the `png` feature".to_owned())
+                Err("desktop backdrop images require rune's `png` feature".to_owned())
             }
         }
     }}).transpose()?;
@@ -680,17 +726,52 @@ pub(crate) mod test_alloc;
 #[cfg(test)]
 #[path = "tooling/app_id_tests.rs"]
 mod app_id_tests;
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/args_tests.rs"]
 mod args_tests;
+#[cfg(all(test, target_arch = "wasm32", not(feature = "tooling")))]
+mod wasm_args_tests {
+    use std::sync::OnceLock;
+
+    use super::app_args::{ExtraArgsGuard, extra_args_in, set_extra_args_in};
+    use super::args::Args;
+    use super::flags::flags;
+
+    #[test]
+    fn stripped_wasm_passes_args_through_and_sets_extra_args() {
+        let _: fn(Vec<String>) = crate::tooling::set_extra_args;
+        let raw = vec![
+            "--snap".to_owned(),
+            "out.png".to_owned(),
+            "--server".to_owned(),
+            "http://127.0.0.1:4096".to_owned(),
+        ];
+        let (parsed, extra) =
+            Args::try_parse_from(raw.clone()).expect("stripped wasm try_parse_from never fails");
+        assert!(!parsed.headless());
+        assert!(parsed.snap.is_none());
+        assert_eq!(parsed.fps, 60.0);
+        assert_eq!(extra, raw);
+        assert!(flags().is_empty());
+        assert!(Args::flags().is_empty());
+
+        let slot = OnceLock::new();
+        set_extra_args_in(&slot, raw.clone());
+        set_extra_args_in(&slot, vec!["--ignored".to_owned()]);
+        assert_eq!(extra_args_in(&slot), raw.as_slice());
+
+        let _guard = ExtraArgsGuard::push(vec!["--scoped".to_owned()]);
+        assert_eq!(crate::extra_args(), ["--scoped"].as_slice());
+    }
+}
 #[cfg(test)]
 #[path = "tooling/window_tests.rs"]
 mod window_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/tests.rs"]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/tree_at_drag_tests.rs"]
 mod tree_at_drag_tests;
 #[cfg(test)]

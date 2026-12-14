@@ -31,97 +31,18 @@ fn next_page_id() -> u64 {
 
 /// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
 mod bands;
+mod pending;
+mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
-
-pub(crate) enum PendingData {
-    /// Static image, eager animation, or raw RGBA buffer (full slot).
-    Frame(crate::pixels::FrameData),
-    /// Tightly packed RGBA8 bytes for a partial sub-rectangle update within a slot.
-    Patch(Vec<u8>),
-    /// Snapshotted streamed animation frame so advancing or trimming the stream before upload
-    /// cannot invalidate the queued GPU write.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    StreamFrame(std::sync::Arc<[crate::Mip]>),
-}
-
-impl PendingData {
-    pub(crate) fn slice(&self, level: usize, frame: usize, w: u32, h: u32) -> Option<&[u8]> {
-        match self {
-            PendingData::Frame(data) => data.slice(level, frame, w, h),
-            PendingData::Patch(bytes) => {
-                let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-                (bytes.len() == need).then_some(bytes.as_slice())
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            PendingData::StreamFrame(mips) => {
-                let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-                let mip = mips.get(level)?;
-                (mip.width == w && mip.height == h && mip.pixels.len() == need)
-                    .then_some(mip.pixels.as_ref())
-            }
-        }
-    }
-
-    pub(crate) fn is_patch(&self) -> bool {
-        matches!(self, PendingData::Patch(_))
-    }
-
-    /// Owned heap bytes not already shared with `Decoded` or caller `Pixels` buffers.
-    pub(crate) fn owned_heap_bytes(&self) -> usize {
-        match self {
-            PendingData::Patch(bytes) => bytes.capacity(),
-            PendingData::Frame(_) => 0,
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            PendingData::StreamFrame(_) => 0,
-        }
-    }
-}
+pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
+pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
 /// to whole-frame image damage.
 const MAX_PAGE_DIRTY_RECTS: usize = 64;
 
-/// A dirty rectangle queued for direct GPU upload when no CPU page shadow buffer is retained.
-pub(crate) struct PendingWrite {
-    pub(crate) x: u32,
-    pub(crate) y: u32,
-    pub(crate) w: u32,
-    pub(crate) h: u32,
-    /// Owning slot's `(x, y, w, h)` on this page so freeing or fully replacing the slot clears its
-    /// pending sub-rectangle patches and partial-damage tracking knows the full slot bounds.
-    pub(crate) slot_x: u32,
-    pub(crate) slot_y: u32,
-    pub(crate) slot_w: u32,
-    pub(crate) slot_h: u32,
-    pub(crate) level: usize,
-    pub(crate) frame: usize,
-    pub(crate) data: PendingData,
-}
-
-impl PendingWrite {
-    pub(crate) fn same_slot(&self, x: u32, y: u32, w: u32) -> bool {
-        self.slot_x == x && self.slot_y == y && self.slot_w == w
-    }
-
-    pub(crate) fn is_full_slot(&self, x: u32, y: u32, w: u32, h: u32) -> bool {
-        !self.data.is_patch() && self.x == x && self.y == y && self.w == w && self.h == h
-    }
-}
-
-/// A `with_gpu_only(true)` decode copied into [`ImagePage::data`] for a specific slot while in
-/// `Backing::Cpu`, tracked until that slot's rows are uploaded and `release_cpu_pages()` runs.
-pub(crate) struct DeferredGpuOnlyRelease {
-    pub(crate) x: u32,
-    pub(crate) y: u32,
-    pub(crate) w: u32,
-    pub(crate) h: u32,
-    pub(crate) uploaded: bool,
-    pub(crate) handle: std::sync::Arc<crate::GpuOnlyImage>,
-    pub(crate) decoded: std::sync::Weak<crate::Decoded>,
-}
-
-/// One stable shelf page, or an exact-size standalone page for a large image.
+/// One stable shelf page, fixed tail page, or an exact-size standalone page for a large image.
 pub struct ImagePage {
     pub width: u32,
     pub height: u32,
@@ -143,6 +64,12 @@ pub struct ImagePage {
     pub(crate) resized: bool,
     /// Whether this page's current live slots have been uploaded to a GPU texture.
     pub(crate) gpu_uploaded: bool,
+    /// Whether this page has a pre-uploaded GPU texture (standalone, block, or shared tail) waiting
+    /// to be adopted by the renderer with `dirty == None`, so partial-damage planning still
+    /// invalidates quads sampling this page.
+    pub(crate) pending_adopt: bool,
+    /// Dedup flag indicating this page index is already queued in `ImageAtlas::dirty_pages`.
+    pub(crate) dirty_queued: bool,
     /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
     /// (e.g. CPU-to-GPU handover), tracked per written slot as weak references so
     /// `release_cpu_pages()` releases only buffers this atlas actually wrote and uploaded and
@@ -171,6 +98,19 @@ pub struct ImagePage {
     content_gen: u64,
     /// Metadata when this page is a standalone block-compressed (ASTC/BC7) mip view.
     block: Option<crate::blocks::BlockPageMeta>,
+    /// Metadata when this page is a standalone per-image multi-mip RGBA8 view.
+    standalone: Option<crate::gpu_upload::StandalonePageMeta>,
+    /// Metadata when this page is a fixed-size shared tail shelf page (budgeted `<= 64 px` tails).
+    tail: Option<TailPageMeta>,
+    /// Device-shared GPU tail pool texture alias when uploaded off the UI thread (#6505).
+    shared_tail: Option<SharedTailPageRef>,
+    /// Direct weak reference to the owning source `FrameInner` for standalone/block pages so
+    /// `page_gpu_handle` and fallback decoded lookup are O(1) instead of scanning `slots`.
+    pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
+    /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
+    pub(crate) source_upload_rev: u64,
+    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
@@ -250,8 +190,34 @@ impl ImagePage {
         self.block.is_some()
     }
 
+    /// Standalone per-image RGBA8 metadata when this page displays a standalone mip view.
+    #[doc(hidden)]
+    #[inline]
+    pub fn standalone_meta(&self) -> Option<crate::gpu_upload::StandalonePageMeta> {
+        self.standalone
+    }
+
+    /// Whether this page displays a standalone per-image RGBA8 mip view.
+    #[inline]
+    pub(crate) fn is_standalone_rgba(&self) -> bool {
+        self.standalone.is_some()
+    }
+
+    /// Whether this page displays any standalone per-image multi-mip view (block or RGBA8).
+    #[inline]
+    pub(crate) fn is_standalone_image(&self) -> bool {
+        self.block.is_some() || self.standalone.is_some()
+    }
+
     pub(crate) fn set_block_meta(&mut self, meta: crate::blocks::BlockPageMeta) {
         self.block = Some(meta);
+        self.standalone = None;
+        self.bump_content_gen();
+    }
+
+    pub(crate) fn set_standalone_meta(&mut self, meta: crate::gpu_upload::StandalonePageMeta) {
+        self.standalone = Some(meta);
+        self.block = None;
         self.bump_content_gen();
     }
 
@@ -260,7 +226,11 @@ impl ImagePage {
         if !self.active {
             return 0;
         }
-        if let Some(meta) = self.block {
+        if self.tail.is_some() {
+            self.tail_page_bytes() as usize
+        } else if let Some(meta) = self.block {
+            meta.level_bytes
+        } else if let Some(meta) = self.standalone {
             meta.level_bytes
         } else {
             (self.width as usize).saturating_mul(self.height as usize).saturating_mul(4)
@@ -301,6 +271,8 @@ impl ImagePage {
         }
         if let Some(meta) = self.block {
             meta.level_bytes
+        } else if let Some(meta) = self.standalone {
+            meta.level_bytes
         } else {
             let rows = self.shelves.used_rows().min(self.height) as usize;
             (self.width as usize).saturating_mul(rows).saturating_mul(4)
@@ -313,12 +285,12 @@ impl ImagePage {
     }
 
     pub(crate) fn is_shelf(&self) -> bool {
-        !self.is_block() && self.active && self.width == IMAGE_ATLAS_SIZE && self.height <= IMAGE_ATLAS_SIZE
+        !self.is_standalone_image() && !self.is_tail_page() && self.active && self.width == IMAGE_ATLAS_SIZE && self.height <= IMAGE_ATLAS_SIZE
     }
 
     /// Whether this page might accept a relocated slot without evicting a currently shown page.
     pub(crate) fn has_free_space(&self) -> bool {
-        !self.active || (!self.is_block() && (!self.shown || (self.is_shelf() && self.shelves.has_free_space())))
+        !self.active || (!self.is_standalone_image() && !self.is_tail_page() && (!self.shown || (self.is_shelf() && self.shelves.has_free_space())))
     }
 
     /// A shelf page starts with the rows its first image needs (at least
@@ -339,6 +311,8 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
+            dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
@@ -350,6 +324,12 @@ impl ImagePage {
             page_id,
             content_gen: u64::from(page_id != 0),
             block: None,
+            standalone: None,
+            tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -370,6 +350,8 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
+            dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
@@ -381,6 +363,54 @@ impl ImagePage {
             page_id,
             content_gen: u64::from(page_id != 0),
             block: Some(meta),
+            standalone: None,
+            tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
+        }
+    }
+
+    /// Allocates a standalone per-image RGBA8 page holding one mip-level view.
+    pub(crate) fn new_standalone(
+        w: u32,
+        h: u32,
+        meta: crate::gpu_upload::StandalonePageMeta,
+        pre_uploaded: bool,
+    ) -> Self {
+        let page_id = next_page_id();
+        let mut shelves = Shelves::default();
+        shelves.alloc_standalone(w, h, w, h);
+        Self {
+            width: w,
+            height: h,
+            data: Vec::new(),
+            dirty: (!pre_uploaded).then_some((0, h)),
+            shelves,
+            active: true,
+            full_upload: !pre_uploaded,
+            resized: false,
+            gpu_uploaded: pre_uploaded,
+            pending_adopt: pre_uploaded,
+            dirty_queued: false,
+            deferred_gpu_only_releases: Vec::new(),
+            pending: Vec::new(),
+            dirty_rects: Vec::new(),
+            dirty_overflow: false,
+            shown: false,
+            touched: false,
+            shrink_state: ShelfShrinkState::Active,
+            live_slots: 0,
+            page_id,
+            content_gen: u64::from(page_id != 0),
+            block: None,
+            standalone: Some(meta),
+            tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -462,35 +492,40 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn record_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.is_alive() && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x, y, w, h, uploaded: false, target,
+        });
+    }
+
     pub(crate) fn record_cpu_gpu_only_write(
         &mut self,
         slot: [u32; 4],
         handle: &std::sync::Arc<crate::GpuOnlyImage>,
         decoded: &std::sync::Arc<crate::Decoded>,
     ) {
-        let [x, y, w, h] = slot;
-        self.deferred_gpu_only_releases.retain(|e| {
-            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
-        });
-        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
-            x,
-            y,
-            w,
-            h,
-            uploaded: false,
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
             handle: std::sync::Arc::clone(handle),
             decoded: std::sync::Arc::downgrade(decoded),
         });
     }
 
+    pub(crate) fn record_cpu_gpu_only_pixels_write(
+        &mut self,
+        slot: [u32; 4],
+        bytes: &std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>,
+    ) {
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
+    }
+
     pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
         self.deferred_gpu_only_releases.retain_mut(|e| {
-            if e.decoded.strong_count() == 0 {
-                return false;
-            }
-            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
-                e.uploaded = true;
-            }
+            if !e.is_alive() { return false; }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 { e.uploaded = true; }
             true
         });
     }
@@ -499,13 +534,23 @@ impl ImagePage {
         let height = self.height;
         self.deferred_gpu_only_releases.retain_mut(|e| {
             e.uploaded = false;
-            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+            e.is_alive() && e.y.saturating_add(e.h) <= height
         });
     }
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
-            self.shelves.free(self.is_shelf(), x, y, w);
+            if self.shared_tail.is_none() {
+                match self.tail {
+                    Some(TailPageMeta::Rgba8) => self.shelves.free_bounded(true, x, y, w, self.width),
+                    Some(TailPageMeta::Block { format, .. }) => {
+                        let (bw, _) = format.block_dimensions();
+                        self.shelves.free_bounded(true, x, y, w.next_multiple_of(bw), self.width);
+                    }
+                    None => self.shelves.free(self.is_shelf(), x, y, w),
+                }
+            }
+            self.has_freed_since_reset = true;
             self.pending.retain(|p| !p.same_slot(x, y, w));
             self.deferred_gpu_only_releases
                 .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
@@ -521,6 +566,7 @@ impl ImagePage {
 
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
+        self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
         self.deferred_gpu_only_releases.clear();
@@ -536,6 +582,7 @@ impl ImagePage {
         self.full_upload = false;
         self.resized = false;
         self.gpu_uploaded = false;
+        self.pending_adopt = false;
         self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
@@ -543,6 +590,12 @@ impl ImagePage {
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.data = Vec::new();
         self.block = None;
+        self.standalone = None;
+        self.tail = None;
+        self.shared_tail = None;
+        self.source_live = None;
+        self.source_upload_rev = 0;
+        self.has_freed_since_reset = false;
         self.bump_content_gen();
     }
 
@@ -685,7 +738,7 @@ impl ImagePage {
     }
 
     pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if !self.active || self.is_block() { return None; }
+        if !self.active || self.is_standalone_image() || self.is_tail_page() { return None; }
         if !self.is_shelf() {
             return self.shelves.alloc_standalone(self.width, self.height, w, h);
         }

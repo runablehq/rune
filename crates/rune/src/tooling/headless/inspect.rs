@@ -77,6 +77,7 @@ impl HostedWindow {
             && !self.inspect.woken
             && !self.pending()
             && !self.app.overlay_fading()
+            && !self.app.text_idle_owed()
     }
 }
 
@@ -165,6 +166,7 @@ pub(super) fn run(
         wall_start,
         tick_dur,
     )?;
+    super::signal_process_headless_ready();
 
     loop {
         if stop_flag.load(Ordering::Acquire) || pool.exited() || all_windows_finished(&pool) {
@@ -201,7 +203,7 @@ pub(super) fn run(
                     poll_hidden_window(&mut pool.windows[i], &mut clocks[i], now);
                     rendered_any = true;
                     if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                        pool.windows[i].close_requested();
+                        pool.close_requested_at(i, now_t);
                     }
                 }
                 continue;
@@ -221,7 +223,7 @@ pub(super) fn run(
                 )?;
                 rendered_any = true;
                 if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                    pool.windows[i].close_requested();
+                    pool.close_requested_at(i, now_t);
                 }
                 if !pool.windows[i].finished() && window_wants_paced_ticks(&pool.windows[i]) {
                     next_ticks[i] = Some(next_paced_tick(next_ticks[i], now, tick_dur));
@@ -255,6 +257,27 @@ pub(super) fn run(
             break;
         }
         if pool.windows.iter().any(window_needs_immediate_work) {
+            continue;
+        }
+
+        let mut ran_text_idle = false;
+        let active = pool.active;
+        for idx in active.into_iter().chain((0..pool.windows.len()).filter(move |&i| active != Some(i))) {
+            let win = &mut pool.windows[idx];
+            if win.finished() {
+                continue;
+            }
+            if win.app.text_idle_owed() {
+                if win.inspect.presented_frame > 0 {
+                    let _stages = win.observability.scope_stages(None);
+                    let _ = win.app.text_idle_turn();
+                    ran_text_idle = true;
+                } else if active == Some(idx) {
+                    break;
+                }
+            }
+        }
+        if ran_text_idle {
             continue;
         }
 
@@ -324,7 +347,7 @@ fn render_initial_frames(
             now_t,
         )?;
         if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-            pool.windows[i].close_requested();
+            pool.close_requested_at(i, now_t);
         }
         if !pool.windows[i].finished() && window_wants_paced_ticks(&pool.windows[i]) {
             next_ticks[i] = Some(next_paced_tick(None, now, tick_dur));

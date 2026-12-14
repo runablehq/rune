@@ -7,17 +7,21 @@
 //!
 //! All public entry points are non-blocking: the first call spawns the background worker, which
 //! observes `org.freedesktop.DBus::NameOwnerChanged` to connect when a daemon starts later,
-//! reconnect and re-query `GetCapabilities` when a daemon restarts, and retry session-bus
-//! connections with bounded exponential backoff if the bus drops.
+//! reconnect and re-query `GetCapabilities` when a daemon restarts, retries transient probe
+//! timeouts and session-bus drops with bounded exponential backoff, and preserves explicit
+//! `AccessDenied` without retrying.
 
 mod backend;
 mod session;
 
 use crate::linux_format::{
     BackendStatus, DbusErrorKind, FdoSound, apply_status_transition, classify_dbus_error_name,
-    fdo_sound, portal_payload, resolve_fdo_app_icon,
+    fdo_sound_for, fdo_urgency, portal_payload, resolve_fdo_app_icon,
 };
-use crate::{Identity, Notification, Permission, caught, deliver_permission};
+use crate::{
+    DeliveredNotification, Identity, Notification, NotificationImage, Permission, caught,
+    deliver_permission,
+};
 use async_channel::{Sender, unbounded};
 use futures_lite::FutureExt;
 use std::borrow::Cow;
@@ -25,7 +29,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 
 /// How long a single session-bus connect or backend probe waits before timing out.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -61,9 +65,13 @@ struct Post {
     desktop_entry: Option<String>,
 }
 
+type DeliveredCallback = Box<dyn FnOnce(Vec<DeliveredNotification>) + Send + 'static>;
+
 enum Command {
     Post(Post),
     Remove(Vec<String>),
+    RemoveGroup(String),
+    Delivered(DeliveredCallback),
 }
 
 type PermissionCallback = Box<dyn FnOnce(Permission) + Send + 'static>;
@@ -224,6 +232,30 @@ pub(crate) fn remove(ids: &[&str]) {
     }
 }
 
+pub(crate) fn remove_group(group: &str) {
+    if group.is_empty() {
+        return;
+    }
+    if let Some(commands) = ensure_started() {
+        drop(commands.try_send(Command::RemoveGroup(group.to_owned())));
+    }
+}
+
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    let Some(commands) = ensure_started() else {
+        caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        return;
+    };
+    if let Err(err) = commands.try_send(Command::Delivered(Box::new(cb))) {
+        let cmd = match err {
+            async_channel::TrySendError::Full(cmd) | async_channel::TrySendError::Closed(cmd) => cmd,
+        };
+        if let Command::Delivered(cb) = cmd {
+            caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        }
+    }
+}
+
 /// The executable's file name, for a process that never called `register`.
 fn program_name() -> String {
     std::env::args_os()
@@ -268,11 +300,12 @@ pub(crate) fn classify_zbus_error(err: &zbus::Error) -> DbusErrorKind {
 
 /// Builds the FDO `Notify` hints dictionary for `n`.
 pub(crate) fn fdo_hints<'a>(
-    n: &Notification,
+    n: &'a Notification,
     desktop_entry: Option<&'a str>,
 ) -> HashMap<&'static str, Value<'a>> {
     let mut hints: HashMap<&'static str, Value<'a>> = HashMap::new();
-    match fdo_sound(n.sound) {
+    hints.insert("urgency", Value::from(fdo_urgency(n.urgency)));
+    match fdo_sound_for(n.sound, n.urgency) {
         FdoSound::Suppress => {
             hints.insert("suppress-sound", Value::from(true));
         }
@@ -280,10 +313,49 @@ pub(crate) fn fdo_hints<'a>(
             hints.insert("sound-name", Value::from(name));
         }
     }
+    if let Some(group) = n.group.as_deref().filter(|g| !g.is_empty()) {
+        hints.insert("category", Value::from(group));
+        hints.insert("x-canonical-private-synchronous", Value::from(group));
+    }
     if let Some(entry) = desktop_entry {
         hints.insert("desktop-entry", Value::from(entry));
     }
+    if let Some(img) = n.image.as_ref().or(n.avatar.as_ref()) {
+        insert_fdo_image_hint(&mut hints, img);
+    }
     hints
+}
+
+fn insert_fdo_image_hint(
+    hints: &mut HashMap<&'static str, Value<'_>>,
+    img: &NotificationImage,
+) {
+    match img {
+        NotificationImage::Rgba { width, height, pixels } => {
+            if crate::image::validate_rgba(*width, *height, pixels).is_some()
+                && let (Ok(w), Ok(h)) = (i32::try_from(*width), i32::try_from(*height))
+                && let Some(rowstride) = w.checked_mul(4)
+                && let Ok(structure) = StructureBuilder::new()
+                    .append_field(Value::from(w))
+                    .append_field(Value::from(h))
+                    .append_field(Value::from(rowstride))
+                    .append_field(Value::from(true))
+                    .append_field(Value::from(8i32))
+                    .append_field(Value::from(4i32))
+                    .append_field(Value::from(pixels.clone()))
+                    .build()
+            {
+                hints.insert("image-data", Value::Structure(structure));
+            }
+        }
+        NotificationImage::Path(_) | NotificationImage::Encoded { .. } => {
+            if let Some(path) = crate::image::resolve_local_file_path(img)
+                && let Some(path_str) = path.to_str()
+            {
+                hints.insert("image-path", Value::from(path_str.to_owned()));
+            }
+        }
+    }
 }
 
 /// Builds the `org.freedesktop.portal.Notification.AddNotification` vardict for `n` at
@@ -298,6 +370,7 @@ pub(crate) fn portal_notification<'a>(
     if let Some(body) = payload.body {
         map.insert("body", Value::from(body));
     }
+    map.insert("priority", Value::from(payload.priority));
     map.insert("default-action", Value::from(payload.default_action));
     if !payload.buttons.is_empty() {
         let buttons: Vec<HashMap<&'static str, Value<'a>>> = payload
@@ -318,6 +391,9 @@ pub(crate) fn portal_notification<'a>(
     }
     if let Some(sound) = payload.sound {
         map.insert("sound", Value::from(sound));
+    }
+    if let Some(category) = payload.category {
+        map.insert("category", Value::from(category));
     }
     map
 }

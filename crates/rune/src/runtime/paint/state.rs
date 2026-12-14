@@ -4,8 +4,12 @@ use super::*;
 
 mod bitvec;
 mod layer_order;
+mod scratch;
 
 pub(in crate::runtime) use bitvec::BitVec;
+pub(in crate::runtime) use scratch::PooledRanges;
+#[cfg(test)]
+pub(in crate::runtime) use scratch::clear_range_pool_for_test;
 
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
 /// outputs. Ordered hot-first under `#[repr(C)]` so per-node vectors (`inh_scratch`, `drawn`,
@@ -37,6 +41,10 @@ pub(crate) struct PaintState {
     /// so Acrylic supplies the theme-aware system tint).
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     pub(super) windows_acrylic_materials: bool,
+    /// Suppresses `BlendMode::DstOut` hole punches for `NativeViewPlacement::Under` draws while
+    /// still recording them in `native_views` (CPU-boot / pre-alpha-rebind frames on Windows,
+    /// and isolated drag-preview passes). Defaults to `false`.
+    pub(super) suppress_under_punch: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
     /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
@@ -49,7 +57,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>, pub(super) presence_blur_cohort: Vec<crate::render::BlurCohortSlot>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -104,9 +112,9 @@ pub(crate) struct PaintState {
     /// Per-node `(rest_origin, live_minus_rest)` in points inside `paint_contained_self` subtrees.
     /// Empty unless a `paint_contained_self` node is painted this frame.
     pub(in crate::runtime) self_origin_delta: Vec<([f32; 2], [f32; 2])>,
-    /// Per-node live paint-only offset snap delta (device px) while an ancestor's `prop::OFFSET`
+    /// Per-node `(off_d_origin, off_travel)` (device px) while an ancestor's `prop::OFFSET`
     /// is animating. Empty unless an offset spring is active this frame.
-    pub(in crate::runtime) offset_snap_now: Vec<Option<[f32; 2]>>,
+    pub(in crate::runtime) offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
@@ -151,6 +159,9 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) node_caches: HashMap<NodeId, NodeCache>,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     pub(in crate::runtime) text_rows: HashMap<NodeId, (f32, f32)>,
+    /// Round-robin cursor rotated across waiting `text_fill` candidates when a budgeted pass
+    /// saturates, so an early or continuously-edited field cannot starve later visible fields.
+    pub(in crate::runtime) text_fill_cursor: usize,
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
@@ -167,7 +178,7 @@ pub(crate) struct PaintState {
     /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
     pub(super) host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
-    pub(super) dot_cycle_ambient: Option<f32>,
+    pub(super) dot_cycle_ambient: Option<f64>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,
@@ -228,13 +239,14 @@ impl PaintState {
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
+            suppress_under_punch: false,
             videos_active: false,
             video_decode_ms: 0.0,
             shader_clocks_active: false,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -292,6 +304,7 @@ impl PaintState {
             cache_inside_scratch: BitVec::new(),
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
+            text_fill_cursor: 0,
             text_quads: quads::TextQuads::new(),
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
@@ -326,7 +339,7 @@ impl PaintState {
         &mut self,
         live_nodes: usize,
         live_inst: usize,
-        live_hits: (usize, usize),
+        live_hits: [usize; 5],
         live_marks: usize,
         live_sticky_frames: usize,
         idle_rest: bool,
@@ -343,6 +356,7 @@ impl PaintState {
             tree,
         );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
+        if idle_rest { scratch::clear_range_pool(); }
     }
 
     #[cfg(test)]
@@ -498,6 +512,17 @@ impl PaintState {
     }
 
     #[inline]
+    pub(crate) fn suppress_under_punch(&self) -> bool {
+        self.suppress_under_punch
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
+    #[inline]
+    pub(crate) fn set_suppress_under_punch(&mut self, suppress: bool) {
+        self.suppress_under_punch = suppress;
+    }
+
+    #[inline]
     pub(crate) fn set_wayland_blur_materials(&mut self, on: bool) -> bool {
         if self.wayland_blur_materials == on {
             return false;
@@ -568,6 +593,8 @@ impl PaintState {
     #[inline]
     pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]
@@ -575,247 +602,6 @@ impl PaintState {
         self.has_compositor_markers
     }
 
-    #[inline]
-    pub(crate) fn animated_icons(&self) -> bool {
-        self.animated_icons
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn animated_icons_shown(&self) -> bool {
-        self.animated_icons_shown
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn icon_anim_wake(&self) -> Option<f64> {
-        self.icon_anim_wake
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn note_icon_anim_wake(&mut self, at: f64) {
-        self.icon_anim_wake = Some(match self.icon_anim_wake {
-            Some(prev) => prev.min(at),
-            None => at,
-        });
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_key: crate::text::IconCacheKey) -> crate::PlaybackClock {
-        self.icon_anim_clocks.get(&(id, scope_id, icon_key)).copied().unwrap_or_default()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn has_icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_key: crate::text::IconCacheKey) -> bool {
-        self.icon_anim_clocks.contains_key(&(id, scope_id, icon_key))
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn icon_playback_clock_mut(&mut self, id: NodeId, scope_id: u64, icon_key: crate::text::IconCacheKey) -> &mut crate::PlaybackClock {
-        self.icon_anim_clocks.entry((id, scope_id, icon_key)).or_default()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn icon_anim_clock_count(&self) -> usize {
-        self.icon_anim_clocks.len()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn scale_settling(&self) -> bool {
-        self.scale_frame.is_some() || self.pixel_snap.easing()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn seen(&self) -> &BitVec {
-        &self.seen
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn was_seen(&self, i: usize, default: bool) -> bool {
-        self.seen.get(i).copied().unwrap_or(default)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn prune_static_scales(&mut self, scene: &Scene) {
-        if !self.static_scales.is_empty() {
-            self.static_scales.retain(|id, _| scene.contains(*id));
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn record_static_scale_target(&mut self, id: NodeId, target: f32) {
-        self.static_scales.insert(id, ScaleSettle::Still(target));
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn tracks_static_scale(&self, id: NodeId) -> bool {
-        self.static_scales.contains_key(&id)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn prune_caches(
-        &mut self,
-        has_cache: bool,
-        scene: &Scene,
-        resident_caches: &mut std::collections::HashMap<u64, u64>,
-    ) {
-        if !has_cache {
-            if !self.node_caches.is_empty() { self.node_caches.clear(); }
-            if !resident_caches.is_empty() { resident_caches.clear(); }
-        } else {
-            if !self.node_caches.is_empty() {
-                self.node_caches.retain(|id, _| scene.contains(*id));
-            }
-            if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
-            }
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn begin_frame(&mut self) {
-        self.keep.frame += 1;
-        self.drawn_rect_wrote = false;
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
-        self.keep.moved.extend(ids);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn note_cycle_other_deadline(&mut self) {
-        self.keep.cycles.other_deadline();
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn take_cycle_check_clock(&mut self) -> Option<f64> {
-        self.keep.cycles.check_clock.take()
-    }
-
-    pub(in crate::runtime) fn take_cycle_check_t(&mut self) -> Option<f64> {
-        self.keep.cycles.check_t.take()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn clear_row_lifts(&mut self) {
-        self.row_lifts.clear();
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn push_row_lift(&mut self, ri: usize, lift: f32) {
-        self.row_lifts.push((ri, lift));
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn row_lifts(&self) -> &[(usize, f32)] {
-        &self.row_lifts
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn dissolve_scratch(&self) -> &[bool] {
-        &self.dissolve_scratch
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn clear_materials(&mut self) {
-        self.materials.clear();
-        self.material_fallbacks.clear();
-        self.has_materials = false;
-        self.wayland_material_blurs.clear();
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        self.windows_material_draws.clear();
-    }
-
-    #[cfg_attr(
-        not(any(
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-            test
-        )),
-        allow(dead_code)
-    )]
-    #[inline]
-    pub(crate) fn has_materials(&self) -> bool {
-        self.has_materials
-    }
-
-    #[inline]
-    pub(crate) fn materials(&self) -> &[crate::system_material::MaterialDraw] {
-        &self.materials
-    }
-
-    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-    #[inline]
-    pub(crate) fn windows_material_draws(&self) -> &[crate::system_material::MaterialDraw] {
-        &self.windows_material_draws
-    }
-
-    #[cfg_attr(
-        not(any(
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-            test
-        )),
-        allow(dead_code)
-    )]
-    #[inline]
-    pub(crate) fn wayland_material_blurs(&self) -> &[crate::system_material::WaylandMaterialBlur] {
-        &self.wayland_material_blurs
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn max_native_materials(&self) -> usize {
-        self.max_native_materials
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn set_max_native_materials(&mut self, max: usize) -> bool {
-        let clamped = crate::system_material::clamp_max_native_materials(max);
-        let changed = self.max_native_materials != clamped;
-        if changed {
-            self.max_native_materials = clamped;
-            self.material_fallback_warned = false;
-        }
-        changed
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn material_fallback(&self, id: NodeId) -> bool {
-        self.material_fallbacks.contains(&id)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn material_fallback_warned(&self) -> bool {
-        self.material_fallback_warned
-    }
-
-    #[inline]
-    pub(crate) fn enable_paint_rank(&mut self) {
-        self.paint_rank = Some(Vec::new());
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn paint_rank(&self, i: usize) -> u32 {
-        self.paint_rank.as_ref().and_then(|r| r.get(i)).copied().unwrap_or(i as u32)
-    }
-
-    #[inline]
-    pub(crate) fn icon_aprons(&self) -> &[[u32; 3]] {
-        &self.icon_aprons
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn quads_copied(&self) -> u64 {
-        self.quads_copied
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn text_quad_count(&self) -> usize {
-        self.text_quads.len()
-    }
 }
 
 #[cfg(test)]

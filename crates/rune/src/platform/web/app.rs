@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::app::{OnWindow, Shared, SharedCore};
 use crate::compose::Compositor;
@@ -23,6 +23,7 @@ pub(super) struct StartedWebApp {
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) fonts: &'static [&'static [u8]],
     pub(super) observability: crate::frame::stage::HostObservability,
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
 }
 
 pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, Waker) -> StartedWebApp>;
@@ -31,6 +32,7 @@ pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, W
 pub(super) struct PendingApp {
     pub(super) title: &'static str,
     pub(super) size: (f32, f32),
+    pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
     pub(super) embedded: bool,
     pub(super) document: bool,
@@ -41,10 +43,13 @@ pub(super) struct PendingApp {
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
     pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded`, told about each frame the page draws.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -63,17 +68,8 @@ pub(super) struct PendingApp {
 }
 
 impl PendingApp {
-    pub(super) fn check(
-        unsupported_window_mode: bool,
-        shared_islands_unsupported: bool,
-    ) -> Result<(), String> {
-        if unsupported_window_mode {
-            return Err("web does not support windowless apps or native window hooks".into());
-        }
-        if shared_islands_unsupported {
-            return Err("web shared-state islands do not support custom compositors, on_frame_drawn, or playground".into());
-        }
-        Ok(())
+    pub(super) fn check<S: 'static>(app: &mut App<S>) -> Result<(), String> {
+        super::web_math::islands::check_pending_web_app(app)
     }
 
     pub(super) fn start(self, fonts: Vec<Vec<u8>>, viewport: (f32, f32), env: Env, wake: Waker, live_wake: Waker) -> StartedWebApp {
@@ -114,7 +110,8 @@ pub(super) trait WebApp {
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
 
-    fn drain_updates(&mut self) -> bool;
+    fn drain_updates(&mut self) -> bool { self.drain_updates_checked().0 }
+    fn drain_updates_checked(&mut self) -> (bool, bool);
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
@@ -128,9 +125,13 @@ pub(super) trait WebApp {
     fn sync_shared_state(&mut self) -> bool { false }
     fn install_state_notify(&mut self, _notify: Box<dyn Fn(u64)>) {}
     fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> { Vec::new() }
-    fn run_on_quit(&mut self);
+    fn has_quit_request(&self) -> bool { false }
+    fn run_on_quit_request(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason);
+    fn run_on_rest(&mut self) -> bool { false }
+    fn run_on_active_trim(&mut self) -> bool { false }
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>>;
+    fn save_dev_state(&mut self) -> Option<Vec<u8>>;
 }
 
 impl dyn WebApp + '_ {
@@ -147,12 +148,20 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.frame(app, dt))
     }
 
-    pub(super) fn covered_wake(&mut self) {
-        self.driver(|rt, app| { rt.covered_wake(app); });
+    pub(super) fn covered_wake(&mut self) -> bool {
+        self.driver(|rt, app| rt.covered_wake(app))
     }
 
     pub(super) fn poll_hidden(&mut self) -> bool {
         self.driver(|rt, app| rt.poll_hidden(app))
+    }
+
+    pub(super) fn resting_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.resting_wake(app))
+    }
+
+    pub(super) fn app_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.app_wake(app))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
@@ -191,11 +200,29 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
+    pub(super) fn deliver_gpu_resource_reads(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.driver(|rt, app| rt.deliver_gpu_resource_reads(app, usage))
+    }
+
+    pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
     pub(super) fn apply_focus(
         &mut self,
         event: &serde_json::Value,
     ) -> super::web_math::platform_events::FocusChange {
         self.driver(|rt, app| super::web_math::platform_events::apply_focus(rt, app, event))
+    }
+
+    pub(super) fn apply_native_view_focus_events(
+        &mut self,
+        events: Vec<crate::native_view::focus::PlatformFocusEvent>,
+    ) -> bool {
+        self.driver(|rt, app| rt.apply_native_view_focus_events(app, events))
     }
 
     pub(super) fn apply_visibility(
@@ -204,6 +231,14 @@ impl dyn WebApp + '_ {
         event: &serde_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction {
         self.driver(|rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
+    }
+
+    pub(super) fn apply_url_change(&mut self, url: &str) -> bool {
+        self.driver(|rt, app| rt.notify_url_change(app, url))
+    }
+
+    pub(super) fn apply_clock_change(&mut self, event: &serde_json::Value) -> bool {
+        self.driver(|rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
     }
 
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
@@ -271,27 +306,24 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.confirm_touch_hold(app, attempt))
     }
 
-    pub(super) fn touch_handle_grab(&mut self, handle: crate::runtime::selection::touch_ui::Handle, x: f32, y: f32) -> bool {
-        self.driver(|rt, _| rt.touch_handle_grab(handle, x, y))
+    pub(super) fn host_touch_hold(&mut self, id: u64) -> bool {
+        self.driver(|rt, app| rt.host_touch_hold(app, id))
+    }
+
+    pub(super) fn touch_handle_grab(&mut self, handle: crate::TouchSelectionHandle, x: f32, y: f32) -> bool {
+        self.rt_mut().touch_handle_grab(handle, x, y)
     }
 
     pub(super) fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.touch_handle_drag(app, x, y))
     }
 
-    pub(super) fn touch_handle_release(&mut self, lifted: bool) -> bool {
-        self.driver(|rt, app| {
-            rt.touch_handle_release();
-            lifted && rt.open_selection_text_menu(app)
-        })
+    pub(super) fn touch_handle_release(&mut self) {
+        self.rt_mut().touch_handle_release();
     }
 
-    pub(super) fn open_selection_text_menu(&mut self) -> bool {
-        self.driver(|rt, app| rt.open_selection_text_menu(app))
-    }
-
-    pub(super) fn host_touch_hold(&mut self, id: u64) -> bool {
-        self.driver(|rt, app| rt.host_touch_hold(app, id))
+    pub(super) fn open_selection_text_menu_at(&mut self, anchor: (f32, f32)) -> bool {
+        self.driver(|rt, app| rt.open_selection_text_menu_at(app, anchor))
     }
 
     pub(super) fn web_focus_field(&mut self) -> bool {
@@ -304,6 +336,10 @@ impl dyn WebApp + '_ {
 
     pub(super) fn web_key(&mut self, event: &serde_json::Value) -> bool {
         self.driver(|rt, app| rt.web_key(app, event))
+    }
+
+    pub(super) fn web_tab_enter(&mut self, backward: bool) -> bool {
+        self.driver(|rt, app| rt.web_tab_enter(app, backward))
     }
 
     pub(super) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
@@ -333,7 +369,11 @@ pub(super) struct TypedWebApp<S: 'static> {
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut crate::Tx)>,
+    on_rest: Option<fn(&mut S, &mut crate::Tx) -> bool>,
+    on_active_trim: Option<fn(&mut S, &mut crate::Tx) -> bool>,
+    unsupported_islands_reason: &'static str,
     #[cfg(debug_assertions)]
     dev_state: Option<crate::app::DevState<S>>,
 }
@@ -346,12 +386,19 @@ impl<S: 'static> TypedWebApp<S> {
         keep_awake: bool,
         #[cfg(debug_assertions)] restore_key: Option<String>,
     ) -> StartFn {
-        let use_shared = app.compositor.is_none() && app.on_frame_drawn.is_none() && app.playground.is_none();
+        let use_shared = super::web_math::islands::app_uses_shared_islands(&app);
+        let unsupported_islands_reason = super::web_math::islands::unsupported_islands_reason(&app);
         let initial_shared = std::mem::take(&mut app.web_islands);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
+        let cpu_first = app.cpu_first;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
+        let on_quit_request = app.on_quit_request;
         let on_quit = app.on_quit;
+        let on_rest = app.on_rest;
+        let on_active_trim = app.on_active_trim;
+        let redraw_key = app.redraw_key.take();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
@@ -375,7 +422,7 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
-            let boxed: Box<dyn WebApp> = if use_shared {
+            let mut boxed: Box<dyn WebApp> = if use_shared {
                 let shared_core = shared.core.clone();
                 let defaults = super::web_math::islands::SharedIslandDefaults {
                     fonts: spec_fonts,
@@ -384,6 +431,7 @@ impl<S: 'static> TypedWebApp<S> {
                     test_id_attribute,
                     web_automation: automation,
                     keep_awake,
+                    cpu_first,
                 };
                 let shared_rt = super::web_math::islands::SharedIslandRuntime::from_primary(
                     rt,
@@ -392,11 +440,16 @@ impl<S: 'static> TypedWebApp<S> {
                     #[cfg(debug_assertions)]
                     dev_state,
                 )
-                .with_on_quit(on_quit);
+                .with_on_quit_request(on_quit_request)
+                .with_on_quit(on_quit)
+                .with_on_rest(on_rest)
+                .with_on_active_trim(on_active_trim)
+                .with_redraw_key(redraw_key);
                 Box::new(SharedWebApp {
                     rt: shared_rt,
                     shared_core,
                     initial_shared,
+                    on_frame_drawn,
                 })
             } else {
                 Box::new(TypedWebApp {
@@ -404,28 +457,41 @@ impl<S: 'static> TypedWebApp<S> {
                     shared,
                     compositor,
                     on_frame_drawn,
+                    on_quit_request,
                     on_quit,
+                    on_rest,
+                    on_active_trim,
+                    unsupported_islands_reason,
                     #[cfg(debug_assertions)]
                     dev_state,
                 })
             };
+            // Drain updates queued before launch (matching native `Host::resume::drain_startup`)
+            // so initial state `S` and `Tx::wake_after` / `Tx::wake_at` deadlines land before
+            // Frame 0 commits for both primary web apps and web islands.
+            {
+                let _no_island = super::panic_hook::enter_no_island();
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                super::super::web_math::drain_web_startup_updates(
+                    &shortcuts,
+                    &mut *boxed,
+                    |app| app.drain_updates(),
+                    |app| app.rt_mut().schedule_pending_wakes(),
+                );
+            }
             StartedWebApp {
                 app: boxed,
                 menus,
                 shortcuts,
                 fonts: spec_fonts,
                 observability,
+                prewarm_shaders,
             }
         })
     }
 
     pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
-        let shared_islands_unsupported = !app.web_islands.is_empty()
-            && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
-        PendingApp::check(
-            !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
-            shared_islands_unsupported,
-        )?;
+        PendingApp::check(&mut app)?;
         let overlay_defaults = app.web_overlay_defaults();
         let initial_overlays = std::mem::take(&mut app.web_overlays);
         let raw_windows = std::mem::take(&mut app.windows);
@@ -443,6 +509,7 @@ impl<S: 'static> TypedWebApp<S> {
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
+        let window_key = app.primary_window_key().to_owned();
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
@@ -451,10 +518,13 @@ impl<S: 'static> TypedWebApp<S> {
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
         let confirm_leave = app.confirm_leave;
+        let ambient_period = app.ambient_period;
+        let unfocused_period = app.unfocused_period;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
         let late_font_urls = std::mem::take(&mut app.late_font_urls);
+        let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
         let on_ready = app.on_ready.take();
         let on_frame_encoded = app.on_frame_encoded.take();
         let same_tab_router = app.same_tab_router.take();
@@ -471,7 +541,7 @@ impl<S: 'static> TypedWebApp<S> {
         let restore_key = dev_state_key.clone();
         let start = Self::build_start(
             app,
-            Some("main".into()),
+            Some(window_key.clone()),
             automation,
             keep_awake,
             #[cfg(debug_assertions)]
@@ -480,6 +550,7 @@ impl<S: 'static> TypedWebApp<S> {
         Ok(PendingApp {
             title,
             size,
+            window_key,
             canvas_id,
             embedded,
             document,
@@ -490,10 +561,13 @@ impl<S: 'static> TypedWebApp<S> {
             srgb_blend,
             keep_awake,
             confirm_leave,
+            ambient_period,
+            unfocused_period,
             cpu_first,
             gpu_loss_policy,
             font_urls,
             late_font_urls,
+            on_demand_fonts,
             on_ready,
             on_frame_encoded,
             same_tab_router,
@@ -518,26 +592,21 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
-    fn drain_updates(&mut self) -> bool {
-        let updates = self.shared.take_updates();
-        let had_updates = !updates.is_empty();
-        for update in updates {
-            self.rt.update_if(update);
-        }
-        had_updates
+    fn drain_updates_checked(&mut self) -> (bool, bool) {
+        super::super::web_math::drain_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
-        let (core, mut driver) = self.rt.split_mut();
-        if !driver.has_on_panic() {
-            return false;
-        }
-        core.invoke_on_panic(&mut driver, report);
-        true
+        self.rt.with_scoped_driver(|core, driver| {
+            if !driver.has_on_panic() {
+                return false;
+            }
+            core.invoke_on_panic(driver, report);
+            true
+        })
     }
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
@@ -555,7 +624,8 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
+        let compositor = self.compositor.as_deref_mut();
+        self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -566,7 +636,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
-            hook(&self.rt);
+            self.rt.in_turn_scope(|rt| hook(rt));
         }
     }
 
@@ -574,16 +644,53 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         clipboard.paste_event(&mut self.rt, content, image.map(pasted_image_fn));
     }
 
-    fn run_on_quit(&mut self) {
+    fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> {
+        super::web_math::islands::reject_queued_web_islands(
+            &self.shared,
+            self.unsupported_islands_reason,
+            |canvas_id, msg| {
+                let target_canvas = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(canvas_id))
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+                super::error(msg, target_canvas.as_ref(), true, false);
+            },
+        );
+        Vec::new()
+    }
+
+    fn has_quit_request(&self) -> bool { self.on_quit_request.is_some() }
+
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        let mut resp = crate::QuitResponse::Quit;
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            self.rt.update(|s, tx| { resp = hook.call(s, reason, tx); });
+        });
+        Some(resp)
+    }
+
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) {
         let Some(f) = self.on_quit else { return };
-        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
             self.rt.update(f);
         });
     }
 
+    fn run_on_rest(&mut self) -> bool {
+        let Some(f) = self.on_rest else { return false };
+        self.rt.update_if(f)
+    }
+
+    fn run_on_active_trim(&mut self) -> bool {
+        let Some(f) = self.on_active_trim else { return false };
+        self.rt.update_if(f)
+    }
+
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>> {
-        self.dev_state.as_ref().map(|ds| ds.save(&self.rt.state))
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        let ds = self.dev_state.as_ref()?;
+        self.rt.in_turn_scope(|rt| Some(ds.save(&rt.state)))
     }
 }
 
@@ -593,6 +700,7 @@ pub(super) struct SharedWebApp<S: 'static> {
     pub(super) rt: super::web_math::islands::SharedIslandRuntime<S>,
     pub(super) shared_core: Arc<SharedCore>,
     pub(super) initial_shared: Vec<(crate::WebIsland<S>, crate::IslandHandle)>,
+    pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
 }
 
 impl<S: 'static> WebApp for SharedWebApp<S> {
@@ -601,7 +709,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.rt.with_driver(f);
     }
-    fn drain_updates(&mut self) -> bool { self.rt.drain_updates() }
+    fn drain_updates_checked(&mut self) -> (bool, bool) { self.rt.drain_updates_checked() }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
@@ -609,11 +717,19 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn compositor_draws_own(&self) -> bool { false }
     fn render_compositor(&mut self, _args: CompositorFrame<'_>) -> bool { false }
     fn release_compositor_gpu(&mut self) {}
-    fn inspect_frame(&mut self) {}
+    fn inspect_frame(&mut self) {
+        if let Some(hook) = self.on_frame_drawn.as_mut() {
+            self.rt.with_runtime_temporarily(|rt| hook(rt));
+        }
+    }
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>) {
         clipboard.paste_event_core(self.rt.rt_mut(), content, image.map(pasted_image_fn));
     }
-    fn run_on_quit(&mut self) { self.rt.run_on_quit(); }
+    fn has_quit_request(&self) -> bool { self.rt.has_quit_request() }
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> { self.rt.run_on_quit_request(reason) }
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) { self.rt.run_on_quit_with_reason(reason); }
+    fn run_on_rest(&mut self) -> bool { self.rt.run_on_rest() }
+    fn run_on_active_trim(&mut self) -> bool { self.rt.run_on_active_trim() }
     fn state_group(&self) -> Option<u64> { Some(self.rt.state_group()) }
     fn sync_shared_state(&mut self) -> bool { self.rt.sync_from_shared() }
     fn install_state_notify(&mut self, notify: Box<dyn Fn(u64)>) { self.rt.set_on_mutate(notify); }
@@ -631,5 +747,5 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
             .collect()
     }
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>> { self.rt.save_dev_state() }
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.rt.save_dev_state() }
 }

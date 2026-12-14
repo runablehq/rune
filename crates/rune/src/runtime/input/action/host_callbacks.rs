@@ -86,13 +86,13 @@ impl RuntimeCore {
         push pub(crate) fn queue_a11y(path: String, act: A11yAct) => Action::A11y(path, act);
         fenced pub(in crate::runtime) fn queue_a11y_fenced(path: String, act: A11yAct) => Action::A11y(path, act);
         #[cfg(test)]
-        push pub(crate) fn queue_a11y_press(path: String) => Action::Press(path, PointerButton::Primary, false, None);
-        fenced pub(in crate::runtime) fn queue_a11y_press_fenced(path: String) => Action::Press(path, PointerButton::Primary, false, None);
-        fenced pub(in crate::runtime) fn queue_a11y_secondary_press_fenced(path: String, ev: PointerEvent) => Action::SecondaryPress(path, ev);
+        push pub(crate) fn queue_a11y_press(path: String) => Action::Press(path, PointerButton::Primary, false, None, 0);
+        fenced pub(in crate::runtime) fn queue_a11y_press_fenced(path: String) => Action::Press(path, PointerButton::Primary, false, None, 0);
+        fenced pub(in crate::runtime) fn queue_a11y_secondary_press_fenced(path: String, ev: PointerEvent) => Action::SecondaryPress(path, ev, 0);
         #[cfg(test)]
-        push pub(crate) fn queue_a11y_link(path: String, link: usize) => Action::Link(path, link, PointerButton::Primary);
-        fenced pub(in crate::runtime) fn queue_a11y_link_fenced(path: String, link: usize) => Action::Link(path, link, PointerButton::Primary);
-        fenced pub(in crate::runtime) fn queue_a11y_link_secondary_fenced(path: String, link: usize, ev: PointerEvent) => Action::LinkSecondary(path, link, ev);
+        push pub(crate) fn queue_a11y_link(path: String, link: usize) => Action::Link(path, link, PointerButton::Primary, false, None, 0);
+        fenced pub(in crate::runtime) fn queue_a11y_link_fenced(path: String, link: usize) => Action::Link(path, link, PointerButton::Primary, false, None, 0);
+        fenced pub(in crate::runtime) fn queue_a11y_link_secondary_fenced(path: String, link: usize, ev: PointerEvent) => Action::LinkSecondary(path, link, ev, false, 0);
     }
 
     pub(crate) fn clear_a11y_proxy_actions(&mut self) {
@@ -193,6 +193,7 @@ impl RuntimeCore {
         };
         let (mut one, stall) = self.begin_update(app);
         if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 f(app.states(), outcome, &mut one);
             })) {

@@ -23,6 +23,8 @@ use report::{
     report_device_lost, should_log_uncaptured,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use report::DIAGNOSTIC_TEST_LOCK;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
 
 /// Shared callback state owned by a [`Gpu`] and cloned into a [`super::Renderer`]'s [`GpuHost`].
@@ -130,6 +132,8 @@ pub(crate) struct GpuCallbacks {
     uncaptured_logged: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pipelines: super::pipelines::cache::WeakCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    image_uploader_key: u64,
     #[cfg(target_arch = "wasm32")]
     pipeline_id: Option<super::pipelines::cache::DeviceId>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -142,6 +146,8 @@ pub(crate) struct GpuCallbacks {
     recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web_canvas_profile: Arc<Mutex<crate::platform::web_math::WebGpuCanvasProfile>>,
 }
 
 /// Host GPU handles and callback state attached to a [`super::Renderer`] for [`crate::compose::Frame`].
@@ -152,6 +158,7 @@ pub(crate) struct GpuCallbacks {
 pub(crate) struct GpuHost {
     pub(super) instance: wgpu::Instance,
     pub(super) adapter: wgpu::Adapter,
+    pub(super) outline_gliding: bool,
     pub(super) callbacks: GpuCallbacks,
     /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
     pub(super) lease: std::sync::Weak<crate::compose::Lease>,
@@ -162,10 +169,14 @@ impl GpuCallbacks {
         device: &wgpu::Device,
         draws_surfaces: bool,
         pipelines: &super::pipelines::cache::DevicePipelineGuard,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        device_key: crate::compose::DeviceKey,
     ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
         let pipelines = pipelines.downgrade();
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_uploader_key = device_key.as_u64();
         #[cfg(target_arch = "wasm32")]
         let pipeline_id = pipelines.id();
         #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +190,7 @@ impl GpuCallbacks {
             device,
             &lost,
             pipelines.clone(),
+            image_uploader_key,
             Arc::clone(&terminal),
             Arc::clone(&clean_drop),
             Arc::clone(&recover),
@@ -191,6 +203,8 @@ impl GpuCallbacks {
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             pipelines,
+            #[cfg(not(target_arch = "wasm32"))]
+            image_uploader_key,
             #[cfg(target_arch = "wasm32")]
             pipeline_id,
             #[cfg(not(target_arch = "wasm32"))]
@@ -203,6 +217,8 @@ impl GpuCallbacks {
             recover,
             #[cfg(target_arch = "wasm32")]
             web: Arc::default(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_canvas_profile: Arc::default(),
         };
         if draws_surfaces {
             callbacks.install_surface_error_policy(device);
@@ -230,6 +246,7 @@ impl GpuCallbacks {
             device,
             &self.lost,
             self.pipelines.clone(),
+            self.image_uploader_key,
             Arc::clone(&self.terminal),
             Arc::clone(&self.clean_drop),
             Arc::clone(&self.recover),
@@ -257,6 +274,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -281,6 +299,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -321,9 +340,24 @@ impl GpuCallbacks {
         Arc::clone(&self.lost)
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn error_gen_flag(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.error_gen)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
         *self.web.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
+        *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
+        *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
     }
 
     /// Re-installs Rune's device-lost and (where enabled) uncaptured-error callbacks on `device`.
@@ -334,6 +368,7 @@ impl GpuCallbacks {
                 device,
                 &self.lost,
                 self.pipelines.clone(),
+                self.image_uploader_key,
                 Arc::clone(&self.terminal),
                 Arc::clone(&self.clean_drop),
                 Arc::clone(&self.recover),
@@ -364,6 +399,7 @@ fn install_lost_callback(
     device: &wgpu::Device,
     lost: &Arc<AtomicBool>,
     pipelines: super::pipelines::cache::WeakCache,
+    image_uploader_key: u64,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
     recover: RecoverHooks,
@@ -373,6 +409,7 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(image_uploader_key);
         if let Some(cache) = pipelines.upgrade() {
             cache.evict();
         }

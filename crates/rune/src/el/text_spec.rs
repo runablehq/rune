@@ -8,6 +8,7 @@ use crate::tok::TextStyle;
 
 mod decorations;
 mod flags;
+mod path;
 mod ranges;
 mod shared_spans;
 mod storage;
@@ -15,6 +16,7 @@ mod style_ref;
 mod text_str;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
+pub use path::{TextAnchor, TextPath};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
@@ -301,11 +303,13 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs for auxiliary text (such as a field's placeholder) whose
     /// bytes differ from this spec's shape-keyed content. Leaves `shape_key` unset without
-    /// consulting [`Self::shape_key_for`], drops content-indexed spans, preserves `redacted` with
-    /// `masked_display = false`, and applies `style`.
+    /// consulting [`Self::shape_key_for`], drops content-indexed spans, no-wrap ranges, and span
+    /// styles, preserves `redacted` with `masked_display = false`, and applies `style`.
     pub(crate) fn as_text_input_unkeyed<'a>(&'a self, content: &'a str, style: TextStyle) -> crate::text::TextInput<'a> {
         let mut out = self.as_text_input_with_key(content, None, false);
         out.spans = &[];
+        out.no_wrap_ranges = &[];
+        out.span_styles = &[];
         out.style = style;
         out
     }
@@ -419,11 +423,59 @@ impl TextSpec {
     /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
     pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
         (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
-            && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
+            && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none() && self.cold.text_path.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+    }
+
+    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
+    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    #[inline]
+    pub(crate) fn reset_for_pool(&mut self) {
+        let Self {
+            content,
+            spans,
+            style_ref,
+            cold,
+            shape_key,
+            color,
+            shape_scale,
+            reveal,
+            max_lines,
+            flags,
+            align,
+            wrap,
+            truncate,
+            truncate_fade,
+            justify,
+            selectable,
+            redacted,
+            exact_lines,
+            by_line,
+            reveal_unit,
+        } = self;
+        *content = TextStr::EMPTY;
+        *spans = SharedSpans::EMPTY;
+        *style_ref = StyleRef::NONE;
+        *cold = Cold::NONE;
+        *shape_key = 0;
+        *color = Color::WHITE;
+        *shape_scale = 0;
+        *reveal = -1.0;
+        *max_lines = 0;
+        *flags = TextFlags::default();
+        *align = Align::Start;
+        *wrap = false;
+        *truncate = false;
+        *truncate_fade = false;
+        *justify = false;
+        *selectable = false;
+        *redacted = false;
+        *exact_lines = true;
+        *by_line = false;
+        *reveal_unit = RevealUnit::Word;
     }
 }
 

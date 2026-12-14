@@ -58,7 +58,7 @@ pub(in crate::window) enum GpuJob {
     /// `allow_software`: whether a software adapter (WARP) may be accepted if hardware fails;
     /// false for automatic idle and cosmetic-only hardware probes, true for hard `NeedsGpu`
     /// escalation or explicit adapter overrides.
-    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<Vec<crate::render::Instance>>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
+    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<super::WarmInstances>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
     /// It failed `TRIES` times: the window stays on the CPU.
     Failed,
 }
@@ -89,6 +89,33 @@ unsafe impl Send for Prepared {}
 impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. }) }
+
+    /// Drains, detaches the worker-owned memory DC, and joins any active Win32 CPU present worker
+    /// strictly before `DestroyWindow` or fast-exit window teardown.
+    pub(in crate::window) fn shutdown_cpu_presenter(&mut self) {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => {
+                cpu.presenter.shutdown_free_later();
+            }
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {}
+        }
+    }
+
+    /// Consumes any pending off-thread Win32 CPU `BitBlt` failure wake and latches `backing_lost`
+    /// so the next draw recovers with a full synchronous `Blit::All`.
+    pub(in crate::window) fn take_cpu_present_failed_wake(&mut self) -> bool {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => {
+                if cpu.presenter.take_failed_wake() {
+                    cpu.backing_lost = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => false,
+        }
+    }
 
     /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation (skipped
     /// during `HandingOver`, when the GPU renderer owns `resident_caches`).
@@ -227,7 +254,6 @@ pub(crate) const fn vrr_alpha_mode(
 /// back to `Opaque` after `OPAQUE_AFTER`: true for transparent windows (whose swap-chain alpha
 /// mode is fixed by window transparency) and NVIDIA DirectComposition surfaces (`vrr_guard`),
 /// whenever the configured surface actually composites `PreMultiplied`.
-#[cfg(any(feature = "media", test))]
 pub(crate) const fn hold_premultiplied(
     transparent: bool,
     vendor: u32,

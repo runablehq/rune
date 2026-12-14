@@ -18,6 +18,15 @@ pub enum LoopKind {
     Rotation,
     /// A `Rotation` sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
     RotationPaced { fps: f32 },
+    /// Clockwise sweep of a conic gradient's start angle (`0..TAU` radians per period) without
+    /// rotating the element, its children, or its hit area.
+    ConicAngle,
+    /// A `ConicAngle` loop sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
+    ConicAnglePaced { fps: f32 },
+    /// Advances a dashed border's phase by one dash+gap cycle (`0..1` normalized) per period.
+    DashPhase,
+    /// A `DashPhase` loop sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
+    DashPhasePaced { fps: f32 },
     /// An eased one-way sweep that wraps, in fractions of the node's own size (an
     /// indeterminate progress segment). Descendants and hit tests follow it.
     Slide { from: [f32; 2], to: [f32; 2] },
@@ -35,35 +44,56 @@ pub struct LoopSpec {
     /// Keeps the loop running under reduced motion ([`Self::essential`]); `false` from every
     /// constructor.
     pub essential: bool,
+    /// Advances a finite track across dropped app-clock time (stalls, late frames, hidden gaps)
+    /// via [`LoopTrack::advance`] so real-time countdowns stay locked to clock deadlines; `false`
+    /// from every constructor (periodic loops always catch up).
+    pub follow_clock: bool,
 }
 
 impl LoopSpec {
     pub fn sequence(frames: Sequence) -> Self {
-        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Sequence(frames), essential: false }
+        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Sequence(frames), essential: false, follow_clock: false }
     }
     /// A box-shadow keyframe sequence ([`ShadowSequence`]) driving offset, blur, spread and alpha.
     pub fn shadow(frames: ShadowSequence) -> Self {
-        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Shadow(frames), essential: false }
+        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Shadow(frames), essential: false, follow_clock: false }
     }
     pub fn cycle(cycle: Cycle) -> Self {
-        Self { period: f64::from(cycle.period), delay: 0.0, kind: LoopKind::OpacityCycle(cycle), essential: false }
+        Self { period: f64::from(cycle.period), delay: 0.0, kind: LoopKind::OpacityCycle(cycle), essential: false, follow_clock: false }
     }
     pub const fn opacity(period: f64, delay: f64, low: f32, high: f32) -> Self {
-        Self { period, delay, kind: LoopKind::Opacity { low, high }, essential: false }
+        Self { period, delay, kind: LoopKind::Opacity { low, high }, essential: false, follow_clock: false }
     }
     /// Smoothly pulse scale between `low` and `high` over `period` seconds (eased triangle wave).
     /// Under Reduce Motion it holds `low` (unless [`Self::essential`]); removing it cools smoothly
     /// toward `1.0`.
     pub const fn scale(period: f64, delay: f64, low: f32, high: f32) -> Self {
-        Self { period, delay, kind: LoopKind::Scale { low, high }, essential: false }
+        Self { period, delay, kind: LoopKind::Scale { low, high }, essential: false, follow_clock: false }
     }
     pub const fn rotation(period: f64) -> Self {
-        Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false }
+        Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false, follow_clock: false }
+    }
+    /// Sweeps a conic gradient's start angle clockwise by a full turn (`TAU` radians) every
+    /// `period` seconds, added on top of the element's authored `from_angle` without rotating the
+    /// element, its children, or its hit area.
+    ///
+    /// Reduced motion holds the rest angle (`0.0` offset) unless [`Self::essential`] is set.
+    /// Supports [`Self::fps`] pacing and finite turn counts via [`LoopTrack::with_times`].
+    pub const fn conic_angle(period: f64) -> Self {
+        Self { period, delay: 0.0, kind: LoopKind::ConicAngle, essential: false, follow_clock: false }
+    }
+    /// Marches a dashed border's phase forward by one dash+gap cycle every `period` seconds, added
+    /// on top of the element's authored dash phase.
+    ///
+    /// Reduced motion holds the rest phase (`0.0` offset) unless [`Self::essential`] is set.
+    /// Supports [`Self::fps`] pacing and finite cycle counts via [`LoopTrack::with_times`].
+    pub const fn dash_phase(period: f64) -> Self {
+        Self { period, delay: 0.0, kind: LoopKind::DashPhase, essential: false, follow_clock: false }
     }
     /// Reduced motion holds the sweep's midpoint (unless [`Self::essential`]); removal cools it
     /// back to no offset.
     pub const fn slide(period: f64, from: [f32; 2], to: [f32; 2]) -> Self {
-        Self { period, delay: 0.0, kind: LoopKind::Slide { from, to }, essential: false }
+        Self { period, delay: 0.0, kind: LoopKind::Slide { from, to }, essential: false, follow_clock: false }
     }
     /// Keeps this loop running, at its own rate, while the window reduces motion. For indicators
     /// of ongoing work (a spinner, a loader ring, a "working" shimmer), which read as stalled when
@@ -87,6 +117,15 @@ impl LoopSpec {
     #[must_use]
     pub const fn essential(mut self, on: bool) -> Self {
         self.essential = on;
+        self
+    }
+    /// Keeps a finite loop aligned with the app clock across stalls, late frames, and hidden gaps
+    /// via [`LoopTrack::advance`] instead of clamping its elapsed progress to the per-frame
+    /// animation cap. Periodic loops always follow the app clock.
+    #[inline]
+    #[must_use]
+    pub const fn follow_clock(mut self, on: bool) -> Self {
+        self.follow_clock = on;
         self
     }
     /// Whether reduced motion holds this loop at its calm pose: `reduced_motion` is on and the
@@ -129,6 +168,20 @@ impl LoopSpec {
                     LoopKind::Rotation
                 } else {
                     LoopKind::RotationPaced { fps: hz }
+                };
+            }
+            LoopKind::ConicAngle | LoopKind::ConicAnglePaced { .. } => {
+                self.kind = if hz == Cycle::DISPLAY_RATE {
+                    LoopKind::ConicAngle
+                } else {
+                    LoopKind::ConicAnglePaced { fps: hz }
+                };
+            }
+            LoopKind::DashPhase | LoopKind::DashPhasePaced { .. } => {
+                self.kind = if hz == Cycle::DISPLAY_RATE {
+                    LoopKind::DashPhase
+                } else {
+                    LoopKind::DashPhasePaced { fps: hz }
                 };
             }
             LoopKind::OpacityCycle(mut cycle) => {
@@ -198,10 +251,21 @@ const fn is_slide(kind: LoopKind) -> bool {
     matches!(kind, LoopKind::Slide { .. } | LoopKind::SlideEased { .. } | LoopKind::SlidePaced { .. })
 }
 
+const fn supports_times(kind: LoopKind) -> bool {
+    is_slide(kind)
+        || matches!(
+            kind,
+            LoopKind::ConicAngle
+                | LoopKind::ConicAnglePaced { .. }
+                | LoopKind::DashPhase
+                | LoopKind::DashPhasePaced { .. }
+        )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LoopTrack {
     spec: LoopSpec,
-    /// Finite repetition count for slide loops (`Slide` / `SlideEased` / `SlidePaced`); `None` repeats forever.
+    /// Finite repetition count for slide, conic-angle, and dash-phase loops; `None` repeats forever.
     times: Option<u32>,
     phase: Phase,
     phase0: f64,
@@ -246,7 +310,7 @@ impl LoopTrack {
     pub fn with_times(spec: LoopSpec, times: u32, now: f64) -> Self {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
-        let times = is_slide(spec.kind).then_some(times);
+        let times = supports_times(spec.kind).then_some(times);
         let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: now + spec.delay } };
         Self { spec, times, phase, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
@@ -278,7 +342,14 @@ impl LoopTrack {
     /// ```
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
         let ignores_envelope = match self.spec.kind {
-            LoopKind::OpacityCycle(_) | LoopKind::Rotation | LoopKind::RotationPaced { .. } | LoopKind::Opacity { .. } => true,
+            LoopKind::OpacityCycle(_)
+            | LoopKind::Rotation
+            | LoopKind::RotationPaced { .. }
+            | LoopKind::ConicAngle
+            | LoopKind::ConicAnglePaced { .. }
+            | LoopKind::DashPhase
+            | LoopKind::DashPhasePaced { .. }
+            | LoopKind::Opacity { .. } => true,
             LoopKind::Sequence(frames) => !frames.is_repeating(),
             LoopKind::Shadow(frames) => !frames.is_repeating(),
             _ => false,
@@ -307,11 +378,11 @@ impl LoopTrack {
     pub fn is_finite(&self) -> bool {
         matches!(self.spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
             || matches!(self.spec.kind, LoopKind::Shadow(frames) if !frames.is_repeating())
-            || (is_slide(self.spec.kind) && self.times.is_some())
+            || (supports_times(self.spec.kind) && self.times.is_some())
     }
     fn total_duration(&self) -> f64 {
         match self.times {
-            Some(n) if is_slide(self.spec.kind) => self.spec.period * f64::from(n),
+            Some(n) if supports_times(self.spec.kind) => self.spec.period * f64::from(n),
             _ => self.spec.period,
         }
     }
@@ -322,7 +393,7 @@ impl LoopTrack {
             Phase::Done => return 1.0,
         };
         if self.is_finite() {
-            if is_slide(self.spec.kind) {
+            if supports_times(self.spec.kind) {
                 let n = self.times.unwrap_or(0);
                 if n == 0 { return 1.0; }
                 let elapsed = now - since;
@@ -350,16 +421,27 @@ impl LoopTrack {
     /// assert!(track.active(1.5));
     /// ```
     pub fn retime_with_times(&mut self, spec: LoopSpec, times: Option<u32>, now: f64) {
+        self.retime_with_times_at(spec, times, now, now);
+    }
+    /// Like [`Self::retime_with_times`], but starts any restarted finite track at `start`
+    /// (the frame's presented time) while preserving a periodic track's phase at `now`.
+    pub fn retime_with_times_at(
+        &mut self,
+        spec: LoopSpec,
+        times: Option<u32>,
+        now: f64,
+        start: f64,
+    ) {
         assert!(spec.period.is_finite() && spec.period > 0.0);
-        let times = times.filter(|_| is_slide(spec.kind));
+        let times = times.filter(|_| supports_times(spec.kind));
         if self.spec == spec && self.times == times { return; }
         let new_finite = matches!(spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
             || matches!(spec.kind, LoopKind::Shadow(frames) if !frames.is_repeating())
             || times.is_some();
         if self.is_finite() || new_finite {
             *self = match times {
-                Some(n) => Self::with_times(spec, n, now),
-                None => Self::new(spec, now),
+                Some(n) => Self::with_times(spec, n, start),
+                None => Self::new(spec, start),
             };
             return;
         }
@@ -394,10 +476,15 @@ impl LoopTrack {
         if let Phase::Playing { since } = &mut self.phase { *since += delta; }
         self.amplitude.shift(delta);
     }
-    /// Moves a periodic loop `dt` further along its rhythm, for time its clock didn't see; a
-    /// loop still waiting starts `dt` sooner. Finite tracks keep their place.
+    /// Moves a periodic loop — or a finite track opted in via [`LoopSpec::follow_clock`] — `dt`
+    /// further along its timeline for time its clock didn't see; a loop still waiting starts `dt`
+    /// sooner. Other finite tracks keep their place.
     pub fn advance(&mut self, dt: f64) {
-        if !self.is_finite() && let Phase::Playing { since } = &mut self.phase { *since -= dt; }
+        if (!self.is_finite() || self.spec.follow_clock)
+            && let Phase::Playing { since } = &mut self.phase
+        {
+            *since -= dt;
+        }
     }
     /// Lands a finite track at its end pose (an explicit settle, or reduced motion holding it);
     /// periodic loops keep their phase.
@@ -480,6 +567,8 @@ impl LoopTrack {
         match self.spec.kind {
             LoopKind::OpacityCycle(c) => c.frame_interval(),
             LoopKind::RotationPaced { fps }
+            | LoopKind::ConicAnglePaced { fps }
+            | LoopKind::DashPhasePaced { fps }
             | LoopKind::ScalePaced { fps, .. }
             | LoopKind::SlidePaced { fps, .. } => {
                 let hz = normalize_fps(fps);
@@ -508,7 +597,11 @@ impl LoopTrack {
         match self.spec.kind {
             LoopKind::Sequence(_) => self.pose(now, reduced).unwrap().opacity,
             LoopKind::OpacityCycle(c) => if reduced { c.still } else { c.sample(wall) },
-            LoopKind::Rotation | LoopKind::RotationPaced { .. } => phase * core::f32::consts::TAU,
+            LoopKind::Rotation
+            | LoopKind::RotationPaced { .. }
+            | LoopKind::ConicAngle
+            | LoopKind::ConicAnglePaced { .. } => phase * core::f32::consts::TAU,
+            LoopKind::DashPhase | LoopKind::DashPhasePaced { .. } => phase,
             LoopKind::Slide { .. } | LoopKind::SlideEased { .. } | LoopKind::SlidePaced { .. }
             | LoopKind::Scale { .. } | LoopKind::ScalePaced { .. }
             | LoopKind::Shadow(_) => 1.0,

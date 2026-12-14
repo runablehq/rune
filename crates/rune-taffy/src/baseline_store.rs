@@ -392,6 +392,11 @@ impl BaselineLayoutStore {
         None
     }
 
+    /// Upstream `taffy::TaffyTree` does not expose cached container baselines; no-op under
+    /// `--features baseline-taffy`.
+    #[inline]
+    pub fn set_first_baseline(&mut self, _id: SlotId, _baseline: Option<f32>) {}
+
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let &s = self.by_key.get(&key)?;
@@ -414,6 +419,10 @@ impl BaselineLayoutStore {
         self.tree.set_style(slot.taffy_id, style.to_style()).unwrap();
         slot.style = style;
         slot.mutated = true;
+    }
+
+    pub fn restore_style_after_subtree(&mut self, id: SlotId, style: CompactStyle) {
+        self.set_style_and_mark_ancestors(id, style, core::iter::empty());
     }
 
     pub fn mark_dirty_and_ancestors(&mut self, id: SlotId, _ancestors: impl IntoIterator<Item = SlotId>) {

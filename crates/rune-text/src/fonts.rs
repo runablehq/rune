@@ -7,11 +7,14 @@ pub(crate) mod default_fonts;
 pub mod face_weights;
 pub(crate) mod fallback;
 pub(crate) mod families;
+pub(crate) mod family_features;
 #[doc(hidden)]
 pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
 pub(crate) mod lazy_pua;
+#[doc(hidden)]
+pub mod on_demand;
 pub(crate) mod optical_scale;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]

@@ -12,6 +12,8 @@ use crate::text::Atlas;
 mod device;
 mod facade;
 mod gpu_loss;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use gpu_loss::DIAGNOSTIC_TEST_LOCK;
 pub(crate) mod loss_latch;
 mod offscreen;
 #[cfg(target_os = "macos")]
@@ -36,7 +38,6 @@ pub(crate) mod gpu_events;
 pub mod residency {
     pub use rune_render::residency::*;
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn publish_frame_residency_if_enabled(
         renderer: &super::Renderer,
@@ -78,6 +79,8 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_rect_fast_tests;
+#[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
 mod draw_triangle_pinned_tests;
@@ -93,6 +96,10 @@ mod image_plain_view_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
+mod image_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
@@ -145,7 +152,7 @@ pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
 
 pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
-pub(crate) use rune_render::ATLAS_START_ROWS;
+pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
@@ -175,7 +182,10 @@ pub(crate) use rune_render::backdrop_blur_visible;
 pub use rune_render::builtin_wgsl_hash;
 pub(crate) use rune_render::corner_extent;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::damage_restore_via_copy;
+pub(crate) use rune_render::{
+    CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
+    scroll_blit_fits,
+};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;
@@ -200,9 +210,31 @@ pub(crate) use rune_render::report_pinned;
 pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::backdrop_blur::filter::backdrop_filter_composite_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::backdrop_blur::filter_composite_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::affine::source as affine_layer_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::scroll_fade_blur::{
+    composite_source as scroll_fade_blur_composite_wgsl,
+    pass1_source as scroll_fade_blur_pass1_wgsl,
+    scroll_fade_blur_composite_abi_hash,
+    scroll_fade_blur_pass1_abi_hash,
+};
+pub(crate) use rune_render::BlurCohortSlot;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::uber_shader_identity;
-#[cfg(target_os = "android")]
-pub(crate) use rune_render::validate_vulkan_cache_dir;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[allow(unused_imports)]
 pub(crate) use rune_render::vulkan_shader_fingerprint;
@@ -300,6 +332,54 @@ pub struct Renderer {
     pub(crate) core: rune_render::RendererCore,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
+}
+
+impl Renderer {
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_gray(device);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        self.core.make_image_fast(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        self.core.make_backdrop_filter_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        self.core.make_affine_layer(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        self.core.make_layer_mask(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_pass1(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_composite(device);
+    }
 }
 
 #[cfg(test)]

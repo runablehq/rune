@@ -111,6 +111,9 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
     pub(in crate::runtime) has_screen_units: bool,
+    /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
+    /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
+    pub(in crate::runtime) awaiting_elision: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
@@ -208,6 +211,7 @@ impl RuntimeCore {
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.system_invert_colors,
                 self.env.system_dark,
             )
                 .hash(&mut h);
@@ -302,7 +306,8 @@ impl RuntimeCore {
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
-                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
+                    || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text().is_some_and(|t| t.cold.live.is_some())
@@ -317,9 +322,9 @@ impl RuntimeCore {
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
-                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y] {
+                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
                             ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }

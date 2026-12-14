@@ -28,6 +28,72 @@ impl Atlas {
         self.sparse(page).is_some_and(SparsePage::has_masks)
     }
 
+    /// Process-wide non-zero epoch of glyph atlas `page` (bumped on eviction or clear; `0` if
+    /// `page` does not exist), so the renderer can verify an old GPU texture still holds the
+    /// same page's previously uploaded rows before copying them GPU-to-GPU on growth.
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_epoch(&self, page: usize) -> u64 {
+        u16::try_from(page).map_or(0, |p| self.page_gen(p))
+    }
+
+    /// Whether `page` is already marked for a full sparse resend (e.g. after `invalidate()`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_needs_full_resend(&self, page: usize) -> bool {
+        self.sparse(page).is_some_and(|s| s.full_resend || s.resent_by_atlas)
+    }
+
+    /// Monotonic per-page content revision incremented on every glyph/icon mask write or GPU fill
+    /// reservation on `page` (`0` when empty or absent).
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_content_rev(&self, page: usize) -> u64 {
+        if page == 0 {
+            self.page0_rev
+        } else {
+            self.pages.get(page - 1).map_or(0, |p| p.content_rev)
+        }
+    }
+
+    /// Latest `page_content_rev(page)` whose pending uploads and GPU fills were all drained.
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_drained_rev(&self, page: usize) -> u64 {
+        if page == 0 {
+            self.page0_drained_rev
+        } else {
+            self.pages.get(page - 1).map_or(0, |p| p.drained_rev)
+        }
+    }
+
+    /// Whether `page` currently has queued GPU fills waiting for `take_fills`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_has_pending_fills(&self, page: usize) -> bool {
+        self.fills.get(page).is_some_and(|q| !q.is_empty())
+    }
+
+    #[inline]
+    pub(in crate::atlas) fn bump_page_rev(&mut self, page: usize) {
+        if page == 0 {
+            self.page0_rev = self.page0_rev.wrapping_add(1).max(1);
+        } else if let Some(p) = self.pages.get_mut(page - 1) {
+            p.content_rev = p.content_rev.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    pub(in crate::atlas) fn maybe_mark_page_drained(&mut self, page: usize) {
+        if !self.page_needs_upload(page) && !self.page_has_pending_fills(page) {
+            if page == 0 {
+                self.page0_drained_rev = self.page0_rev;
+            } else if let Some(p) = self.pages.get_mut(page - 1) {
+                p.drained_rev = p.content_rev;
+            }
+        }
+    }
+
     /// Whether `page` has pending GPU uploads (either CPU dirty rows or staged sparse masks).
     #[doc(hidden)]
     pub fn page_needs_upload(&self, page: usize) -> bool {
@@ -74,6 +140,7 @@ impl Atlas {
             };
             sparse.push(x, y, w, h, false, mask);
             *dirty = union_rows(*dirty, Some((y - 1, y + h + 1)));
+            self.bump_page_rev(page);
             self.sync_gauge();
             return;
         }
@@ -99,6 +166,7 @@ impl Atlas {
         let bot = (y + h) as usize * ATLAS_SIZE as usize;
         data[bot + x0..bot + x1].fill(0);
         sparse.record_cpu_slot(x, y, w, h, false);
+        self.bump_page_rev(page);
         self.sync_gauge();
         self.mark_dirty_rect(page, (x - 1, y - 1, x + w + 1, y + h + 1));
     }
@@ -181,6 +249,9 @@ impl Atlas {
     /// Drains GPU uploads for `page` when its flat `page.data` is empty (GPU-backed mode).
     /// Calls `upload(x, y, w, h, bytes)` for each dirty or resent sparse mask, clears dirty
     /// state, advances `upload_gen`, and re-queues Windfoil GPU fills if a full-page resend ran.
+    ///
+    /// Returns `true` when the drain was not strictly append-only (full-page resend, external dirty
+    /// rows, or an in-place slot overwrite such as `write_bordered`).
     #[doc(hidden)]
     pub fn drain_sparse_uploads(
         &mut self,
@@ -188,13 +259,13 @@ impl Atlas {
         force_full: bool,
         scratch: &mut Vec<u8>,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) {
+    ) -> bool {
         let (dirty, dirty_rect, shelf, sparse) = if page == 0 {
             (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf, &mut p.sparse)
         } else {
-            return;
+            return false;
         };
         let raw_dirty = dirty.take();
         let tracked = dirty_rect.take();
@@ -205,11 +276,11 @@ impl Atlas {
         }
         let external_dirty = clamped.is_some() && !sparse.has_pending_work() && !force_full;
         if !force_full && !sparse.has_pending_work() && clamped.is_none() {
-            return;
+            return false;
         }
         let resend = force_full || sparse.full_resend || external_dirty;
         let full_rows = union_rows(clamped, shelf.used_rows());
-        let did_full = sparse.drain_uploads(resend, scratch, &mut upload);
+        let (did_full, sparse_overwrote) = sparse.drain_uploads(resend, scratch, &mut upload);
         if did_full {
             if let Some(rows) = full_rows {
                 self.rows_uploaded(page, rows);
@@ -219,7 +290,9 @@ impl Atlas {
         } else {
             self.bump_upload_gen();
         }
+        self.maybe_mark_page_drained(page);
         self.sync_gauge();
+        did_full || sparse_overwrote || external_dirty
     }
 
     /// Copies tightly packed `w × h` coverage bytes for the mask at `(x, y)` on `page`, reading
@@ -283,6 +356,7 @@ impl Atlas {
         if gpu && !sparse.external_data && data.is_empty() {
             sparse.update_bordered(ax, ay, px, cov);
             *dirty = union_rows(*dirty, Some((y0, y1)));
+            self.bump_page_rev(page);
             self.sync_gauge();
             return;
         }
@@ -302,6 +376,7 @@ impl Atlas {
             data[line + (ax + side) as usize] = 0;
         }
         mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+        self.bump_page_rev(page);
     }
 }
 

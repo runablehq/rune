@@ -17,14 +17,19 @@ pub(crate) mod panic;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
+pub(crate) mod raf_wake;
 pub(crate) mod startup;
+pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
+pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
-    SurfaceHealthEffect, SurfaceHealthEvent, needs_ready_yield,
+    SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, gpu_reveal_needs_redraw,
+    initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
+    should_unconfigure_web_surface, web_surface_covered,
 };
 
 /// The canvas's size in device pixels. `css` is the canvas's CSS box and `reported` what winit
@@ -150,22 +155,65 @@ pub(crate) fn select_surface_alpha(
     SurfaceAlpha { mode: default_mode, transparent: false }
 }
 
-/// Surface texture usages for a web canvas.
+/// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebGpuCanvasProfile {
+    pub format_override: Option<wgpu::TextureFormat>,
+    pub allow_copy_usage: bool,
+}
+
+impl Default for WebGpuCanvasProfile {
+    fn default() -> Self {
+        Self { format_override: None, allow_copy_usage: true }
+    }
+}
+
+/// Resolves the base surface format for `backend`, honoring `profile.format_override` on
+/// `BrowserWebGpu` when supported by the surface capabilities.
+pub(crate) fn resolve_preferred_surface_format(
+    default_format: wgpu::TextureFormat,
+    supported: &[wgpu::TextureFormat],
+    backend: wgpu::Backend,
+    profile: WebGpuCanvasProfile,
+) -> wgpu::TextureFormat {
+    if backend == wgpu::Backend::BrowserWebGpu
+        && let Some(override_fmt) = profile.format_override
+        && supported.contains(&override_fmt)
+    {
+        return override_fmt;
+    }
+    default_format
+}
+
+/// Surface texture usages for a web canvas, honoring `profile.allow_copy_usage` on WebGPU.
 ///
-/// WebGPU canvases accept `COPY_DST` (for retained loop-only frames) and `COPY_SRC` (for backdrop
-/// copies in `ActivePass::split` and drift readback) even though wgpu's capabilities report only
-/// `RENDER_ATTACHMENT`. WebGL2 runs through `wgpu-core`, which rejects any usage absent from
-/// `caps_usages`.
+/// WebGPU canvases normally accept `COPY_DST` (retained loop-only frames) and `COPY_SRC`
+/// (backdrop copies and drift readback) even though wgpu's capabilities report only
+/// `RENDER_ATTACHMENT`. When the detached-canvas probe only passed without copy usages,
+/// `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`. WebGL2 runs through
+/// `wgpu-core`, which rejects any usage absent from `caps_usages`.
+pub(crate) fn surface_usage_with_profile(
+    caps_usages: wgpu::TextureUsages,
+    backend: wgpu::Backend,
+    profile: WebGpuCanvasProfile,
+) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if backend == wgpu::Backend::BrowserWebGpu {
+        if profile.allow_copy_usage {
+            usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+        }
+    } else {
+        usage |= caps_usages & wgpu::TextureUsages::COPY_SRC;
+    }
+    usage
+}
+
+/// Default surface texture usages for a web canvas (full WebGPU copy usages enabled).
 pub(crate) fn surface_usage(
     caps_usages: wgpu::TextureUsages,
     backend: wgpu::Backend,
 ) -> wgpu::TextureUsages {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | (caps_usages & wgpu::TextureUsages::COPY_SRC);
-    if backend == wgpu::Backend::BrowserWebGpu {
-        usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-    }
-    usage
+    surface_usage_with_profile(caps_usages, backend, WebGpuCanvasProfile::default())
 }
 
 /// Whether `backend` requires explicit `Device::poll` calls to deliver `on_submitted_work_done`
@@ -504,16 +552,33 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let transparent = app.window_options.transparent;
     let color_scheme = app.color_scheme;
     let confirm_leave = app.confirm_leave;
+    let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     let spec_fonts = app.spec.fonts;
     let (spec, mut state, shared, runtime) = app.into_parts(None);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        ds.restore(&mut state, bytes);
+        if let Some(scope) = runtime.turn_scope {
+            struct ScopeGuard<'a, S: 'static> {
+                state: &'a mut S,
+                scope: crate::app::TurnScope<S>,
+            }
+            impl<S: 'static> Drop for ScopeGuard<'_, S> {
+                fn drop(&mut self) {
+                    self.scope.leave(self.state, None);
+                }
+            }
+            scope.enter(&mut *state, None);
+            let guard = ScopeGuard { state: &mut *state, scope };
+            ds.restore(guard.state, bytes);
+        } else {
+            ds.restore(&mut state, bytes);
+        }
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
+    rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
     rt.core_mut().host.confirm_leave.seed(confirm_leave);
     // Live values wake on their own lane so a value already drawn in the frame that published
@@ -545,6 +610,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let transparent = app.window_options.transparent;
         let color_scheme = app.color_scheme;
         let confirm_leave = app.confirm_leave;
+        let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
         let compositor = app.compositor.take();
         let on_frame_drawn = app.on_frame_drawn.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -552,6 +618,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
         rt.core_mut().transparent = transparent;
+        rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
         rt.core_mut().host.confirm_leave.seed(confirm_leave);
         // Live values wake on their own lane so a value already drawn in the frame that published
@@ -565,6 +632,51 @@ pub(crate) fn start_web_runtime<S: 'static>(
         rt.track_marks = compositor.is_some();
         (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
+}
+
+/// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
+/// returning whether any updates were present.
+pub(crate) fn drain_runtime_updates<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> bool {
+    drain_runtime_updates_checked(rt, shared).0
+}
+
+/// Drains queued `AppHandle::update` / `update_if` closures and returns `(had_updates, any_changed)`
+/// so quiet no-op `update_if` batches never discard real `update_if` stale results.
+pub(crate) fn drain_runtime_updates_checked<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> (bool, bool) {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    let mut any_changed = false;
+    for update in updates {
+        any_changed |= rt.update_if(update);
+    }
+    (had_updates, any_changed)
+}
+
+/// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
+/// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /
+/// `Tx::wake_at` deadlines onto the runtime clock so they arm `ControlFlow::WaitUntil` before
+/// Frame 0 commits (matching native `Host::resume`'s `drain_startup`).
+pub(crate) fn drain_web_startup_updates<T: ?Sized>(
+    shortcuts: &crate::shortcuts::Guard,
+    target: &mut T,
+    drain_updates: impl FnOnce(&mut T) -> bool,
+    schedule_pending_wakes: impl FnOnce(&mut T),
+) -> bool {
+    shortcuts.drain();
+    let had_updates = {
+        let _receiving = shortcuts.receiving();
+        drain_updates(target)
+    };
+    if had_updates {
+        schedule_pending_wakes(target);
+    }
+    had_updates
 }
 
 /// Chooses the web touch hold policy from whether the browser dispatches live touch
@@ -715,6 +827,9 @@ pub(crate) fn step_resize_redraw(state: &mut ResizeRedraw, event: ResizeRedrawEv
 #[cfg(test)]
 #[path = "web_math_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "web_math_dpr_tests.rs"]
+mod dpr_tests;
 
 #[cfg(test)]
 #[path = "web_startup_tests.rs"]

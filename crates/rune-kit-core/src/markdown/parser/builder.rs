@@ -115,6 +115,7 @@ pub(super) struct Builder {
     pub(super) root_start: usize,
     pub(super) cuts: Vec<Cut>,
     pub(super) autolink: bool,
+    pub(super) autolink_code: bool,
     pub(super) image_starts: Vec<usize>,
     pub(super) image_ranges: Vec<(usize, usize)>,
     /// Each open image's source and title, beside `image_starts`.
@@ -124,7 +125,7 @@ pub(super) struct Builder {
 }
 
 impl Builder {
-    pub(super) fn new(autolink: bool) -> Self {
+    pub(super) fn new(autolink: bool, autolink_code: bool) -> Self {
         Builder {
             stack: vec![(Container::Root, Vec::new(), Vec::new())],
             quote_slots: Vec::new(),
@@ -141,6 +142,7 @@ impl Builder {
             root_start: 0,
             cuts: Vec::new(),
             autolink,
+            autolink_code,
             image_starts: Vec::new(),
             image_ranges: Vec::new(),
             image_dests: Vec::new(),
@@ -277,7 +279,7 @@ impl Builder {
                     Fence::Mermaid(closed) => (Some("mermaid".into()), closed),
                     Fence::Diff(_) => unreachable!(),
                 };
-                let coloured = if closed || line_ended { code.len() } else { code.rfind('\n').unwrap_or(0) };
+                let coloured = if closed || line_ended { code.len() } else { code.rfind('\n').map_or(0, |i| i + 1) };
                 self.sources.push(Source { lang, len: code.len(), coloured, open: !closed });
                 BlockMap::Code(map)
             }
@@ -317,8 +319,8 @@ impl Builder {
                     (a < b).then_some((a, b))
                 })
                 .collect();
-            if self.autolink {
-                autolink_inline(&mut inl, &images);
+            if self.autolink || self.autolink_code {
+                autolink_inline(&mut inl, &images, self.autolink, self.autolink_code);
             }
             if !images.is_empty() {
                 map.set_images(&images);

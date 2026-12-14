@@ -29,6 +29,14 @@ pub(crate) struct SharedCore {
     /// recent `OverlayHandle::set_inhibit_shortcuts`), readable immediately before the event loop
     /// applies it.
     pub(in crate::overlay) inhibit_shortcuts: AtomicBool,
+    /// Latest requested `suspend_during_file_dialog` policy
+    /// (`OverlaySpec::suspend_during_file_dialog` or the most recent
+    /// `OverlayHandle::set_suspend_during_file_dialog`), readable immediately before the event loop
+    /// applies it.
+    pub(in crate::overlay) suspend_during_file_dialog: AtomicBool,
+    /// Latest requested `pointer_edge` policy (`OverlaySpec::pointer_edge` or the most recent
+    /// `OverlayHandle::set_pointer_edge`), readable immediately before the event loop applies it.
+    pub(in crate::overlay) pointer_edge: AtomicU8,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(crate) closed: AtomicBool,
 }
@@ -55,6 +63,13 @@ impl SharedCore {
         }
         f(&mut self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         self.wake();
+    }
+
+    pub(crate) fn init_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        let q = crate::sync::lock_unpoisoned(&self.requests);
+        if q.pointer_edge.is_none() {
+            self.pointer_edge.store(policy.to_u8(), Ordering::Release);
+        }
     }
 
     fn mark_closed(&self) -> bool {
@@ -101,12 +116,19 @@ pub(crate) struct Shared<T> {
     pub(crate) updates: Mutex<requests::UpdateQueue<T>>,
     pub(crate) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
     pub(crate) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
+    pub(crate) after_committed: Mutex<requests::AfterCommittedQueue<T>>,
 }
 
 #[cfg(test)]
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default(), after_presented: Mutex::default() }
+        Self {
+            core: Arc::default(),
+            updates: Mutex::default(),
+            after_hidden: Mutex::default(),
+            after_presented: Mutex::default(),
+            after_committed: Mutex::default(),
+        }
     }
 }
 
@@ -128,6 +150,7 @@ impl<T: 'static> OverlayHandle<T> {
             updates: Mutex::default(),
             after_hidden: Mutex::default(),
             after_presented: Mutex::default(),
+            after_committed: Mutex::default(),
         });
         (shared.clone(), Self { shared })
     }
@@ -143,6 +166,7 @@ impl<T: 'static> OverlayHandle<T> {
                 updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
                 after_presented: Mutex::new(requests::AfterPresentedQueue::Closed),
+                after_committed: Mutex::new(requests::AfterCommittedQueue::Closed),
             }),
         }
     }
@@ -246,6 +270,51 @@ impl<T: 'static> OverlayHandle<T> {
             self.shared.core.wake();
         }
     }
+
+    /// Runs `f` once on the UI thread once the overlay's latest state has been committed to its
+    /// native surface, or with
+    /// [`CommittedOutcome::NotCommitted`](crate::CommittedOutcome::NotCommitted) if the overlay
+    /// hides, closes, becomes occluded, loses its surface or GPU, or cannot commit without
+    /// blocking while covered on Wayland.
+    ///
+    /// If the overlay is already shown, clean, idle, and committed, `f` runs on the next
+    /// event-loop turn with [`CommittedOutcome::Committed`](crate::CommittedOutcome::Committed)
+    /// without forcing a redraw. On Wayland layer-shell surfaces whose compositor stops sending
+    /// `wl_surface.frame` callbacks while covered, `Mailbox` and `Immediate` surfaces perform one
+    /// non-blocking commit without keeping animations spinning, while blocking FIFO presentation
+    /// modes answer [`CommittedOutcome::NotCommitted`](crate::CommittedOutcome::NotCommitted)
+    /// immediately instead of stalling the event loop.
+    ///
+    /// ```no_run
+    /// # fn publish_hud(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.update(|_state, _tx| {});
+    /// overlay.after_committed(|_state, outcome, _tx| {
+    ///     if outcome.is_committed() {
+    ///         // The latest overlay state has been committed to the native surface.
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn after_committed(
+        &self,
+        f: impl FnOnce(&mut T, crate::CommittedOutcome, &mut Tx) + Send + 'static,
+    ) {
+        if self.shared.core.is_closed() {
+            return;
+        }
+        let rejected = self
+            .shared
+            .after_committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(f));
+        if let Some(f) = rejected {
+            drop(f);
+        } else {
+            self.shared.core.wake();
+        }
+    }
+
     /// Like `show`, fading the window's alpha in from zero over `duration` on macOS
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]

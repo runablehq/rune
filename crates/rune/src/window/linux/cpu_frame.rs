@@ -91,6 +91,7 @@ pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 #[derive(Clone, Copy)]
 pub(in crate::window) struct CpuOpen {
     pub(in crate::window) built: bool,
+    pub(in crate::window) visible: bool,
     pub(in crate::window) own_frame: bool,
 }
 
@@ -144,7 +145,7 @@ impl Host {
         open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
-        let CpuOpen { built, own_frame } = open;
+        let CpuOpen { built, visible, own_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -175,7 +176,15 @@ impl Host {
             matches!(job, GpuJob::Failed),
             true,
         );
+        let native_views = {
+            let mut nv = crate::native_view::linux::NativeViews::default();
+            nv.set_owned_display(event_loop.owned_display_handle());
+            let handle = self.native_handle.clone();
+            nv.set_wake(std::rc::Rc::new(move || handle.send(crate::window::WakeEvent::App)));
+            nv
+        };
         let native = Native {
+            native_views,
             mode: SurfaceMode::Cpu { cpu, job },
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
@@ -191,7 +200,7 @@ impl Host {
         };
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            has_alpha, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            has_alpha, visible, settle_reveal: self.shown && !built, launcher: false,
             render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
@@ -200,13 +209,14 @@ impl Host {
         self.sync_keep_awake();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
-        sync_cpu_win_after_create(self, true);
+        sync_cpu_win_after_create(self, visible);
         // The first frame comes with the loop's redraw, as a GPU window's does here: winit draws
         // a Wayland client-side frame (its title bar and shadow, on subsurfaces that show with
         // the window's next commit) just before it asks for that redraw, so the commit that
         // puts the window on screen carries them. Drawn here, the window stood without its
-        // title bar until its next frame.
-        if let Some(w) = &self.win { w.request_redraw(); }
+        // title bar until its next frame. Hidden X11 windows stay `Life::Unopened` with zero
+        // redraws until shown.
+        if visible && let Some(w) = &self.win { w.request_redraw(); }
         Ok(())
     }
 
@@ -223,20 +233,26 @@ impl CpuFrameBackend for LinuxCpuFrame {
     const LATCH_POST_FRAME: bool = false;
 
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
+        let rt_scale_bits = host.app.rt().env.scale.to_bits();
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
         let minimized = l.minimized();
+        let size = (l.config.width, l.config.height);
+        let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let Some(cpu) = l.native.mode.cpu() else { return Gate::Skip };
         // The display threw away what the window showed and asks for it again: the window is in
         // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
         // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
         let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
+        let backing_mismatch = cpu.frames.painted_size() != Some(size)
+            || !cpu.painter.has_retained_size(size)
+            || scale_bits != rt_scale_bits;
         if linux_cpu_frame_covered(host.life, minimized, owed) {
             return state.skip_covered(host);
         }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        state.finish_gate(host, false, owed, meter_paced)
+        state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
     fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {
@@ -340,6 +356,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let Some(l) = host.win.as_mut() else { return false };
         let size = (l.config.width, l.config.height);
         let visible = host.life.shown() && !l.minimized();
+        {
+            let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+            l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+        }
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
         // wants the window's pixels: the request that asked for this frame may be why. Also poll

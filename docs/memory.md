@@ -9,7 +9,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
   - `Node == 144 B` (`crates/rune/src/runtime/types.rs`)
   - `Visual == 32 B` (`crates/rune/src/el.rs`)
   - `CompactStyle == 48 B` (`crates/rune-taffy/src/style/mod.rs`)
-  - `RetainedSlot == 144 B` (`crates/rune-taffy/src/store/slot.rs`)
+  - `RetainedSlot == 152 B` (`crates/rune-taffy/src/store/slot.rs`)
   - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
   - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)
@@ -37,7 +37,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Trim Cadence, Memo Retention & Staging
 
 - **Three-tier trim cadence (`crates/rune/src/window/state/rest.rs`):**
-  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, `> 1.15x -> 1.0625x` active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), demotes quiet `>= 1 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and compact-glyph CPU shadows and clears `loop_units`, while preserving warm-switch caches, `wgpu::ShaderModule`s, DX12 `shader_cache`, and `VkPipelineCache`.
+  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, `> 1.15x -> 1.0625x` active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), demotes quiet `>= 1 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and compact-glyph CPU shadows and clears `loop_units`, while preserving warm-switch caches, compiled render pipelines, and `VkPipelineCache`. The first trim after 60 s without compilation releases shader modules and DX12 shader blobs.
   - `GiveBackUnused` (`REST_AFTER = 10 s` idle / `PRESSED_AFTER = 1 s` low-mem): evicts cold caches, flushes and releases `wgpu::PipelineCache`, runs `App::on_rest`, and shrinks swap and scratch buffers.
   - `GiveBackAll` / `release_hidden`: drops GPU targets and CPU backing while preserving IDs, focus, scroll and timers.
 - **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**
@@ -79,7 +79,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 - **Default suballocation range:** `GpuMemoryPolicy::MemoryUsage` defaults `GpuOnly` suballocation blocks to `4..8 MiB` (`MEMORY_USAGE_BLOCK_SIZE` in `crates/rune-gpu/src/memory.rs`); `Performance` and `Manual` intentionally support other block sizes.
 - **Deferred partial damage:** Defer allocating the full-window `"last frame"` damage texture until 2 consecutive matching partial frames (`crates/rune/src/render/damaged/retained.rs`).
-- **Shader module teardown:** Drop `wgpu::ShaderModule`s on idle `give_back()`, `clear_for_park()`, and post-startup settle (keeping them warm across active `trim_unused()` so sustained rendering never re-enters synchronous shader compilation), and never inside `take_pinned()`/`wait_pinned()` (which would force startup `effect_warm` to recompile the uber shader).
+- **Shader module teardown:** Drop `wgpu::ShaderModule`s on idle `give_back()`, `clear_for_park()`, and post-startup settle. During active `trim_unused()`, drop them once the device has gone 60 s without new shader or pipeline compilation. Cache hits do not reset this clock. Keep compiled pipelines and layouts ready for reuse. Never drop modules inside `take_pinned()`/`wait_pinned()`, which would force startup `effect_warm` to recompile the uber shader.
 - **Locks, workers & occlusion skips:** Drop GPU/COM handles outside mutexes, join background compiler/cache workers on `Drop` ahead of `wgpu::Device`, and keep `changes_layer_structure` / `Occlusion::rebuild` skip paths intact.
 
 ### Metal (Apple Silicon)
@@ -94,7 +94,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ### DX12 (Windows)
 
 - **Host-visible buffers:** Keep `CpuToGpu`/`GpuToCpu` buffers committed via `CreateCommittedResource` (off `gpu-allocator` suballocator blocks to avoid reverse-scan pinning and excess WDDM shadow commit).
-- **Heaps & shader cache:** Clamp the D3D12 sampler heap to 2,048 descriptors, and clear `dx12::Device::shader_cache` on idle `give_back()`, `clear_for_park()`, and post-startup settle (keeping it warm across active `trim_unused()`).
+- **Heaps & shader cache:** Clamp the D3D12 sampler heap to 2,048 descriptors. Clear `dx12::Device::shader_cache` at idle rest, park, post-startup settle, or active trim after the same 60 s compilation cooldown. Active trim skips a device with a build in progress and excludes new pipeline builds until the HAL cache clear finishes. Existing pipeline state objects remain usable.
 - **Command lists & allocators:**
   - Allocate `ID3D12GraphicsCommandList`s lazily (NVIDIA charges ~192 KiB per `Reset()` even on empty lists).
   - Clear `dx12::Queue::temp_lists` immediately after submit so cloned refs do not pin recreated allocators.
@@ -104,6 +104,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ### Vulkan (Linux & Android)
 
 - **Dedicated host buffers:** Dedicate `>= 256 KiB` host-visible buffers (`DEDICATED_HOST_BUFFER_THRESHOLD`) **only when both instance and device support Vulkan 1.1+ or `VK_KHR_dedicated_allocation` is enabled** (otherwise stay suballocated), capped well below `maxMemoryAllocationCount` (`dedicated_host_buffer_cap`, preventing `gpu-allocator` reverse-scan slab pinning).
+- **Dedicated device images:** Dedicate `>= 256 KiB` device-local textures (`DEDICATED_DEVICE_IMAGE_THRESHOLD`) via `AllocationScheme::DedicatedImage` **only when both instance and device support Vulkan 1.1+ or `VK_KHR_dedicated_allocation` is enabled** (otherwise stay suballocated), capped at `(maxMemoryAllocationCount / 4).min(1024)` (`dedicated_device_image_cap`, keeping combined dedicated host-buffer + device-image caps `512 + 1024 = 1536` well below `4096`) with `GpuAllocatorManaged` fallback and allocation + slot cleanup on `bind_image_memory` failure so closed windows release texture VRAM immediately instead of pinning transient suballocation blocks.
 - **Transient command pools:** Recreate bloated `TRANSIENT` command pools on shrink so drivers such as NVIDIA release peak host memory.
 - **`VkPipelineCache` policy:**
   - Default-skip Linux proprietary NVIDIA (`0x10DE`, non-NVK/Mesa) `VkPipelineCache` (avoids a redundant ~12.4 MiB anonymous driver mapping) unless `__GL_SHADER_DISK_CACHE=0` or `RUNE_PIPELINE_CACHE=on`.

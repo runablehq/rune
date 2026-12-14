@@ -12,7 +12,7 @@ pub mod remote;
 pub mod thumbnail;
 pub mod video;
 pub mod voice;
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(test, not(all(target_os = "windows", feature = "windows-media"))))]
 #[path = "video/windows/state.rs"]
 #[allow(dead_code)]
 mod windows_state;
@@ -133,6 +133,7 @@ pub use recorder::Level;
 pub use recorder::MicPermission;
 pub use recorder::RecordFormat;
 pub use recorder::Recorder;
+pub use recorder::RecorderConfig;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
 pub use remote::ByteRange;

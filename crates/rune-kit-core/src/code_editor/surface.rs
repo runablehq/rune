@@ -1,11 +1,11 @@
 use std::panic::Location;
 
-use rune::{Color, LineFill, SelectionStyle, Span, TextStyle};
+use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
 
-use super::fold::FoldToggleFn;
-use super::gutter::resolve_gutter_width_with_folds;
+use super::fold::{FoldLabelsFn, FoldToggleFn};
+use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_spans};
-use super::{CodeLayoutHandle, FoldRange};
+use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
 use crate::{Kit, ScrollBarStyle};
 
@@ -29,16 +29,23 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) height: Option<f32>,
     pub(crate) max_height: Option<f32>,
     pub(crate) plain: bool,
+    pub(crate) internal_scroll: bool,
     pub(crate) scroll_bar: EditorScrollBar,
     pub(crate) line_numbers: bool,
     pub(crate) first_line: usize,
     pub(crate) gutter_digits: Option<usize>,
+    pub(crate) pad_x: f32,
+    pub(crate) pad_y: f32,
+    pub(crate) wrap_width: Option<f32>,
     pub(crate) extra_spans: Vec<Span>,
     pub(crate) line_fills: Vec<LineFill>,
+    pub(crate) text_highlights: Vec<TextHighlight>,
     pub(crate) selection_color: Option<Color>,
     pub(crate) selection_style: Option<SelectionStyle>,
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
+    pub(crate) fold_labels: Option<FoldLabelsFn>,
+    pub(crate) on_gutter_press: Option<GutterPressFn>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -55,16 +62,23 @@ impl CodeSurfaceOpts {
             height: None,
             max_height: None,
             plain: false,
+            internal_scroll: true,
             scroll_bar: EditorScrollBar::None,
             line_numbers: true,
             first_line: 1,
             gutter_digits: None,
+            pad_x: PAD_X,
+            pad_y: PAD_Y,
+            wrap_width: None,
             extra_spans: Vec::new(),
             line_fills: Vec::new(),
+            text_highlights: Vec::new(),
             selection_color: None,
             selection_style: None,
             folds: Vec::new(),
             on_fold_toggle: None,
+            fold_labels: None,
+            on_gutter_press: None,
             layout_handle: None,
         }
     }
@@ -121,27 +135,6 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(super) fn take_merged_spans(
-        &mut self,
-        k: &Kit,
-        highlighter: Option<&HighlightSource>,
-        highlight_key: Option<u64>,
-        language: Option<&str>,
-        text: &str,
-    ) -> Vec<Span> {
-        let extra = std::mem::take(&mut self.extra_spans);
-        if highlighter.is_some() || language.is_some() {
-            let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
-            let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
-            let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend_from_slice(&syntax_spans);
-            combined.extend(extra);
-            combined
-        } else {
-            extra
-        }
-    }
-
     pub(super) fn take_merged_shared_spans(
         &mut self,
         k: &Kit,
@@ -167,7 +160,7 @@ impl CodeSurfaceOpts {
     }
 }
 
-/// Generates the 32 shared surface builder methods on [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
+/// Generates the shared surface builder methods on [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
 macro_rules! impl_code_surface_builders {
     () => {
         /// Sets the language name or alias for syntax highlighting (e.g. `"rust"`, `"sql"`, `"ts"`).
@@ -325,6 +318,60 @@ macro_rules! impl_code_surface_builders {
             self
         }
 
+        /// Controls whether internal scroll viewport(s) are created (`true` by default).
+        ///
+        /// When `false`, omits the internal horizontal `scroll-x` wrapper (for unwrapped lines) and
+        /// internal vertical `scroll` wrapper (when `height` or `max_height` is set) so an
+        /// enclosing app-owned scroll viewport (such as `El::scroll_xy`) owns scrolling on both
+        /// axes.
+        pub fn internal_scroll(mut self, on: bool) -> Self {
+            self.surface.internal_scroll = on;
+            self
+        }
+
+        /// Explicit code-text wrap width in points used to compute wrapped gutter rows and
+        /// [`CodeLayoutSnapshot`](crate::code_editor::CodeLayoutSnapshot) metrics on the first
+        /// frame without waiting for a layout measurement pass (useful inside
+        /// [`El::virtual_rows`](rune::El::virtual_rows) or whenever pane width is known ahead of
+        /// time).
+        pub fn wrap_width(mut self, width: Option<f32>) -> Self {
+            self.surface.wrap_width = width.filter(|&w| w.is_finite() && w > 0.0);
+            self
+        }
+
+        /// Overrides horizontal code-pane padding and shared vertical padding (defaults to
+        /// `(10.0, 8.0)`). Pass `pad_y = 0.0` for seamless stacked
+        /// [`El::virtual_rows`](rune::El::virtual_rows) chunks.
+        pub fn padding(mut self, pad_x: f32, pad_y: f32) -> Self {
+            self.surface.pad_x = if pad_x.is_finite() { pad_x.max(0.0) } else { 0.0 };
+            self.surface.pad_y = if pad_y.is_finite() { pad_y.max(0.0) } else { 0.0 };
+            self
+        }
+
+        /// Overrides shared vertical padding above and below the gutter and code pane (default
+        /// `8.0`). Pass `0.0` for seamless stacked [`El::virtual_rows`](rune::El::virtual_rows)
+        /// chunks.
+        pub fn pad_y(mut self, pad_y: f32) -> Self {
+            self.surface.pad_y = if pad_y.is_finite() { pad_y.max(0.0) } else { 0.0 };
+            self
+        }
+
+        /// Adds a paint-only [`TextHighlight`](rune::TextHighlight) over a byte range (for example
+        /// search matches).
+        pub fn text_highlight(mut self, highlight: rune::TextHighlight) -> Self {
+            self.surface.text_highlights.push(highlight);
+            self
+        }
+
+        /// Adds multiple paint-only [`TextHighlight`](rune::TextHighlight)s.
+        pub fn text_highlights(
+            mut self,
+            highlights: impl IntoIterator<Item = rune::TextHighlight>,
+        ) -> Self {
+            self.surface.text_highlights.extend(highlights);
+            self
+        }
+
         /// Attaches kit scroll bars to the internal scroll viewport(s) (`false` by default).
         pub fn scroll_bar(mut self, on: bool) -> Self {
             self.surface.scroll_bar =
@@ -385,6 +432,34 @@ macro_rules! impl_code_surface_builders {
         /// pressed.
         pub fn on_fold_toggle<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut rune::Tx) + 'static) -> Self {
             self.surface.on_fold_toggle = Some(crate::code_editor::fold::erase_fold_toggle(f));
+            self
+        }
+
+        /// Customizes accessible labels for gutter fold disclosure buttons.
+        ///
+        /// Returning `None` or a blank string falls back to [`rune::labels::label`]
+        /// ([`rune::Label::ExpandFold`] / [`rune::Label::CollapseFold`]) and then English
+        /// (`"Expand fold at line {line}"` / `"Collapse fold at line {line}"`).
+        pub fn fold_labels(
+            mut self,
+            f: impl Fn(crate::code_editor::FoldLabel) -> Option<String> + 'static,
+        ) -> Self {
+            self.surface.fold_labels = Some(std::rc::Rc::new(f));
+            self
+        }
+
+        /// Intercepts primary pointer gestures on the gutter (`Down`, deduplicated `Move`, `Up`,
+        /// and `Cancel`).
+        ///
+        /// Return `true` on [`GutterPhase::Down`](crate::code_editor::GutterPhase::Down) to claim
+        /// the gesture and suppress [`CodeEditor`](crate::code_editor::CodeEditor)'s built-in
+        /// gutter line selection and focus changes for the entire gesture; return `false` to fall
+        /// through.
+        pub fn on_gutter_press<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) -> bool + 'static,
+        ) -> Self {
+            self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
             self
         }
 

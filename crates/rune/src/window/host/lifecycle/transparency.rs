@@ -6,7 +6,8 @@ use super::*;
 use crate::WindowBackdrop;
 use crate::window::host::create::set_window_alpha;
 use crate::window::surface::{
-    alpha_pass, configure_checked, effective_srgb_blend_for_config, surface_config_with_blend,
+    alpha_pass, configure_checked, effective_srgb_blend_for_config,
+    surface_config_with_present_mode,
 };
 
 /// Native desktop platform family deciding how a live window switches surface transparency.
@@ -350,6 +351,7 @@ impl Host {
         let wide_color = self.wide_color;
         let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
+        let present_mode = self.present_mode;
         let wayland = self.wayland;
         let key = self.native_handle.key().to_owned();
         let Some(client_frame) = self.win.as_ref().map(|w| self.client_frame(&w.window)) else {
@@ -365,7 +367,7 @@ impl Host {
 
             let mut next_config = w.config.clone();
             if next_config.width > 0 && next_config.height > 0 {
-                let Some((_, translucent)) = surface_config_with_blend(
+                let Some((_, translucent)) = surface_config_with_present_mode(
                     surface,
                     &gpu.adapter,
                     (next_config.width, next_config.height),
@@ -374,6 +376,8 @@ impl Host {
                     wide_color,
                     wide_color_blend,
                     vsync,
+                    present_mode,
+                    next_config.desired_maximum_frame_latency,
                 ) else {
                     return;
                 };
@@ -507,10 +511,12 @@ impl Host {
             self.rest_step(RestEvent::Unseen);
             self.recover_wake.disconnect();
             self.life.hide(crate::platform::reopen::stamp);
+            self.shared.set_visible(false);
             self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
             self.land_frame();
             self.land_opacity();
         }
+        self.native_handle.clear_minimized_state();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             if let Some(w) = &self.win {
@@ -519,9 +525,11 @@ impl Host {
             self.cancel_wayland_activation();
             self.flush_wayland_external_links(None);
         }
-        // Clear held physical keys so a key pressed on the old window cannot stick, without
-        // disturbing in-view element keyboard focus (`kbd.focus`).
+        // Clear held physical keys and tracked native focus so a key pressed on the old window
+        // cannot stick and the replacement window's initial pre-focus blur cannot close it,
+        // without disturbing in-view element keyboard focus (`kbd.focus`).
         self.app.keys_lost();
+        self.app.rt_mut().reset_window_focus();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
         }
@@ -555,14 +563,23 @@ impl Host {
         self.notify_window_released();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.win.as_mut() {
+            let native = &mut w.native;
+            native.native_views.clear_under_visuals(native.mode.handover());
+            native.under_alpha.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if let Some(w) = self.win.as_mut() {
             let native = &mut w.native;
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
-        #[cfg(target_os = "windows")]
-        self.menus.detach_window();
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            self.menus.detach_window();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
         self.win = None;
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);
@@ -571,7 +588,7 @@ impl Host {
         self.clear_native_handle();
     }
 
-    fn clear_backdrop_runtime_state(&mut self) {
+    pub(super) fn clear_backdrop_runtime_state(&mut self) {
         let rt = self.app.rt_mut();
         rt.set_window_backdrop(WindowBackdrop::None);
         #[cfg(any(

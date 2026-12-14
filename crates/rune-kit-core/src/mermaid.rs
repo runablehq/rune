@@ -23,9 +23,11 @@ use rune::El;
 use crate::markdown::{DiagramPaint, MarkdownStyle};
 
 pub use rune_mermaid::{
-    DiagramStyle, Drawing, DrawingModel, Hover, MermaidError, may_draw, render_svg,
-    render_svg_bare, supported, supported_with, try_prepare_drawing, try_render_drawing,
-    try_render_svg, try_render_svg_bare, try_render_with_hover,
+    DiagramStyle, Drawing, DrawingModel, FlowchartGeometry, Hover, MermaidError, may_draw,
+    render_svg,
+    render_svg_bare, set_web_mermaid_url, set_web_waker, supported, supported_with,
+    try_prepare_drawing, try_render_drawing, try_render_svg, try_render_svg_bare,
+    try_render_with_hover, web_ready_generation,
 };
 
 /// Prepare the drawn label runs for a viewer that searches and highlights a diagram.
@@ -36,7 +38,7 @@ pub fn prepare(src: &str, style: &MarkdownStyle, max_width: f32) -> Option<Drawi
 /// Like [`prepare`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_prepare(src: &str, style: &MarkdownStyle, max_width: f32) -> Result<DrawingModel, MermaidError> {
     let paint = &style.diagram;
-    let mut full = self::style(paint);
+    let mut full = self::style(style);
     full.max_width = max_width;
     rune_mermaid::try_prepare_drawing(src, &full, hover(paint), paint.hover)
 }
@@ -50,7 +52,7 @@ pub fn render(src: &str, style: &MarkdownStyle) -> Option<El> {
 /// Like [`render`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_render(src: &str, style: &MarkdownStyle) -> Result<El, MermaidError> {
     let paint = &style.diagram;
-    let card = rune_mermaid::try_render_with_hover(src, &self::style(paint), hover(paint), paint.hover)?;
+    let card = rune_mermaid::try_render_with_hover(src, &self::style(style), hover(paint), paint.hover)?;
     Ok(card.role("figure").label(kind(src)).description(src.trim()))
 }
 
@@ -62,7 +64,7 @@ pub fn svg(src: &str, style: &MarkdownStyle) -> Option<String> {
 
 /// Like [`svg`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_svg(src: &str, style: &MarkdownStyle) -> Result<String, MermaidError> {
-    rune_mermaid::try_render_svg(src, &self::style(&style.diagram))
+    rune_mermaid::try_render_svg(src, &self::style(style))
 }
 
 /// Like [`svg`], without the surrounding card frame or card padding.
@@ -72,7 +74,7 @@ pub fn svg_bare(src: &str, style: &MarkdownStyle) -> Option<String> {
 
 /// Like [`svg_bare`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_svg_bare(src: &str, style: &MarkdownStyle) -> Result<String, MermaidError> {
-    rune_mermaid::try_render_svg_bare(src, &self::style(&style.diagram))
+    rune_mermaid::try_render_svg_bare(src, &self::style(style))
 }
 
 /// [`render`]'s title and drawing without the card, laid out for a card `max_width` points wide
@@ -86,11 +88,20 @@ pub fn drawing(src: &str, style: &MarkdownStyle, max_width: f32) -> Option<Drawi
 /// Like [`drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_drawing(src: &str, style: &MarkdownStyle, max_width: f32) -> Result<Drawing, MermaidError> {
     let paint = &style.diagram;
-    let mut full = self::style(paint);
+    let mut full = self::style(style);
     full.max_width = max_width;
     let mut d = rune_mermaid::try_render_drawing(src, &full, hover(paint), paint.hover)?;
     d.el = std::mem::replace(&mut d.el, rune::el()).role("figure").label(kind(src)).description(src.trim());
     Ok(d)
+}
+
+/// How a `mermaid` fence is being drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FenceState {
+    /// The document is still arriving: the fence may grow again.
+    pub(crate) streaming: bool,
+    /// The fence's closing line has not arrived.
+    pub(crate) open: bool,
 }
 
 fn hover(paint: &DiagramPaint) -> Hover {
@@ -101,17 +112,41 @@ fn hover(paint: &DiagramPaint) -> Hover {
     }
 }
 
-/// `streaming`: the reply is still arriving, so what's new since the last build comes in on its
-/// own; `open`: `src` is the complete lines of a fence still arriving, so the diagram only grows
-/// ([`rune_mermaid::render_streaming`]) until the fence closes and it settles
-/// ([`rune_mermaid::render_streamed`]).
-pub(crate) fn diagram(src: &str, paint: &DiagramPaint, streaming: bool, open: bool) -> Option<El> {
-    let render = match (streaming, open) {
-        (false, _) => rune_mermaid::render_with_hover,
-        (true, true) => rune_mermaid::render_streaming,
-        (true, false) => rune_mermaid::render_streamed,
-    };
-    let card = render(src, &style(paint), hover(paint), paint.hover)?;
+/// `src` drawn as a diagram card for a fence in `state`.
+///
+/// An open fence in a live stream only grows ([`rune_mermaid::render_streaming`]), holding its
+/// layout to the last line, and with a `fence` identity keeps its last good drawing over complete
+/// lines that draw nothing. A closed fence, or an open one whose stream has ended, is final and
+/// lays out once ([`rune_mermaid::render_streamed`]), so its source shows when it does not draw.
+/// Motion only chooses transitions (`El::instant_changes`, applied by the caller): an open fence
+/// still grows line by line with it off.
+pub(crate) fn diagram(
+    src: &str,
+    md: &MarkdownStyle,
+    state: FenceState,
+    fence: Option<rune_mermaid::FenceId>,
+) -> Option<El> {
+    let paint = &md.diagram;
+    let diag_style = style(md);
+    let card = if state.streaming && state.open {
+        match fence {
+            Some(fence) => {
+                rune_mermaid::try_render_streaming_fence(src, &diag_style, hover(paint), paint.hover, fence)
+                    .ok()
+                    .map(|d| d.el)
+            }
+            None => rune_mermaid::render_streaming(src, &diag_style, hover(paint), paint.hover),
+        }
+    } else {
+        if let Some(fence) = fence {
+            rune_mermaid::forget_fence(fence);
+        }
+        if state.streaming {
+            rune_mermaid::render_streamed(src, &diag_style, hover(paint), paint.hover)
+        } else {
+            rune_mermaid::render_with_hover(src, &diag_style, hover(paint), paint.hover)
+        }
+    }?;
     // A drawing says nothing to a screen reader: it reads the diagram's kind, then its source.
     Some(card.role("figure").label(kind(src)).description(src.trim()))
 }
@@ -141,9 +176,13 @@ fn kind(src: &str) -> &'static str {
     }
 }
 
-/// `paint` as `rune_mermaid`'s style.
-fn style(paint: &DiagramPaint) -> DiagramStyle {
-    let mut s = DiagramStyle::neutral(false).min_scale(paint.min_scale).max_items(paint.max_items);
+/// `md`'s diagram paint and flowchart geometry as `rune_mermaid`'s style.
+fn style(md: &MarkdownStyle) -> DiagramStyle {
+    let paint = &md.diagram;
+    let mut s = DiagramStyle::neutral(false)
+        .min_scale(paint.min_scale)
+        .max_items(paint.max_items)
+        .flowchart_geometry(md.diagram_flowchart);
     s.text = paint.text;
     s.muted = paint.muted;
     s.surface = paint.surface;
@@ -221,8 +260,9 @@ mod tests {
     fn markdown_mermaid_fence_rendering_and_fallback_remain_unchanged() {
         let md = MarkdownStyle::neutral(false);
         // Valid fence renders a diagram card; invalid fence returns None so Markdown falls back to code block.
-        assert!(diagram("flowchart LR\n  A --> B", &md.diagram, false, false).is_some());
-        assert!(diagram("kanban\n  todo", &md.diagram, false, false).is_none());
+        let final_fence = FenceState { streaming: false, open: false };
+        assert!(diagram("flowchart LR\n  A --> B", &md, final_fence, None).is_some());
+        assert!(diagram("kanban\n  todo", &md, final_fence, None).is_none());
         let doc = "```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nkanban\n  todo\n```\n".to_owned();
         let mut rt = rune::Runtime::new(
             doc,
@@ -237,5 +277,36 @@ mod tests {
         let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
         assert!(keys.iter().any(|k| k == "diagram"), "valid fence renders diagram: {keys:?}");
         assert!(keys.iter().any(|k| k == "source"), "invalid fence falls back to code block: {keys:?}");
+    }
+
+    #[test]
+    fn kit_markdown_style_flowchart_geometry_hashes_and_renders() {
+        use std::hash::{Hash, Hasher};
+
+        let hash_of = |s: &MarkdownStyle| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+
+        let base = MarkdownStyle::neutral(false);
+        let geom = FlowchartGeometry::default()
+            .rect_min_size([140.0, 32.0])
+            .rect_padding([12.0, 4.0])
+            .rect_radius(6.0)
+            .node_spacing(16.0)
+            .rank_spacing(24.0);
+        let custom = base.clone().diagram_flowchart_geometry(geom);
+        assert_eq!(custom.diagram_flowchart(), geom);
+        assert_ne!(hash_of(&base), hash_of(&custom));
+
+        let flow_src = "flowchart LR\n  A[One] --> B[Two]\n";
+        let d0 = drawing(flow_src, &base, 680.0).expect("default drawing");
+        let d1 = drawing(flow_src, &custom, 680.0).expect("custom drawing");
+        assert!(d1.size[0] > d0.size[0], "wider min rects grow flowchart width: {:?} vs {:?}", d1.size, d0.size);
+        assert_ne!(svg_bare(flow_src, &base), svg_bare(flow_src, &custom));
+
+        let state_src = "stateDiagram-v2\n  Idle --> Running\n";
+        assert_eq!(svg_bare(state_src, &base), svg_bare(state_src, &custom));
     }
 }

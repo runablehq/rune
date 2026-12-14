@@ -15,7 +15,11 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 
 #[inline]
 pub(super) fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
-    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+    if opt.is_some() {
+        std::mem::size_of::<T>()
+    } else {
+        0
+    }
 }
 
 /// Bitpacked subtree flags collected in one pass by [`seal_memo_el`].
@@ -73,13 +77,15 @@ impl SealFlags {
 pub(super) struct SubtreeSeal {
     pub(super) flags: SealFlags,
     pub(super) own_bytes: usize,
+    pub(super) closure_extra: usize,
     pub(super) max_sub: usize,
 }
 
 fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
     let link_closures = usize::from(tr.on_link.is_some())
         + usize::from(tr.on_link_secondary.is_some())
-        + usize::from(tr.on_link_hover.is_some());
+        + usize::from(tr.on_link_hover.is_some())
+        + usize::from(tr.on_link_focus.is_some());
     tr.retained_bytes()
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
@@ -98,7 +104,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             .saturating_add(opt_box_bytes(&r.keymap))
             .saturating_add(opt_box_bytes(&r.drop))
             .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop));
+            .saturating_add(opt_box_bytes(&r.app_drop))
+            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()));
         closures += usize::from(r.on_a11y_action.is_some())
             + usize::from(r.on_magic_tap.is_some())
             + usize::from(r.on_paste.is_some())
@@ -106,9 +113,12 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_spellcheck.is_some())
             + usize::from(r.on_spellcheck_languages.is_some())
             + usize::from(r.on_escape.is_some())
+            + usize::from(r.on_back_gesture.is_some())
             + usize::from(r.key_layer.is_some())
             + usize::from(r.key_layer_up.is_some())
             + usize::from(r.menu_bar_key.is_some())
+            + usize::from(r.menu_shortcut.is_some())
+            + usize::from(r.menu_shortcut_fallback.is_some())
             + usize::from(r.on_double_press.is_some())
             + usize::from(r.on_middle_press.is_some())
             + usize::from(r.on_any_press.is_some())
@@ -126,7 +136,10 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_growth_settled.is_some())
             + usize::from(r.on_anim_complete.is_some())
             + usize::from(r.on_far_from_bottom.is_some())
+            + usize::from(r.on_near_top.is_some())
             + usize::from(r.on_visible_rows.is_some())
+            + usize::from(r.on_fully_visible_rows.is_some())
+            + usize::from(r.on_visible_rows_detail.is_some())
             + usize::from(r.on_layout.is_some())
             + usize::from(r.on_screen_layout.is_some())
             + usize::from(r.on_drawn_layout.is_some())
@@ -154,6 +167,12 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             }
             closures += acts.len();
         }
+        if let Some(mp) = r.modified_presses.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(mp))
+                .saturating_add(vec_cap_bytes(mp));
+            closures += mp.len();
+        }
         if let Some(g) = r.gestures.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(g))
@@ -174,6 +193,14 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             bytes = bytes.saturating_add(std::mem::size_of_val(lp));
             closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
         }
+        if let Some(scm) = r.system_context_menu.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(scm));
+            closures += 2;
+        }
+        if let Some(sm) = r.selection_menu.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(sm));
+            closures += 2;
+        }
         if let Some(io) = r.on_intersection.as_deref() {
             bytes = bytes.saturating_add(std::mem::size_of_val(io));
             closures += 1;
@@ -183,8 +210,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
 }
 
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>()
-        .saturating_add(opt_box_bytes(&c.transition));
+    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
     if let Some(f) = c.focus.get() {
         bytes = bytes.saturating_add(std::mem::size_of_val(f));
     }
@@ -192,7 +218,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
         bytes = bytes.saturating_add(lbl.len());
     }
     if let Some(help) = &c.help {
-        bytes = bytes.saturating_add(help.capacity());
+        bytes = bytes.saturating_add(help.len());
     }
     if let Some(inp) = c.input.as_deref() {
         bytes = bytes
@@ -209,6 +235,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             .saturating_add(vec_cap_bytes(&r.help_icons))
             .saturating_add(vec_cap_bytes(&r.data))
             .saturating_add(opt_box_bytes(&r.looping))
+            .saturating_add(opt_box_bytes(&r.transition))
             .saturating_add(opt_box_bytes(&r.frame_motion))
             .saturating_add(opt_box_bytes(&r.opacity_motion))
             .saturating_add(opt_box_bytes(&r.transition_motion))
@@ -234,19 +261,26 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             + usize::from(r.virtual_row_heights.is_some())
             + usize::from(r.virtual_row_estimates.is_some())
             + usize::from(r.virtual_row_set_pos.is_some())
+            + usize::from(r.virtual_row_labels.is_some())
             + usize::from(r.virtual_items.is_some());
         bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {
             bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
         }
         if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
-            bytes = bytes.saturating_add(fr.len().saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()));
+            bytes = bytes.saturating_add(
+                fr.len()
+                    .saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()),
+            );
         }
         if let Some(target) = &r.help_cut_target {
             bytes = bytes.saturating_add(target.capacity());
         }
         if let Some(anchor) = &r.help_anchor {
             bytes = bytes.saturating_add(anchor.capacity());
+        }
+        if let Some(lc) = r.large_content.as_deref() {
+            bytes = bytes.saturating_add(lc.heap_bytes());
         }
         if let Some(p) = r.portal.as_deref() {
             bytes = bytes
@@ -311,6 +345,7 @@ pub(super) fn seal_memo_el(
     scale: f32,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
+    closure_seen: &mut crate::runtime::HashSet<usize>,
 ) -> SubtreeSeal {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()
@@ -347,6 +382,7 @@ pub(super) fn seal_memo_el(
 
     let mut flags = SealFlags::EMPTY;
     let mut portal_bytes = 0usize;
+    let mut closure_extra = 0usize;
     let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
     let (cold_shared, cold_rare_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
@@ -373,9 +409,10 @@ pub(super) fn seal_memo_el(
                     p.portals.shrink_to_fit();
                 }
                 for entry in &mut p.portals {
-                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes);
+                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen);
                     flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
                     portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
+                    closure_extra = closure_extra.saturating_add(ps.closure_extra);
                     max_sub = max_sub.max(ps.max_sub);
                 }
             }
@@ -433,7 +470,9 @@ pub(super) fn seal_memo_el(
         }
     }
     if let Some(ex) = el.vis.cold.extra_get() {
-        if !shared.is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+        if !shared
+            .is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold))
+        {
             bytes = bytes.saturating_add(std::mem::size_of_val(ex));
         }
         if let Some(vc) = ex.cold.get() {
@@ -445,11 +484,16 @@ pub(super) fn seal_memo_el(
                     flags.insert_if(SealFlags::HAS_SURFACE, true);
                 }
             }
-            if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+            if !shared
+                .is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold))
+            {
                 bytes = bytes.saturating_add(std::mem::size_of_val(vc));
                 if let Some(vr) = vc.rare.get()
                     && !shared.is_some_and(|r| {
-                        r.vis.cold.get().is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
+                        r.vis
+                            .cold
+                            .get()
+                            .is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
                     })
                 {
                     bytes = bytes
@@ -465,9 +509,18 @@ pub(super) fn seal_memo_el(
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
             let shared_rare = shared.is_some_and(|r| {
-                r.handlers.get().is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
+                r.handlers
+                    .get()
+                    .is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
             });
+            if let Some(sh) = shared.and_then(|r| r.handlers.get()) {
+                // Pre-seed shared closure pointers so CoW-cloned `Handlers` never double-count
+                // closures inherited from a wrapped inner memo.
+                let _ = sh.memo_closure_extra_bytes(false, closure_seen);
+            }
             bytes = bytes.saturating_add(handlers_heap_bytes(h, shared_rare));
+            closure_extra = closure_extra
+                .saturating_add(h.memo_closure_extra_bytes(shared_rare, closure_seen));
         }
     }
     if let Some(c) = el.cold.get() {
@@ -522,11 +575,17 @@ pub(super) fn seal_memo_el(
     }
 
     for child in &mut el.children {
-        let cs = seal_memo_el(child, scale, None, hashes);
+        let cs = seal_memo_el(child, scale, None, hashes, closure_seen);
         flags = flags.union(cs.flags);
         bytes = bytes.saturating_add(cs.own_bytes);
+        closure_extra = closure_extra.saturating_add(cs.closure_extra);
         max_sub = max_sub.max(cs.max_sub);
     }
 
-    SubtreeSeal { flags, own_bytes: bytes, max_sub }
+    SubtreeSeal {
+        flags,
+        own_bytes: bytes,
+        closure_extra,
+        max_sub,
+    }
 }

@@ -46,6 +46,15 @@ impl Popups {
     /// The first is showing.
     pub(crate) fn is_open(&self) -> bool { matches!(self, Popups::Showing { .. }) }
 
+    /// Drops the front pop-up if it is a text menu (`text_menu == true`), whether queued or open.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.front().is_some_and(|r| r.text_menu) {
+            return false;
+        }
+        let _ = self.answer_first();
+        true
+    }
+
     /// The host opens the first: it shows from now until it's answered.
     fn open_first(&mut self) -> Option<&Request> {
         if let Popups::Queued(queue) = self {
@@ -102,6 +111,16 @@ impl RuntimeCore {
     /// open pop-up is a text menu (a text field's menu or selectable text's Copy menu).
     pub(crate) fn front_is_text_menu(&self) -> bool {
         self.host.text_menus && self.host.popups.front().is_some_and(|r| r.text_menu)
+    }
+
+    /// Dismisses the front text menu (queued or open) without invoking a pick, used when a touch
+    /// hold transitions into selection dragging or a web selection handle grab begins.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.host.popups.dismiss_front_text_menu() {
+            return false;
+        }
+        self.clear_popup_fallback();
+        true
     }
 
     /// Takes the next queued text menu for a host with `host.text_menus`, marking it open.
@@ -163,12 +182,8 @@ impl RuntimeCore {
         }
         let mut one = self.transaction(app);
         let field_local = request.field.as_ref().is_some_and(|f| self.path_local_only(f.path()));
-        let select_all = request.text_menu && request.field.is_none() && picked == Some("select-all");
         if let (Some(field), Some(id)) = (request.field, picked) {
             self.field_menu_pick(app, *field, id, &mut one);
-        }
-        if select_all && self.select_all_of_selection(app) {
-            self.commit.dirty = true;
         }
         (request.on_pick)(app.states(), picked, &mut one);
         let local_only = one.stays_local() || field_local;
@@ -194,7 +209,7 @@ impl RuntimeCore {
         let request = self.host.popups.open_first()?;
         match request.validate().and(rect) {
             Ok(rect) => {
-                let show = Show { text_menu: request.text_menu, ..Show::new(request.menu.clone(), &request.anchor, rect) };
+                let show = Show::new(request.menu.clone(), &request.anchor, rect);
                 self.trace_event("popup-menu:open");
                 // Asked for outside a frame (an update): the next frame drops the hover.
                 if self.release_pointer_for_popup() { self.commit.dirty = true; }

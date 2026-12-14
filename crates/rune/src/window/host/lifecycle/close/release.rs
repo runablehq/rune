@@ -29,15 +29,28 @@ impl Host {
         self.notify_window_released();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.win.as_mut() {
+            let native = &mut w.native;
+            native.native_views.clear_under_visuals(native.mode.handover());
+            native.under_alpha.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if let Some(w) = self.win.as_mut() {
             let native = &mut w.native;
             native.materials.teardown(native.mode.handover_mut());
         }
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.invalidate_gpu_meta();
+        }
         self.reset_frame_presented();
         self.shutdown_retained_present();
-        #[cfg(target_os = "windows")]
-        self.menus.detach_window();
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            self.menus.detach_window();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
+        self.native_handle.clear_minimized_state();
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
         #[cfg(target_os = "macos")]
@@ -101,6 +114,8 @@ impl Host {
             }
         }
         let rt = self.app.rt_mut();
+        #[cfg(target_os = "windows")]
+        rt.set_keyboard_inset(0.0);
         rt.set_window_backdrop(crate::WindowBackdrop::None);
         #[cfg(any(
             target_os = "windows",
@@ -148,15 +163,27 @@ impl Host {
                 self.notify_window_released();
                 #[cfg(target_os = "windows")]
                 self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+                #[cfg(target_os = "windows")]
+                if let Some(w) = self.win.as_mut() {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 if let Some(w) = self.win.as_mut() {
                     let native = &mut w.native;
                     native.materials.teardown(native.mode.handover_mut());
                 }
-                #[cfg(target_os = "windows")]
-                self.menus.detach_window();
+                #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+                {
+                    self.menus.detach_window();
+                    self.app.rt_mut().set_has_native_menubar(false);
+                }
+                self.native_handle.clear_minimized_state();
                 self.win = None;
                 self.clear_native_handle();
+                #[cfg(target_os = "windows")]
+                self.reset_windows_input_pane_inset();
             }
             self.app.release_compositor_gpu();
             self.subtree_readbacks = Default::default();

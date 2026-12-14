@@ -49,7 +49,7 @@ pub(crate) mod app_drag;
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
-mod chrome;
+pub(crate) mod chrome;
 mod color_scheme;
 pub(crate) mod cpu_first;
 #[cfg(all(
@@ -96,6 +96,7 @@ pub mod spec;
 mod startup;
 mod state;
 mod surface;
+mod system_chrome;
 pub(crate) mod titlebar;
 mod wake;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -178,16 +179,15 @@ pub use state::frame::FrameLanded;
 pub use state::heap_trim::test_support as heap_trim_test;
 pub(crate) use state::hold as frame_hold;
 pub(crate) use state::opacity;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::rest;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use state::{
-    FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts, Rest, RestEffect, RestEvent,
-};
+pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts};
+pub(crate) use state::{Rest, RestEffect, RestEvent};
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
 pub use surface::{WideColorBlend, WideColorDepth};
+pub use system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
 #[cfg(target_arch = "wasm32")]
@@ -215,14 +215,20 @@ pub(crate) use surface::damage;
 pub(crate) use surface::frame_cap;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use surface::FRAME_LATENCY;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use surface::present_mode;
+pub(crate) use surface::{
+    effective_frame_latency, present_mode, resolve_present_mode, surface_config_from_caps,
+};
 #[cfg(target_os = "android")]
-pub(crate) use surface::surface_config;
+pub(crate) use surface::{surface_config, surface_config_with_present_mode};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
-pub(crate) use surface::{apply_wide_color_depth, surface_config_with_blend};
+pub(crate) use surface::{apply_wide_color_depth, surface_config_with_latency};
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use surface::acquire_checked_capped;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked,
@@ -238,12 +244,18 @@ pub(crate) use surface::{
 };
 #[cfg(target_os = "macos")]
 pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_os = "macos")]
+pub(crate) use surface::{
+    MetalAlpha, frame_needs_under_alpha, sync_metal_alpha_before_acquire, upgrade_metal_alpha,
+};
 #[cfg(target_vendor = "apple")]
 pub(crate) use surface::{
     MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,
     upgrade_metal_copy_src,
 };
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use surface::PresentedSurface;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
@@ -258,6 +270,8 @@ pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
+#[cfg(target_os = "windows")]
+pub(crate) use win32::compositor_pace::CompositorPace;
 #[cfg(target_os = "windows")]
 pub(crate) use win32::slot;
 
@@ -296,9 +310,11 @@ pub(crate) use helpers::pointer_button;
 pub(crate) use helpers::touch_core_at;
 #[cfg(test)]
 pub(crate) use helpers::winit_force_to_pressure;
+#[cfg(target_os = "macos")]
+pub(crate) use helpers::screen_origin;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use helpers::{
-    backing_scale, is_wayland, screen_origin, sync_screen_origin_core, touch_core,
+    backing_scale, is_wayland, sync_screen_origin_core, touch_core,
 };
 pub(in crate::window) use startup::Factory;
 #[cfg(test)]
@@ -309,6 +325,8 @@ pub(crate) use startup::{Start, start, start_shared};
 pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use helpers::screen_origin_for;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};

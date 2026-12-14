@@ -5,6 +5,7 @@ mod effects;
 mod field;
 mod glyphs;
 mod gradient;
+mod path;
 
 pub(in crate::runtime) use gradient::GradientGlyphCache;
 
@@ -67,7 +68,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -79,29 +80,41 @@ impl RuntimeCore {
                 None => (sc, r),
             };
             let tk = if cover.is_some() { 1.0 } else { sc };
-            let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
+            let ratio = self.paint.fast.isolated_scale_ratio.unwrap_or(1.0).max(1e-4);
+            let raster = if cover.is_some() {
+                1.0
+            } else {
+                scale_motion.raster(sc / ratio, rest / ratio) * ratio
+            };
             (n.id, color, tk, raster, zk, zr)
         };
         if cover.is_none() && scale_motion == ScaleMotion::Live {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
-        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && (gliding || rigid_gliding);
+        let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
+        let any_rigid_gliding = rigid_gliding[0] || rigid_gliding[1];
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding);
         let (glide, off) = if can_subpx_glide {
-            let ox = r[0] - r[0].round();
-            let oy = r[1] - r[1].round();
-            if !has_grad && self.text.draws_outlines() {
-                ([ox, oy], [ox, oy])
+            let ox = if gliding || rigid_gliding[0] { r[0] - r[0].round() } else { 0.0 };
+            let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
+            let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
+                1.0 / 256.0
             } else {
-                let eps = 1.0 / 64.0;
-                ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
-            }
+                1.0 / 64.0
+            };
+            ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
         } else {
             ([0.0; 2], [0.0; 2])
         };
+        let subpx_glide = glide[0] != 0.0 || glide[1] != 0.0;
+        // Reserve per-pixel Bezier `Emit::Outline` for active scale/zoom motion, rotated/skewed
+        // transforms, and subpixel glides when adapter `outline_gliding` is enabled.
         let moving_outline = cover.is_none()
-            && (scale_motion != ScaleMotion::Still || gliding || rigid_gliding);
-        let place_masks = if has_grad {
+            && (scale_motion != ScaleMotion::Still
+                || rotated
+                || (self.text.outline_gliding() && subpx_glide));
+        let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
         } else {
@@ -129,7 +142,7 @@ impl RuntimeCore {
             let (x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
             let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
             let origin = [
-                text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()),
+                text_x_flow(spec, x0, x1, text_width(flow.full_width() * tk), flow, tk),
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let still_origin = still_r.map(|sr| {
@@ -137,7 +150,7 @@ impl RuntimeCore {
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [
-                    text_x(spec, sx0, sx1, text_width(flow.full_width() * raster), flow.flow()),
+                    text_x_flow(spec, sx0, sx1, text_width(flow.full_width() * raster), flow, raster),
                     text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
                 ]
             });
@@ -186,29 +199,36 @@ impl RuntimeCore {
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding && !rigid_gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
+        // Rigid translation preserves 1:1 scale; `inline_image_rect` snaps the unglided resting
+        // origin and adds `glide` afterwards so stationary axes never resample while gliding axes
+        // move smoothly sub-pixel alongside surrounding glyphs.
+        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
-            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || rigid_gliding, resting_image, place_masks, direct,
+            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || any_rigid_gliding, resting_image, place_masks, direct,
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };
-        self.paint_block_and_line_fills(&leaf);
-        self.paint_text_field(&mut leaf);
-        {
-            let n = &self.tree.nodes[i];
-            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
-                self.text.set_emit(crate::text::outline::Emit::Atlas);
-                return None;
-            };
-            leaf.rows = crate::runtime::text_fill::visible_text_rows(spec, rest_origin[1], shown, tk, raster, s);
-            if let crate::text::TextLayout::Paragraphs(p) = laid && p.waiting() {
-                self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
+        if has_path {
+            self.paint_text_path_glyphs(&leaf, glyph_count);
+        } else {
+            self.paint_block_and_line_fills(&leaf);
+            self.paint_text_field(&mut leaf);
+            {
+                let n = &self.tree.nodes[i];
+                let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
+                    self.text.set_emit(crate::text::outline::Emit::Atlas);
+                    return None;
+                };
+                leaf.rows = crate::runtime::text_fill::visible_text_rows(spec, rest_origin[1], shown, tk, raster, s);
+                if let crate::text::TextLayout::Paragraphs(p) = laid && p.waiting() {
+                    self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
+                }
             }
+            self.paint_text_decorations(&mut leaf, &link_fx);
+            self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
+            self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
+            self.paint_text_carets(&leaf);
         }
-        self.paint_text_decorations(&mut leaf, &link_fx);
-        self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
-        self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
-        self.paint_text_carets(&leaf);
         if self.paint.is_capturing_retained() {
             self.record_captured_text_coverage(&leaf);
         }
@@ -364,5 +384,7 @@ fn slice_piece_color_spans<'a>(
     scratch.as_slice()
 }
 
+#[cfg(test)]
+mod outline_glide_tests;
 #[cfg(test)]
 mod reveal_tests;

@@ -94,6 +94,13 @@ fn concurrent_writers_do_not_clobber_temp_files() {
 
 #[test]
 fn the_config_directory_follows_the_platform_and_the_override() {
+    #[cfg(target_os = "android")]
+    let _android_lock = crate::dirs::ANDROID_DIRS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "android")]
+    crate::dirs::clear_android_dirs();
+
     let env = |pairs: &'static [(&str, &str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.into());
     assert_eq!(config_dir(env(&[("RUNE_PREFS_DIR", "/scratch"), ("HOME", "/home/x")])), Some(PathBuf::from("/scratch")));
     assert_eq!(config_dir(env(&[])), None);
@@ -101,7 +108,25 @@ fn the_config_directory_follows_the_platform_and_the_override() {
     assert_eq!(config_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/Library/Application Support")));
     #[cfg(target_os = "windows")]
     assert_eq!(config_dir(env(&[("APPDATA", "C:\\Roaming")])), Some(PathBuf::from("C:\\Roaming")));
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    #[cfg(target_os = "android")]
+    {
+        assert_eq!(config_dir(env(&[("HOME", "/h")])), None);
+        assert!(crate::dirs::set_android_files_dir("/data/user/0/com.example/files"));
+        assert_eq!(
+            config_dir(env(&[])),
+            Some(PathBuf::from("/data/user/0/com.example/files/config")),
+        );
+        assert_eq!(
+            config_dir(env(&[("RUNE_DIRS_ROOT", "/root")])),
+            Some(PathBuf::from("/root/config")),
+        );
+        assert_eq!(
+            config_dir(env(&[("RUNE_PREFS_DIR", "/scratch")])),
+            Some(PathBuf::from("/scratch")),
+        );
+        crate::dirs::clear_android_dirs();
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     {
         assert_eq!(config_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/.config")));
         assert_eq!(config_dir(env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/xdg")])), Some(PathBuf::from("/xdg")));
@@ -126,33 +151,54 @@ fn xdg_config_home_fallback_requires_a_non_empty_absolute_path() {
 /// A stand-in for the web's `localStorage`: shared entries, and switches to refuse reads or
 /// writes as a browser can.
 #[derive(Clone, Default)]
-struct MemStore {
+pub(super) struct MemStore {
     entries: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
     refuse_reads: bool,
     refuse_writes: bool,
     refuse_sets: bool,
+    fail_reads: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    fail_writes: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl MemStore {
     fn raw(&self, key: &str) -> Option<String> { self.entries.lock().unwrap().get(key).cloned() }
-    fn put(&self, key: &str, value: &str) { self.entries.lock().unwrap().insert(key.into(), value.into()); }
-    fn open(&self, app_id: &str) -> Prefs { Prefs::in_store(Box::new(self.clone()), app_id) }
+    pub(super) fn put(&self, key: &str, value: &str) { self.entries.lock().unwrap().insert(key.into(), value.into()); }
+    pub(super) fn set_read_failure(&self, msg: Option<&str>) {
+        *self.fail_reads.lock().unwrap() = msg.map(str::to_owned);
+    }
+    pub(super) fn set_write_failure(&self, msg: Option<&str>) {
+        *self.fail_writes.lock().unwrap() = msg.map(str::to_owned);
+    }
+    pub(super) fn open(&self, app_id: &str) -> Prefs { Prefs::in_store(Box::new(self.clone()), app_id) }
 }
 
 impl StringStore for MemStore {
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        if self.refuse_reads { return Err("SecurityError".into()); }
+    fn get(&self, key: &str) -> Result<Option<String>, PrefsError> {
+        if let Some(why) = self.fail_reads.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
+        if self.refuse_reads {
+            return Err(store::classify_storage_message("SecurityError"));
+        }
         Ok(self.raw(key))
     }
-    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+    fn set(&self, key: &str, value: &str) -> Result<(), PrefsError> {
+        if let Some(why) = self.fail_writes.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
         if self.refuse_writes || self.refuse_sets {
-            return Err("QuotaExceededError".into());
+            return Err(store::classify_storage_message("QuotaExceededError"));
         }
         self.put(key, value);
         Ok(())
     }
-    fn remove(&self, key: &str) -> Result<(), String> {
-        if self.refuse_writes { return Err("QuotaExceededError".into()); }
+    fn remove(&self, key: &str) -> Result<(), PrefsError> {
+        if let Some(why) = self.fail_writes.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
+        if self.refuse_writes {
+            return Err(store::classify_storage_message("QuotaExceededError"));
+        }
         self.entries.lock().unwrap().remove(key);
         Ok(())
     }
@@ -198,12 +244,15 @@ fn a_corrupt_store_entry_starts_empty_and_is_kept_as_bad() {
 fn a_store_that_refuses_keeps_values_for_this_run() {
     let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
     unreadable.put(&store::key("app"), r#"{"k":1}"#);
-    assert!(!unreadable.open("app").contains("k"), "an unreadable store starts empty");
+    let unreadable_prefs = unreadable.open("app");
+    assert!(!unreadable_prefs.contains("k"), "an unreadable store starts empty");
+    assert!(!unreadable_prefs.is_persistent(), "blocked storage reports non-persistent");
+    assert!(!unreadable_prefs.last_save_ok(), "initial blocked storage reports last_save_ok == false");
     assert_eq!(unreadable.raw(&store::key("app")).as_deref(), Some(r#"{"k":1}"#), "and leaves the entry alone");
 
     let full = MemStore { refuse_writes: true, ..MemStore::default() };
     let mut prefs = full.open("app");
-    assert!(matches!(prefs.set("k", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("k", &2u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("k"), Some(2), "the value is still set in memory");
 }
 
@@ -315,7 +364,7 @@ fn failed_reads_or_writes_do_not_clobber_store_or_memory_state() {
     let key = store::key("app");
     unreadable.put(&key, r#"{"k":1}"#);
     let mut prefs = unreadable.open("app");
-    assert!(matches!(prefs.set("other", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("other", &2u8), Err(PrefsError::StorageBlocked(_))));
     assert_eq!(prefs.get::<u8>("other"), Some(2));
     assert_eq!(
         unreadable.raw(&key).as_deref(),
@@ -327,11 +376,11 @@ fn failed_reads_or_writes_do_not_clobber_store_or_memory_state() {
 
     let full = MemStore { refuse_writes: true, ..MemStore::default() };
     let mut prefs = full.open("app");
-    assert!(matches!(prefs.set("a", &1u8), Err(PrefsError::Io(_))));
-    assert!(matches!(prefs.set("b", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("a", &1u8), Err(PrefsError::QuotaExceeded(_))));
+    assert!(matches!(prefs.set("b", &2u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("a"), Some(1));
     assert_eq!(prefs.get::<u8>("b"), Some(2));
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::QuotaExceeded(_))));
     assert!(!prefs.contains("a"));
     assert!(!prefs.contains("b"));
 }
@@ -435,7 +484,7 @@ fn corrupt_store_entry_is_preserved_when_bad_backup_fails() {
     );
     assert_eq!(store.raw(&format!("{key}.bad")), None);
 
-    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("k"), Some(1));
     assert_eq!(
         store.raw(&key).as_deref(),
@@ -551,7 +600,7 @@ fn clear_quarantines_corrupt_store_entry_before_overwriting() {
     let locked = MemStore { refuse_sets: true, ..MemStore::default() };
     locked.put(&key, "{ corrupt");
     let mut prefs = locked.open("app");
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::QuotaExceeded(_))));
     assert!(!prefs.contains("k"));
     assert_eq!(
         locked.raw(&key).as_deref(),
@@ -564,7 +613,7 @@ fn clear_quarantines_corrupt_store_entry_before_overwriting() {
     let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
     unreadable.put(&key, r#"{"k":1}"#);
     let mut prefs = unreadable.open("app");
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::StorageBlocked(_))));
     assert_eq!(
         unreadable.raw(&key).as_deref(),
         Some(r#"{"k":1}"#),

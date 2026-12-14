@@ -24,16 +24,20 @@ use std::sync::{Mutex, OnceLock};
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{class, msg_send};
+use objc2::{class, msg_send, sel};
 
 use super::ios_format::{self, ACTIONS_MAX, AUTH_OPTIONS, CATEGORIES_MAX, CategoryRing};
 use super::{Action, Notification, Permission};
 
 mod badge;
 mod delegate;
+mod delivered;
+mod settings;
 
 pub(super) use self::badge::{app_focused, set_badge};
 pub(super) use self::delegate::install_delegate;
+pub(super) use self::delivered::{delivered, remove_group};
+pub(super) use self::settings::open_settings;
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
@@ -211,9 +215,19 @@ unsafe fn add(n: &Notification) {
             let sound: *mut AnyObject = msg_send![class!(UNNotificationSound), defaultSound];
             let _: () = msg_send![content_ptr, setSound: sound];
         }
+        if let Some(group) = &n.group {
+            let _: () = msg_send![content_ptr, setThreadIdentifier: ns(group)];
+        }
+        let supports_interruption: bool =
+            msg_send![content_ptr, respondsToSelector: sel!(setInterruptionLevel:)];
+        if supports_interruption {
+            let level = super::model::un_interruption_level(n.urgency);
+            let _: () = msg_send![content_ptr, setInterruptionLevel: level];
+        }
         if let Some(category) = category(&n.actions) {
             let _: () = msg_send![content_ptr, setCategoryIdentifier: ns(&category)];
         }
+        crate::apple_media::attach_images(content_ptr, n);
         let request: *mut AnyObject = msg_send![
             class!(UNNotificationRequest),
             requestWithIdentifier: ns(&n.id),
@@ -226,6 +240,7 @@ unsafe fn add(n: &Notification) {
             withCompletionHandler: ptr::null::<Block<dyn Fn(*mut AnyObject)>>()
         ];
     });
+    crate::apple_media::schedule_expiry(&n.id, n.expires_after, remove);
 }
 
 /// A registered `UNNotificationCategory`, retained for the process while in [`categories`].
@@ -313,6 +328,7 @@ pub(super) fn remove(ids: &[&str]) {
     if ids.is_empty() {
         return;
     }
+    crate::apple_media::cancel_expiry(ids);
     // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
     // live `NSString` pointers for `arrayWithObjects:count:`.
     objc2::rc::autoreleasepool(|_| unsafe {

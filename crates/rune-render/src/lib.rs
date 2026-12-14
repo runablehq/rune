@@ -33,6 +33,10 @@ pub mod first_use;
 #[cfg(feature = "frame-profile")]
 mod frame_profile;
 #[doc(hidden)]
+pub mod gpu_timer;
+#[cfg(test)]
+mod gpu_timer_tests;
+#[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
 pub mod instance;
@@ -79,6 +83,8 @@ mod wgsl_minify;
 pub mod windfoil_metallib;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod owned_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod webgl_shader_tests;
 
 use draw::RunKind;
@@ -90,11 +96,15 @@ use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
 pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
+pub use layers::blur_atlas::BlurCohortSlot;
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
+pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use damaged::supports_scroll_blit as damage_supports_scroll_blit;
 pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
@@ -109,12 +119,20 @@ pub use effect_warm::PrewarmEffects;
 pub use frame_profile::report_pinned;
 pub use element_shader::{
     ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM,
-    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
+    ShaderSpec, ShaderStatus,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;
 pub use first_use::{builtin_wgsl_hash, make_layer_blur, make_straight_alpha, precompiled_misses};
+pub use gpu_timer::{
+    CompletedTimestamps, FrameDrawStats, GPU_TIMER_SLOTS, GpuTimestampSample, SlotEffect,
+    SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
+};
 pub use host::{DeviceKey, HostDeviceHooks};
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[doc(hidden)]
+pub use upload::PlainSubmitPinGuard;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{NativeHostServices, register_native_host_services};
 #[cfg(target_arch = "wasm32")]
@@ -144,7 +162,7 @@ pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
 #[cfg(target_arch = "wasm32")]
 pub use pipelines::cache::evict_by_id;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub use pipelines::cache::flush_pipeline_cache_async;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 pub use pipelines::cache::without_cache as without_pipeline_cache;
@@ -170,6 +188,18 @@ pub use shader_check::{ShaderError, ShaderErrorKind};
 pub use uber_wgsl::vulkan_shader_fingerprint;
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::{
+    clear_half_write_hook, evict_all_resident, install_half_write_hook,
+    set_resident_budget_for_test,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use upload::worker::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::upload_encoders_submitted;
+#[cfg(not(target_arch = "wasm32"))]
+pub use upload::worker::evict_image_uploader_by_key;
+pub use upload::worker::ImageUploadGuard;
 pub use upload::{
     UploadPrefixRejectReasons, UploadPrefixStats, is_unit_aligned_image,
     occluder_opaque_box_max_area,
@@ -182,9 +212,16 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
     backdrop_blur::plan_region(instance, viewport).is_some()
 }
 
-/// Rows the first glyph atlas page's texture starts with: a window that shows a few labels holds
-/// 512 KiB of it, not 4 MiB. It doubles as its shelves fill, up to `ATLAS_SIZE` (`prepare`).
+/// Minimum rows a glyph atlas page texture starts or shrinks to (512 KiB): secondary pages
+/// start here, `FillPass` pre-builds projections from here up to `ATLAS_SIZE`, and hidden empty
+/// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
+
+/// Initial rows for glyph atlas page 0 on the GPU (`256` rows = `512 KiB`, matching
+/// [`ATLAS_START_ROWS`]). Power-of-two growth (`256 -> 512 -> 1024 -> 2048`) expands page 0 on
+/// demand when dense views fill more rows, saving `1.5 MiB` of upfront Frame-1 VRAM and reducing
+/// first-frame allocation cost across desktop, mobile, and web targets.
+pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
 /// the process's exit code is 3.
@@ -284,6 +321,8 @@ macro_rules! def_renderer {
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
             #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            #[cfg(feature = "media")]
+            $vis surface_content_gen: u64,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
             $vis shader: Option<dxbc::Shaders>,
@@ -295,23 +334,24 @@ macro_rules! def_renderer {
             $vis extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
             $vis bind_group: wgpu::BindGroup,
             $vis bind_layout: wgpu::BindGroupLayout,
-            $vis globals: wgpu::Buffer,
-            $vis atlas: wgpu::Texture,
+            $vis globals: rune_staging::OwnedBuffer,
+            $vis atlas: rune_staging::OwnedTexture,
             $vis uber: variant::Uber,
             $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
             $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
             $vis lcd_frame: bool,
             $vis frame_wake: Option<Arc<rune_core::live::Wake>>,
-            $vis stand_in: wgpu::Texture,
+            $vis stand_in: rune_staging::OwnedTexture,
             $vis image_sampler: wgpu::Sampler,
-            $vis atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
-            $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
+            $vis images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
+            $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
             $vis srgb_blend: bool,
@@ -328,13 +368,17 @@ macro_rules! def_renderer {
             $vis uploads: upload::Uploads,
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
+            $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
+            $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
-            $vis clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+            $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
             $vis damage: std::sync::Mutex<damaged::DamageState>,
             $vis pose: Option<Box<pose::PoseGpuState>>,
             $vis layer_encode_passes: std::sync::atomic::AtomicU64,
+            $vis gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
+            $vis frame_draw_counters: gpu_timer::FrameDrawCounters,
         }
     };
 }
@@ -350,16 +394,60 @@ impl Renderer {
         self.device_key
     }
 
+    #[inline]
+    pub(crate) fn first_frame_submitted(&self) -> bool {
+        self.first_frame_submitted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks that the first frame has been submitted on this renderer (used when a secondary or
+    /// overlay renderer encodes into a command buffer submitted by the primary renderer).
+    #[inline]
+    pub fn note_first_frame_submitted(&self) {
+        self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
         self.device_key = key;
     }
 
+    /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_software_adapter(&self) -> bool {
+        self.is_software_adapter
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_software_adapter_for_test(&mut self, software: bool) {
+        self.is_software_adapter = software;
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn supports_first_instance(&self) -> bool {
+        self.supports_first_instance
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_supports_first_instance(&mut self, supported: bool) {
+        self.supports_first_instance = supported;
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
+        self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
     }
 
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
@@ -369,6 +457,17 @@ impl Renderer {
     pub(crate) fn forget_instances(&mut self) {
         self.uploads.forget_instances();
         self.forget_compact_glyphs();
+    }
+
+    pub(crate) fn rotate_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.mark_force_recreate();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_hoist_disjoint_runs(&mut self, enabled: bool) {
+        self.uploads.hoist_disjoint_runs = enabled;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -461,6 +560,12 @@ impl Renderer {
         self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
     }
 
+    #[doc(hidden)]
+    pub fn set_presence_blur_cohort(&mut self, cohort: &[layers::blur_atlas::BlurCohortSlot]) {
+        self.layers.blur_atlas.cohort.clear();
+        self.layers.blur_atlas.cohort.extend_from_slice(cohort);
+    }
+
     pub fn fade_stops(&self) -> [f32; 2] {
         self.fade_stops
     }
@@ -476,6 +581,123 @@ impl Renderer {
         format: wgpu::TextureFormat,
     ) -> Result<Renderer, String> {
         Self::try_create(device, format, true).map_err(Into::into)
+    }
+
+    /// Makes and drops the unfaded SIMD32 compact gray-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the unfaded SIMD32 compact LCD-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the single-source grayscale LCD fallback pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_gray_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the fast clamped premultiplied `Kind::Image` pipeline from WGSL, for `regen_dxbc`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        let shader = dxbc::Shaders::from_wgsl(device, Some("image fast"), uber_wgsl::IMAGE_FAST);
+        drop(Self::pipeline_with(
+            device,
+            &self.layout,
+            &shader,
+            self.format,
+            "vs",
+            "uber pinned image fast",
+            blend_state(Blend::SourceOver),
+        ));
+    }
+
+    /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+    }
+}
+
+/// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).
+/// Cached once in a `OnceLock` so disabled runs pay zero overhead on the hot path.
+#[inline]
+pub(crate) fn gpu_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
+}
+
+#[cold]
+#[inline(never)]
+fn gpu_log_claim(fingerprint: u64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_DEDUP_KEYS: usize = 256;
+    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() < MAX_DEDUP_KEYS && guard.insert(fingerprint)
+}
+
+/// Emits a `RUNE_GPU_LOG` diagnostic line to stderr at most once per distinct `key`
+/// (up to a bounded cap of distinct keys), so steady-state animation frames do not flood
+/// stderr with repeated identical fallback warnings.
+#[cold]
+#[inline(never)]
+pub(crate) fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> String) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+
+    if !gpu_log_enabled() {
+        return;
+    }
+    let mut hasher = DefaultHasher::new();
+    std::hash::Hash::hash(&key, &mut hasher);
+    if gpu_log_claim(hasher.finish()) {
+        eprintln!("{} (further identical warnings suppressed)", msg());
     }
 }
 

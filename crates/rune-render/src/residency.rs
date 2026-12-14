@@ -208,12 +208,10 @@ pub fn window_residency_snapshot(window_id: u64) -> Option<WindowResidency> {
     with_ledger(|l| l.window(window_id))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn publish_window_residency(snapshot: WindowResidency) {
     with_ledger(|l| l.record_window(snapshot));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn publish_core_frame_residency_if_enabled(
     renderer: &Renderer,
@@ -230,12 +228,10 @@ pub fn publish_core_frame_residency_if_enabled(
     Some(sample)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn remove_window_residency(window_id: u64) {
     with_ledger(|l| l.remove_window(window_id));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn purge_lost_device_epoch(lost_epoch: u64) {
     with_ledger(|l| {
         let _ = l.purge_device_epoch(lost_epoch);
@@ -324,21 +320,16 @@ impl Renderer {
         for (i, (tex, _)) in self.atlas_pages.iter().enumerate() {
             let page_idx = i + 1;
             let alloc = texture_logical_bytes(tex);
-            match atlas {
-                Some(a) if page_idx >= a.page_count() || a.page_used_rows(page_idx) == 0 => {
-                    gpu.add_evictable(alloc, 0, 1);
-                }
-                Some(a) => {
-                    let rows = a.page_used_rows(page_idx).min(tex.height());
-                    gpu.add_pinned(
-                        alloc,
-                        u64::from(rows)
-                            .saturating_mul(u64::from(tex.width()))
-                            .min(alloc),
-                        1,
-                    );
-                }
-                None => gpu.add_pinned(alloc, alloc, 1),
+            let used = atlas.map_or(alloc, |a| {
+                let rows = a.page_used_rows(page_idx).min(tex.height());
+                u64::from(rows)
+                    .saturating_mul(u64::from(tex.width()))
+                    .min(alloc)
+            });
+            if atlas.is_some_and(|a| a.gpu_page_evictable(page_idx)) {
+                gpu.add_evictable(alloc, used, 1);
+            } else {
+                gpu.add_pinned(alloc, used, 1);
             }
         }
         if let variant::Uber::Windfoil { outlines, .. } = &self.uber {
@@ -366,11 +357,19 @@ impl Renderer {
             let alloc = texture_logical_bytes(tex);
             match images.and_then(|ia| ia.pages.get(idx)) {
                 Some(p) if p.is_active() && p.is_shown() => {
-                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    let used = if p.block_meta().is_some() || p.standalone_meta().is_some() {
+                        alloc
+                    } else {
+                        p.used_pixel_bytes() as u64
+                    };
                     out.add_pinned(alloc, used.min(alloc), 1);
                 }
                 Some(p) if p.is_active() => {
-                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    let used = if p.block_meta().is_some() || p.standalone_meta().is_some() {
+                        alloc
+                    } else {
+                        p.used_pixel_bytes() as u64
+                    };
                     out.add_evictable(alloc, used.min(alloc), 1);
                 }
                 Some(_) => out.add_evictable(alloc, 0, 1),
@@ -421,8 +420,8 @@ impl Renderer {
             ib.add_pinned(sb_alloc, sb_used, 1);
         }
         if let variant::Uber::Windfoil { fill, .. } = &self.uber {
-            let (bytes, allocs) = fill.buffer_residency();
-            ib.add_pinned(bytes, bytes, allocs);
+            let (alloc, used, allocs) = fill.buffer_residency_usage();
+            ib.add_pinned(alloc, used, allocs);
         }
         self.add_pose_residency(ib);
     }

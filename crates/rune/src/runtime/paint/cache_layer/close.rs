@@ -19,6 +19,7 @@ impl state::PaintState {
             RasterPass::Elide { glyphs } => {
                 let entry = self.node_caches.get_mut(&ac.node_id).expect("elided cache entry");
                 entry.scale = ac.scale;
+                entry.awaiting_elision = false;
                 let k = if (ac.cur_scale - entry.raster_scale).abs() <= 1e-4 { 1.0 } else { ac.cur_scale / entry.raster_scale.max(1e-4) };
                 let b0 = (ac.origin[0] + entry.rel_bounds[0] * k).floor();
                 let b1 = (ac.origin[1] + entry.rel_bounds[1] * k).floor();
@@ -76,7 +77,7 @@ impl state::PaintState {
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
         let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
-        let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
+        let is_additive = instances[start].layer_blend() == crate::render::Blend::PlusLighter;
         let tileable = ac.allow_tiled && layer_grow == 0.0 && !is_additive
             && instances[start].layer_blend_mode().is_normal()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
@@ -84,10 +85,11 @@ impl state::PaintState {
         if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
+            let primitives = before - start - 1;
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
             if instances.len() < before {
-                self.keep.cycles.layer_folded(start, opacity);
+                self.keep.cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
             }
             return;
@@ -111,10 +113,12 @@ impl state::PaintState {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();
         }
+        let awaiting_elision = !is_resident && surfaces.len() == surface_start && !is_tiled;
         self.node_caches.insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
-            commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
+            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision,
+            materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);

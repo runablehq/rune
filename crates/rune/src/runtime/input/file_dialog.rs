@@ -3,12 +3,13 @@ use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogErr
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
-    /// [`Tx::save_file`] or [`Tx::open_folder`].
+    /// [`Tx::save_file`], [`Tx::open_folder`] or [`Tx::open_folders`].
     pub fn file_dialog(&self) -> Option<(FileDialogKind, &FileDialogOptions)> {
         self.host.file_dialog.pending().map(|d| (d.kind, &d.options))
     }
 
-    /// True when the pending file dialog allows selecting multiple files ([`Tx::open_files`]).
+    /// True when the pending file dialog allows selecting multiple files or folders
+    /// ([`Tx::open_files`], [`Tx::open_folders`]).
     ///
     /// ```no_run
     /// # fn check(rt: &rune::Runtime<()>) {
@@ -76,7 +77,7 @@ impl RuntimeCore {
 
     /// Answers the pending file dialog with one or more [`FileHandle`]s, or cancels with `None`.
     /// Returns an error if no dialog is open, or if the dialog requires local paths (`open_file`,
-    /// `open_files`, `save_file`, `open_folder`) and any supplied handle has `path().is_none()`.
+    /// `open_files`, `save_file`, `open_folder`, `open_folders`) and any supplied handle has `path().is_none()`.
     pub fn resolve_file_dialog_handles(&mut self, handles: Option<Vec<FileHandle>>) -> Result<(), FileDialogError> {
         let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
         if !pending.handles && let Some(list) = &handles && list.iter().any(|h| h.path().is_none()) {
@@ -96,16 +97,6 @@ impl RuntimeCore {
         if crate::compose::offscreen_dialogs_suppressed() {
             self.trace_event("file-dialog:offscreen");
             self.host.push_offscreen_file_dialog_refusal(id);
-            return;
-        }
-        if self.host.native_overlay {
-            self.trace_event("file-dialog:overlay");
-            let outcome = if request.photos.is_some() {
-                Ok(DialogAnswer::Unsupported)
-            } else {
-                Err(FileDialogError("overlays cannot open file dialogs".into()))
-            };
-            self.frame.queue.push(Action::FileDialog(id, outcome));
             return;
         }
         if self.host.file_dialog.is_open() {
@@ -166,6 +157,7 @@ impl RuntimeCore {
         let _key_guard = crate::compose::suppress_offscreen_refusal_keys();
         let mut one = self.transaction(app);
         if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cb(self, app, &mut one);
                 self.latch_requests(app, &mut one);
@@ -262,7 +254,7 @@ impl RuntimeCore {
     /// Answers a dialog this host doesn't support: photo library pickers receive
     /// [`DialogAnswer::Unsupported`] (mapping to `PhotoPickerError::Unsupported`), while regular
     /// file dialogs receive `FileDialogError(why)`.
-    #[cfg_attr(not(any(test, target_vendor = "apple", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn refuse_file_dialog_unsupported(&mut self, why: &str) {
         if let Some(d) = self.host.file_dialog.show() {
             let id = d.id;

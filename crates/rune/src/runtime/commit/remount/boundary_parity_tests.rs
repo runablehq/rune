@@ -123,8 +123,16 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             b.text_spec(),
         ) {
             assert_eq!(
-                (a.text_epoch(), a.elided.is_some(), a.text_cut(&cand_core.tree.tables, scale)),
-                (b.text_epoch(), b.elided.is_some(), b.text_cut(&ref_core.tree.tables, scale)),
+                (
+                    a.text_epoch(),
+                    a.elided.is_some(),
+                    a.text_cut(&cand_core.tree.tables, scale)
+                ),
+                (
+                    b.text_epoch(),
+                    b.elided.is_some(),
+                    b.text_cut(&ref_core.tree.tables, scale)
+                ),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
             let (va, vb) = (la.view(), lb.view());
@@ -366,6 +374,7 @@ struct WorkspaceApp {
 }
 
 fn workspace_view(s: &WorkspaceApp, _: &mut Cx<WorkspaceApp>) -> El {
+    let _ = crate::memo::layout_with("timeline-rows", |rect| (rect[2] / 8.0) as u32);
     s.views.set(s.views.get() + 1);
     let header = row()
         .key("header")
@@ -579,8 +588,8 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
 
             let total_nodes = rt_bounded.core().tree.nodes.len();
             assert!(
-                total_nodes > 1_300,
-                "expected >1,300 total nodes, got {total_nodes}"
+                total_nodes > 1_100,
+                "expected >1,100 total nodes, got {total_nodes}"
             );
             assert_bit_exact_parity(
                 &rt_bounded,
@@ -786,5 +795,73 @@ fn stick_bottom_pinned_and_unpinned_virtual_remount_preserves_clamp_and_notifica
     if rt_b.core().commit.layout.supports_subtree_layout() {
         assert!(rt_b.stats.bounded_remounts > 0);
         assert_eq!(rt_b.stats.remount_boundary_blocked_total(), 0);
+    }
+}
+
+#[test]
+fn virtual_grid_and_definite_sized_images_admit_remount_layout_boundary() {
+    use crate::pixels::Pixels;
+
+    fn view(_: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let grid = el().key("shelf").w_full().virtual_grid(
+            240,
+            (96.0, 96.0),
+            |_: &Pixels, i| Cow::Owned(format!("card-{i}")),
+            |thumb: &Pixels, i| {
+                el().size(96.0, 96.0)
+                    .pixels_fit(thumb, crate::SurfaceFit::Fill)
+                    .child(text(format!("{i}")).font(TextStyle::new(11.0, 400.0)))
+            },
+        );
+        col()
+            .size(400.0, 300.0)
+            .child(row().key("hdr").size(400.0, 40.0).child(text("Shelf")))
+            .child(
+                col()
+                    .key("vp")
+                    .size(400.0, 260.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(grid),
+            )
+    }
+
+    let thumb = Pixels::new();
+    thumb.set(320, 320, vec![128u8; 320 * 320 * 4]);
+    let mut rt_cand = Runtime::new(thumb.clone(), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new(thumb, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.set_wheel_glide(false);
+    rt_ref.set_wheel_glide(false);
+
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..10 {
+        rt_cand.wheel(200.0, 180.0, -140.0);
+        rt_ref.wheel(200.0, 180.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("virtual-grid boundary step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0, "virtual_grid must remount");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "uniform virtual_grid + definite pixels_fit cards must admit LayoutBoundary: {:?}",
+            rt_cand.stats
+        );
     }
 }

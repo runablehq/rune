@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{RowHeights, RowSource, key_fn};
+use super::{RowHeights, RowKeyOps, RowLabels, RowSource};
 use crate::El;
 use crate::states::StateRef;
 
@@ -130,6 +130,17 @@ impl El {
         self.cold_mut().virtual_row_estimates = Some(RowHeights::new_erased(estimate));
         self
     }
+
+    /// Type-erased counterpart to [`El::virtual_row_labels`], delivering the window's active state
+    /// via [`StateRef`] so non-generic component builders can supply per-row type-select labels
+    /// without naming `S`.
+    pub fn virtual_row_labels_erased(
+        mut self,
+        label: impl for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_labels = Some(RowLabels::new_erased(label));
+        self
+    }
 }
 
 impl RowHeights {
@@ -137,6 +148,77 @@ impl RowHeights {
         f: impl Fn(StateRef<'_>, usize) -> H + 'static,
     ) -> Self {
         Self::from_raw(Rc::new(move |s, i| f(StateRef::new(s), i).into()))
+    }
+}
+
+struct ErasedCowKeyOps<F>(F);
+
+impl<F> RowKeyOps for ErasedCowKeyOps<F>
+where
+    F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+{
+    fn common_prefix(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        existing: &[crate::el::virtual_list::RowKey],
+        limit: usize,
+    ) -> usize {
+        let st = StateRef::new(s);
+        for (i, exp) in existing[..limit].iter().enumerate() {
+            if (self.0)(st, i).as_bytes() != exp.as_bytes() {
+                return i;
+            }
+        }
+        limit
+    }
+
+    fn common_suffix(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        existing: &[crate::el::virtual_list::RowKey],
+        prefix: usize,
+        count: usize,
+    ) -> usize {
+        let st = StateRef::new(s);
+        let old_len = existing.len();
+        let max_suf = (old_len - prefix).min(count - prefix);
+        let mut k = 0usize;
+        while k < max_suf {
+            let old_i = old_len - 1 - k;
+            let new_i = count - 1 - k;
+            if (self.0)(st, new_i).as_bytes() != existing[old_i].as_bytes() {
+                break;
+            }
+            k += 1;
+        }
+        k
+    }
+
+    fn key_mismatch(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        index: usize,
+        expected: &str,
+    ) -> Option<String> {
+        let got = (self.0)(StateRef::new(s), index);
+        (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
+    }
+
+    fn collect_range(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        range: std::ops::Range<usize>,
+        out: &mut Vec<crate::el::virtual_list::RowKey>,
+    ) {
+        let st = StateRef::new(s);
+        for i in range {
+            out.push(crate::el::virtual_list::RowKey::from((self.0)(st, i)));
+        }
+    }
+
+    #[cfg(test)]
+    fn cow_key<'a>(&self, s: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        (self.0)(StateRef::new(s), index)
     }
 }
 
@@ -148,7 +230,7 @@ impl RowSource {
     ) -> Self {
         Self::from_parts(
             count,
-            Box::new(key_fn(move |s, i| key(StateRef::new(s), i))),
+            Box::new(ErasedCowKeyOps(key)),
             Box::new(move |s, i| build(StateRef::new(s), i)),
         )
     }

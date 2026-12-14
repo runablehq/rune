@@ -29,7 +29,11 @@ pub struct Layer {
     pub opacity: f32,
     pub blend: Blend,
     pub blend_mode: BlendMode,
+    /// Explicit offscreen isolation (`Instance::isolated`, CSS `isolation: isolate`).
+    pub isolated: bool,
     pub blur: f32,
+    /// True when `plan_blur_atlas` packed this layer into the frame's shared blur atlas.
+    pub blur_atlas: bool,
     pub shader: Option<usize>,
     pub mask: Option<usize>,
     pub motion_blur: Option<usize>,
@@ -57,6 +61,9 @@ pub struct Layer {
     /// The round hole its composite cuts (`El::cutout_circle`): centre, then the radii it's clear
     /// within and whole from, in window device pixels; zeros for none.
     pub hole: [f32; 4],
+    /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
+    /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
+    pub inline_cutout: super::cutout::InlineCutout,
 }
 
 /// What the planning walk knew when it reached a layer, before the frame settles it into a
@@ -79,6 +86,9 @@ pub enum Disposition {
     Skip,
     /// Drawn straight into its parent's pass.
     Inline,
+    /// Single-leaf circular cutout drawn inline via `Layers::inline_cutouts[slot]` with zero
+    /// offscreen render pass or target allocation.
+    InlineCutout(u32),
     /// Drawn into a target of its own, then composited. The target keeps `cache` for the next frame.
     Render {
         rect: [f32; 4],
@@ -94,6 +104,8 @@ pub enum Disposition {
     Tiled { rect: [f32; 4] },
     /// Progressive scroll-fade blur backed by strip-sized targets in `Layers::scroll_fade_blur`.
     ScrollFadeBlur { rect: [f32; 4] },
+    /// Batched presence-transition Gaussian blur packed into `Layers::blur_atlas`.
+    BlurAtlas { rect: [f32; 4] },
 }
 
 impl Disposition {
@@ -103,8 +115,9 @@ impl Disposition {
             Self::Render { rect, .. }
             | Self::Cached { rect, .. }
             | Self::Tiled { rect }
-            | Self::ScrollFadeBlur { rect } => rect,
-            Self::Skip | Self::Inline => [0.0; 4],
+            | Self::ScrollFadeBlur { rect }
+            | Self::BlurAtlas { rect } => rect,
+            Self::Skip | Self::Inline | Self::InlineCutout(_) => [0.0; 4],
         }
     }
 }
@@ -194,6 +207,37 @@ pub fn isolated_surfaces(
         .collect();
     order.sort_unstable_by_key(|&(before, _)| before);
 
+    // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
+    // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
+    // in lockstep with `Planner::decide_with_target_cap`.
+    let scopes_blend: Option<Vec<bool>> = instances
+        .iter()
+        .any(|i| !i.layer_blend_mode().is_normal())
+        .then(|| {
+            let mut flags = vec![false; instances.len()];
+            let mut open: Vec<(usize, bool)> = Vec::new();
+            for (idx, inst) in instances.iter().enumerate() {
+                match inst.kind() {
+                    Some(Kind::Layer) => {
+                        let parent_hidden = open.last().is_some_and(|&(_, h)| h);
+                        let hidden = parent_hidden || inst.fill[3].clamp(0.0, 1.0) == 0.0;
+                        if !hidden
+                            && !inst.layer_blend_mode().is_normal()
+                            && let Some(&(parent_idx, _)) = open.last()
+                        {
+                            flags[parent_idx] = true;
+                        }
+                        open.push((idx, hidden));
+                    }
+                    Some(Kind::LayerEnd) => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+            flags
+        });
+
     let mut stack: Vec<(bool, bool)> = Vec::new();
     let mut isolated_depth = 0usize;
     let mut cursor = 0usize;
@@ -213,6 +257,8 @@ pub fn isolated_surfaces(
                 let opacity = inst.fill[3].clamp(0.0, 1.0);
                 let additive = inst.layer_blend() == Blend::PlusLighter;
                 let has_blend_mode = !inst.layer_blend_mode().is_normal();
+                let explicit_isolated = inst.layer_isolated()
+                    || scopes_blend.as_ref().is_some_and(|f| f[idx]);
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
@@ -233,6 +279,7 @@ pub fn isolated_surfaces(
                     || opacity != 1.0
                     || additive
                     || has_blend_mode
+                    || explicit_isolated
                     || parent_additive
                     || blur > 0.0
                     || inst.fade[3] != 0
@@ -287,7 +334,7 @@ pub fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances: usize
 }
 
 /// Layer target dimensions are rounded up to whole 64-pixel buckets.
-const BUCKET: u32 = 64;
+pub(super) const BUCKET: u32 = 64;
 
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 pub fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {

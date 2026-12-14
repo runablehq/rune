@@ -1,43 +1,39 @@
-//! Per-window interval aggregation and freeze pinning for cumulative remount and GPU upload
-//! fast-path counters.
+//! Per-window interval aggregation and freeze pinning for cumulative remount, GPU upload, GPU
+//! damage, paint-keep, pose-only scroll, and pacing fast-path counters.
 //!
 //! Retains baseline, latest, and frozen snapshots strictly inside lazily allocated observer state
 //! (`Option<Box<FastPathObserver>>` on [`crate::WindowMonitor`]), emitting a typed fixed-numeric
 //! [`FastPathsReport`] with zero free-form labels, paths, URLs, or runtime/window/device IDs.
 
 use rune::{
-    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
-    UploadRejectCounts,
+    DamageFastPathSnapshot, DamageWholeReasons, FrameFastPaths, RemountBlockerCounts,
+    RemountFastPathSnapshot, UploadFastPathSnapshot, UploadRejectCounts,
+};
+use rune_present::{
+    PacingFastPathSnapshot, PaintKeepFastPathSnapshot, PaintKeepMissReason, PoseFastPathSnapshot,
+    PoseTelemetry,
 };
 
 /// Observed interval aggregate for `LayoutBoundary` remount admission and seven blocker categories.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RemountFastPathsReport {
-    /// Number of observed frame samples covered by this unbroken runtime interval (`>= 1`).
     pub observed_samples: u64,
-    /// Number of mid-capture interval restarts caused by a gate gap, window switch, or counter reset.
     pub interval_resets: u64,
-    /// `CommitKind::Remount` commits solved inside an eligible `LayoutBoundary` over the interval.
     pub bounded: u64,
-    /// `CommitKind::Remount` commits blocked from `LayoutBoundary` over the interval, by reason.
     pub blockers: RemountBlockerCounts,
 }
 
 impl RemountFastPathsReport {
-    /// Total blocked `CommitKind::Remount` commits across all seven blocker categories.
     #[inline]
     pub const fn blocked(&self) -> u64 {
         self.blockers.total()
     }
 
-    /// Total classified `CommitKind::Remount` commits (`bounded + blocked()`).
     #[inline]
     pub const fn classified(&self) -> u64 {
         self.bounded.saturating_add(self.blockers.total())
     }
 
-    /// Share of classified `CommitKind::Remount` commits admitted to `LayoutBoundary`
-    /// (`bounded / (bounded + blocked)`), or `None` when zero classified remounts occurred.
     #[inline]
     pub fn bounded_rate(&self) -> Option<f64> {
         let denom = self.classified();
@@ -46,24 +42,14 @@ impl RemountFastPathsReport {
 }
 
 /// Observed interval aggregate for GPU instance-buffer diffing and verified prefix skipping.
-///
-/// Population is `Renderer::write_instances` calls (`write_calls`), partitioned into
-/// `prefix_hits + prefix_fallbacks + no_candidate_calls + patched_calls`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UploadFastPathsReport {
-    /// Number of observed GPU frame samples covered by this unbroken renderer interval (`>= 1`).
     pub observed_samples: u64,
-    /// Number of mid-capture upload interval restarts (renderer recreation, counter reset, gate gap, or window switch).
     pub interval_resets: u64,
-    /// Total `Renderer::write_instances` calls observed over the interval.
     pub write_calls: u64,
-    /// Non-empty candidate prefix proofs (`prefix_len > 0`) admitted to skip shadow diffing.
     pub prefix_hits: u64,
-    /// Non-empty candidate prefix proofs (`prefix_len > 0`) rejected fail-closed to full diffing.
     pub prefix_fallbacks: u64,
-    /// Non-patched `write_instances` calls with no candidate prefix proof (`None` or `prefix_len == 0`).
     pub no_candidate_calls: u64,
-    /// Loop-only `write_patched_slots` calls.
     pub patched_calls: u64,
     pub skipped_prefix_instances: u64,
     pub skipped_prefix_bytes: u64,
@@ -74,47 +60,152 @@ pub struct UploadFastPathsReport {
     pub uploaded_spans: u64,
     pub uploaded_instances: u64,
     pub uploaded_bytes: u64,
-    /// Breakdown of `prefix_fallbacks` across the eight renderer rejection reasons.
     pub reject_reasons: UploadRejectCounts,
 }
 
 impl UploadFastPathsReport {
-    /// Total non-empty candidate prefix calls (`prefix_hits + prefix_fallbacks`).
     #[inline]
     pub const fn candidate_calls(&self) -> u64 {
         self.prefix_hits.saturating_add(self.prefix_fallbacks)
     }
 
-    /// Non-candidate `write_instances` calls (`no_candidate_calls + patched_calls`).
     #[inline]
     pub const fn other_calls(&self) -> u64 {
         self.no_candidate_calls.saturating_add(self.patched_calls)
     }
 
-    /// Hit rate among non-empty candidate prefix proofs (`prefix_hits / (prefix_hits + prefix_fallbacks)`),
-    /// or `None` when `candidate_calls() == 0`.
     #[inline]
     pub fn candidate_hit_rate(&self) -> Option<f64> {
         let denom = self.candidate_calls();
         (denom > 0).then(|| (self.prefix_hits as f64) / (denom as f64))
     }
 
-    /// Share of all `Renderer::write_instances` calls that skipped a verified non-empty prefix
-    /// (`prefix_hits / write_calls`), or `None` when `write_calls == 0`.
     #[inline]
     pub fn write_call_hit_rate(&self) -> Option<f64> {
         (self.write_calls > 0).then(|| (self.prefix_hits as f64) / (self.write_calls as f64))
     }
 }
 
+/// Observed interval aggregate for GPU partial-damage vs whole-frame fallback counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DamageFastPathsReport {
+    pub observed_samples: u64,
+    pub interval_resets: u64,
+    pub partial_frames: u64,
+    pub whole_frames: u64,
+    pub damage_pct_sum: u64,
+    pub whole_reasons: DamageWholeReasons,
+}
+
+impl DamageFastPathsReport {
+    #[inline]
+    pub const fn total_frames(&self) -> u64 {
+        self.partial_frames.saturating_add(self.whole_frames)
+    }
+
+    #[inline]
+    pub fn partial_rate(&self) -> Option<f64> {
+        let denom = self.total_frames();
+        (denom > 0).then(|| (self.partial_frames as f64) / (denom as f64))
+    }
+
+    #[inline]
+    pub fn mean_damage_pct(&self) -> Option<f64> {
+        let denom = self.total_frames();
+        (denom > 0).then(|| (self.damage_pct_sum as f64) / (denom as f64))
+    }
+}
+
+/// Observed interval aggregate for paint-keep reuse, build paths, and per-reason miss counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PaintKeepFastPathsReport {
+    pub observed_samples: u64,
+    pub interval_resets: u64,
+    pub frames_built: u64,
+    pub double_build_frames: u64,
+    pub retained_retry_frames: u64,
+    pub idle_skipped_frames: u64,
+    pub shape_spliced_frames: u64,
+    pub hits: u64,
+    pub unshifted_hits: u64,
+    pub shifted_hits: u64,
+    pub misses: u64,
+    pub miss_reasons: [u64; PaintKeepMissReason::COUNT],
+}
+
+impl PaintKeepFastPathsReport {
+    #[inline]
+    pub fn hit_rate(&self) -> Option<f64> {
+        let denom = self.hits.saturating_add(self.misses);
+        (denom > 0).then(|| (self.hits as f64) / (denom as f64))
+    }
+}
+
+/// Observed interval aggregate for GPU pose-only retained scroll admission and rejection counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PoseFastPathsReport {
+    pub observed_samples: u64,
+    pub interval_resets: u64,
+    pub telemetry: PoseTelemetry,
+}
+
+impl PoseFastPathsReport {
+    #[inline]
+    pub fn admission_rate(&self) -> Option<f64> {
+        let denom = self
+            .telemetry
+            .pose_only_frames
+            .saturating_add(self.telemetry.rejected_total);
+        (denom > 0).then(|| (self.telemetry.pose_only_frames as f64) / (denom as f64))
+    }
+}
+
+/// Observed interval aggregate for display-link pacing, acquire misses, scanout, and oversleeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PacingFastPathsReport {
+    pub observed_samples: u64,
+    pub interval_resets: u64,
+    pub hw_period_us: u32,
+    pub effective_period_us: u32,
+    pub admitted_tick: u64,
+    pub admitted_rested: u64,
+    pub admitted_urgent: u64,
+    pub admitted_slot_retry: u64,
+    pub quiet_unclaimed: u64,
+    pub display_link_skips_stale: u64,
+    pub display_link_skips_submit_gap: u64,
+    pub display_link_skips_target_gap: u64,
+    pub display_link_skips_drain: u64,
+    pub acquire_misses_timeout: u64,
+    pub acquire_misses_slot_busy: u64,
+    pub acquire_misses_drawable_nil: u64,
+    pub acquire_misses_surface: u64,
+    pub scanout_on_time: u64,
+    pub scanout_late: u64,
+    pub scanout_dropped: u64,
+    pub timer_oversleeps_minor: u64,
+    pub timer_oversleeps_major: u64,
+    pub transactional_presents: u64,
+    pub drain_floor_us: u32,
+    pub drain_plateau_us: u32,
+    pub drain_last_pre_skip_lag_us: u32,
+    pub drain_last_post_skip_lag_us: u32,
+    pub drain_probes_improved: u64,
+    pub drain_probes_unchanged: u64,
+    pub drain_probes_inconclusive: u64,
+    pub drain_floor_latches: u64,
+}
+
 /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
 /// `"fastPaths"` in `rune.perf.v1` and displayed in `PerfPanel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FastPathsReport {
     pub remount: RemountFastPathsReport,
-    /// Present only when a live GPU renderer was observed during the active interval; `None` on
-    /// CPU-only or unavailable-renderer windows.
     pub upload: Option<UploadFastPathsReport>,
+    pub damage: Option<DamageFastPathsReport>,
+    pub paint_keep: Option<PaintKeepFastPathsReport>,
+    pub pose_scroll: Option<PoseFastPathsReport>,
+    pub pacing: Option<PacingFastPathsReport>,
 }
 
 /// Baseline and latest cumulative snapshots of one unbroken counter interval.
@@ -127,6 +218,10 @@ struct Interval<T> {
 
 type RemountInterval = Interval<RemountFastPathSnapshot>;
 type UploadInterval = Interval<UploadFastPathSnapshot>;
+type DamageInterval = Interval<DamageFastPathSnapshot>;
+type PaintKeepInterval = Interval<PaintKeepFastPathSnapshot>;
+type PoseInterval = Interval<PoseFastPathSnapshot>;
+type PacingInterval = Interval<PacingFastPathSnapshot>;
 
 impl<T: Copy> Interval<T> {
     #[inline]
@@ -138,25 +233,43 @@ impl<T: Copy> Interval<T> {
         }
     }
 
-    /// Extends `slot` with `snap` while `continues(snap, latest)` holds; otherwise restarts it
-    /// at `snap` (or clears it when `snap` is `None`), counting a dropped interval in `resets`.
+    /// Extends `slot` with `snap` while `!restart && continues(snap, latest)` holds.
+    ///
+    /// A transient `snap == None` frame (such as Win32 drag-resize where GPU damage counters are
+    /// temporarily absent) preserves the active baseline without incrementing `resets`. Only an
+    /// explicit `restart` (gate gap or window switch) or a non-monotonic counter decrease resets
+    /// the interval.
     fn track(
         slot: &mut Option<Self>,
         snap: Option<T>,
+        restart: bool,
         resets: &mut u64,
         continues: impl FnOnce(&T, &T) -> bool,
     ) {
-        if let (Some(cur), Some(snap)) = (slot.as_mut(), snap)
-            && continues(&snap, &cur.latest)
-        {
-            cur.latest = snap;
-            cur.samples = cur.samples.saturating_add(1);
-            return;
+        match snap {
+            None => {
+                if restart {
+                    if slot.is_some() {
+                        *resets = resets.saturating_add(1);
+                    }
+                    *slot = None;
+                }
+            }
+            Some(snap) => {
+                if !restart
+                    && let Some(cur) = slot.as_mut()
+                    && continues(&snap, &cur.latest)
+                {
+                    cur.latest = snap;
+                    cur.samples = cur.samples.saturating_add(1);
+                    return;
+                }
+                if slot.is_some() {
+                    *resets = resets.saturating_add(1);
+                }
+                *slot = Some(Self::baseline(snap));
+            }
         }
-        if slot.is_some() {
-            *resets = resets.saturating_add(1);
-        }
-        *slot = snap.map(Self::baseline);
     }
 }
 
@@ -203,14 +316,118 @@ impl UploadInterval {
     }
 }
 
+impl DamageInterval {
+    fn project(&self, interval_resets: u64) -> DamageFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        DamageFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            partial_frames: d.partial_frames,
+            whole_frames: d.whole_frames,
+            damage_pct_sum: d.damage_pct_sum,
+            whole_reasons: d.whole_reasons,
+        }
+    }
+}
+
+impl PaintKeepInterval {
+    fn project(&self, interval_resets: u64) -> PaintKeepFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        PaintKeepFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            frames_built: d.frames_built,
+            double_build_frames: d.double_build_frames,
+            retained_retry_frames: d.retained_retry_frames,
+            idle_skipped_frames: d.idle_skipped_frames,
+            shape_spliced_frames: d.shape_spliced_frames,
+            hits: d.hits,
+            unshifted_hits: d.unshifted_hits,
+            shifted_hits: d.shifted_hits,
+            misses: d.misses,
+            miss_reasons: d.miss_reasons,
+        }
+    }
+}
+
+impl PoseInterval {
+    fn project(&self, interval_resets: u64) -> PoseFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        PoseFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            telemetry: d.telemetry,
+        }
+    }
+}
+
+impl PacingInterval {
+    fn project(&self, interval_resets: u64) -> PacingFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        PacingFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            hw_period_us: d.hw_period_us,
+            effective_period_us: d.effective_period_us,
+            admitted_tick: d.admitted_tick,
+            admitted_rested: d.admitted_rested,
+            admitted_urgent: d.admitted_urgent,
+            admitted_slot_retry: d.admitted_slot_retry,
+            quiet_unclaimed: d.quiet_unclaimed,
+            display_link_skips_stale: d.display_link_skips_stale,
+            display_link_skips_submit_gap: d.display_link_skips_submit_gap,
+            display_link_skips_target_gap: d.display_link_skips_target_gap,
+            display_link_skips_drain: d.display_link_skips_drain,
+            acquire_misses_timeout: d.acquire_misses_timeout,
+            acquire_misses_slot_busy: d.acquire_misses_slot_busy,
+            acquire_misses_drawable_nil: d.acquire_misses_drawable_nil,
+            acquire_misses_surface: d.acquire_misses_surface,
+            scanout_on_time: d.scanout_on_time,
+            scanout_late: d.scanout_late,
+            scanout_dropped: d.scanout_dropped,
+            timer_oversleeps_minor: d.timer_oversleeps_minor,
+            timer_oversleeps_major: d.timer_oversleeps_major,
+            transactional_presents: d.transactional_presents,
+            drain_floor_us: d.drain_floor_us,
+            drain_plateau_us: d.drain_plateau_us,
+            drain_last_pre_skip_lag_us: d.drain_last_pre_skip_lag_us,
+            drain_last_post_skip_lag_us: d.drain_last_post_skip_lag_us,
+            drain_probes_improved: d.drain_probes_improved,
+            drain_probes_unchanged: d.drain_probes_unchanged,
+            drain_probes_inconclusive: d.drain_probes_inconclusive,
+            drain_floor_latches: d.drain_floor_latches,
+        }
+    }
+}
+
 /// Live intervals plus the restart counts that survive each interval reset.
 #[derive(Clone, Debug, Default)]
 struct LiveState {
     gate_epoch: Option<u64>,
     remount: Option<RemountInterval>,
     upload: Option<UploadInterval>,
+    damage: Option<DamageInterval>,
+    paint_keep: Option<PaintKeepInterval>,
+    pose_scroll: Option<PoseInterval>,
+    pacing: Option<PacingInterval>,
     remount_resets: u64,
     upload_resets: u64,
+    damage_resets: u64,
+    paint_keep_resets: u64,
+    pose_scroll_resets: u64,
+    pacing_resets: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +479,16 @@ impl FastPathObserver {
             ObserverState::Live(live) => live.remount.as_ref().map(|rem| FastPathsReport {
                 remount: rem.project(live.remount_resets),
                 upload: live.upload.as_ref().map(|u| u.project(live.upload_resets)),
+                damage: live.damage.as_ref().map(|d| d.project(live.damage_resets)),
+                paint_keep: live
+                    .paint_keep
+                    .as_ref()
+                    .map(|p| p.project(live.paint_keep_resets)),
+                pose_scroll: live
+                    .pose_scroll
+                    .as_ref()
+                    .map(|p| p.project(live.pose_scroll_resets)),
+                pacing: live.pacing.as_ref().map(|p| p.project(live.pacing_resets)),
             }),
             ObserverState::Frozen(_) => None,
         }
@@ -290,15 +517,50 @@ impl FastPathObserver {
                 let gate_gap = live.gate_epoch.replace(epoch).is_some_and(|p| p != epoch);
                 let producer = sample.remount().producer_id();
                 let prev_producer = live.remount.as_ref().map(|r| r.latest.producer_id());
-                // A gate gap or window switch restarts both intervals from this sample.
+                // A gate gap or window switch restarts all intervals from this sample.
                 let restart = gate_gap || prev_producer.is_some_and(|p| p != producer);
-                let (rem, up) = (Some(*sample.remount()), sample.upload().copied());
-                Interval::track(&mut live.remount, rem, &mut live.remount_resets, |s, l| {
-                    !restart && s.is_monotonic_from(l)
-                });
-                Interval::track(&mut live.upload, up, &mut live.upload_resets, |s, l| {
-                    !restart && s.is_monotonic_from(l)
-                });
+                Interval::track(
+                    &mut live.remount,
+                    Some(*sample.remount()),
+                    restart,
+                    &mut live.remount_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.upload,
+                    sample.upload().copied(),
+                    restart,
+                    &mut live.upload_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.damage,
+                    sample.damage().copied(),
+                    restart,
+                    &mut live.damage_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.paint_keep,
+                    sample.paint_keep().copied(),
+                    restart,
+                    &mut live.paint_keep_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.pose_scroll,
+                    sample.pose().copied(),
+                    restart,
+                    &mut live.pose_scroll_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.pacing,
+                    sample.pacing().copied(),
+                    restart,
+                    &mut live.pacing_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
             }
         }
     }

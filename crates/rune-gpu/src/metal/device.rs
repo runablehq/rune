@@ -87,6 +87,8 @@ pub(crate) struct Shared {
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
     pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
+    /// Bounded steady-frame submission recycling pool (strict leaf lock).
+    pub(super) pool: super::pool::SubmitPool,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
@@ -376,6 +378,15 @@ impl Shared {
         super::builtin::drop_library(self)
     }
 
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
+        (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
+        .then(|| raw.currentAllocatedSize() as u64)
+    }
+
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
     pub(super) fn shared_textures(&self) -> bool {
         self.shared_textures.load(Ordering::Relaxed)
@@ -532,12 +543,9 @@ pub(super) fn metal_language_version(lang: (u8, u8)) -> MTLLanguageVersion {
 /// Initial MSL version for this OS and `device`. Metal 3+ GPUs use the full OS-matching
 /// standard; legacy Metal 2 GPUs cap at MSL 3.1 (`crate::msl_version::select_msl_version`).
 pub(super) fn msl_version(device: &ProtocolObject<dyn MTLDevice>) -> ((u8, u8), MTLLanguageVersion) {
-    let mut buf = [0u8; 32];
-    let mut len = buf.len();
-    // SAFETY: sysctlbyname writes at most `len` bytes into `buf` and the length it wrote into `len`.
-    let ok = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-    let version = if ok { String::from_utf8_lossy(&buf[..len.saturating_sub(1)]).into_owned() } else { String::new() };
-    let major = crate::msl_version::parse_os_major(&version);
+    let major = procwatch::os_version()
+        .and_then(procwatch::OsVersion::major)
+        .unwrap_or(0);
     #[cfg(not(target_os = "macos"))]
     let major = crate::msl_version::normalize_ios_major(major);
     let lang = crate::msl_version::select_msl_version(major, device.supportsFamily(MTLGPUFamily::Metal3));
@@ -548,5 +556,11 @@ impl MetalDevice {
     /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
     pub(crate) fn drop_builtin_shader_library(&self) -> bool {
         self.shared.drop_builtin_shader_library()
+    }
+
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        self.shared.current_allocated_size()
     }
 }

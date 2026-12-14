@@ -71,6 +71,10 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         107 => "rotate-y",
         108 => "motion-blur",
         109 => "motion-blur-affine",
+        110 => "conic-angle",
+        111 => "dash-phase",
+        112 => "rotate-x",
+        113 => "shape-mix",
         _ => "custom",
     }
 }
@@ -100,10 +104,18 @@ pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::
 pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
 /// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
 pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::rotate_x` / `El::live_rotate_x`'s presented perspective rotation about X, in radians.
+pub(in crate::runtime) const P_ROTATE_X: Prop<f32> = Prop::custom(112, PropClass::Rotation);
 /// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
 pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
 /// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.
 pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = Prop::custom(109, PropClass::Other);
+/// `El::live_conic_angle`'s presented conic-gradient start angle, in radians.
+pub(in crate::runtime) const P_CONIC_ANGLE: Prop<f32> = Prop::custom(110, PropClass::Rotation);
+/// `El::live_dash_phase`'s presented dashed-border phase, in logical points.
+pub(in crate::runtime) const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
+/// A linked shape's keyed pose, in fractions of the route to its goal.
+pub(in crate::runtime) const P_SHAPE_MIX: Prop<f32> = Prop::custom(113, PropClass::Scale);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -111,11 +123,14 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
-/// Whether a shadow colour or geometry spring, or an icon's turn, is moving node `id`.
+/// Whether a shadow colour or geometry spring, icon turn/progress, linked pose, conic angle, or dash phase is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
         || store.is_animating(id, P_ICON_PROGRESS)
         || store.is_animating(id, P_BRIGHTNESS)
+        || store.is_animating(id, P_CONIC_ANGLE)
+        || store.is_animating(id, P_DASH_PHASE)
+        || store.is_animating(id, P_SHAPE_MIX)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }
@@ -133,6 +148,7 @@ pub(in crate::runtime) fn set_group_rest(
     motion: Option<Anim>,
     spring: Spring,
     quiet: bool,
+    keep_active: bool,
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
@@ -140,6 +156,9 @@ pub(in crate::runtime) fn set_group_rest(
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);
+    if keep_active && store.is_animating(id, P_GROUP_REST) && store.target(id, P_GROUP_REST) == Some(to) {
+        return group.is_none();
+    }
     if group.is_none() && (!had || quiet || settled) {
         if had { scene.store_mut().remove(id, P_GROUP_REST); }
         return false;

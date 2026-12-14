@@ -238,7 +238,7 @@ fn dispatch_headless_input_inner(
             }
             Kind::CloseRequest => {
                 if !pool.quitting() {
-                    pool.windows[cur_idx].close_requested();
+                    pool.close_requested_at(cur_idx, now_t);
                 }
                 dispatched += 1;
                 if pool.windows[cur_idx].finished() {
@@ -267,6 +267,10 @@ fn dispatch_headless_input_inner(
             }
             Kind::Service { message, input } => {
                 pool.windows[cur_idx].app.run_service(message, input);
+                pool.windows[cur_idx].inspect.redraw = true;
+            }
+            Kind::Share(content) => {
+                pool.windows[cur_idx].app.run_share(content);
                 pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::Prefer(p) => {

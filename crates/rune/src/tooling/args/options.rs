@@ -1,9 +1,12 @@
 //! Validate flag combinations and resolve the runtime settings they select.
 
-use super::{Args, Length};
+use super::Args;
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+use super::Length;
 use crate::runtime::RuntimeCore;
 
 impl Args {
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.plan.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err("--plan needs a non-empty file path or - for stdin");
@@ -165,8 +168,9 @@ impl Args {
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
-    #[cfg(feature = "media")]
     if headless {
+        rune_core::headless::set_headless(true);
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio(true);
     }
     headless

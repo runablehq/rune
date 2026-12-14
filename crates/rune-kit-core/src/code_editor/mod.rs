@@ -22,10 +22,18 @@ mod brackets;
 mod edit;
 mod fold;
 #[cfg(test)]
+mod fold_a11y_tests;
+#[cfg(test)]
 mod fold_anchor_tests;
+#[cfg(test)]
+mod fold_byte_map_tests;
 mod gutter;
+#[cfg(test)]
+mod gutter_press_tests;
 mod highlight;
 mod source;
+#[cfg(test)]
+mod parity_and_layout_tests;
 #[cfg(test)]
 mod source_tests;
 mod surface;
@@ -38,7 +46,7 @@ use std::panic::Location;
 use rune::{
     BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, FieldMenuBuildHandler, FieldMenuContext,
     FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPress, InputPressHandler, KeyEvent, KeyHandler,
-    PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
+    MultiCaretClick, PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
 };
 
 use self::highlight::HighlightSource;
@@ -53,10 +61,13 @@ pub use self::anchor::{
 };
 pub use self::brackets::find_matching_bracket as match_bracket;
 pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
-pub use self::fold::{FOLD_LANE_WIDTH, FoldMap, FoldRange, source_line_starts, toggle_fold};
+pub use self::fold::{
+    FOLD_LANE_WIDTH, FoldByteMap, FoldLabel, FoldMap, FoldRange, map_display_to_source_byte,
+    map_source_to_display_byte, source_line_starts, toggle_fold,
+};
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
-pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
+pub use self::gutter::{GutterEvent, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;
 
@@ -75,7 +86,7 @@ pub(super) const PAD_X: f32 = 10.0;
 ///   auto-closing is opt-in ([`Self::auto_close_pairs`]).
 /// - Unwrapped lines with horizontal scrolling ([`Self::wrap`] defaults to `false`).
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
-/// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, and double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]).
+/// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]), and additive multi-caret click on ([`Self::multi_caret_click`], defaulting to [`MultiCaretClick::Primary`]).
 pub struct CodeEditor {
     pub(super) edit: TextEdit,
     pub(super) surface: CodeSurfaceOpts,
@@ -86,6 +97,7 @@ pub struct CodeEditor {
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
     pub(super) placeholder: String,
+    pub(super) gutter_line_selection: bool,
     pub(super) highlight_active_line: bool,
     pub(super) highlight_matching_brackets: bool,
     pub(super) indent: IndentStyle,
@@ -96,6 +108,7 @@ pub struct CodeEditor {
     pub(super) reveal_caret_on_focus: bool,
     pub(super) spellcheck: bool,
     pub(super) trailing_space_on_double_click: bool,
+    pub(super) multi_caret_click: MultiCaretClick,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
     pub(super) state: State,
@@ -123,7 +136,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,
@@ -132,6 +145,7 @@ impl CodeEditor {
             wrap: false,
             wrap_anywhere: false,
             placeholder: String::new(),
+            gutter_line_selection: true,
             highlight_active_line: true,
             highlight_matching_brackets: true,
             indent: IndentStyle::default(),
@@ -142,6 +156,7 @@ impl CodeEditor {
             reveal_caret_on_focus: false,
             spellcheck: false,
             trailing_space_on_double_click: false,
+            multi_caret_click: MultiCaretClick::Primary,
             invalid: false,
             read_only: false,
             state: State::Rest,
@@ -165,6 +180,14 @@ impl CodeEditor {
     }
 
     impl_code_surface_builders!();
+
+    /// Selects full logical lines on primary gutter press and drag (`true` by default).
+    ///
+    /// Disable when handling gutter gestures exclusively via [`Self::on_gutter_press`].
+    pub fn gutter_line_selection(mut self, on: bool) -> Self {
+        self.gutter_line_selection = on;
+        self
+    }
 
     /// Highlights the active caret line across both the gutter and code pane (`true` by default).
     pub fn highlight_active_line(mut self, on: bool) -> Self {
@@ -246,6 +269,14 @@ impl CodeEditor {
     /// Defaults to `false` for code.
     pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
         self.trailing_space_on_double_click = on;
+        self
+    }
+
+    /// Configures modifier+click additive multi-caret placement and dragging
+    /// ([`El::multi_caret_click`](rune::El::multi_caret_click)). Defaults to
+    /// [`MultiCaretClick::Primary`] (`⌘+click` on macOS, `Ctrl+click` elsewhere).
+    pub fn multi_caret_click(mut self, mode: impl Into<MultiCaretClick>) -> Self {
+        self.multi_caret_click = mode.into();
         self
     }
 

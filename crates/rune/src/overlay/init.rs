@@ -12,11 +12,13 @@ impl OverlayCore {
         at: Placement,
         interactive: bool,
         options: OverlayOptions,
+        pointer_edge: crate::PointerEdgePolicy,
         on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
         macos_level: Option<isize>,
         macos_color_space: crate::MacColorSpace,
         window_backdrop: crate::WindowBackdrop,
         animate_reveal: bool,
+        suspend_during_file_dialog: bool,
         release_after: Option<Duration>,
     ) -> Self {
         {
@@ -31,7 +33,13 @@ impl OverlayCore {
                     .inhibit_shortcuts
                     .store(options.inhibit_shortcuts, Ordering::Release);
             }
+            if q.suspend_during_file_dialog.is_none() {
+                shared
+                    .suspend_during_file_dialog
+                    .store(suspend_during_file_dialog, Ordering::Release);
+            }
         }
+        shared.init_pointer_edge(pointer_edge);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         crate::platform::accent::watch();
@@ -51,6 +59,7 @@ impl OverlayCore {
             presence: Presence::default(),
             animate_reveal,
             options,
+            pointer_edge,
             canvas_size: at.size,
             name,
             at,
@@ -66,6 +75,10 @@ impl OverlayCore {
             frame_capture: Default::default(),
             subtree_readbacks: Default::default(),
             popup: Default::default(),
+            file_dialog: Default::default(),
+            suspend_during_file_dialog,
+            dialog_suspend: file_dialog::DialogSuspend::Idle,
+            dialogs_active: false,
             surface: Default::default(),
             release: Release::new(release_after),
             cursor: None,
@@ -105,12 +118,15 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
             slot_wake: None,
             meter,
             refollow_away: None,
+            #[cfg(not(target_os = "macos"))]
+            pinned_monitor: None,
+            last_pointer: None,
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
@@ -125,6 +141,7 @@ impl OverlayCore {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             frame_hold: Default::default(),
@@ -143,6 +160,7 @@ impl OverlayCore {
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
+            after_committed: committed::AfterCommittedState::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
             outside_all_outputs: false,
@@ -153,6 +171,12 @@ impl OverlayCore {
             closed: false,
             #[cfg(test)]
             layer_frame_pending: false,
+            #[cfg(test)]
+            test_presented_once: false,
+            #[cfg(test)]
+            test_present_mode: None,
+            #[cfg(test)]
+            test_layer_can_present: None,
             #[cfg(test)]
             test_window_backing: false,
             #[cfg(test)]
@@ -227,6 +251,7 @@ impl OverlayCore {
         );
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         app.rt_mut().schedule_pending_wakes();
         self.take_window_requests(app.rt_mut());
         if close {

@@ -15,6 +15,7 @@ pub(super) fn order_layers(
     ranks: usize,
     node_chains: &[&[usize]],
     parents: &[Option<usize>],
+    turned: bool,
     held: Option<&Memo>,
 ) -> Vec<Vec<usize>> {
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); ranks];
@@ -80,6 +81,15 @@ pub(super) fn order_layers(
         }
     }
     let mut layers = best;
+    // Turning rightward ranks down (or leftward ranks up) is a rotation,
+    // not a transpose. A lane below the chain must end up on its left,
+    // otherwise its label has to travel through the chain. Apply this
+    // before restoring the positions held by a previous streaming build.
+    if turned {
+        for layer in &mut layers {
+            layer.reverse();
+        }
+    }
     if let Some(m) = held {
         hold_order(&mut layers, m, n, node_chains);
         align_clusters(&mut layers, node_chains, parents);
@@ -233,6 +243,7 @@ fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Opt
     }
 }
 
+#[cfg(test)]
 pub(super) fn crossings(layers: &[Vec<usize>], nodes: &[LNode]) -> usize {
     let mut pos = vec![0usize; nodes.len()];
     crossings_with(layers, nodes, &mut pos, &mut Vec::new(), &mut Vec::new())

@@ -21,18 +21,39 @@ mod reconcile;
 mod rekey;
 mod row_key;
 mod sections;
+mod splice;
 mod sticky;
+mod undo;
 mod window;
 pub use anchor::ScrollAnchor;
-pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
-pub(crate) use mounted::{PinnedFill, SelectBudget};
+pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
-pub(crate) use row_key::RowKey;
+pub(crate) use row_key::{RowKey, RowKeySet};
+pub(crate) use undo::VirtualListUndo;
+
+/// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
+/// [`El::virtual_cols`](crate::El::virtual_cols), or [`El::virtual_grid`](crate::El::virtual_grid))
+/// fills its offscreen overscan window after mounting the visible viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VirtualFill {
+    /// Mount the full target window (viewport plus overscan) in one commit with no follow-up
+    /// fill frames. Best for short or inexpensive lists that should settle in a single frame.
+    Eager,
+    /// Mount the visible viewport plus a small guard on the first frame, then progressively fill
+    /// offscreen overscan over follow-up frames until the target window is populated (default).
+    #[default]
+    Budgeted,
+    /// Mount the visible viewport plus a small guard on the first frame and stop, scheduling zero
+    /// idle fill frames. Offscreen overscan tops up within budget on subsequent scroll, input, or
+    /// animation frames and commits whenever scrolling reaches the overscan edge.
+    Lazy,
+}
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
@@ -47,7 +68,7 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 /// overscan above the viewport.
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
     pub keys: Vec<RowKey>,
@@ -72,7 +93,7 @@ pub(crate) struct VirtualList {
     held: bool,
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
-    pub entering: HashSet<String>,
+    pub entering: RowKeySet,
     /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
     extents: RowExtentIndex,
     pub range: Range<usize>,
@@ -114,17 +135,22 @@ pub(crate) struct VirtualList {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
+    /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
+    fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
     /// only for mounted rows during a11y passes.
     pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// App-supplied searchable label callback (`El::virtual_row_labels`), queried on demand by
+    /// `focus_group` type-select across mounted and unmounted rows.
+    pub(crate) row_labels: Option<crate::el::virtual_rows::RowLabels>,
     /// Ordered-set item counts across all eager `El::virtualize` children (when `set_pos` is
     /// unset), computed before offscreen rows are culled.
     pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
-    pub shown: HashSet<String>,
+    pub shown: HashSet<RowKey>,
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
-    pub drawn: Vec<String>,
+    pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
     pub focused_row: Option<String>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
@@ -135,6 +161,10 @@ pub(crate) struct VirtualList {
     pub reveal_selected: Option<String>,
     pub scroll_path: String,
     pub viewport: f32,
+    /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
+    /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
+    /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
+    pub(crate) last_measured_viewport: f32,
     pub top: f32,
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
     /// section of a long list, itself long): it windows against that viewport where the row
@@ -163,12 +193,20 @@ pub(crate) struct VirtualList {
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// The `El::virtual_rows_prefix_version` that `keys` came with.
+    pub keys_prefix_version: Option<u64>,
+    /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
+    pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
     pub reported_visible: Option<Range<usize>>,
+    /// The fully-visible row range last sent to `El::on_fully_visible_rows`.
+    pub reported_fully_visible: Option<Range<usize>>,
+    /// The detailed visible row ranges last sent to `El::on_visible_rows_detail`.
+    pub reported_visible_detail: Option<crate::el::VisibleRows>,
     /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
     pub mounted: Option<Mounted>,
-    /// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
-    pinned_fill: PinnedFill,
+    /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
+    overscan_fill: OverscanFill,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u32, u32, u32)>,
@@ -228,10 +266,15 @@ pub(crate) const MAX_OVERSCAN: f32 = 8.0;
 const INDEXED_EDGE: f32 = 1.75;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
 const EAGER_EDGE: f32 = 0.5;
-/// How much of an index-built list's overscan, in viewports per side, may be new in one commit.
-/// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
-/// in one frame.
+/// How much of an index-built list's overscan, in viewports per side, may be new in one commit
+/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
+/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
+/// frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
+/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
+/// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
+const INDEXED_PACED_BUDGET: f32 = 0.15;
 /// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
 /// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.
 const PINNED_FIRST_GUARD: f32 = 0.05;
@@ -264,6 +307,15 @@ pub(crate) fn clamp_virtual_overscan(overscan: f32, edge: f32) -> Option<(f32, f
     Some((overscan, edge))
 }
 
+/// Clamps `(start, end)` occlusion inset in points for `El::visible_rows_inset`: returns `None`
+/// when either argument is non-finite, and clamps negative finite values (and `-0.0`) to `0.0`.
+pub(crate) fn clamp_visible_rows_inset(start: f32, end: f32) -> Option<(f32, f32)> {
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    Some((if start <= 0.0 { 0.0 } else { start }, if end <= 0.0 { 0.0 } else { end }))
+}
+
 impl VirtualList {
     pub fn height(&self, key: &str) -> f32 {
         self.index_of(key).map_or(self.estimate, |i| self.item_extent(i))
@@ -280,8 +332,8 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(self.keys[i].as_str()));
-        if !quiet { self.entering.insert(self.keys[i].as_str().to_owned()); }
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
 
@@ -327,6 +379,35 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    pub(crate) fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
+        let changed = self.fill_mode != mode;
+        self.fill_mode = mode;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn fill_mode(&self) -> VirtualFill {
+        self.fill_mode
+    }
+
+    pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {
+        let next = inset.unwrap_or((0.0, 0.0));
+        if self.visible_inset.0.to_bits() != next.0.to_bits()
+            || self.visible_inset.1.to_bits() != next.1.to_bits()
+        {
+            self.visible_inset = next;
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_reported_visible(&mut self) {
+        self.reported_visible = None;
+        self.reported_fully_visible = None;
+        self.reported_visible_detail = None;
     }
 
     #[inline]

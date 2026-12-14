@@ -14,6 +14,7 @@ const _: fn() = || {
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn from_warm(warm: WarmRenderer) -> Renderer {
         super::ensure_host_services();
         Renderer {
@@ -45,6 +46,13 @@ pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn live_surface_gpu() -> Option<std::sync::Arc<super::Gpu>> {
     super::prewarm::live()
+}
+
+/// Takes any prewarmed or parked `(Gpu, Renderer)` pair from the startup prewarm slot without
+/// discarding it (used by `--first-pixels` headless runs when a prewarmed GPU is already in flight).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_prewarmed_gpu() -> Option<(super::Gpu, Renderer)> {
+    super::prewarm::take()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

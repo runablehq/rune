@@ -65,6 +65,15 @@ pub(super) fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     rt.core().scroll.scrolls[&id].offset
 }
 
+pub(super) fn settle_initial<S: 'static>(rt: &mut Runtime<S>) {
+    let _ = rt.frame(0.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+}
+
 fn arm_bridge_direct<S: 'static>(rt: &mut Runtime<S>, target_px: [u32; 2]) {
     let bridge = rt
         .core_mut()
@@ -164,7 +173,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         Env::new(true, 1.0),
     );
     rt.set_paint_keep_strict(true);
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
 
     let c0 = rt
         .present_layer_content(RetainedLayerId(1))
@@ -197,7 +206,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
     let mut expected_y = 0.0f64;
     for step in 0..3 {
         rt.wheel_event(
-            WheelEvent::new(0.0, -10.0)
+            WheelEvent::new(0.0, -7.0)
                 .at(100.0, 100.0)
                 .phase(if step == 0 {
                     GesturePhase::Began
@@ -206,7 +215,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
                 })
                 .precise(true),
         );
-        expected_y += 10.0;
+        expected_y += 7.0;
         assert!((scroll_y_of(&rt, "code-scroller") - expected_y).abs() < 1e-5);
         assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
         let plan = rt
@@ -224,12 +233,12 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
     assert_eq!(rt.present_pose_telemetry().pose_only_frames, 3);
 
     rt.wheel_event(
-        WheelEvent::new(0.0, -36.0)
+        WheelEvent::new(0.0, -45.0)
             .at(100.0, 100.0)
             .phase(GesturePhase::Moved)
             .precise(true),
     );
-    expected_y += 36.0;
+    expected_y += 45.0;
     assert!(
         (scroll_y_of(&rt, "code-scroller") - expected_y).abs() < 1e-5,
         "handoff must never replay or lose the accepted wheel delta"
@@ -308,7 +317,7 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         (260.0, 220.0),
         Env::new(true, 1.0),
     );
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
     arm_bridge_direct(&mut rt, [260, 220]);
 
     rt.wheel_event(
@@ -331,11 +340,9 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         still_filling,
         "15-viewport jump must require multi-frame budgeted overscan fill"
     );
-    let mid_content = rt.present_layer_content(RetainedLayerId(1)).unwrap();
     assert!(
-        mid_content.virtual_window.is_none()
-            && mid_content.painted_coverage.has_pose_blocking_descendants,
-        "intermediate budgeted-fill frame must fail-closed against premature PoseOnly arming"
+        rt.present_layer_content(RetainedLayerId(1)).is_none(),
+        "intermediate budgeted-fill frame must take zero-penalty pass-through instead of capturing Eligible"
     );
     {
         let bridge = rt.core().paint.present.as_deref().unwrap();
@@ -431,7 +438,7 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
     assert_eq!(rt.state.visible_reports.last(), Some(&(0..2)));
     let reports0 = rt.state.visible_reports.len();
 
@@ -474,11 +481,9 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
 #[test]
 fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutated_lists() {
     let assert_blocks_arm = |rt: &Runtime<()>, id: RetainedLayerId, label: &str| {
-        let content = rt.present_layer_content(id).expect(label);
         assert!(
-            content.virtual_window.is_none()
-                && content.painted_coverage.has_pose_blocking_descendants,
-            "{label}: must fail-closed without VirtualWindowCertificate"
+            rt.present_layer_content(id).is_none(),
+            "{label}: ineligible stationary scrollport must take zero-penalty pass-through"
         );
         let bridge = rt.core().paint.present.as_deref().unwrap();
         assert_eq!(
@@ -519,7 +524,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_multi.frame(0.0);
+    settle_initial(&mut rt_multi);
     assert_blocks_arm(&rt_multi, RetainedLayerId(10), "multiple sibling lists");
 
     // 2. Nested `virtual_rows` list inside an outer `virtual_rows` row.
@@ -565,7 +570,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_nested.frame(0.0);
+    settle_initial(&mut rt_nested);
     assert_blocks_arm(&rt_nested, RetainedLayerId(11), "nested virtual_rows");
 
     // 3. Two-axis `scroll_xy()` viewport + `virtual_grid` + horizontal `virtual_cols`.
@@ -596,9 +601,12 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_2d.frame(0.0);
+    settle_initial(&mut rt_2d);
     assert_blocks_arm(&rt_2d, RetainedLayerId(12), "2D scroll_xy viewport");
 
+    // 3b. Settled vertical `virtual_grid` (which does not use `.growth(...)`) certifies
+    //     `VirtualWindowCertificate` and admits `PoseOnly` scrolling, while a `virtual_grid`
+    //     with `on_visible_rows` fails closed cleanly.
     let mut rt_grid = Runtime::new(
         (),
         |_: &(), _: &mut Cx<()>| {
@@ -622,8 +630,55 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_grid.frame(0.0);
-    assert_blocks_arm(&rt_grid, RetainedLayerId(13), "2D virtual_grid");
+    settle_initial(&mut rt_grid);
+    let grid_content = rt_grid
+        .present_layer_content(RetainedLayerId(13))
+        .expect("settled virtual_grid must capture as eligible retained layer");
+    assert!(
+        grid_content.virtual_window.is_some(),
+        "settled virtual_grid must certify VirtualWindowCertificate"
+    );
+    arm_bridge_direct(&mut rt_grid, [260, 200]);
+    rt_grid.wheel_event(WheelEvent::new(0.0, -12.0).at(100.0, 80.0).precise(true));
+    assert_eq!(
+        rt_grid.core().can_pose_only_frame(),
+        Ok(()),
+        "virtual_grid wheel inside VirtualWindowCertificate must admit PoseOnly"
+    );
+
+    let mut rt_grid_obs = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let grid = el()
+                .key("g-obs")
+                .w_full()
+                .on_visible_rows(|_: &mut (), _| false)
+                .virtual_grid(
+                    80,
+                    (80.0, 40.0),
+                    |_: &(), i| format!("go{i}").into(),
+                    |_: &(), i| el().size(80.0, 40.0).child(text(format!("{i}"))),
+                );
+            let spec = RetainedLayerSpec::new(RetainedLayerId(19))
+                .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+            el().w_full().h_full().fill(WIN_BG).child(
+                col()
+                    .key("sc-grid-obs")
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec::default())
+                    .child(grid)
+                    .retained_layer(spec),
+            )
+        },
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle_initial(&mut rt_grid_obs);
+    assert_blocks_arm(
+        &rt_grid_obs,
+        RetainedLayerId(19),
+        "virtual_grid with on_visible_rows",
+    );
 
     let mut rt_horiz = Runtime::new(
         (),
@@ -648,7 +703,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_horiz.frame(0.0);
+    settle_initial(&mut rt_horiz);
     assert_blocks_arm(&rt_horiz, RetainedLayerId(14), "horizontal virtual_cols");
 
     // 4. Eager `.virtualize(...)` (non-indexed) & pinned-tail (`stick_bottom: true`).
@@ -677,7 +732,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_eager.frame(0.0);
+    settle_initial(&mut rt_eager);
     assert_blocks_arm(&rt_eager, RetainedLayerId(15), "eager virtualize");
 
     let mut rt_pinned = Runtime::new(
@@ -750,7 +805,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_rebased.frame(0.0);
+    settle_initial(&mut rt_rebased);
     assert_blocks_arm(
         &rt_rebased,
         RetainedLayerId(17),
@@ -765,8 +820,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         FocusListState {
             edit: TextEdit::new("edit row"),
         },
-        |s: &FocusListState, _: &mut Cx<FocusListState>| {
-            let edit = s.edit.clone();
+        |_: &FocusListState, _: &mut Cx<FocusListState>| {
             let list = col()
                 .key("flist")
                 .w_full()
@@ -775,11 +829,12 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
                     40,
                     32.0,
                     |_: &FocusListState, i| format!("f{i}").into(),
-                    move |_: &FocusListState, i| {
+                    |s: &FocusListState, i| {
                         if i == 1 {
-                            text_input(&edit, TextStyle::new(13.0, 400.0))
+                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
                                 .key("row-inp")
                                 .size(170.0, 32.0)
+                                .on_edit(|s: &mut FocusListState| &mut s.edit)
                         } else {
                             el().size(180.0, 32.0).fill(BAND_A)
                         }
@@ -800,14 +855,22 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_focus.frame(0.0);
+    settle_initial(&mut rt_focus);
     rt_focus.pointer_move(40.0, 50.0);
     rt_focus.pointer_down(40.0, 50.0);
     rt_focus.pointer_up(40.0, 50.0);
     let _ = rt_focus.frame(0.0);
-    let c_focus = rt_focus.present_layer_content(RetainedLayerId(18)).unwrap();
     assert!(
-        c_focus.virtual_window.is_none() && c_focus.painted_coverage.has_pose_blocking_descendants,
+        rt_focus.core().kbd.focus.path().is_some(),
+        "clicking row-inp must focus the text input inside the virtual row"
+    );
+    assert!(
+        rt_focus.present_layer_content(RetainedLayerId(18)).is_none(),
+        "focused input inside virtual row must take zero-penalty pass-through"
+    );
+    assert_eq!(
+        rt_focus.present_arm_pose_headless([260, 200]),
+        Err(PoseRejectReason::UnsupportedSubtree),
         "focused input inside virtual row must fail-closed"
     );
 
@@ -817,7 +880,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 220.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_mut.frame(0.0);
+    settle_initial(&mut rt_mut);
     arm_bridge_direct(&mut rt_mut, [260, 220]);
     rt_mut.wheel_event(WheelEvent::new(0.0, -10.0).at(100.0, 100.0).precise(true));
     assert_eq!(rt_mut.core().can_pose_only_frame(), Ok(()));
@@ -829,4 +892,86 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         rt_mut.core().can_pose_only_frame(),
         Err(PoseRejectReason::UnrelatedDirtyOrCommit)
     );
+}
+
+#[test]
+fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_child_or_ancestor_edits() {
+    #[derive(Clone)]
+    struct SibState {
+        sibling_tick: u64,
+        wrap_opacity: f32,
+        row0_alt: bool,
+        rows: usize,
+    }
+
+    fn sib_view(s: &SibState, _: &mut Cx<SibState>) -> El {
+        let (rows, row0_alt) = (s.rows, s.row0_alt);
+        let list_pane = crate::memo("tl-memo", (rows, row0_alt), move || {
+            let list = col().key("vlist").w_full().growth(GrowthSpec::default()).virtual_rows(
+                rows,
+                32.0,
+                |_: &SibState, i| format!("row-{i}").into(),
+                move |_: &SibState, i| {
+                    let c = if i == 0 && row0_alt { ACCENT } else if i % 2 == 0 { BAND_A } else { BAND_B };
+                    el().size(180.0, 32.0).fill(c).child(text(if i == 0 && row0_alt { "edited".into() } else { format!("row {i}") }))
+                },
+            );
+            let spec = RetainedLayerSpec::new(RetainedLayerId(42))
+                .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+            col().key("sc-tl").size(200.0, 150.0).fill(SCROLLER_BG).scroll(ScrollSpec::default()).child(list).retained_layer(spec)
+        });
+        let mut wrap = el().key("tl-wrap").absolute(10.0, 36.0).size(200.0, 150.0).child(list_pane);
+        if (s.wrap_opacity - 1.0).abs() > 1e-4 {
+            wrap = wrap.opacity(s.wrap_opacity);
+        }
+        el().w_full().h_full().fill(WIN_BG)
+            .child(el().key("sib-badge").absolute(10.0, 6.0).size(200.0, 24.0).child(text(format!("tick {}", s.sibling_tick))))
+            .child(wrap)
+    }
+
+    let mut rt = Runtime::new(
+        SibState { sibling_tick: 0, wrap_opacity: 1.0, row0_alt: false, rows: 80 },
+        sib_view,
+        (240.0, 210.0),
+        Env::new(true, 1.0),
+    );
+    settle_initial(&mut rt);
+    arm_bridge_direct(&mut rt, [240, 210]);
+    let armed = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed");
+    let cert0 = armed.virtual_window.expect("VirtualWindowCertificate");
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
+
+    // 1. Unrelated sibling commit bumps `commit_gen` without altering scrollport, descendants, or
+    //    ancestor paint stamp: `verify_armed_virtual_window_live` stays `Ok(())`, and after normal
+    //    paint (`begin_paint` resets the bridge arm to upload updated sibling pixels), the live
+    //    `PresentBridge` cleanly re-arms and admits a subsequent `PoseOnly` scroll!
+    rt.update(|s, _| s.sibling_tick += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(rt.core().commit.commit_gen() > cert0.commit_gen);
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
+    arm_bridge_direct(&mut rt, [240, 210]);
+    rt.wheel_event(WheelEvent::new(0.0, -24.0).at(100.0, 100.0).precise(true));
+    assert!(rt.present_step_pose_headless([240, 210]).is_ok(), "live PresentBridge must admit subsequent PoseOnly scroll");
+
+    // 2. Equal-sized mounted child row edit (same height & row count) MUST invalidate!
+    let armed1 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1");
+    rt.update(|s, _| s.row0_alt = true);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed1, None), Err(PoseRejectReason::GenerationMismatch));
+
+    // 3. Ancestor opacity/clip change wrapping the scrollport MUST invalidate!
+    arm_bridge_direct(&mut rt, [240, 210]);
+    let armed2 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2");
+    rt.update(|s, _| s.wrap_opacity = 0.85);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed2, None), Err(PoseRejectReason::GenerationMismatch));
+
+    // 4. Real virtual-list row count mutation MUST invalidate!
+    rt.update(|s, _| s.wrap_opacity = 1.0);
+    let _ = rt.frame(1.0 / 60.0);
+    arm_bridge_direct(&mut rt, [240, 210]);
+    let armed3 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3");
+    rt.update(|s, _| s.rows += 20);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed3, None), Err(PoseRejectReason::GenerationMismatch));
 }

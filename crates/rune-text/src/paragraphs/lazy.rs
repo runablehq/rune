@@ -74,10 +74,10 @@ impl AsciiLine {
         max_width.is_none_or(|m| w * 1.03 + 2.0 <= m).then_some((self.height, w))
     }
 
-    /// Whether `max_width` is a measure of the narrowest the text can be (Taffy's min-content
-    /// size, under a line's height wide): no line it breaks there is shown.
+    /// Whether `max_width` is a genuine min-content probe (`Some(0.0)`): no line it breaks there
+    /// is shown. Positive definite widths that cannot prove a single-line fit must break eagerly.
     pub(super) fn narrow(&self, max_width: Option<f32>) -> bool {
-        max_width.is_some_and(|m| m < self.height)
+        max_width == Some(0.0)
     }
 
     /// `words` broken at their narrowest, estimated: a line per space-separated word, as wide as
@@ -129,18 +129,26 @@ impl TextSystem {
     pub fn prepare_highlights(&mut self, laid: &mut Rc<ParagraphLayout>, marks: &[crate::TextHighlight]) {
         for m in marks {
             let Some(lazy) = &laid.lazy else { break };
-            let end = (m.end as usize).min(lazy.content.len());
-            let start = m.start as usize;
-            if start >= end { continue; }
-            let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
-            let Some(first) = waiting.next() else { continue };
-            let last = waiting.last().unwrap_or(first);
             let row = |p: Piece<'_>, byte: usize| {
                 let at = byte.clamp(p.start, p.end);
                 let lines = lazy.content.as_bytes()[p.start..at].iter().filter(|&&b| b == b'\n').count();
                 p.y + (lines as f32 + 0.5) * lazy.ascii.height
             };
-            let rows = (row(first, start), row(last, end - 1));
+            let rows = if m.is_caret() {
+                let at = (m.start as usize).min(lazy.content.len());
+                let p = laid.piece_at(at);
+                if p.shaped { continue; }
+                let y = row(p, at);
+                (y, y)
+            } else {
+                let end = (m.end as usize).min(lazy.content.len());
+                let start = m.start as usize;
+                if start >= end { continue; }
+                let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
+                let Some(first) = waiting.next() else { continue };
+                let last = waiting.last().unwrap_or(first);
+                (row(first, start), row(last, end - 1))
+            };
             if let Some((filled, moved)) = self.fill_paragraphs(laid, std::time::Duration::MAX, rows, 0.0) {
                 *laid = filled;
                 if moved && let Some((exact, _)) = self.fill_paragraphs(laid, std::time::Duration::MAX, rows, f32::INFINITY) { *laid = exact; }
@@ -162,9 +170,13 @@ impl TextSystem {
         wrap_anywhere: bool,
         element_features: &[([u8; 4], u16)],
     ) -> Option<Rc<AsciiLine>> {
+        self.follow_family_features();
         let key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features).hash(&mut h);
+            if self.family_features_hash != 0 {
+                self.family_features_hash.hash(&mut h);
+            }
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
@@ -197,7 +209,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(measured.clone());
                 } else {
-                    drop(vac);
                     self.ascii.clear();
                     self.ascii.insert(key, measured.clone());
                 }
@@ -214,6 +225,8 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn fill_paragraphs(&mut self, laid: &ParagraphLayout, budget: std::time::Duration, rows: (f32, f32), reach: f32) -> Option<(Rc<ParagraphLayout>, bool)> {
         self.follow_language();
+        self.follow_script_fonts();
+        self.follow_family_features();
         if laid.shaped_epoch != self.shaped_epoch {
             return None;
         }
@@ -281,7 +294,8 @@ impl TextSystem {
         let built = Rc::new(laid.with_filled(paragraphs, width, full_width, y as f32, self.shaped_epoch, left.then_some(lazy.clone())));
         let g = self.generation;
         let cost = built.cache_cost();
-        self.paragraphs.insert(lazy.cache_key, Entry::new(built.clone(), g, cost, built.whole));
+        let promoted = self.paragraphs.get(&lazy.cache_key).is_some_and(Entry::is_promoted);
+        self.paragraphs.insert(lazy.cache_key, Entry::new(built.clone(), g, cost, built.whole).with_promoted(promoted));
         if self.last_paragraphs.as_ref().is_some_and(|l| std::ptr::eq(&**l, laid)) { self.last_paragraphs = Some(built.clone()); }
         Some((built, moved))
     }

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::el::Tx;
 use crate::overlay::{
     Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, Visibility,
-    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer},
+    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy},
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::text::TextSystem;
@@ -21,6 +21,7 @@ pub(crate) struct WebOverlayDefaults {
     pub(crate) families: (&'static str, &'static str),
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
@@ -36,6 +37,7 @@ impl Default for WebOverlayDefaults {
             families: ("Inter", "IBM Plex Mono"),
             emoji_family: None,
             script_fallbacks: Default::default(),
+            family_features: Default::default(),
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::default(),
@@ -86,6 +88,9 @@ impl PendingWebOverlay {
         if spec.runtime.script_fallbacks.is_empty() {
             spec.runtime.script_fallbacks = defaults.script_fallbacks.clone();
         }
+        if spec.runtime.family_features.is_empty() {
+            spec.runtime.family_features = defaults.family_features.clone();
+        }
         spec.runtime.font_smoothing = spec.font_smoothing.unwrap_or(defaults.font_smoothing);
         spec.runtime.wheel_glide = spec.wheel_glide.unwrap_or(defaults.wheel_glide);
         spec.runtime.wheel_curve = spec.wheel_curve.unwrap_or(defaults.wheel_curve);
@@ -114,15 +119,18 @@ impl PendingWebOverlay {
             core.set_window_key(Some(spec.name));
             core.set_os_drag(false);
             core.host.open_urls_natively = true;
+            core.enable_live_page_url();
             core.frame.set_record_events(false);
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
+        shared.core.init_pointer_edge(spec.pointer_edge);
         Self(Box::new(TypedInCanvasOverlay {
             name: spec.name,
             shared,
             at,
             options: spec.options,
+            pointer_edge: spec.pointer_edge,
             interactive: spec.interactive,
             level,
             keys,
@@ -177,7 +185,15 @@ pub(super) trait InCanvasOverlay {
     fn keys(&self) -> KeyPolicy;
     fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool;
     fn collect_click_through(&self, out: &mut Vec<f32>) -> bool;
-    fn connect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, env: Env, wake: Waker, live_wake: Waker);
+    fn connect(
+        &mut self,
+        canvas: (f32, f32),
+        pointer: Option<(f32, f32)>,
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    );
     fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool;
     fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain;
     fn fire_outside_press(&mut self, button: PointerButton) -> bool;
@@ -193,6 +209,7 @@ struct TypedInCanvasOverlay<T: 'static> {
     shared: Arc<Shared<T>>,
     at: Placement,
     options: OverlayOptions,
+    pointer_edge: crate::PointerEdgePolicy,
     interactive: bool,
     level: OverlayLevel,
     keys: KeyPolicy,
@@ -210,7 +227,13 @@ struct TypedInCanvasOverlay<T: 'static> {
 
 impl<T: 'static> TypedInCanvasOverlay<T> {
     fn sync_rect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
-        let next = local_rect_with_pointer(self.at, self.options.placement, canvas, pointer);
+        let next = local_rect_with_pointer_policy(
+            self.at,
+            self.options.placement,
+            canvas,
+            pointer,
+            self.pointer_edge,
+        );
         let next = [next[0], next[1], sanitize_dim(next[2]), sanitize_dim(next[3])];
         let moved = self.rect != next;
         self.rect = next;
@@ -308,6 +331,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         env: Env,
         wake: Waker,
         live_wake: Waker,
+        wall_start: crate::time::Instant,
     ) {
         let _ = self.name;
         let caps = web_overlay_capabilities(self.keys);
@@ -315,11 +339,12 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.shared.core.availability.store(1, Ordering::Release);
         *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
         self.rt.set_live_waker(live_wake);
+        self.rt.core_mut().wall_start = Some(wall_start);
         self.rt.core_mut().set_system_dark(env.system_dark);
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
         if let Some(setup) = self.setup.take() {
-            setup(&mut self.rt.state, wake);
+            self.rt.in_turn_scope(|rt| setup(&mut rt.state, wake));
         }
         if let Some(mut on_created) = self.on_created.take() {
             on_created(OverlayCreated { window_number: None, capabilities: caps });
@@ -350,6 +375,10 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         }
         if let Some(placement) = req.placement {
             self.options.placement = placement;
+            geometry_dirty = true;
+        }
+        if let Some(policy) = req.pointer_edge {
+            self.pointer_edge = policy;
             geometry_dirty = true;
         }
         if let Some(edge) = req.edge {
@@ -452,8 +481,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
     fn close_now(&mut self) {

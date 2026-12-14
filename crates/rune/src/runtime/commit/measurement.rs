@@ -8,28 +8,38 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) app: &'a dyn ViewDriver,
     pub(in crate::runtime) a11y_active: bool,
     pub(in crate::runtime) a11y_view: Option<&'a mut Option<bool>>,
+    pub(in crate::runtime) view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     pub(in crate::runtime) env: Env,
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    pub(in crate::runtime) current_url: Option<Rc<str>>,
     pub(in crate::runtime) viewport: (f32, f32),
     pub(in crate::runtime) window_size: (f32, f32),
     pub(in crate::runtime) viewport_metrics: cx::viewport::ViewportMetrics,
     pub(in crate::runtime) content_sizing: crate::ContentSizing,
     pub(in crate::runtime) content_limits: crate::overlay::sizing::SizeLimits,
     pub(in crate::runtime) system_reduced_motion: bool,
+    pub(in crate::runtime) double_click_interval: f64,
     pub(in crate::runtime) pointer_locked: bool,
     pub(in crate::runtime) pointer_mode: crate::PointerMode,
     pub(in crate::runtime) titlebar_inset: f32,
     pub(in crate::runtime) chrome: crate::ChromeInsets,
     pub(in crate::runtime) safe_area: [f32; 4],
     pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) keyboard_inset_target: f32,
     pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(in crate::runtime) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(in crate::runtime) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    pub(in crate::runtime) shader_statuses: cx::shader_status::ShaderStatusCell,
+    pub(in crate::runtime) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(in crate::runtime) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(in crate::runtime) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) has_native_menubar: bool,
     pub(in crate::runtime) keep_awake: bool,
+    pub(in crate::runtime) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     pub(in crate::runtime) window_backdrop_supported: u8,
     pub(in crate::runtime) renderer_kind: crate::RendererKind,
@@ -44,9 +54,15 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) system_contrast: Option<crate::SystemContrast>,
     pub(in crate::runtime) system_increased_contrast: bool,
     pub(in crate::runtime) system_text_scale: f32,
+    pub(in crate::runtime) large_content_viewer_enabled: bool,
     pub(in crate::runtime) system_reduced_transparency: bool,
+    pub(in crate::runtime) system_bold_text: bool,
+    pub(in crate::runtime) system_button_shapes: bool,
+    pub(in crate::runtime) system_differentiate_without_color: bool,
+    pub(in crate::runtime) system_invert_colors: bool,
     pub(in crate::runtime) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
+    pub(in crate::runtime) system_hour_cycle: Option<crate::HourCycle>,
     pub(in crate::runtime) languages_gen: u64,
     pub(in crate::runtime) text_epoch: u64,
     pub(in crate::runtime) reduced_motion: bool,
@@ -94,14 +110,20 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
+    /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
+    pub(in crate::runtime::commit) splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: bool,
+    pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
     pub(in crate::runtime) wm_state_read: bool,
     pub(in crate::runtime) primary_pointer: cx::PrimaryPointer,
     pub(in crate::runtime) primary_pointer_read: bool,
     pub(in crate::runtime) edr_headroom_read: bool,
+    pub(in crate::runtime) shader_status_reads: Vec<u64>,
+    pub(in crate::runtime) network_status_read: bool,
+    pub(in crate::runtime) clock_generation_read: bool,
+    pub(in crate::runtime) view_wall_wake: Option<i128>,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
     pub(in crate::runtime) app_drag_read: u8,
     /// `Rc`-shared snapshot of the last commit's read layout rects, anchor placements, and
@@ -112,7 +134,35 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
     pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
     pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
+    pub(in crate::runtime) reflow_widths: Option<&'a HashMap<NodeId, tracks::ReflowState>>,
+    pub(in crate::runtime) motion: Option<&'a tracks::MotionState>,
     pub(in crate::runtime) keyboard_cues: bool,
     pub(in crate::runtime) clock: f64,
     pub(in crate::runtime) live_clock: &'a Arc<()>,
+}
+
+impl Measurement<'_> {
+    /// Runs `f` inside a memo/tracked read-recording scope when root `view_reads` recording is
+    /// enabled for this committing pass, storing the captured reads into `CommitState::view_reads`.
+    #[inline]
+    pub(super) fn with_view_reads<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.view_reads.is_some() {
+            let (out, reads) = crate::memo::recording(|| f(self));
+            if let Some(slot) = self.view_reads.as_deref_mut() {
+                *slot = Some(reads);
+            }
+            out
+        } else {
+            f(self)
+        }
+    }
+
+    /// Clears recorded root `view_reads` (used when falling back to a panic recovery view so
+    /// subsequent updates never skip recovery rebuilds).
+    #[inline]
+    pub(super) fn clear_view_reads(&mut self) {
+        if let Some(slot) = self.view_reads.as_deref_mut() {
+            *slot = None;
+        }
+    }
 }

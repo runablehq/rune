@@ -3,22 +3,26 @@
 
 #![allow(unsafe_code)]
 
+mod shared;
+
 use std::any::Any;
-use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
-use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLRegion, MTLResourceOptions, MTLSize, MTLTexture};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
 use objc2::runtime::ProtocolObject;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
+use crate::lazy_init::{Event, Subresource, SubresourceRange};
+pub(super) use shared::{copy_range, is_full_mip, replace_texture, replace_texture_rect, zero_shared_subresource, zero_texture};
 use super::clear::lazy_prepare_subresources;
 use super::compute::MetalComputePass;
 use super::pass::MetalPass;
@@ -31,10 +35,19 @@ use super::write_check::{
 };
 use super::{Obj, Shared, send_sync};
 
+const REC_SCRATCH_TRIM_CAP: usize = 256;
+
+fn trim_scratch_vec<T>(vec: &mut Vec<T>) {
+    vec.clear();
+    if vec.capacity() > REC_SCRATCH_TRIM_CAP {
+        vec.shrink_to(0);
+    }
+}
+
 /// What an encoder has recorded so far. Its passes share it, so a pass's resources join it.
 #[derive(Debug)]
 pub(super) struct Rec {
-    shared: Arc<Shared>,
+    shared: Option<Arc<Shared>>,
     open: Open,
     pub(super) keep: Keep,
     /// Whether a pass drew into a drawable, so the buffer waits for its present.
@@ -91,7 +104,8 @@ impl Open {
 
 #[derive(Debug)]
 pub(crate) struct MetalEncoder {
-    rec: Arc<Mutex<Rec>>,
+    id: u64,
+    rec: Option<Arc<Mutex<Rec>>>,
 }
 
 /// A finished encoder's buffer, until a submit takes it.
@@ -113,6 +127,75 @@ pub(super) struct Recorded {
 send_sync!(Rec, Recorded);
 
 impl Rec {
+    fn new(shared: Arc<Shared>, keep: Keep, label: Option<&str>) -> Self {
+        #[cfg(not(debug_assertions))]
+        let _ = label;
+        Self {
+            shared: Some(shared),
+            open: Open::Empty,
+            keep,
+            drawable: false,
+            has_external_wait: false,
+            signals: Vec::new(),
+            rt_dependencies: Vec::new(),
+            pending_inits: Vec::new(),
+            pending_cpu_zeroes: Vec::new(),
+            pending_discards: Vec::new(),
+            dispatch_lost: false,
+            #[cfg(debug_assertions)]
+            label: label.map(Box::from),
+        }
+    }
+
+    fn reset_for_reuse(&mut self, shared: Arc<Shared>, keep: Keep, label: Option<&str>) {
+        #[cfg(not(debug_assertions))]
+        let _ = label;
+        debug_assert!(self.is_parked_empty());
+        self.shared = Some(shared);
+        self.open = Open::Empty;
+        self.keep = keep;
+        self.drawable = false;
+        self.has_external_wait = false;
+        self.dispatch_lost = false;
+        #[cfg(debug_assertions)]
+        {
+            self.label = label.map(Box::from);
+        }
+    }
+
+    fn clear_scratch_for_pool(&mut self) {
+        self.drawable = false;
+        self.has_external_wait = false;
+        self.dispatch_lost = false;
+        trim_scratch_vec(&mut self.signals);
+        trim_scratch_vec(&mut self.rt_dependencies);
+        trim_scratch_vec(&mut self.pending_inits);
+        trim_scratch_vec(&mut self.pending_cpu_zeroes);
+        trim_scratch_vec(&mut self.pending_discards);
+        #[cfg(debug_assertions)]
+        {
+            self.label = None;
+        }
+    }
+
+    pub(super) fn is_parked_empty(&self) -> bool {
+        self.shared.is_none()
+            && matches!(self.open, Open::Empty)
+            && self.signals.is_empty()
+            && self.rt_dependencies.is_empty()
+            && self.pending_inits.is_empty()
+            && self.pending_cpu_zeroes.is_empty()
+            && self.pending_discards.is_empty()
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.signals.capacity() * std::mem::size_of::<(Obj<dyn MTLEvent>, u64)>()
+            + self.rt_dependencies.capacity() * std::mem::size_of::<Arc<super::ray_query::BlasRaw>>()
+            + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
+            + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
+            + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
+    }
+
     pub(super) fn is_poisoned(&self) -> bool { matches!(self.open, Open::Poisoned) }
 
     /// Poisons the encoder after a `nil` command buffer or encoder, balancing `Shared::recording`
@@ -121,7 +204,7 @@ impl Rec {
         let prev = std::mem::replace(&mut self.open, Open::Poisoned);
         if let Some(cb) = prev.close() {
             drop(cb);
-            self.shared.recording.fetch_sub(1, Ordering::AcqRel);
+            self.shared().recording.fetch_sub(1, Ordering::AcqRel);
         }
         self.keep.clear();
         self.drawable = false;
@@ -131,25 +214,29 @@ impl Rec {
         self.pending_inits.clear();
         self.pending_cpu_zeroes.clear();
         self.pending_discards.clear();
-        let mut st = self.shared.state.lock();
-        if self.shared.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned()) {
+        let lost = {
+            let shared = self.shared();
+            let mut st = shared.state.lock();
+            shared.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned())
+        };
+        if lost {
             self.dispatch_lost = true;
         }
     }
 
     pub(super) fn take_dispatch_lost(&mut self) -> Option<Arc<Shared>> {
-        std::mem::take(&mut self.dispatch_lost).then(|| self.shared.clone())
+        std::mem::take(&mut self.dispatch_lost).then(|| self.shared_arc())
     }
 
     /// The buffer, made on the first command: from then until it is submitted or dropped, the
     /// encoder counts in `Shared::recording`, so read buffer storage only after this.
     fn cb(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
         if let Open::Empty = self.open {
-            let Some(cb) = self.shared.command_buffer() else {
+            let Some(cb) = self.shared().command_buffer() else {
                 self.poison("Metal could not create a command buffer");
                 return None;
             };
-            self.shared.recording.fetch_add(1, Ordering::AcqRel);
+            self.shared().recording.fetch_add(1, Ordering::AcqRel);
             #[cfg(debug_assertions)]
             {
                 let label = self.label.as_deref().unwrap_or("rune metal encoder");
@@ -178,7 +265,7 @@ impl Rec {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
             let Open::Buffer(cb) = &self.open else { return None };
-            let Some(blit) = self.shared.blit_encoder(cb, reason) else {
+            let Some(blit) = self.shared().blit_encoder(cb, reason) else {
                 self.poison("Metal could not create a blit command encoder");
                 return None;
             };
@@ -204,49 +291,57 @@ impl Rec {
         }
     }
 
-    pub(super) fn shared(&self) -> &Shared { &self.shared }
+    pub(super) fn shared(&self) -> &Shared { self.shared.as_deref().expect("active Rec holds Shared") }
 
-    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.shared.clone() }
+    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.shared.as_ref().expect("active Rec holds Shared").clone() }
 }
 
 impl Drop for Rec {
     /// An encoder dropped unfinished. Metal ends a buffer's open encoders when it frees the
     /// buffer, reading their attachments, so the buffer goes before what it used.
     fn drop(&mut self) {
-        if std::mem::take(&mut self.open).close().is_some() { self.shared.recording.fetch_sub(1, Ordering::AcqRel); }
-        self.shared.recycle(std::mem::take(&mut self.keep));
+        let Some(shared) = self.shared.take() else {
+            debug_assert!(matches!(self.open, Open::Empty));
+            return;
+        };
+        if std::mem::take(&mut self.open).close().is_some() { shared.recording.fetch_sub(1, Ordering::AcqRel); }
+        shared.recycle(std::mem::take(&mut self.keep));
     }
 }
 
 impl MetalEncoder {
     pub(crate) fn new(shared: Arc<Shared>, label: Option<&str>) -> Self {
         let keep = shared.keep_list();
-        #[cfg(not(debug_assertions))]
-        let _ = label;
+        let rec = match shared.pool.take_rec() {
+            Some(mut rec_arc) => {
+                if let Some(mutex) = Arc::get_mut(&mut rec_arc) {
+                    mutex.get_mut().reset_for_reuse(shared, keep, label);
+                    rec_arc
+                } else {
+                    Arc::new(Mutex::new(Rec::new(shared, keep, label)))
+                }
+            }
+            None => Arc::new(Mutex::new(Rec::new(shared, keep, label))),
+        };
         MetalEncoder {
-            rec: Arc::new(Mutex::new(Rec {
-                shared,
-                open: Open::Empty,
-                keep,
-                drawable: false,
-                has_external_wait: false,
-                signals: Vec::new(),
-                rt_dependencies: Vec::new(),
-                pending_inits: Vec::new(),
-                pending_cpu_zeroes: Vec::new(),
-                pending_discards: Vec::new(),
-                dispatch_lost: false,
-                #[cfg(debug_assertions)]
-                label: label.map(Box::from),
-            })),
+            id: NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed),
+            rec: Some(rec),
         }
     }
 
-    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.rec.lock().shared_arc() }
+    #[inline]
+    fn rec(&self) -> &Arc<Mutex<Rec>> {
+        self.rec.as_ref().expect("MetalEncoder not dropped")
+    }
+
+    #[inline]
+    pub(super) fn id(&self) -> u64 { self.id }
+
+    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.rec().lock().shared_arc() }
 
     pub(super) fn with_rec<R>(&self, f: impl FnOnce(&mut Rec) -> R) -> R {
         let (out, dispatch) = {
-            let mut rec = self.rec.lock();
+            let mut rec = self.rec().lock();
             let out = f(&mut rec);
             (out, rec.take_dispatch_lost())
         };
@@ -269,7 +364,7 @@ impl MetalEncoder {
 
     /// Once all this encoder's work finished, the GPU sets `event` to `value`.
     pub(super) fn signal_on_finish(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
-        self.rec.lock().signals.push((retain(event), value));
+        self.rec().lock().signals.push((retain(event), value));
     }
 
     #[track_caller]
@@ -280,8 +375,31 @@ impl MetalEncoder {
         match check_texel_copy(place(tex_info, &tex), dir, buffer_side(buf_info), buf_info.layout, size) {
             Ok(Some(span)) => Some((tex, buf, span)),
             Ok(None) => None,
-            Err(err) => { refuse(&self.rec, call, "copy", err); None }
+            Err(err) => { refuse(self.rec(), call, "copy", err); None }
         }
+    }
+}
+
+impl Drop for MetalEncoder {
+    fn drop(&mut self) {
+        let Some(mut rec_arc) = self.rec.take() else {
+            return;
+        };
+        let Some(mutex) = Arc::get_mut(&mut rec_arc) else {
+            return;
+        };
+        let rec = mutex.get_mut();
+        let Some(shared) = rec.shared.take() else {
+            return;
+        };
+        // Drop any unfinished buffer before recycling `keep` so Metal never reads freed attachments.
+        if std::mem::take(&mut rec.open).close().is_some() {
+            shared.recording.fetch_sub(1, Ordering::AcqRel);
+        }
+        let keep = std::mem::take(&mut rec.keep);
+        rec.clear_scratch_for_pool();
+        shared.recycle(keep);
+        shared.pool.recycle_rec(rec_arc);
     }
 }
 
@@ -294,9 +412,15 @@ impl MetalCommandBuffer {
 }
 
 impl Recorded {
-    /// Takes deferred shared-texture CPU-zero checks to run before `Queue::submit` commits this buffer.
-    pub(super) fn take_pending_cpu_zeroes(&mut self) -> Vec<(Arc<TextureRaw>, SubresourceRange)> {
-        std::mem::take(&mut self.pending_cpu_zeroes)
+    pub(super) fn has_pending_cpu_zeroes(&self) -> bool {
+        !self.pending_cpu_zeroes.is_empty()
+    }
+
+    /// Drains deferred shared-texture CPU-zero checks while preserving vector capacity for pooling.
+    pub(super) fn drain_pending_cpu_zeroes(
+        &mut self,
+    ) -> std::vec::Drain<'_, (Arc<TextureRaw>, SubresourceRange)> {
+        self.pending_cpu_zeroes.drain(..)
     }
 
     /// Publishes deferred `WriteFull` lazy-init transitions once `Queue::submit` commits this buffer.
@@ -321,6 +445,9 @@ impl Recorded {
     /// No longer recording: submitted, or dropped unsubmitted.
     pub(super) fn close(self) -> (Obj<dyn MTLCommandBuffer>, Keep) {
         self.shared.recording.fetch_sub(1, Ordering::AcqRel);
+        self.shared.pool.recycle_pending_inits(self.pending_inits);
+        self.shared.pool.recycle_pending_cpu_zeroes(self.pending_cpu_zeroes);
+        self.shared.pool.recycle_pending_discards(self.pending_discards);
         (self.cb, self.keep)
     }
 }
@@ -376,163 +503,11 @@ impl Zeros {
     }
 }
 
-fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
+pub(super) fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
     if super::format::compact_format_of_mtl(texture.mtl_format).is_some() {
         Some(4)
     } else {
         texture.format.block_copy_size(None)
-    }
-}
-
-/// Walks every `(slice, z, y)` strip of one `(mip, layer)` subresource that fits in `ZEROS` bytes.
-fn for_each_zero_strip_subresource(
-    texture: &TextureRaw,
-    mip: u32,
-    layer: u32,
-    mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, usize, usize, usize, usize, usize, usize, usize, bool),
-) {
-    let (Some(raw), Some(block)) = (&texture.raw, texture_block_copy_size(texture)) else { return };
-    if mip >= texture.mips || layer >= texture.layers { return }
-    let (bw, bh) = texture.format.block_dimensions();
-    let three = texture.dimension == wgpu::TextureDimension::D3;
-    let mip_us = mip as usize;
-    let (w, h) = ((raw.width() >> mip_us).max(1), (raw.height() >> mip_us).max(1));
-    let row = w.div_ceil(bw as usize) * block as usize;
-    let strip = (ZEROS / row).max(1) * bh as usize;
-    if three {
-        let depth = (raw.depth() >> mip_us).max(1);
-        for z in 0..depth {
-            for y in (0..h).step_by(strip) {
-                f(raw, mip_us, 0, z, y, w, strip.min(h - y), row, bh as usize, true);
-            }
-        }
-    } else {
-        let slice = layer as usize;
-        for y in (0..h).step_by(strip) {
-            f(raw, mip_us, slice, 0, y, w, strip.min(h - y), row, bh as usize, false);
-        }
-    }
-}
-
-/// Zeroes every mip and layer of a new texture, which wgpu promises reads as zero until written.
-pub(super) fn zero_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, zeros: &Zeros, texture: &TextureRaw) {
-    if texture.sample_count > 1 { return }
-    for mip in 0..texture.mips {
-        for layer in 0..texture.layers {
-            for_each_zero_strip_subresource(texture, mip, layer, |raw, mip, slice, z, y, w, rows, row, _, _| {
-                // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
-                unsafe {
-                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        &zeros.0, 0, row, 0, MTLSize { width: w, height: rows, depth: 1 }, raw, slice, mip, MTLOrigin { x: 0, y, z })
-                }
-            });
-        }
-    }
-}
-
-/// Zeroes one `(mip, layer)` subresource of an `MTLStorageMode::Shared` texture on the CPU via
-/// `replaceRegion`, never opening a blit command encoder (#3806, #6101).
-pub(super) fn zero_shared_subresource(shared: &Shared, texture: &TextureRaw, sub: Subresource) {
-    static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
-    if texture.raw.is_none() || sub.mip >= texture.mips || sub.layer >= texture.layers { return }
-    shared.note_shared_texture_zero();
-    texture.note_zeroed();
-    let one_d = texture.dimension == wgpu::TextureDimension::D1;
-    let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
-        .expect("static slice pointer is non-null")
-        .cast::<core::ffi::c_void>();
-    for_each_zero_strip_subresource(texture, sub.mip, sub.layer, |raw, mip, slice, z, y, w, rows, row, bh, three| {
-        let region = MTLRegion { origin: MTLOrigin { x: 0, y, z }, size: MTLSize { width: w, height: rows, depth: 1 } };
-        let (bpr, bpi) = (if one_d { 0 } else { row }, if three { row * rows.div_ceil(bh) } else { 0 });
-        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes; `zero_ptr` carries
-        // shared read provenance over the entire `ZERO_BYTES` slice.
-        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip, slice, zero_ptr, bpr, bpi); }
-    });
-}
-
-/// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
-/// False, writing nothing, for a format without a block size, an empty rectangle, `data` too
-/// short, or a rectangle past the texture's mip 0.
-pub(super) fn replace_texture_rect(shared: &Shared, texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
-    let Some(raw) = &texture.raw else { return false };
-    let Some(block) = texture_block_copy_size(texture) else { return false };
-    if width == 0 || height == 0 { return false }
-    let row = width as usize * block as usize;
-    let Some(need) = row.checked_mul(height as usize) else { return false };
-    if data.len() < need { return false }
-    if (x as usize).checked_add(width as usize).is_none_or(|end| end > raw.width())
-        || (y as usize).checked_add(height as usize).is_none_or(|end| end > raw.height())
-    {
-        return false;
-    }
-    let write_rect = || {
-        let region = MTLRegion {
-            origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
-            size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
-        };
-        let bpr = if texture.dimension == wgpu::TextureDimension::D1 { 0 } else { row };
-        let bytes_ptr = NonNull::new(data.as_ptr().cast_mut())
-            .expect("slice pointer is non-null")
-            .cast::<core::ffi::c_void>();
-        // SAFETY: `data` holds `width * height` tightly packed texels within mip 0, checked above,
-        // and `bytes_ptr` carries shared read provenance over the entire `data` slice.
-        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, 0, 0, bytes_ptr, bpr, 0); }
-    };
-    if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-        let at = wgpu::Origin3d { x, y, z: 0 };
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let range = SubresourceRange::single(0, 0);
-        let event = if is_full_mip(texture, 0, at, size) { Event::WriteFull(range) } else { Event::WritePartial(range) };
-        lazy.step_with(event, |effects| {
-            for effect in effects {
-                if let Effect::ClearSubresource(sub) = effect { zero_shared_subresource(shared, texture, sub); }
-            }
-            write_rect();
-        });
-    } else {
-        write_rect();
-    }
-    true
-}
-
-/// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).
-/// `span` is what `check_write` returned for this write of `data` into `texture`.
-pub(super) fn replace_texture(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, data: &[u8], span: Span, size: wgpu::Extent3d) {
-    let Some(raw) = &texture.raw else { return };
-    let data = &data[span.bytes()];
-    let one_d = texture.dimension == wgpu::TextureDimension::D1;
-    for (slice, z, depth, i) in layers(texture, at, size) {
-        let region = MTLRegion { origin: origin(at, z), size: extent(size.width, size.height, depth) };
-        let (bpr, bpi) = (if one_d { 0 } else { span.row() }, if depth > 1 { span.image() } else { 0 });
-        let layer_bytes = &data[span.image() * i..];
-        let bytes_ptr = NonNull::new(layer_bytes.as_ptr().cast_mut())
-            .expect("slice pointer is non-null")
-            .cast::<core::ffi::c_void>();
-        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and `layer_bytes`
-        // carries shared read provenance over the entire slice tail read at `span`'s strides.
-        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, slice, bytes_ptr, bpr, bpi); }
-    }
-}
-
-/// Whether a copy at `(at, size)` covers every texel of mip `mip` of `texture` (for every
-/// target array layer in 2D/2DArray, or the full mip depth in 3D).
-pub(super) fn is_full_mip(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> bool {
-    let w = texture.size.width.checked_shr(mip).unwrap_or(0).max(1);
-    let h = texture.size.height.checked_shr(mip).unwrap_or(0).max(1);
-    let d_ok = if texture.dimension == wgpu::TextureDimension::D3 {
-        let d = texture.size.depth_or_array_layers.checked_shr(mip).unwrap_or(0).max(1);
-        at.z == 0 && size.depth_or_array_layers >= d
-    } else {
-        true
-    };
-    at.x == 0 && at.y == 0 && size.width >= w && size.height >= h && d_ok
-}
-
-pub(super) fn copy_range(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> SubresourceRange {
-    if texture.dimension == wgpu::TextureDimension::D3 {
-        SubresourceRange { base_mip: mip, mips: 1, base_layer: 0, layers: 1 }
-    } else {
-        SubresourceRange { base_mip: mip, mips: 1, base_layer: at.z, layers: size.depth_or_array_layers }
     }
 }
 
@@ -633,7 +608,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let size = match check_buffer_copy(metal_buffer_side(source), from, metal_buffer_side(destination), to, size, std::ptr::eq(source, destination)) {
             Ok(0) => return,
             Ok(size) => size,
-            Err(err) => return refuse(&self.rec, "copy_buffer_to_buffer", "copy", err),
+            Err(err) => return refuse(self.rec(), "copy_buffer_to_buffer", "copy", err),
         };
         self.with_rec(|rec| {
             if rec.cb().is_none() { return }
@@ -677,7 +652,7 @@ impl CommandEncoderInterface for MetalEncoder {
         match check_texture_copy(place(&source, &src), place(&destination, &dst), Arc::ptr_eq(&src, &dst), size) {
             Ok(true) => {}
             Ok(false) => return,
-            Err(err) => return refuse(&self.rec, "copy_texture_to_texture", "copy", err),
+            Err(err) => return refuse(self.rec(), "copy_texture_to_texture", "copy", err),
         }
         self.with_rec(|rec| {
             if !lazy_prepare_subresources(rec, &src, copy_range(&src, source.mip_level, source.origin, size), true) { return }
@@ -701,37 +676,51 @@ impl CommandEncoderInterface for MetalEncoder {
         });
     }
     fn begin_compute_pass(&self, desc: &wgpu::ComputePassDescriptor<'_>) -> DispatchComputePass {
-        DispatchComputePass::custom(MetalComputePass::begin(self.rec.clone(), desc))
+        DispatchComputePass::custom(MetalComputePass::begin(self.rec().clone(), desc))
     }
     fn begin_render_pass(&self, desc: &wgpu::RenderPassDescriptor<'_>) -> DispatchRenderPass {
-        DispatchRenderPass::custom(MetalPass::begin(self.rec.clone(), desc))
+        DispatchRenderPass::custom(MetalPass::begin(self.rec().clone(), desc))
     }
     fn finish(&mut self) -> DispatchCommandBuffer {
         let recorded = self.with_rec(|rec| {
-            let signals = std::mem::take(&mut rec.signals);
-            if !signals.is_empty() && rec.cb().is_none() {
+            if !rec.signals.is_empty() && rec.cb().is_none() {
                 return None;
             }
             std::mem::take(&mut rec.open).close().map(|cb| {
-                if !rec.rt_dependencies.is_empty() && rec.shared.use_residency_set() {
-                    let mut deps = std::mem::take(&mut rec.rt_dependencies);
-                    super::ray_query::attach_residency_set(&rec.shared, &cb, &mut deps, &mut rec.keep);
+                let shared = rec.shared_arc();
+                if !rec.rt_dependencies.is_empty() && shared.use_residency_set() {
+                    super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep);
                 } else {
                     rec.rt_dependencies.clear();
                 }
-                for (event, value) in signals {
+                for (event, value) in rec.signals.drain(..) {
                     cb.encodeSignalEvent_value(&event, value);
-                    rec.keep([Arc::new(KeptEvent(event)) as _]);
+                    rec.keep.push(Arc::new(KeptEvent(event)) as _);
                 }
+                let pending_inits = if rec.pending_inits.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_inits, shared.pool.take_pending_inits())
+                };
+                let pending_cpu_zeroes = if rec.pending_cpu_zeroes.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_cpu_zeroes, shared.pool.take_pending_cpu_zeroes())
+                };
+                let pending_discards = if rec.pending_discards.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_discards, shared.pool.take_pending_discards())
+                };
                 Recorded {
                     cb,
                     keep: std::mem::take(&mut rec.keep),
                     drawable: rec.drawable,
                     has_external_wait: rec.has_external_wait,
-                    pending_inits: std::mem::take(&mut rec.pending_inits),
-                    pending_cpu_zeroes: std::mem::take(&mut rec.pending_cpu_zeroes),
-                    pending_discards: std::mem::take(&mut rec.pending_discards),
-                    shared: rec.shared.clone(),
+                    pending_inits,
+                    pending_cpu_zeroes,
+                    pending_discards,
+                    shared,
                 }
             })
         });
@@ -745,7 +734,7 @@ impl CommandEncoderInterface for MetalEncoder {
         if !target.store.is_valid() { return }
         let size = match check_clear_buffer(metal_buffer_side(target), offset, size) {
             Ok(size) => size,
-            Err(err) => return refuse(&self.rec, "clear_buffer", "clear", err),
+            Err(err) => return refuse(self.rec(), "clear_buffer", "clear", err),
         };
         let Some(raw) = target.store.gpu_write() else { return };
         if size == 0 { return }
@@ -766,7 +755,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let destination = buffer(destination);
         if !set.raw.is_valid() || !destination.store.is_valid() { return }
         if let Err(err) = check_resolve_query_set(set.count, first, count, metal_buffer_side(destination), offset) {
-            return refuse(&self.rec, "resolve_query_set", "resolve", err);
+            return refuse(self.rec(), "resolve_query_set", "resolve", err);
         }
         if count == 0 { return }
         let set = set.raw.clone();

@@ -14,6 +14,7 @@ ui = []
 procwatch = { workspace = true, features = ["release-gauges"] }
 rune = { workspace = true, default-features = false }
 rune-perf = { workspace = true }
+rune-present = { workspace = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

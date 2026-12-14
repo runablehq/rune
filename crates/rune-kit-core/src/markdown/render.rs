@@ -9,11 +9,12 @@ mod code;
 mod inline;
 mod source_copy;
 
+pub(crate) use blocks::WINDOW_BLOCKS_MIN;
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
-pub(super) use inline::{clear_streamed_greedy_doc, greedy_doc_id, has_streamed_greedy_doc};
+pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
@@ -21,16 +22,24 @@ pub(super) use source_copy::source_copy;
 pub(super) struct Renderer<'a> {
     /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
     pub(super) cfg: &'a Markdown,
-    /// Borrowed Markdown source for this draw (either `cfg.src` or the caller's `render_str` slice).
-    pub(super) src: &'a str,
+    /// Whether the document's single trailing `open_tail` paragraph has already been closed by a
+    /// blank line in the source, evaluated once while `src` is borrowed so `'static` virtual
+    /// closures never need to retain or copy the document string.
+    pub(super) tail_para_closed: bool,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
+    /// Document-wide index of `sources[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) source_base: usize,
     /// The next of `sources`, advanced at each [`Block::Code`] in document order.
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
     pub(super) tasks: Rc<Vec<Option<(TaskState, usize)>>>,
+    /// Document-wide index of `tasks[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) task_base: usize,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -38,6 +47,9 @@ pub(super) struct Renderer<'a> {
     pub(super) current_top_block: Cell<usize>,
     /// Stable per-document identity key for live runtime builds (never derived from raw source text alone).
     pub(super) doc_id: Option<u64>,
+    /// What this draw's streaming Mermaid fences are held by between frames: [`Self::doc_id`], or
+    /// the unkeyed document's occurrence in the mounted view's memo scope and virtual row.
+    pub(super) fence_doc: Option<u64>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
@@ -52,6 +64,30 @@ pub(super) struct Renderer<'a> {
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
 /// `r.on_link` and `r.wrap_anywhere` mean [`Markdown::on_link`] and [`Markdown::wrap_anywhere`];
 /// only per-draw state (source/task cursors, flow, the taken trailing line) lives here.
+impl Renderer<'_> {
+    #[inline]
+    pub(super) fn source_at(&self, n: usize) -> Option<&Source> {
+        self.sources.get(n.checked_sub(self.source_base)?)
+    }
+
+    #[inline]
+    pub(super) fn task_at(&self, n: usize) -> Option<Option<(TaskState, usize)>> {
+        self.tasks.get(n.checked_sub(self.task_base)?).copied()
+    }
+
+    #[inline]
+    pub(super) fn sources_slice(&self, at: usize, len: usize) -> Option<&[Source]> {
+        let rel = at.checked_sub(self.source_base)?;
+        self.sources.get(rel..rel.checked_add(len)?)
+    }
+
+    #[inline]
+    pub(super) fn tasks_slice(&self, at: usize, len: usize) -> Option<&[Option<(TaskState, usize)>]> {
+        let rel = at.checked_sub(self.task_base)?;
+        self.tasks.get(rel..rel.checked_add(len)?)
+    }
+}
+
 impl std::ops::Deref for Renderer<'_> {
     type Target = Markdown;
 
@@ -236,6 +272,53 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 
 pub(super) use crate::syntax::hash_of;
 
+#[derive(Default)]
+struct UnkeyedFenceDocs {
+    pass: u64,
+    counts: std::collections::HashMap<
+        (u64, u64),
+        u32,
+        std::hash::BuildHasherDefault<rune_motion::Fx>,
+    >,
+}
+
+fn rest_unkeyed_fence_docs(docs: &mut UnkeyedFenceDocs, _commit_gen: u64) {
+    docs.counts.clear();
+    if docs.counts.capacity() > 32 {
+        docs.counts.shrink_to(0);
+    }
+}
+
+fn unkeyed_fence_docs_slot() -> Rc<RefCell<UnkeyedFenceDocs>> {
+    rune::runtime_slot(UnkeyedFenceDocs::default, Some(rest_unkeyed_fence_docs))
+}
+
+/// A document identity for a fence drawn by an unkeyed document: the mounted view, virtual row,
+/// and per-pass occurrence ordinal it draws at (stable frame to frame), so unkeyed sibling
+/// documents never share a `FenceId`. `None` outside a live view build, where a drawing could not
+/// be held between frames anyway.
+pub(super) fn view_doc_id() -> Option<u64> {
+    if rune::current_runtime_id() == 0 {
+        return None;
+    }
+    let (pass, scope, row) = rune::memo::build_scope_pass()?;
+    let slot = unkeyed_fence_docs_slot();
+    let mut docs = slot.borrow_mut();
+    if docs.pass != pass {
+        docs.pass = pass;
+        docs.counts.clear();
+        if docs.counts.capacity() > 32 {
+            docs.counts.shrink_to(32);
+        }
+    }
+    let ord = *docs
+        .counts
+        .entry((scope, row))
+        .and_modify(|n| *n = n.saturating_add(1))
+        .or_insert(0);
+    Some(hash_of((4u8, scope, row, ord)))
+}
+
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
 #[cfg(test)]
 pub(super) fn test_renderer<'a>(
@@ -246,16 +329,19 @@ pub(super) fn test_renderer<'a>(
 ) -> Renderer<'a> {
     Renderer {
         cfg,
-        src: cfg.src.as_str(),
+        tail_para_closed: false,
         s: style,
         sources,
+        source_base: 0,
         next_source: Cell::new(0),
         next_diff: Cell::new(0),
         tasks,
+        task_base: 0,
         next_task: Cell::new(0),
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),
         doc_id: None,
+        fence_doc: None,
         code_frame: None,
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),

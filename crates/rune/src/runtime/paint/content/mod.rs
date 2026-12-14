@@ -2,9 +2,12 @@
 
 pub(in crate::runtime) mod clip;
 pub(in crate::runtime::paint) mod icon;
+pub(in crate::runtime) mod shader;
 mod shape;
 pub(in crate::runtime) mod shape_patch;
 mod text;
+#[cfg(feature = "media")]
+pub(in crate::runtime) mod video;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
 pub(in crate::runtime::paint) use text::TextLeaf;
@@ -27,12 +30,17 @@ pub(in crate::runtime) struct LeafBox {
     /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
     /// `open_turned_layer`.
     pub direct_turn: Option<(f32, [f32; 2])>,
+    /// True when this leaf sits inside a non-axis-aligned turned/affine/perspective layer
+    /// (`El::rotate`, `El::rotate_y`, `El::skew_xy`, `El::transform_matrix`, excluding upright GPU
+    /// presence-scale layers whose `axis_aligned_scale` is `true`).
+    pub rotated: bool,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
     /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
     pub rigid_shift: [f32; 2],
-    /// True while an enclosing scroll viewport or growth stack is actively rigid-gliding.
-    pub rigid_gliding: bool,
+    /// Per-axis flag: true while an enclosing scroll viewport or growth stack is actively
+    /// rigid-gliding along that axis.
+    pub rigid_gliding: [bool; 2],
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
     pub radii: [f32; 4],
@@ -124,7 +132,7 @@ impl RuntimeCore {
             None
         } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
-            self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
+            self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), sel_ranges, mark_ranges);
             Some(text_start)
         } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };

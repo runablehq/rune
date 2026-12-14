@@ -11,7 +11,7 @@ use crate::SurfaceFit;
 
 pub use rune_render::{
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
-    ShaderSpec,
+    ShaderSpec, ShaderStatus,
 };
 
 #[derive(Clone)]
@@ -308,6 +308,7 @@ pub struct ElementShader {
 impl ElementShader {
     /// Creates an element shader from a [`ShaderSpec`] or WGSL fragment source string.
     pub fn new(spec: impl Into<ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         Self {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
@@ -522,6 +523,7 @@ impl El {
     /// # let _ = card;
     /// ```
     pub fn shader(mut self, shader: ElementShader) -> Self {
+        crate::runtime::hooks::register_shader();
         self.vis.cold_mut().shader = Some(Rc::new(shader));
         self
     }

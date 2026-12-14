@@ -10,13 +10,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::timing::encoded::FrameEncoded;
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
 use crate::timing::fast_paths::FrameFastPaths;
+use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use rune_core::time::Instant;
 
 pub use super::scope::{
     FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active, emit,
-    mask_outer_scope,
+    mask_outer_scope, obs_active,
 };
 
 /// `App::on_frame_stage` / `App::on_frame_stage_when`'s hook.
@@ -92,6 +93,14 @@ pub enum FrameObservation<'a> {
     FastPaths(&'a FrameFastPaths),
     /// A finished frame report (`Drawn`, `Unchanged`, or `Skipped`).
     Encoded(&'a FrameEncoded),
+    /// An asynchronously completed GPU render-pass timestamp sample correlated to `seq`.
+    GpuTime(CompletedGpuTime),
+    /// Hardware GPU adapter, driver, and swapchain metadata for this window.
+    GpuMeta(&'a GpuMeta),
+    /// An asynchronously completed display scanout/present timing sample correlated to `seq`.
+    PresentedTime(CompletedPresentTime),
+    /// A pacing gate-skip classification emitted when a frame tick was skipped before drawing.
+    GateSkip(FramePacingCode),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
@@ -153,6 +162,21 @@ pub enum FrameStage {
     /// On-demand system font fallback lookup (`load_fallbacks`, missing-slot fallback, or
     /// `system_mono`).
     SystemFontFallback,
+    /// Queued input and action dispatch (`run_action_queue`) inside `Runtime`.
+    Input,
+    /// Motion, spring, scroll, text-fill, and post-paint layout-report stepping (`step_motion`)
+    /// inside `Runtime`.
+    Motion,
+    /// Accessibility tree diffing and platform adapter dispatch (`Host::a11y_turn`).
+    A11y,
+    /// Polling application timers, async tasks, and host state before commit/layout.
+    Poll,
+    /// Computing partial-damage rectangles and surface retention state.
+    Damage,
+    /// Occlusion and visibility culling pass before painting/encoding.
+    Occlude,
+    /// Layer tree partitioning, pooling, and retained-layer composition.
+    Layers,
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`
@@ -183,7 +207,8 @@ impl FrameStageEvent {
         self.boundary
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new`, `App::window_key`, or `WebIsland::new`; defaults to
+    /// `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }
@@ -225,7 +250,8 @@ impl WindowKeyEvent {
         self.input_time
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new` or `App::window_key`; defaults to `"main"` for
+    /// `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }
@@ -261,7 +287,8 @@ impl WindowFocusEvent {
         self.at
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new` or `App::window_key`; defaults to `"main"` for
+    /// `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }

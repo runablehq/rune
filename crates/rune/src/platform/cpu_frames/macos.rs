@@ -70,6 +70,7 @@ pub(crate) struct FrameUpload<'a> {
 pub(crate) trait LayerSink {
     fn set_scale(&mut self, scale: f64);
     fn set_anchor(&mut self, anchor: crate::ResizeAnchor);
+    fn set_alpha(&mut self, alpha: bool);
     fn present(&mut self, upload: FrameUpload<'_>) -> bool;
     fn teardown(&mut self);
 }
@@ -122,6 +123,16 @@ impl<S: LayerSink> MacFrames<S> {
         }
     }
 
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_alpha(&mut self, alpha: bool) -> bool {
+        if self.alpha == alpha {
+            return false;
+        }
+        self.alpha = alpha;
+        self.sink.set_alpha(alpha);
+        true
+    }
+
     pub(crate) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
         let size = (size.0.clamp(1, MAX_FRAME_DIM), size.1.clamp(1, MAX_FRAME_DIM));
         if self.size != size {
@@ -142,6 +153,12 @@ impl<S: LayerSink> MacFrames<S> {
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn scale(&self) -> f64 { self.scale }
 
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
@@ -294,6 +311,15 @@ mod core_animation {
             unsafe {
                 with_disabled_actions(|| {
                     crate::platform::macos::set_layer_contents_gravity(&self.layer, anchor);
+                });
+            }
+        }
+
+        fn set_alpha(&mut self, alpha: bool) {
+            // SAFETY: `self.layer` is a live `CALayer` on the main thread.
+            unsafe {
+                with_disabled_actions(|| {
+                    let _: () = msg_send![&*self.layer, setOpaque: Bool::new(!alpha)];
                 });
             }
         }

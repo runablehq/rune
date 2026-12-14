@@ -13,7 +13,11 @@ use crate::window::surface::{self, BackoffEffect, BackoffEvent, Presented};
 impl Win {
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn shrink_hidden_drawable(&mut self) {
-        for effect in self.native.hidden_drawable.step(surface::HiddenDrawableEvent::Hide) {
+        for effect in self
+            .native
+            .hidden_drawable
+            .step(surface::HiddenDrawableEvent::Hide)
+        {
             if effect == surface::HiddenDrawableEffect::Shrink
                 && let Some(surface) = &self.surface
             {
@@ -26,11 +30,19 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn restore_hidden_drawable(&mut self) {
-        for effect in self.native.hidden_drawable.step(surface::HiddenDrawableEvent::Wake) {
+        for effect in self
+            .native
+            .hidden_drawable
+            .step(surface::HiddenDrawableEvent::Wake)
+        {
             if effect == surface::HiddenDrawableEffect::Restore
                 && let Some(surface) = &self.surface
             {
-                crate::platform::macos::set_drawable_size(surface, self.config.width, self.config.height);
+                crate::platform::macos::set_drawable_size(
+                    surface,
+                    self.config.width,
+                    self.config.height,
+                );
                 self.swap_generation = surface::configure::next_generation();
                 self.damage.reset();
             }
@@ -39,7 +51,11 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn note_surface_configured(&mut self) {
-        drop(self.native.hidden_drawable.step(surface::HiddenDrawableEvent::Configured));
+        drop(
+            self.native
+                .hidden_drawable
+                .step(surface::HiddenDrawableEvent::Configured),
+        );
         if let Some(surface) = self.surface.as_ref() {
             self.native.slot_wake.reconfigure_surface(surface);
         }
@@ -49,39 +65,54 @@ impl Win {
         #[cfg(target_os = "macos")]
         {
             self.restore_hidden_drawable();
-            if let Some(shadow) = &self.native.shadow { shadow.shown(); }
+            if let Some(shadow) = &self.native.shadow {
+                shadow.shown();
+            }
             if let Some(panel) = &self.native.panel {
                 panel.show(std::time::Duration::ZERO);
-                if focus { panel.request_keys(); }
+                if focus {
+                    panel.request_keys();
+                }
                 // A frame right after order-in can read as occluded before AppKit's commit
                 // lands, and launchers drop native occlusion events.
                 self.native.prime.arm();
                 return;
             }
-            if !focus { crate::platform::macos::show_without_focus(&self.window); return; }
+            if !focus {
+                crate::platform::macos::show_without_focus(&self.window);
+                return;
+            }
         }
         // What it presented before it was hidden is gone, or never was: cloaked until it draws.
         #[cfg(target_os = "windows")]
         {
-            self.native.cloak.hold(&self.window, crate::time::now() + READY_FALLBACK, false);
+            self.reset_cpu_pacing();
+            self.native
+                .cloak
+                .hold(&self.window, crate::time::now() + READY_FALLBACK, false);
             self.request_redraw();
         }
         self.window.set_visible(true);
-        if focus { self.window.focus_window(); }
+        if focus {
+            self.window.focus_window();
+        }
     }
 
     /// Maps an X11 replacement window that was kept hidden across runtime transparency recreation
     /// until its first frame presented (or its fallback deadline elapsed).
     #[cfg(x11)]
     pub(in crate::window) fn reveal_x11_pending(&self) {
-        let Some(pending) = self.native.x11_pending_show.take() else { return };
+        let Some(pending) = self.native.x11_pending_show.take() else {
+            return;
+        };
         self.window.set_visible(true);
         let maximize_first = pending.open_as.maximizes() && !pending.open_as.full_screens();
         if maximize_first {
             self.window.set_maximized(true);
         }
         if pending.open_as.full_screens() {
-            self.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            self.window
+                .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         }
         if pending.open_as.maximizes() && !maximize_first {
             self.window.set_maximized(true);
@@ -94,7 +125,12 @@ impl Win {
     /// Maps a deferred X11 replacement window if `now` reached its first-frame fallback deadline.
     #[cfg(x11)]
     pub(in crate::window) fn lift_x11_cloak_if_due(&self, now: Instant) {
-        if self.native.x11_pending_show.get().is_some_and(|pending| now >= pending.deadline) {
+        if self
+            .native
+            .x11_pending_show
+            .get()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
             self.reveal_x11_pending();
         }
     }
@@ -112,7 +148,11 @@ impl Win {
         #[cfg(target_os = "windows")]
         return self.native.cloak.deadline();
         #[cfg(x11)]
-        return self.native.x11_pending_show.get().map(|pending| pending.deadline);
+        return self
+            .native
+            .x11_pending_show
+            .get()
+            .map(|pending| pending.deadline);
         #[cfg(not(any(target_os = "windows", x11)))]
         None
     }
@@ -126,10 +166,23 @@ impl Win {
         #[cfg(target_os = "macos")]
         self.native.attention.cancel();
         #[cfg(target_os = "macos")]
-        if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
+        if let Some(shadow) = &self.native.shadow {
+            shadow.hidden();
+        }
         #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.native.panel { panel.hide(std::time::Duration::ZERO); return; }
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if let Some(panel) = &self.native.panel {
+            panel.hide(std::time::Duration::ZERO);
+            return;
+        }
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
         self.reset_frame_cap();
         #[cfg(x11)]
         self.native.x11_pending_show.set(None);
@@ -142,38 +195,67 @@ impl Win {
     /// Its last frame is on screen and nothing has asked for another since.
     pub(in crate::window) fn rests(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if self.native.prime.presumes() { return false; }
+        if self.native.prime.presumes() {
+            return false;
+        }
         Presented::is_valid(&self.presented)
     }
 
-    /// The display link's next tick after `now`, while actively driving redraws.
+    /// The display link or Win11 compositor clock's next tick after `now`, while actively driving redraws.
     pub(in crate::window) fn next_tick(&self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
-        return self.native.pacing.as_ref().filter(|p| p.paced()).map(|p| p.tick_after(now));
-        #[cfg(not(target_os = "macos"))]
-        { let _ = now; None }
+        return self
+            .native
+            .pacing
+            .as_ref()
+            .filter(|p| p.paced())
+            .map(|p| p.tick_after(now));
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.next_tick(now);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = now;
+            None
+        }
     }
 
-    /// Whether the display link actively drives redraws (false while coasting or stopped). Other
-    /// platforms redraw on request.
+    /// Whether a display link (macOS) or Win11 compositor clock actively drives redraws (false
+    /// while idle, coasting, paused for `FrameCap`, stopped, or degraded).
     pub(in crate::window) fn paced(&self) -> bool {
         #[cfg(target_os = "macos")]
         return self.native.pacing.as_ref().is_some_and(|p| p.paced());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.paced();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         false
     }
 
     /// Arms one-shot urgent frame admission on desktop pacing.
     pub(in crate::window) fn admit_urgent_frame(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(pacing) = &mut self.native.pacing { pacing.admit_once(); }
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if let Some(pacing) = &mut self.native.pacing {
+            pacing.admit_once();
+        }
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.admit_once();
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
         self.admit_frame_cap_once();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn has_urgent_admission(&self) -> bool {
-        self.native.pacing.as_ref().is_some_and(|p| p.is_urgent())
+        #[cfg(target_os = "macos")]
+        return self.native.pacing.as_ref().is_some_and(|p| p.is_urgent());
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.has_urgent_admission();
     }
 
     /// Consumes a macOS `RedrawRequested` on entry to `paint`, returning `true` when a prior
@@ -188,15 +270,31 @@ impl Win {
     /// Whether something other than events paces the window's redraws: the display link on
     /// macOS; elsewhere vsync (or an explicit `App::vsync(false)` opt-out, which should not trip
     /// `SurfaceMeter`'s spun-surface bug warning).
-    pub(in crate::window) fn paced_for_stats(&self) -> bool { !cfg!(target_os = "macos") || self.paced() }
+    pub(in crate::window) fn paced_for_stats(&self) -> bool {
+        !cfg!(target_os = "macos") || self.paced()
+    }
 
     /// Steps the window's wait after a frame it couldn't draw, and carries out what that asks: a
     /// display link that would draw sooner than the wait stops.
     pub(in crate::window) fn backoff_step(&mut self, event: BackoffEvent) {
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        if matches!(event, BackoffEvent::Uncovered) { self.reset_frame_cap(); }
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        if matches!(event, BackoffEvent::Uncovered) {
+            self.reset_frame_cap();
+            #[cfg(target_os = "windows")]
+            self.reset_cpu_pacing();
+        }
         for effect in self.backoff.step(event) {
-            match effect { BackoffEffect::StopPacing => self.stop_pacing() }
+            match effect {
+                BackoffEffect::StopPacing => self.stop_pacing(),
+            }
         }
     }
 
@@ -211,6 +309,10 @@ impl Win {
     pub(in crate::window) fn pacing_state(&self, moving: bool) -> Pacing {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.native.pacing.as_ref(), moving);
+        #[cfg(target_os = "windows")]
+        if moving && self.native.compositor_pace.paced() {
+            return Pacing::DisplayLink;
+        }
         #[cfg(not(target_os = "macos"))]
         surface::pacing_for_present_mode(moving, self.config.present_mode)
     }
@@ -232,38 +334,73 @@ impl Win {
         }
     }
 
-    /// Rolls back a tentative display-link claim when an unchanged quiet `DisplayTick` declined
-    /// to acquire or present a drawable.
-    #[cfg(target_os = "macos")]
+    /// Rolls back a tentative display-link or compositor-clock claim when an unchanged quiet
+    /// `DisplayTick` declined to acquire or present a drawable.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn unclaim_pacing(&mut self) {
-        if let Some(pacing) = &mut self.native.pacing { pacing.unclaim(); }
+        #[cfg(target_os = "macos")]
+        if let Some(pacing) = &mut self.native.pacing {
+            pacing.unclaim();
+        }
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.unclaim_frame();
     }
 
-    /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents
-    /// when a visible window settles idle after presenting.
+    /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents,
+    /// or immediately unsubscribes the Win11 compositor clock (`CoastImmediate`, zero coasting
+    /// wakes), when a visible window settles idle after presenting.
     pub(in crate::window) fn coast_pacing(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(pacing) = &mut self.native.pacing { pacing.coast(); }
+        if let Some(pacing) = &mut self.native.pacing {
+            pacing.coast();
+        }
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.coast_immediate();
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
         self.note_settle_pace_idle();
     }
 
     /// Stops a coasting macOS display link once its keep-alive budget hits zero (zero redraws).
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn stop_expired_pacing(&mut self) {
-        if let Some(pacing) = &mut self.native.pacing { pacing.stop_expired(); }
+        if let Some(pacing) = &mut self.native.pacing {
+            pacing.stop_expired();
+        }
     }
 
     pub(in crate::window) fn stop_pacing(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.native.compositor_pace.stop();
+            self.reset_cpu_pacing();
+        }
         #[cfg(target_os = "macos")]
-        if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
+        if let Some(pacing) = &mut self.native.pacing {
+            pacing.stop();
+        }
         #[cfg(target_os = "macos")]
         self.native.slot_wake.clear_retry();
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
         self.clear_frame_cap_deferred();
     }
 
@@ -279,7 +416,9 @@ impl Win {
         live_resize: bool,
         transactional: bool,
     ) {
-        let Some(pacing) = self.native.pacing.as_mut() else { return };
+        let Some(pacing) = self.native.pacing.as_mut() else {
+            return;
+        };
         if transactional || live_resize {
             pacing.note_transactional_frame();
             return;
@@ -295,20 +434,37 @@ impl Win {
     /// Clears in-flight presentation-queue drain state after replacing the window's Metal surface.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn reset_present_drain(&mut self) {
-        if let Some(log) = self.native.present_log.as_ref() { log.clear_pacing(); }
-        if let Some(pacing) = self.native.pacing.as_mut() { pacing.reset_drain(); }
+        if let Some(log) = self.native.present_log.as_ref() {
+            log.clear_pacing();
+        }
+        if let Some(pacing) = self.native.pacing.as_mut() {
+            pacing.reset_drain();
+        }
     }
 
     /// Presents drawables inside Core Animation transactions, while the frame moves.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn present_with_transaction(&mut self, on: bool) {
-        if let Some(surface) = &self.surface { self.native.materials.set_moving(surface, on); }
+        if let Some(surface) = &self.surface {
+            self.native.materials.set_moving(surface, on);
+        }
     }
 
     /// Presents the frame in the transaction that resizes the window while the user drags its
     /// edge. Before the drawable is acquired: wgpu reads `presentsWithTransaction` then.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn set_live_resize(&mut self, on: bool) {
-        if let Some(surface) = &self.surface { self.native.materials.set_live(&self.window, surface, on); }
+        if let Some(surface) = &self.surface {
+            self.native.materials.set_live(&self.window, surface, on);
+        }
+    }
+
+    /// Presents a single synchronous non-live-resize frame (macOS zoom / un-zoom animation or
+    /// cross-display scale change) inside AppKit's active Core Animation transaction. Callers
+    /// pair `true` and `false` through an RAII guard so steady-state async presentation always
+    /// resumes immediately afterward when no other `PresentFlag` owner needs transactions.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn set_sync_resize_transaction(&mut self, on: bool) {
+        self.native.materials.set_sync_resize(self.surface.as_ref(), on);
     }
 }

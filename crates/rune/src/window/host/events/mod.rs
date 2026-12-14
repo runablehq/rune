@@ -29,6 +29,7 @@ mod files;
 mod paint;
 mod user;
 mod window;
+pub(in crate::window) use a11y::A11yTurnState;
 pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use paint::clear_quiet_on_expose;
@@ -50,6 +51,7 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
         self.apply_tx_keep_awake();
+        self.apply_tx_system_chrome();
 
         if let Some(scheme) = self.shared.take_color_scheme() {
             self.set_app_color_scheme(scheme);
@@ -159,6 +161,8 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
         self.start_pending_drag_out();
         self.shell(event_loop);
         if !self.life.finished() && !event_loop.exiting() && !self.gpu_loss_failed() {

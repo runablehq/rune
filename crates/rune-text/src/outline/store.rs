@@ -26,13 +26,21 @@ static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outli
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ROWS: u32 = 2048;
+/// Rows the store may fill on `wasm32` (512 rows = 8 MiB of texels) before it starts again.
+#[cfg(target_arch = "wasm32")]
+const MAX_ROWS: u32 = 512;
 /// Minimum bounded growth headroom (4 rows = 64 KiB) and maximum cap (64 rows = 1 MiB)
 /// so `texels` grows logarithmically without 2× geometric over-allocation.
 const OUTLINE_GROW_ROWS: usize = 4;
 const OUTLINE_MAX_GROW_ROWS: usize = 64;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_GLYPHS: usize = 32_768;
+/// Hard cap on entries in `OutlineStore::glyphs` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_GLYPHS: usize = 12_288;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
 /// live GPU outline records.
 const MAX_EMPTY_GLYPHS: usize = 8_192;
@@ -174,7 +182,7 @@ impl OutlineStore {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
+        self.gauge.set(self.cpu_heap_bytes());
     }
 
     fn prune_empty_glyphs(&mut self) {
@@ -190,15 +198,38 @@ impl OutlineStore {
             return g.map_or(Found::Empty, Found::Outline);
         }
         let Some(built) = build() else {
-            if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
-                self.prune_empty_glyphs();
-            }
-            if self.glyphs.len() < MAX_GLYPHS {
-                self.glyphs.insert(key, None);
-                self.empty_glyphs += 1;
-            }
+            self.record_empty_glyph(key);
             return Found::Empty;
         };
+        self.insert_glyph_texels(key, &built.texels, built.bbox, built.upem)
+    }
+
+    /// Like [`Self::glyph`], reusing `scratch` for extracted `[u32; 4]` texels so repeated
+    /// re-extractions avoid temporary `Vec` ownership churn and clones.
+    pub(crate) fn glyph_with(
+        &mut self,
+        key: Key,
+        scratch: &mut Vec<[u32; 4]>,
+        build: impl FnOnce(&mut Vec<[u32; 4]>) -> Option<super::ExtractedMeta>,
+    ) -> Found {
+        if let Some(g) = self.glyphs.get(&key) {
+            return g.map_or(Found::Empty, Found::Outline);
+        }
+        let Some(meta) = build(scratch) else {
+            self.record_empty_glyph(key);
+            return Found::Empty;
+        };
+        self.insert_glyph_texels(key, scratch, meta.bbox, meta.upem)
+    }
+
+    /// Inserts an already-extracted `texels` slice under `key` without copying into a `Built`.
+    pub(crate) fn insert_glyph_texels(
+        &mut self,
+        key: Key,
+        texels: &[[u32; 4]],
+        bbox: [f32; 4],
+        upem: f32,
+    ) -> Found {
         if self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
             if self.glyphs.len() >= MAX_GLYPHS {
@@ -206,10 +237,22 @@ impl OutlineStore {
                 return Found::Full;
             }
         }
-        let Some(record) = self.push(&built.texels, true) else { return Found::Full };
-        let g = Glyph { record, bbox: built.bbox, upem: built.upem };
+        let Some(record) = self.push(texels, true) else { return Found::Full };
+        let g = Glyph { record, bbox, upem };
         self.glyphs.insert(key, Some(g));
+        self.sync_gauge();
         Found::Outline(g)
+    }
+
+    fn record_empty_glyph(&mut self, key: Key) {
+        if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
+            self.prune_empty_glyphs();
+        }
+        if self.glyphs.len() < MAX_GLYPHS {
+            self.glyphs.insert(key, None);
+            self.empty_glyphs += 1;
+            self.sync_gauge();
+        }
     }
 
     /// The record of a CoreGraphics hint transform (`HintTransform::values`), or 0 without room.
@@ -229,6 +272,7 @@ impl OutlineStore {
         ];
         let Some(at) = self.push(&texels, false) else { return 0 };
         self.hints.insert(bits, at);
+        self.sync_gauge();
         at
     }
 
@@ -240,7 +284,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             texels,
             relative,
@@ -249,6 +292,7 @@ impl OutlineStore {
         if record.is_none() {
             self.full = true;
         }
+        self.sync_gauge();
         record
     }
 
@@ -372,7 +416,6 @@ impl OutlineStore {
                 &mut self.texel_base,
                 &mut self.used,
                 &mut self.dirty_texels,
-                &mut self.gauge,
                 self.max_rows,
                 texels,
                 true,
@@ -380,6 +423,7 @@ impl OutlineStore {
             ) else {
                 return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
             };
+            self.sync_gauge();
             Some((record, needed, bbox, stats))
         } else {
             None
@@ -419,7 +463,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             &compiled.texels,
             true,
@@ -427,6 +470,7 @@ impl OutlineStore {
         ) else {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
         };
+        self.sync_gauge();
         self.diagram_texels_used = self.diagram_texels_used.saturating_add(needed);
         let (bbox, stats) = (compiled.bbox, compiled.stats);
         self.diagrams.insert_compiled_and_resident(spec.clone(), compiled, generation, record);
@@ -498,6 +542,7 @@ impl OutlineStore {
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
         self.diagrams.clear_residents();
+        self.sync_gauge();
         true
     }
 

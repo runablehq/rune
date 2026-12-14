@@ -15,63 +15,65 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "studio")]
+#[cfg(feature = "ansi-log")]
 pub mod ansi_log;
 mod budget;
-#[cfg(feature = "studio")]
+#[cfg(feature = "chart")]
 mod chart;
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 pub mod code_editor;
 mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
+pub mod fx;
 pub mod image_zoom;
 pub mod line_selection;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "math")]
 pub mod math;
-#[cfg(feature = "studio")]
+#[cfg(feature = "media-viewer")]
 pub mod media_viewer;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
-#[cfg(feature = "studio")]
+#[cfg(feature = "node-graph")]
 pub mod node_graph;
 #[cfg(feature = "markdown")]
 pub mod notes;
-#[cfg(feature = "studio")]
+#[cfg(feature = "number-pad")]
 pub mod number_pad;
 mod overlays;
 mod scroll_bar;
 mod scroll_overflow;
 pub mod search;
 pub mod shell;
-#[cfg(feature = "studio")]
+#[cfg(feature = "sortable")]
 pub mod sortable;
-#[cfg(feature = "studio")]
+#[cfg(feature = "swipe-row")]
 pub mod swipe_row;
 pub mod syntax;
-#[cfg(feature = "studio")]
+#[cfg(feature = "timeline")]
 pub mod timeline;
 mod tokens;
 mod tree;
-#[cfg(feature = "studio")]
+#[cfg(feature = "wheel-picker")]
 pub mod wheel_picker;
-#[cfg(feature = "studio")]
+#[cfg(feature = "zoom-pan")]
 pub mod zoom_pan;
 
-#[cfg(feature = "studio")]
+#[cfg(feature = "ansi-log")]
 pub use ansi_log::{
     AnsiColor, AnsiLine, AnsiLog, AnsiLogView, AnsiMatch, AnsiPalette, AnsiResolved, AnsiRun, AnsiStyle, AnsiUnderline,
     LogView,
 };
-#[cfg(feature = "studio")]
+#[cfg(feature = "chart")]
 pub use chart::{BarChart, LineChart};
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 pub use code_editor::{
-    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldMap, FoldRange,
-    IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
+    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
+    FoldLabel, FoldMap, FoldRange, GutterEvent, GutterPhase, IndentStyle, LineNumberGutter, SourceAnchor,
+    VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
@@ -116,6 +118,7 @@ pub use controls::copy_button::CopyButtonPhase;
 pub use controls::copy_button::CopyButtonState;
 pub use controls::date_picker::CalendarDay;
 pub use controls::date_picker::CalendarMonth;
+pub use controls::date_picker::CalendarRangeState;
 pub use controls::date_picker::DateField;
 pub use controls::date_picker::DateFieldState;
 pub use controls::date_picker::DateLabels;
@@ -125,7 +128,10 @@ pub use controls::date_picker::DatePickerEvent;
 pub use controls::date_picker::DatePickerPhase;
 pub use controls::date_picker::DatePickerState;
 pub use controls::date_picker::DatePopoverPhase;
+pub use controls::date_picker::DateRange;
+pub use controls::date_picker::DateSelectionMode;
 pub use controls::date_picker::MonthGrid;
+pub use controls::date_picker::RangeRole;
 pub use controls::field::Field;
 pub use controls::find_bar::FindBar;
 pub use controls::find_bar::FindBarAppearance;
@@ -174,6 +180,7 @@ pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Skeleton;
 pub use feedback::Spinner;
+pub use fx::{Fx, FxClient, FxFn, SharedFx};
 pub use headless::DisclosureEffect;
 pub use headless::DisclosureEvent;
 pub use headless::DisclosurePhase;
@@ -190,15 +197,14 @@ pub use image_zoom::Preview;
 pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
-#[cfg(feature = "mermaid")]
-pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::{
-    Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem, InlineBoxPlacement,
-    InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownStyle, MissingImage, QuoteFrame,
-    TableShrink, TaskActiveMark, TextLink,
+    Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
+    InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
+    InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
+    MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
 };
-#[cfg(feature = "studio")]
+#[cfg(feature = "media-viewer")]
 pub use media_viewer::{
     AnnotationId, AnnotationKind, AnnotationStroke, AnnotationTool, AspectRatio, DEFAULT_ERASER_RADIUS,
     DEFAULT_GHOST_MAX_OPACITY, DEFAULT_GHOST_MIN_OPACITY, DEFAULT_MAX_ZOOM, DEFAULT_MIN_ZOOM, DEFAULT_STROKE_WIDTH,
@@ -211,20 +217,26 @@ pub use media_viewer::{
     media_to_screen, pan_camera_by, pane_at_point, screen_to_media, screen_to_media_clamped, screen_to_wipe_position,
     slot_matches, step_media_viewer_phase, visible_annotations_for_frame, zoom_camera_at,
 };
-#[cfg(feature = "studio")]
+#[cfg(feature = "node-graph")]
 pub use node_graph::{
-    COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest, ConnectionRules,
-    DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_RADIUS,
-    DEFAULT_PORT_SNAP_RADIUS, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
-    NodeGraph, NodeGraphChange, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphPhase, NodeGraphState,
-    NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortSide, PortSpec, PortTone, ViewportSnapshot,
-    connection_count, cubic_bezier_controls, decode_node_graph_key, distance_to_edge, distance_to_segment,
-    edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, port_el_key, port_local_anchor,
-    rects_intersect, snap_point, step_edge_points, step_phase, validate_connection, would_create_cycle,
+    ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_WIDTH, DEFAULT_GRID_SPACING,
+    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE,
+    DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter,
+    EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
+    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
+    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
+    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
+    edge_path, eval_cubic, has_cycle, look_from_kit, node_el_key, normalize_rect, path_midpoint,
+    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
+    step_phase, validate_connection, would_create_cycle,
 };
 #[cfg(feature = "markdown")]
 pub use notes::Note;
-#[cfg(feature = "studio")]
+#[cfg(feature = "number-pad")]
 pub use number_pad::{
     BackspaceHold, DatePadBuffer, DateTimePadBuffer, NumberPad, NumberPadEffect, NumberPadEvent, NumberPadHaptics,
     NumberPadHoldConfig, NumberPadPhase, NumberPadState, NumericEntryConfig, PadActionPlacement, PadAppearance,
@@ -244,6 +256,8 @@ pub use overlays::menu::MenuEntry;
 pub use overlays::menu::MenuItem;
 pub use overlays::menu::Menubar;
 pub use overlays::menu::MenubarMenu;
+pub use overlays::menu::MenubarState;
+pub use overlays::menu::native_menu_bar;
 pub use overlays::menu::context_menu;
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;
@@ -308,6 +322,7 @@ pub use shell::DockNode;
 pub use shell::DockOutcome;
 pub use shell::DockPath;
 pub use shell::DockZoneConfig;
+pub use shell::MasterDetail;
 pub use shell::MinApplies;
 pub use shell::NAV_BAR_HEIGHT;
 pub use shell::NavigationDirection;
@@ -317,6 +332,7 @@ pub use shell::NavigationKeyAction;
 pub use shell::NavigationOffsets;
 pub use shell::NavigationPage;
 pub use shell::NavigationPhase;
+pub use shell::NavigationSizing;
 pub use shell::NavigationStack;
 pub use shell::NavigationStackState;
 pub use shell::NavigationSwipeConfig;
@@ -331,22 +347,24 @@ pub use shell::SidebarSection;
 pub use shell::SplitAxis;
 pub use shell::SplitPane;
 pub use shell::SplitView;
+pub use shell::TabDropOnto;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
-#[cfg(feature = "studio")]
+#[cfg(feature = "sortable")]
 pub use sortable::{
-    AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableDragPresentation, SortableDropOnto, SortableEffect,
-    SortableEvent, SortableGroup, SortableGroupLayout, SortableItem, SortableItemLayout, SortableKeyboardMode,
-    SortableLabel, SortableLayout, SortableList, SortableMove, SortableMultiMove, SortablePhase, SortableReveal,
-    SortableState, SortableTarget, watch_scroll_viewport,
+    AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
+    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
+    SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
+    SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
+    watch_scroll_viewport,
 };
-#[cfg(feature = "studio")]
+#[cfg(feature = "swipe-row")]
 pub use swipe_row::{
     SwipeAction, SwipeActionTone, SwipeActions, SwipeConfig, SwipeContextMenu, SwipeEffect, SwipeEvent, SwipePhase,
     SwipeRow, SwipeRowBounds, SwipeSide, SwipeState, swipe_context_menu,
 };
-#[cfg(feature = "studio")]
+#[cfg(feature = "timeline")]
 pub use timeline::{
     ClipDiff, ClipId, ClipSnapshot, ClipTone, DEFAULT_FPS, DEFAULT_HEADER_WIDTH, DEFAULT_MAX_PX_PER_FRAME,
     DEFAULT_MIN_CLIP_DURATION, DEFAULT_MIN_PX_PER_FRAME, DEFAULT_PX_PER_FRAME, DEFAULT_RULER_HEIGHT,
@@ -360,6 +378,8 @@ pub use timeline::{
 };
 pub use tokens::contrast::TextShortfall;
 pub use tokens::css;
+pub use tokens::ext::KitExt;
+pub use tokens::ext::KitExtensions;
 pub use tokens::find_highlight::FindHighlightColors;
 pub use tokens::glyphs;
 pub use tokens::kit;
@@ -377,9 +397,9 @@ pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
     BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, DialogMetrics, FieldMetrics,
-    FocusRingMetrics, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuMetrics, Metrics, PopoverMetrics,
-    PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedMetrics, SelectMetrics,
-    StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
+    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuCheckPlacement,
+    MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook,
+    SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
@@ -397,13 +417,13 @@ pub use tree::TreeRow;
 pub use tree::TreeStyle;
 pub use tree::file_icon;
 pub use tree::natural_cmp;
-#[cfg(feature = "studio")]
+#[cfg(feature = "wheel-picker")]
 pub use wheel_picker::{
     DateWheel, DateWheelState, RowLook, TimeWheel, TimeWheelState, WheelIndicatorStyle, WheelOption, WheelPhase,
     WheelPicker, WheelPickerState, WheelRole,
 };
-#[cfg(feature = "studio")]
-pub use zoom_pan::{Canvas, ZoomPan};
+#[cfg(feature = "zoom-pan")]
+pub use zoom_pan::{Canvas, WheelMode, ZoomPan};
 
 use rune::{Color, El, Shadow};
 
@@ -429,6 +449,20 @@ pub enum ControlSize {
     Regular,
     Large,
     ExtraLarge,
+}
+
+/// Horizontal padding inside a line-number gutter (left and right of the digits, in points).
+#[cfg(any(feature = "ansi-log", feature = "code-editor"))]
+pub(crate) const GUTTER_PAD_X: f32 = 10.0;
+
+/// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
+/// (clamped to at least 1 digit) without formatting or allocating line-number text.
+#[cfg(any(feature = "ansi-log", feature = "code-editor"))]
+pub(crate) fn gutter_width_for_digits(digits: usize, style: rune::TextStyle) -> f32 {
+    const EIGHTS: &str = "88888888888888888888";
+    let probe = &EIGHTS[..digits.clamp(1, EIGHTS.len())];
+    let digits_w = rune::text::measure(probe, &[], style, None).0;
+    (digits_w + 2.0 * GUTTER_PAD_X).ceil()
 }
 
 /// Paints a list of box-shadow layers on `e`.

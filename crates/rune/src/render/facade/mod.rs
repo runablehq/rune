@@ -49,6 +49,15 @@ impl Renderer {
         self.core.set_device_key(key);
         self.core
             .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core.set_supports_first_instance(
+            gpu.adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::BASE_VERTEX),
+        );
+        self.core.set_retained_damage_policy(
+            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        );
         self.core
             .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
                 callbacks: gpu.callbacks.clone(),
@@ -64,6 +73,10 @@ impl Renderer {
 
     pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
         self.gpu_host.as_ref().map(|host| &host.adapter)
+    }
+
+    pub(crate) fn outline_gliding(&self) -> Option<bool> {
+        self.gpu_host.as_ref().map(|host| host.outline_gliding)
     }
 
     pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
@@ -227,6 +240,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
+        self.core.set_presence_blur_cohort(cohort);
+    }
+
+    #[inline]
     pub fn format(&self) -> wgpu::TextureFormat {
         self.core.format()
     }
@@ -255,7 +273,7 @@ impl Renderer {
         self.core.try_set_format(device, format)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
     #[inline]
     pub(crate) fn is_windfoil(&self) -> bool {
         self.core.is_windfoil()
@@ -418,8 +436,8 @@ impl Renderer {
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     #[inline]
-    pub(crate) fn note_plain_submit(&self) {
-        self.core.note_plain_submit();
+    pub(crate) fn note_plain_submit(&self) -> rune_render::PlainSubmitPinGuard {
+        self.core.note_plain_submit()
     }
 
     #[inline]
@@ -545,6 +563,12 @@ impl Renderer {
         images: &ImageAtlas,
     ) {
         self.core.trim_unused(resident, images);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn trim_spare_to_warm(&mut self) {
+        self.core.trim_spare_to_warm();
     }
 
     #[inline]
