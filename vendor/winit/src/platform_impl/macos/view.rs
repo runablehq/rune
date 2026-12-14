@@ -166,8 +166,8 @@ define_class!(
             }
             let options: NSUInteger = 0x02 | 0x20 | 0x200;
             let area: Retained<AnyObject> = unsafe {
-                let made: objc2::rc::Allocated<AnyObject> = msg_send_id![objc2::class!(NSTrackingArea), alloc];
-                msg_send_id![made, initWithRect: NSRect::ZERO, options: options, owner: self, userInfo: ptr::null::<AnyObject>()]
+                let made: objc2::rc::Allocated<AnyObject> = msg_send![objc2::class!(NSTrackingArea), alloc];
+                msg_send![made, initWithRect: NSRect::ZERO, options: options, owner: self, userInfo: ptr::null::<AnyObject>()]
             };
             let _: () = unsafe { objc2::msg_send![self, addTrackingArea: &*area] };
             self.ivars().moves_area.replace(Some(area));
