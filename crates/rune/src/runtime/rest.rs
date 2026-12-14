@@ -215,6 +215,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();
+        self.paint.clear_isolated_caches();
         self.paint.gradient_glyphs.clear();
     }
 
@@ -448,9 +449,7 @@ impl RuntimeCore {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
-        }
+        self.motion.rest_rewind();
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables(true);
         self.host.companion.rest(self.commit.commits);

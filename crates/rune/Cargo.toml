@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "dbus", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -28,7 +28,15 @@ webgl = ["wgpu/webgl", "rune-render/webgl"]
 # (every argument goes to `extra_args`), and ignores `OTEL_EXPORTER_OTLP_ENDPOINT` unless
 # `RUNE_PERF=1` is set; an explicit `App::args` headless run still fails saying so, and
 # `rune::tooling::headless_run` and the test helpers work either way.
-tooling = []
+# Development diagnostics, storybooks, rewind recording/viewer, motion-lint checks, and static
+# story preview bundles (`playground`, `rewind`, `motion_gate`, `tooling::preview` / `rune-preview`).
+# Enabled by `default` and implied by `tooling` and `hot`. Lean release apps opt out with
+# `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) to drop
+# `rune-preview` from the dependency graph and compile out `playground`, `rewind`, `motion_gate`,
+# `tooling::inspect_socket`, and `tooling::preview`; debug and test builds always compile
+# `playground`, `rewind`, and `motion_gate`.
+devtools = ["dep:rune-preview"]
+tooling = ["devtools"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -45,7 +53,7 @@ frame-profile = ["tooling", "rune-render/frame-profile"]
 alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
-hot = ["dep:subsecond", "dep:dioxus-devtools"]
+hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
 # `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
@@ -86,6 +94,13 @@ audio-decode = ["media", "rune-media?/audio-decode"]
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["media", "rune-media?/macos-media"]
+# Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
+# recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
+# `default-features = false` plus `media` for `NativeSurface`-only D3D11/D3D12 apps), Media
+# Foundation and WASAPI bindings are omitted and those operations report unsupported. No effect
+# off Windows.
+windows-media = ["media", "rune-media?/windows-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
 # can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
 # default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
@@ -101,13 +116,13 @@ woff2 = ["rune-text/woff2"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
-# PNG, APNG, and ICNS PNG decoding/encoding (`image/png`, `png`), plus PNG-backed desktop
-# helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
+# PNG, APNG, and ICNS PNG decoding/encoding (`png`), plus PNG-backed desktop helpers
+# (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
 # and desktop `arboard/image-data` / `ClipboardImage::to_rgba`). Off (for example with
 # `default-features = false`), `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
-png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
 # Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
@@ -127,9 +142,8 @@ bmp = ["rune-image/bmp"]
 ico = ["rune-image/ico"]
 # Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
 # PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
-# skips `rune-image`'s own ICC transforms and drops its direct `moxcms` dependency (`moxcms`/`pxfm`
-# leave the dependency graph completely when `image`-backed raster codecs and `jxl` are also off;
-# `image 0.25` itself depends on `moxcms` unconditionally when enabled).
+# skips `rune-image`'s own ICC transforms and drops `moxcms`/`pxfm` from the dependency graph
+# completely (unless opt-in `jxl` or `exr` is enabled).
 icc = ["rune-image/icc"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
@@ -248,7 +262,7 @@ rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }
-rune-preview = { workspace = true }
+rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
@@ -262,14 +276,13 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 # `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
 # omit `sctk-adwaita`.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
-taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
-image = { workspace = true, features = ["png"], optional = true }
 png = { workspace = true, optional = true }
 unicode-segmentation = { workspace = true }
 
@@ -454,7 +467,7 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "taffy_adapter_bench"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "baseline-taffy"]
 
 [[example]]
 name = "scroll_commits"
@@ -468,20 +481,32 @@ required-features = ["frame-profile"]
 name = "regen_dxbc"
 required-features = ["media"]
 
+[[example]]
+name = "rewind_cost"
+required-features = ["devtools"]
+
+[[example]]
+name = "runecap_viewer"
+required-features = ["devtools"]
+
 [[test]]
 name = "integration"
+required-features = ["devtools"]
 
 [[test]]
 name = "pixel_stability"
+required-features = ["devtools"]
 
 [[test]]
 name = "nested_fold_stability"
+required-features = ["devtools"]
 
 [[test]]
 name = "stationary_fold_paint_stability"
 
 [[test]]
 name = "motion_gate_ci"
+required-features = ["devtools"]
 
 [[test]]
 name = "public_api"

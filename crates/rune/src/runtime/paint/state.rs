@@ -122,6 +122,9 @@ pub(crate) struct PaintState {
     pub(super) layer_paint_order: Vec<u32>,
     /// Bumped whenever `layer_paint_order` is recomputed or cleared, for `apply`'s skip guard.
     pub(super) layer_order_gen: u64,
+    /// Monotonic counter bumped whenever `drawn` or `drawn_scale` changes in `build()` or any
+    /// in-place paint fast path (starts at 1 so 0 stays an uninitialized sentinel).
+    pub(super) drawn_gen: u64,
     /// Sorted indices of anchored overlays lifted in `update_layer_paint_order` so they paint
     /// after (and above) a `.raise()` or flying subtree containing their anchor.
     pub(super) lifted_anchors: Vec<u32>,
@@ -165,6 +168,19 @@ pub(crate) struct PaintState {
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
+    /// Persistent grayscale text-quad cache reserved for isolated `paint_*_at_scale` passes so
+    /// repeated scaled repaints hit warm glyph quads without polluting live `text_quads`.
+    pub(in crate::runtime) isolated_text_quads: quads::TextQuads,
+    /// Pooled per-node scratch reused across isolated `paint_*_at_scale` and
+    /// `prepare_subtree_capture` walks (`SavedNodeScratch`), released on idle `rest()`.
+    pub(in crate::runtime::paint) isolated_node_scratch: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    /// Pooled open-layer stack reused across isolated paint walks, released on idle `rest()`.
+    pub(in crate::runtime::paint) isolated_layers_scratch: Vec<(usize, usize, usize)>,
+    /// Previous isolated scaled paint's emitted `Instance` count for single-allocation reserve.
+    pub(in crate::runtime::paint) isolated_instance_cap: usize,
+    /// Cached `(build_gen, nodes_gen, node_len, max_backdrop_blur_pt)` for O(1) repeated
+    /// `backdrop_blur_crop_pad` checks in `paint_rect_at_scale`.
+    pub(in crate::runtime::paint) isolated_backdrop_blur: Option<(u64, u64, usize, f32)>,
     /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
     pub(in crate::runtime) gradient_glyphs: super::content::GradientGlyphCache,
     /// `El::system_material` elements built this frame, in paint order.
@@ -207,6 +223,7 @@ pub(crate) struct PaintState {
     pub(super) icon_aprons: Vec<[u32; 3]>,
     /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
     /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(in crate::runtime) pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
@@ -275,6 +292,7 @@ impl PaintState {
             row_lifts: Vec::new(),
             layer_paint_order: Vec::new(),
             layer_order_gen: 0,
+            drawn_gen: 1,
             lifted_anchors: Vec::new(),
             order_first: Vec::new(),
             order_next: Vec::new(),
@@ -306,6 +324,11 @@ impl PaintState {
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
             text_quads: quads::TextQuads::new(),
+            isolated_text_quads: quads::TextQuads::new(),
+            isolated_node_scratch: Vec::new(),
+            isolated_layers_scratch: Vec::new(),
+            isolated_instance_cap: 0,
+            isolated_backdrop_blur: None,
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
@@ -323,6 +346,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
@@ -356,7 +380,45 @@ impl PaintState {
             tree,
         );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
-        if idle_rest { scratch::clear_range_pool(); }
+        if idle_rest {
+            self.clear_isolated_caches();
+            scratch::clear_range_pool();
+        } else {
+            self.isolated_text_quads.trim_unused(
+                |id| tree.node_index.contains_key(&id),
+                |id| tree.node_index.get(&id).is_some_and(|&i| self.seen.get(i).copied().unwrap_or(false)),
+            );
+            if self.isolated_node_scratch.capacity() > 64 {
+                self.isolated_node_scratch = Vec::new();
+            }
+            if self.isolated_layers_scratch.capacity() > 16 {
+                self.isolated_layers_scratch = Vec::new();
+            }
+        }
+    }
+
+    /// Releases persistent isolated-paint quad cache and pooled scratch buffers (on idle rest or
+    /// hidden-window cleanup).
+    #[inline]
+    pub(in crate::runtime) fn clear_isolated_caches(&mut self) {
+        self.isolated_text_quads.clear();
+        self.isolated_node_scratch = Vec::new();
+        self.isolated_layers_scratch = Vec::new();
+        self.isolated_instance_cap = 0;
+        self.isolated_backdrop_blur = None;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drawn_gen(&self) -> u64 {
+        self.drawn_gen
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn bump_drawn_gen(&mut self) {
+        self.drawn_gen = self.drawn_gen.wrapping_add(1);
+        if self.drawn_gen == 0 {
+            self.drawn_gen = 1;
+        }
     }
 
     #[cfg(test)]
