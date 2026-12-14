@@ -149,8 +149,6 @@ pub(crate) struct HandlersRare {
     pub click_slop: Option<f32>,
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
-    /// `El::text_menu(false)`.
-    pub no_text_menu: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
     pub touch_drag_axis: Option<bool>,
     /// `El::claims_drag_axis`: `Some(true)` claims horizontal drags from descendants, `Some(false)` vertical.
@@ -371,7 +369,6 @@ impl Empty for HandlersRare {
         drag_threshold: None,
         click_slop: None,
         touch_at_once: false,
-        no_text_menu: false,
         touch_drag_axis: None,
         claims_drag_axis: None,
         edge_drags: None,
