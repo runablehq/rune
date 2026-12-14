@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
+use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
     self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
@@ -177,6 +177,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
+    let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
@@ -185,6 +186,10 @@ pub(super) fn dispatch_with_target(
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
+    #[cfg(feature = "media")]
+    if matches!(event, Event::Stopped) {
+        crate::video::android_bridge::pause_all_android_players();
+    }
     let is_suspend = matches!(
         event,
         Event::Paused
@@ -222,12 +227,14 @@ pub(super) fn dispatch_with_target(
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
         if (matches!(event, Event::TrimMemory(_)) && view_obj.is_null())
+            || (matches!(event, Event::ClockChanged(_)) && view_obj.is_null())
             || !host.matches_view(env, view_obj)
         {
             return;
         }
         if let Some(hz) = refresh_hz {
             host.perf_hint.set_target_hz(hz);
+            host.stack.set_refresh_hz(hz);
         }
         if is_suspend {
             host.perf_hint.on_suspend();
@@ -252,31 +259,18 @@ pub(super) fn dispatch_with_target(
                         guard.host.native_window = incoming;
                     }
                     if !guard.host.native_window.is_null() {
-                        let srgb_blend = guard.host.stack.top_srgb_blend();
-                        let transparent = guard.host.stack.top_transparent();
+                        let (srgb_blend, transparent, present_mode) = (guard.host.stack.top_srgb_blend(), guard.host.stack.top_transparent(), guard.host.stack.top_present_mode());
                         let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
                             let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                surface.attach_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                surface.attach_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             };
                             (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                AndroidSurface::from_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                AndroidSurface::from_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             }
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);
@@ -291,6 +285,13 @@ pub(super) fn dispatch_with_target(
                                 }
                                 guard.host.stack.set_viewport(size, applied_scale);
                                 let _ = guard.host.stack.pump();
+                                // SAFETY: `host.native_window` stays live until `release_native_window`,
+                                // which always calls `perf_hint.clear_native_window()` first.
+                                unsafe {
+                                    guard.host.perf_hint.set_native_window(
+                                        guard.host.native_window.cast::<c_void>(),
+                                    );
+                                }
                                 guard.committed = true;
                             }
                             Err(err) => {
@@ -312,6 +313,7 @@ pub(super) fn dispatch_with_target(
                     }
                 }
                 Effect::ResizeSurface { viewport, scale } => {
+                    host.perf_hint.on_workload_spike(crate::time::now(), host.present_worker_tid());
                     if let Some(surface) = &mut host.surface {
                         if let Some((size, applied_scale)) = surface.resize(viewport, scale) {
                             host.stack.set_viewport(size, applied_scale);
@@ -339,16 +341,14 @@ pub(super) fn dispatch_with_target(
                 Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
+                Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
+                Effect::SetHourCycle(cycle) => host.stack.set_hour_cycle(cycle),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
-                    if phase == crate::TouchPhase::Started {
-                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
-                    }
-                    host.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+                    host.dispatch_touch_with_perf(id, phase, x, y, time_secs, telemetry);
                 }
                 Effect::PointerHover { x, y, telemetry } => {
                     host.stack.pointer_hover(x, y, telemetry);
@@ -358,8 +358,7 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::PointerButton { x, y, button, pressed, telemetry } => {
                     if pressed {
-                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                        host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     }
                     host.stack.mouse_button(x, y, button, pressed, telemetry);
                 }
@@ -370,13 +369,25 @@ pub(super) fn dispatch_with_target(
                     host.stack.pointer_leave();
                 }
                 Effect::Wheel(wheel) => {
-                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                    host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                    host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     host.stack.wheel(wheel);
                 }
                 Effect::DispatchBack => {
                     let consumed = host.stack.handle_back() == BackOutcome::Consumed;
                     consumed_back = consumed;
+                    let follow = machine::step(&mut host.state, Event::BackDone { consumed });
+                    for next in follow {
+                        apply_view_schedule(env, &host.bridge, next);
+                    }
+                }
+                Effect::DispatchBackGesture(gesture) => {
+                    let consumed = host.stack.handle_back_gesture(gesture) == BackOutcome::Consumed;
+                    if consumed && matches!(gesture, crate::BackGestureEvent::Started { .. }) {
+                        host.perf_hint.on_gesture_start(crate::time::now(), host.present_worker_tid());
+                    }
+                    if gesture.is_commit() {
+                        consumed_back = consumed;
+                    }
                     let follow = machine::step(&mut host.state, Event::BackDone { consumed });
                     for next in follow {
                         apply_view_schedule(env, &host.bridge, next);
@@ -426,6 +437,7 @@ pub(super) fn dispatch_with_target(
                     // SurfaceView.setSecure(true) are applied on the UI thread.
                     if host.stack.pump() {
                         pre_draw_changed = true;
+                        host.perf_hint.on_gesture_start(crate::time::now(), host.present_worker_tid());
                     }
                     // Fail closed: never draw a secure page while capture exclusion is not yet
                     // confirmed applied to RuneView (including when the bridge is missing,
@@ -442,20 +454,29 @@ pub(super) fn dispatch_with_target(
                         continue;
                     }
                     let frame_started = crate::time::now();
-                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                    let present_tid = host.present_worker_tid();
                     host.perf_hint.on_frame_start(frame_started, present_tid);
+                    let wants_gpu_timing = super::super::surface::telemetry::should_arm_gpu_timing(
+                        host.perf_hint.supports_work_duration_v2(),
+                        host.stack.top_wants_gpu_timing(),
+                    );
                     let frame_result = if let Some(surface) = host.surface.as_mut() {
+                        surface.set_wants_gpu_timing(wants_gpu_timing);
                         let res = host.stack.draw_top(surface, frame_target);
-                        if let Some((ref outcome, ..)) = res {
+                        if let Some((ref outcome, ..)) = res
+                            && outcome.drew
+                        {
                             let draw_wall_ns = frame_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                            let (wait_present_ns, submit_ns) = surface.take_frame_timing_nanos();
+                            let timing = surface.take_frame_timing_nanos();
                             host.perf_hint.on_frame_complete(
                                 crate::time::now(),
-                                outcome.drew,
+                                true,
                                 surface.present_worker_tid(),
                                 draw_wall_ns,
-                                wait_present_ns,
-                                submit_ns,
+                                timing.wait_present_ns,
+                                timing.submit_ns,
+                                timing.armed_gpu_seq,
+                                timing.completed_gpu(),
                             );
                         }
                         res
@@ -464,10 +485,12 @@ pub(super) fn dispatch_with_target(
                     };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
                         if !pending_haptics.is_empty() {
+                            let play_haptics = outcome.drew
+                                || host.surface.as_ref().is_some_and(AndroidSurface::last_frame_skipped_unchanged);
                             let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(v) = guard.as_ref() {
                                 // SAFETY: `env` is the UI thread's `JNIEnv*` and `v` is locked.
-                                unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, outcome.drew, pending_haptics) };
+                                unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, play_haptics, pending_haptics) };
                             }
                         }
                         let mut needs_redraw = outcome.animating;
@@ -492,6 +515,7 @@ pub(super) fn dispatch_with_target(
                         let follow = machine::step(
                             &mut host.state,
                             Event::FrameDone {
+                                drew: outcome.drew,
                                 animating: needs_redraw,
                                 wake_after_secs: wake,
                                 editor: editor.config,
@@ -541,8 +565,28 @@ pub(super) fn dispatch_with_target(
                             queued_a11y_events = sync.events;
                             queued_a11y_pane_events = sync.pane_events;
                         }
-                    } else if pre_draw_changed {
-                        host.state.pending_wake = true;
+                        if super::inspect::pump_host(env, host) {
+                            for next in machine::step(&mut host.state, Event::Wake) {
+                                apply_view_schedule(env, &host.bridge, next);
+                            }
+                        }
+                    } else {
+                        let inspect_woke = super::inspect::pump_host(env, host);
+                        let ime_editor = host.state.ime_editor;
+                        let follow = machine::step(
+                            &mut host.state,
+                            Event::FrameDone {
+                                drew: false,
+                                animating: pre_draw_changed || inspect_woke,
+                                wake_after_secs: None,
+                                editor: ime_editor,
+                                ime_restart: false,
+                                field_tap: false,
+                            },
+                        );
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
                     }
                 }
                 Effect::DetachHost => {
@@ -558,6 +602,15 @@ pub(super) fn dispatch_with_target(
                 Effect::TrimMemory(action) => {
                     let stale = host.stack.trim_memory_on_surface(host.surface.as_ref(), action);
                     if stale && host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                    }
+                }
+                Effect::ClockChanged(kind) => {
+                    host.stack.notify_clock_change(kind);
+                    if host.state.can_draw() {
                         let follow = machine::step(&mut host.state, Event::Wake);
                         for next in follow {
                             apply_view_schedule(env, &host.bridge, next);
@@ -590,6 +643,7 @@ pub(super) fn dispatch_with_target(
             }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
+            pending_back_intercept = host.take_back_gesture_intercept_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -614,6 +668,11 @@ pub(super) fn dispatch_with_target(
         // not borrowed.
         unsafe { call_void_int(env, obj.obj(), method, icon_type) };
     }
+    if let Some((obj, method, enabled)) = pending_back_intercept {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed (toggling `OnBackInvokedDispatcher` interacts with the Activity window).
+        unsafe { call_void_bool(env, obj.obj(), method, enabled) };
+    }
 
     #[cfg(feature = "accessibility")]
     if let Some(events) = queued_a11y_events {
@@ -636,15 +695,16 @@ pub(super) fn dispatch_with_target(
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
     if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
-        let (enabled, input_type, ime_options, autofill_hint, autofill_off) = match editor {
+        let (enabled, input_type, ime_options, autofill_hint, autofill_off, accepts_content) = match editor {
             Some(cfg) => (
                 true,
                 cfg.input_type,
                 cfg.ime_options,
                 cfg.autofill_hint(),
                 cfg.autofill_off(),
+                cfg.accepts_content,
             ),
-            None => (false, 0, 0, None, false),
+            None => (false, 0, 0, None, false, false),
         };
         let [left, top, right, bottom] = if enabled {
             bounds_px.unwrap_or([0, 0, 0, 0])
@@ -665,6 +725,7 @@ pub(super) fn dispatch_with_target(
                 jvalue { i: top },
                 jvalue { i: right },
                 jvalue { i: bottom },
+                jvalue { z: if accepts_content { JNI_TRUE } else { JNI_FALSE } },
             ];
             if let Some(call) = (**env).CallVoidMethodA {
                 call(env, obj.obj(), method, args.as_ptr());
@@ -700,4 +761,24 @@ pub(super) fn dispatch_with_target(
         }
     }
     consumed_back
+}
+
+/// JNI entry point forwarding `ConnectivityManager` updates from `RuneView.kt`.
+pub(super) unsafe extern "system" fn native_network_status(
+    env: *mut JNIEnv,
+    this: jobject,
+    online: jboolean,
+    expensive: jboolean,
+    constrained: jboolean,
+    kind_code: jint,
+) {
+    bridge::jni_guard((), || {
+        let status = crate::platform::network::decode_android_status(
+            online != JNI_FALSE,
+            expensive != JNI_FALSE,
+            constrained != JNI_FALSE,
+            kind_code,
+        );
+        _ = dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut());
+    })
 }

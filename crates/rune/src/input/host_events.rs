@@ -349,7 +349,7 @@ pub(crate) fn hide_reset(
 }
 
 /// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,
-/// full keyboard access, and Linux double-click interval) onto `rt`.
+/// full keyboard access, and double-click interval) onto `rt`.
 ///
 /// Called on window and overlay construction and before reveal so non-activating hosts—which never
 /// receive `WindowEvent::Focused` and have no native handle to hear `WM_SETTINGCHANGE` before
@@ -358,16 +358,24 @@ pub(crate) fn hide_reset(
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
-    #[cfg(target_os = "linux")]
-    { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
+    rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
     let contrast = crate::platform::preferences::contrast();
     rt.set_system_contrast(contrast);
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));
     rt.set_system_text_scale(crate::platform::text_scale::current());
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_bold_text(crate::platform::preferences::bold_text());
+    rt.set_button_shapes(crate::platform::preferences::button_shapes());
+    rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+    rt.set_invert_colors(crate::platform::preferences::invert_colors());
     rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
     #[cfg(target_os = "windows")]
-    rt.sync_windows_tablet_mode();
+    {
+        rt.sync_windows_tablet_mode();
+        rt.sync_windows_hour_cycle();
+    }
+    #[cfg(not(target_os = "windows"))]
+    rt.sync_os_hour_cycle(crate::platform::hour_cycle::current());
 }
 
 /// Refreshes OS accessibility and appearance preferences sampled on window/overlay focus changes.

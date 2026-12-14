@@ -271,3 +271,428 @@ fn degraded_fallback_paints_live_blurred_scene_without_freezing() {
     let second_px = [buf[0], buf[1], buf[2], buf[3]];
     assert!(second_px[0] > second_px[2], "expected blue-dominant BGRA pixel, got {second_px:?}");
 }
+
+#[test]
+fn pending_gpu_boot_dpr_and_pixel_cap_bounds_backing_buffer_and_upgrades_on_permanent_cpu() {
+    use super::super::draw_mode::CpuReason;
+
+    assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
+    assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
+    assert!(cpu_reason_caps_boot_dpr(CpuReason::PendingGpu));
+    for permanent in [
+        CpuReason::CpuOnly,
+        CpuReason::InitFailed,
+        CpuReason::ShaderFailed,
+        CpuReason::HandoverTimedOut,
+        CpuReason::WebGlLost,
+        CpuReason::WebGpuRecovering,
+        CpuReason::WebGpuExhausted,
+    ] {
+        assert!(!cpu_reason_caps_boot_dpr(permanent), "{permanent:?} must render at full native DPR");
+    }
+
+    // High-DPR displays cap at 1.25x only while temporary boot cap is active.
+    assert_eq!(cpu_backing_scale(3.0, true), 1.25);
+    assert_eq!(cpu_backing_scale(2.5, true), 1.25);
+    assert_eq!(cpu_backing_scale(2.0, true), 1.25);
+    assert_eq!(cpu_backing_scale(1.5, true), 1.25);
+    assert_eq!(cpu_backing_scale(1.25, true), 1.25);
+    assert_eq!(cpu_backing_scale(1.0, true), 1.0);
+    assert_eq!(cpu_backing_scale(3.0, false), 3.0);
+    assert_eq!(cpu_backing_scale(2.0, false), 2.0);
+    assert!(cpu_backing_scale(f32::NAN, true).is_nan());
+    assert_eq!(cpu_backing_scale(f32::INFINITY, true), f32::INFINITY);
+
+    // 3x iPhone Pro Max (440 x 956 CSS pt -> 1320 x 2868 native px): capped at 1.25x -> 550 x 1195
+    // (657,250 px, ~2.5 MiB vs 14.4 MiB native).
+    let native_phone = (1320, 2868);
+    let phone_boot_scale = cpu_backing_scale_for_size(native_phone, 3.0, true);
+    assert_eq!(phone_boot_scale, 1.25);
+    let capped_phone = cpu_backing_size(native_phone, 3.0, phone_boot_scale);
+    assert_eq!(capped_phone, (550, 1195));
+    assert!(u64::from(capped_phone.0) * u64::from(capped_phone.1) <= CPU_BOOT_MAX_PIXELS);
+    assert_eq!(
+        cpu_backing_size(native_phone, 3.0, cpu_backing_scale_for_size(native_phone, 3.0, false)),
+        native_phone,
+    );
+
+    // Standard 1x desktop (1280 x 800 = 1.02M px): stays uncapped at 1.0x (no scaled repaint).
+    assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, true), 1.0);
+    assert_eq!(cpu_backing_size((1280, 800), 1.0, 1.0), (1280, 800));
+
+    // High-resolution and wide displays (WUXGA, MacBook 14" 2x, ultrawide, iPad Pro, 4K, 5K, 8K,
+    // and extreme aspect ratios) stay strictly within <= 2.0M physical pixels (for both
+    // `cpu_backing_size` and `paint_at_scale` rounding) while PendingGpu is active, then upgrade
+    // to full native DPR on permanent CPU fallback.
+    for (label, native_size, native_dpr) in [
+        ("1920x1200 1x", (1920, 1200), 1.0f32),
+        ("3024x1964 2x", (3024, 1964), 2.0f32),
+        ("3440x1440 1x", (3440, 1440), 1.0f32),
+        ("iPad Pro 13 2x", (2048, 2732), 2.0f32),
+        ("4K Retina 2x", (3840, 2160), 2.0f32),
+        ("4K 1x", (3840, 2160), 1.0f32),
+        ("5K Retina 2x", (5120, 2880), 2.0f32),
+        ("5K Retina 3x", (5120, 2880), 3.0f32),
+        ("8K 1x", (7680, 4320), 1.0f32),
+        ("8K 2x", (7680, 4320), 2.0f32),
+        ("8K 3x", (7680, 4320), 3.0f32),
+        ("Ultra-wide strip 1x", (10_000_000, 1), 1.0f32),
+    ] {
+        let boot_scale = cpu_backing_scale_for_size(native_size, native_dpr, true);
+        assert!(boot_scale.is_finite() && boot_scale > 0.0 && boot_scale <= CPU_BOOT_MAX_DPR, "{label}: {boot_scale}");
+        let capped = cpu_backing_size(native_size, native_dpr, boot_scale);
+        assert!(capped.0 >= 1 && capped.1 >= 1, "{label}: {capped:?}");
+        let px = u64::from(capped.0) * u64::from(capped.1);
+        assert!(
+            px <= CPU_BOOT_MAX_PIXELS,
+            "{label}: PendingGpu backing {capped:?} ({px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
+        );
+        let paint_w = ((native_size.0 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_h = ((native_size.1 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_px = u64::from(paint_w) * u64::from(paint_h);
+        assert!(
+            paint_px <= CPU_BOOT_MAX_PIXELS,
+            "{label}: paint_at_scale target ({paint_w}, {paint_h}) ({paint_px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
+        );
+        assert!(cpu_needs_dpr_upgrade_redraw(capped, native_size), "{label}: must upgrade on permanent fallback");
+        // Permanent CPU fallback restores full native DPR and native pixel dimensions.
+        let full_scale = cpu_backing_scale_for_size(native_size, native_dpr, false);
+        assert_eq!(full_scale, native_dpr, "{label}: permanent CPU fallback must restore full DPR");
+        assert_eq!(cpu_backing_size(native_size, native_dpr, full_scale), native_size);
+    }
+
+    // Invalid scales pass through safely without panicking.
+    assert!(cpu_backing_scale_for_size((3840, 2160), f32::NAN, true).is_nan());
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), f32::INFINITY, true), f32::INFINITY);
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 0.0, true), 0.0);
+
+    // Upgrade redraw triggers when permanent fallback leaves a boot-capped size behind.
+    assert!(cpu_needs_dpr_upgrade_redraw(capped_phone, native_phone));
+    assert!(!cpu_needs_dpr_upgrade_redraw(native_phone, native_phone));
+    assert!(!cpu_needs_dpr_upgrade_redraw((0, 0), native_phone));
+
+    // Handover drift skips mismatched boot-capped CPU vs full-DPR GPU buffer sizes.
+    assert!(should_count_handover_drift_for_size(true, false, native_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(true, false, capped_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(true, true, native_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(false, false, native_phone, native_phone));
+}
+
+#[test]
+fn paint_at_scale_renders_capped_boot_cpu_frame_while_preserving_3x_runtime_scale() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().size(40.0, 20.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }),
+        (40.0, 20.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().env.scale, 3.0);
+
+    let boot_scale = cpu_backing_scale_for_size(
+        (120, 60),
+        rt.core().env.scale,
+        cpu_reason_caps_boot_dpr(super::super::draw_mode::CpuReason::PendingGpu),
+    );
+    assert_eq!(boot_scale, 1.25);
+    let scaled = rt.core_mut().paint_at_scale(boot_scale).expect("1.25x boot paint");
+    assert_eq!(scaled.size, (50, 25));
+    assert_eq!(scaled.scale, 1.25);
+    assert_eq!(rt.core().env.scale, 3.0, "boot cap must keep runtime CSS/input scale at native 3.0x");
+
+    let mut painter = CpuPainter::new(1);
+    let mut boot_buf = vec![0u8; 50 * 25 * 4];
+    let scene = Scene::new(
+        &scaled.instances,
+        &rt.core().text.atlas,
+        &rt.core().images,
+        scaled.size,
+        rt.core().clear_color(),
+    )
+    .srgb_blend(scaled.srgb_blend)
+    .fade_stops(scaled.fade_stops)
+    .backdrop_filters(&scaled.backdrop_filters)
+    .lcd(false);
+    let painted = painter.paint(&scene, &mut Target::new(&mut boot_buf, 50, 25)).expect("1.25x CPU paint");
+    assert!(!painted.rects.is_empty());
+    assert_eq!(boot_buf[3], 255);
+
+    // Recording presented damage at effective_scale (1.25x) reports exact logical CSS points
+    // ([0, 0, 40, 20]) instead of shrinking by native 3.0x scale.
+    rt.core_mut().record_presented_damage_u32_at_scale(&painted.rects, scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[0.0, 0.0, 40.0, 20.0]])),
+    );
+    rt.core_mut().record_presented_damage_u32_at_scale(&[[10, 5, 35, 20]], scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[8.0, 4.0, 20.0, 12.0]])),
+    );
+}
+
+#[test]
+fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.12, g: 0.18, b: 0.28, a: 1.0 })
+                .child(
+                    crate::text("Resume after tab hide")
+                        .key("label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.95, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut strip_h = 0u32;
+
+    let paint_once = |rt: &mut Runtime<()>,
+                      painter: &mut CpuPainter,
+                      size: &mut (u32, u32),
+                      buffer: &mut Vec<u8>,
+                      strip_h: &mut u32| {
+        let (w, h) = NATIVE_SIZE;
+        let resized = *size != (w, h);
+        if resized {
+            buffer.clear();
+            buffer.resize(w as usize * h as usize * 4, 0);
+            *strip_h = cpu_strip_height(h);
+            painter.forget();
+            *size = (w, h);
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter
+            .paint(&scene, &mut Target::new(buffer, w, h))
+            .expect("CPU paint");
+        let plan = painter.upload_plan(&painted, (w, h));
+        (resized, plan.blit.is_some(), plan.present_rects.to_vec())
+    };
+
+    let (resized_initial, blit_initial, rects_initial) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_initial);
+    assert!(!blit_initial);
+    assert!(!rects_initial.is_empty());
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, NATIVE_SIZE.1.min(CPU_IMAGE_STRIP_MAX_ROWS));
+    let before_hide = buffer.clone();
+    let resets_before = rt.core().text.atlas.resets();
+    let outline_gen_before = rt.core().text.atlas.outlines.generation();
+
+    // Hide: exact commit_hidden() + CpuCanvas::give_back(true) contract.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    strip_h = 0;
+
+    assert_eq!(buffer.capacity(), 0, "BGRA framebuffer freed on tab hide");
+    assert_eq!(size, (0, 0), "backing size zeroed so next paint reallocates canvas + buffer");
+    assert_eq!(strip_h, 0);
+    assert!(!cpu_needs_dpr_upgrade_redraw(size, NATIVE_SIZE));
+    assert!(!should_count_handover_drift_for_size(true, false, size, NATIVE_SIZE));
+    assert_eq!(rt.core().text.atlas.data.capacity(), 0);
+    assert!(rt.core().text.atlas.resets() > resets_before);
+    assert!(rt.core().text.atlas.outlines.generation() > outline_gen_before);
+    assert!(rt.core().commit.dirty);
+
+    // Resume: next frame rebuilds text/atlas, triggers reallocation, uploads without self-blit,
+    // and reproduces the pre-hide framebuffer bit-for-bit.
+    rt.frame(1.0 / 60.0);
+    let (resized_resume, blit_resume, rects_resume) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
+    assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.1));
+    let strips: Vec<_> = rects_resume
+        .iter()
+        .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
+        .collect();
+    assert!(!strips.is_empty());
+    assert_eq!(buffer, before_hide, "resumed CPU framebuffer must match pre-hide frame");
+}
+
+#[test]
+fn cpu_canvas_failed_strip_alloc_rolls_back_and_retry_repaints_all_tiles() {
+    assert_eq!(plan_cpu_backing_prep((0, 0), (240, 120), false), CpuBackingPrep::ResizeAndReset);
+    assert_eq!(plan_cpu_backing_prep((240, 120), (240, 120), true), CpuBackingPrep::Keep);
+    assert_eq!(
+        plan_cpu_backing_prep((240, 120), (240, 120), false),
+        CpuBackingPrep::ReallocStripAndForget,
+    );
+    assert_eq!(plan_cpu_backing_prep((240, 120), (320, 120), true), CpuBackingPrep::ResizeAndReset);
+
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.14, g: 0.22, b: 0.34, a: 1.0 })
+                .child(
+                    crate::text("Strip retry")
+                        .key("retry-label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.96, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut has_strip = false;
+    let mut canvas_size = (0u32, 0u32);
+
+    let try_paint = |rt: &mut Runtime<()>,
+                     painter: &mut CpuPainter,
+                     size: &mut (u32, u32),
+                     buffer: &mut Vec<u8>,
+                     has_strip: &mut bool,
+                     canvas_size: &mut (u32, u32),
+                     allow_strip_alloc: bool|
+     -> Result<Vec<[u32; 4]>, NeedsGpu> {
+        let (w, h) = NATIVE_SIZE;
+        match plan_cpu_backing_prep(*size, (w, h), *has_strip) {
+            CpuBackingPrep::ResizeAndReset => {
+                *canvas_size = (w, h);
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *buffer = Vec::new();
+                    *size = (0, 0);
+                    *canvas_size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+                buffer.clear();
+                buffer.resize(w as usize * h as usize * 4, 0);
+                *size = (w, h);
+            }
+            CpuBackingPrep::ReallocStripAndForget => {
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+            }
+            CpuBackingPrep::Keep => {}
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter.paint(&scene, &mut Target::new(buffer, w, h))?;
+        let plan = painter.upload_plan(&painted, (w, h));
+        let rects = plan.present_rects.to_vec();
+        rt.core_mut().record_presented_damage_u32_at_scale(&rects, 1.0);
+        Ok(rects)
+    };
+
+    // Initial visible frame paints and caches all tiles.
+    let initial = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("initial paint");
+    assert!(!initial.is_empty());
+    let before_hide = buffer.clone();
+
+    // Tab hide releases buffer, strip, and canvas size.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    has_strip = false;
+    canvas_size = (0, 0);
+
+    // Resume attempt 1: strip allocation fails — must roll back size/canvas/buffer and return Err
+    // without leaving committed tile hashes or presenting a blank frame.
+    rt.frame(1.0 / 60.0);
+    let err = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err, NeedsGpu::Target);
+    assert_eq!(size, (0, 0));
+    assert_eq!(canvas_size, (0, 0));
+    assert_eq!(buffer.capacity(), 0);
+    assert!(!has_strip);
+
+    // Resume attempt 2: strip allocation succeeds — must repaint 100% of tiles (full viewport rect)
+    // and restore the exact pre-hide framebuffer.
+    let retry = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("retry paint");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(canvas_size, NATIVE_SIZE);
+    assert!(has_strip);
+    assert_eq!(retry, initial, "retry must repaint the full cold tile set");
+    assert_eq!(buffer, before_hide);
+}

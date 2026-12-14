@@ -82,35 +82,15 @@ impl TextSystem {
             Some(parts.state),
             families,
             is_default,
+            parts.has_embedded_inter,
         )
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::new();
-        for data in list {
-            let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-            added.sort_unstable();
-            registered.extend(added);
-        }
-        // A web app's own fonts first: the embedded faces fill in only a family it brought none
-        // of, so they never stand in for its own, and the full Inter faces are fetched only when
-        // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-        {
-            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES
-                .iter()
-                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
-                .collect();
-            for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
-                face_weights::register(&mut collection, &mut family_aliases, data);
-            }
-            if fill[0] {
-                full_faces::note_embedded_inter();
-            }
-        }
+        let (registered, has_embedded_inter) =
+            fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         platform_face::register(&mut collection);
@@ -123,6 +103,7 @@ impl TextSystem {
             None,
             families,
             fonts.is_empty(),
+            has_embedded_inter,
         )
     }
 
@@ -136,8 +117,10 @@ impl TextSystem {
         shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
         families: (&str, &str),
         is_default: bool,
+        has_embedded_inter: bool,
     ) -> Self {
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
+        let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
             source_cache,
@@ -150,12 +133,17 @@ impl TextSystem {
             false,
             None,
             script_fallbacks,
+            family_features,
             None,
             None,
             None,
         );
+        text.has_embedded_inter = has_embedded_inter;
         text.script_fonts_epoch = script_fonts_epoch;
+        text.family_features_epoch = family_features_epoch;
         text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
+        text.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
+        text.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
         text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
@@ -178,6 +166,7 @@ impl TextSystem {
         isolated: bool,
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+        family_features: fonts::family_features::FamilyFeatureMap,
         language: Option<parley::fontique::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
@@ -192,14 +181,23 @@ impl TextSystem {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
+        let family_features_hash = fonts::family_features::family_features_map_hash(&family_features);
+        let layout_tracker = layout::cache::LayoutTracker::shared();
         TextSystem {
             script_fallbacks,
+            family_features,
+            family_features_hash,
             language,
             preferred_emoji,
             isolated,
             system_fonts,
             measurer,
             font_cx: FontContext { collection, source_cache },
+            layouts: Cache::with_tracker(layout_tracker.clone()),
+            grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
+            elisions: Cache::with_tracker(layout_tracker.clone()),
+            paragraphs: Cache::with_tracker(layout_tracker.clone()),
+            runs: Cache::with_tracker(layout_tracker),
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
             mono,
@@ -217,21 +215,23 @@ impl TextSystem {
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
-            layouts: Default::default(),
+            layouts: Cache::with_tracker(layout_tracker.clone()),
+            grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             shapes: Default::default(),
             superseded: Default::default(),
-            elisions: Default::default(),
-            paragraphs: Default::default(),
+            elisions: Cache::with_tracker(layout_tracker.clone()),
+            paragraphs: Cache::with_tracker(layout_tracker.clone()),
             last_paragraphs: None,
             last_diff: None,
             line_scan: None,
             ascii: FxHashMap::default(),
             tabular: Default::default(),
-            runs: Default::default(),
+            runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,
             has_unresolved_fallback: false,
@@ -241,6 +241,9 @@ impl TextSystem {
             language: None,
             language_epoch: 0,
             faces_taken: 0,
+            has_embedded_inter: false,
+            #[cfg(test)]
+            local_embedded_inter: None,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             platform_font_gen: platform_face::generation(),
             sans: String::new(),
@@ -250,6 +253,11 @@ impl TextSystem {
             preferred_emoji: None,
             script_fallbacks: std::collections::BTreeMap::new(),
             script_fonts_epoch: 0,
+            family_features: std::collections::BTreeMap::new(),
+            family_features_hash: 0,
+            family_features_epoch: 0,
+            primary_family_features: Default::default(),
+            family_feature_blobs: Default::default(),
             math: None,
             mono_scripts: None,
             system_mono: None,
@@ -300,6 +308,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            outline_gliding: true,
             glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),
@@ -309,6 +318,10 @@ impl TextSystem {
             isolated: false,
             local_lazy_pua: None,
             lazy_pua_reg_epoch: 0,
+            #[cfg(test)]
+            local_on_demand: None,
+            on_demand_reg_epoch: 0,
+            on_demand_fallback_epoch: 0,
             system_fonts: None,
             measurer: None,
         }
@@ -331,7 +344,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(trak.clone());
                 } else {
-                    drop(vac);
                     self.primary_traks.clear();
                     self.primary_traks.insert(key, trak.clone());
                 }
@@ -361,7 +373,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(axes.clone());
                 } else {
-                    drop(vac);
                     self.primary_axes.clear();
                     self.primary_axes.insert(key, axes.clone());
                 }
@@ -436,26 +447,83 @@ impl TextSystem {
         self.load_system_mono_maybe_async()
     }
 
+    fn private_font_metadata_bytes(&self) -> usize {
+        let installed_bytes = self.installed.capacity()
+            .saturating_mul(std::mem::size_of::<String>().saturating_add(1))
+            .saturating_add(self.installed.iter().map(String::capacity).sum::<usize>())
+            .saturating_add(
+                self.installed_lists
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>().saturating_add(1)),
+            )
+            .saturating_add(self.installed_lists.iter().map(String::capacity).sum::<usize>());
+        fonts::trak::traks_heap_bytes(&self.traks)
+            .saturating_add(self.system_faces.heap_bytes())
+            .saturating_add(self.color_faces.heap_bytes())
+            .saturating_add(self.family_aliases.private_heap_bytes())
+            .saturating_add(self.font_files.private_heap_bytes())
+            .saturating_add(installed_bytes)
+    }
+
+    /// Whether this `TextSystem` shares its font collection, alias map, and loaded-file table
+    /// with other windows/islands in the same process.
+    #[doc(hidden)]
+    #[inline]
+    pub fn shares_fonts(&self) -> bool {
+        self.shared_fonts.is_some()
+    }
+
+    /// Estimated CPU heap bytes of the shared font collection, alias map, and loaded-file table
+    /// (`0` when this `TextSystem` owns a private collection).
+    #[doc(hidden)]
+    pub fn shared_font_collection_bytes(&mut self) -> u64 {
+        if self.shared_fonts.is_none() {
+            return 0;
+        }
+        fonts::collection_heap_bytes(&mut self.font_cx.collection)
+            .saturating_add(self.family_aliases.shared_heap_bytes())
+            .saturating_add(self.font_files.shared_heap_bytes()) as u64
+    }
+
+    /// Estimated per-instance CPU heap bytes retained by shaped text caches, glyph/icon caches,
+    /// and private font metadata (excluding shared font collections and CPU glyph atlas pages).
+    #[doc(hidden)]
+    pub fn private_cache_bytes(&mut self) -> u64 {
+        let mut bytes = self
+            .layouts
+            .heap_bytes()
+            .saturating_add(self.layouts.recycled_bytes())
+            .saturating_add(self.grid_layouts.heap_bytes())
+            .saturating_add(self.paragraphs.heap_bytes())
+            .saturating_add(self.elisions.heap_bytes())
+            .saturating_add(self.runs.heap_bytes())
+            .saturating_add(self.shapes.map_bytes())
+            .saturating_add(self.tabular.bytes())
+            .saturating_add(self.family_stacks.heap_bytes())
+            .saturating_add(self.feature_cache.heap_bytes())
+            .saturating_add(self.glyph_cache.retained_bytes())
+            .saturating_add(self.color_bytes)
+            .saturating_add(self.color_icons.estimated_bytes())
+            .saturating_add(self.animated_icons.estimated_bytes())
+            .saturating_add(self.dynamic_icons.bytes())
+            .saturating_add(self.private_font_metadata_bytes());
+        if self.shared_fonts.is_none() {
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+        }
+        bytes as u64
+    }
+
     /// Updates the `rune.text.fonts` heap gauge for this `TextSystem`'s font metadata without
     /// counting OS-mapped font bytes or double-counting shared collections/aliases/file tables.
     pub(crate) fn sync_fonts_gauge(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
         }
-        let installed_bytes = self.installed.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.installed.iter().map(String::capacity).sum::<usize>()
-            + self.installed_lists.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.installed_lists.iter().map(String::capacity).sum::<usize>();
-        let mut bytes = fonts::trak::traks_heap_bytes(&self.traks)
-            + self.system_faces.heap_bytes()
-            + self.color_faces.heap_bytes()
-            + self.family_aliases.private_heap_bytes()
-            + self.font_files.private_heap_bytes()
-            + installed_bytes;
+        let mut bytes = self.private_font_metadata_bytes();
         if let Some(shared) = self.shared_fonts.as_ref() {
             shared.set_collection_gauge(fonts::collection_heap_bytes(&mut self.font_cx.collection));
         } else {
-            bytes += fonts::collection_heap_bytes(&mut self.font_cx.collection);
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
         }
         self.fonts_gauge.set(bytes);
     }

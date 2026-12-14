@@ -9,24 +9,26 @@ use crate::runtime::rect::intersect;
 #[path = "reclip/rest.rs"]
 mod rest;
 
-pub(in crate::runtime) use rest::{headroom_1_125, shrink_live_vec};
-pub(in crate::runtime::paint) use rest::{rest_paint_state, shrink_tight_clear, shrink_tight_vec};
+pub(in crate::runtime) use rest::shrink_live_vec;
+pub(in crate::runtime::paint) use rest::{
+    headroom_for, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
+};
+#[cfg(test)]
+pub(in crate::runtime::paint) use rest::{LARGE_ALLOC_BYTES, headroom_1_125};
 
 /// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.
 pub(super) const OPEN_EDGE: f32 = 1e6;
 
-/// Bitmask of axes whose outer logical or paint clip edge changed: bit 0 = X, bit 1 = Y.
+/// Bitmask of outer logical or paint clip edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
 #[inline(always)]
-pub(super) fn changed_axes(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], new_pc: [f32; 4]) -> u8 {
-    let x = old_c[0].to_bits() != new_c[0].to_bits()
-        || old_c[2].to_bits() != new_c[2].to_bits()
-        || old_pc[0].to_bits() != new_pc[0].to_bits()
-        || old_pc[2].to_bits() != new_pc[2].to_bits();
-    let y = old_c[1].to_bits() != new_c[1].to_bits()
-        || old_c[3].to_bits() != new_c[3].to_bits()
-        || old_pc[1].to_bits() != new_pc[1].to_bits()
-        || old_pc[3].to_bits() != new_pc[3].to_bits();
-    u8::from(x) | (u8::from(y) << 1)
+pub(super) fn changed_edges(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], new_pc: [f32; 4]) -> u8 {
+    let mut mask = 0u8;
+    for e in 0..4 {
+        if old_c[e].to_bits() != new_c[e].to_bits() || old_pc[e].to_bits() != new_pc[e].to_bits() {
+            mask |= 1 << e;
+        }
+    }
+    mask
 }
 
 /// True when node `i` may have its inherited paint clip overridden by an enclosing sticky band,
@@ -38,23 +40,21 @@ pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
             || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
 }
 
-/// Bitmask of axes whose inherited hit or paint fade origin changed: bit 0 = X, bit 1 = Y.
+/// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
 #[inline(always)]
-pub(super) fn fade_origin_changed_axes(
+pub(super) fn fade_origin_changed_edges(
     old_fo: [f32; 4],
     new_fo: [f32; 4],
     old_pfo: [f32; 4],
     new_pfo: [f32; 4],
 ) -> u8 {
-    let x = old_fo[0].to_bits() != new_fo[0].to_bits()
-        || old_fo[2].to_bits() != new_fo[2].to_bits()
-        || old_pfo[0].to_bits() != new_pfo[0].to_bits()
-        || old_pfo[2].to_bits() != new_pfo[2].to_bits();
-    let y = old_fo[1].to_bits() != new_fo[1].to_bits()
-        || old_fo[3].to_bits() != new_fo[3].to_bits()
-        || old_pfo[1].to_bits() != new_pfo[1].to_bits()
-        || old_pfo[3].to_bits() != new_pfo[3].to_bits();
-    u8::from(x) | (u8::from(y) << 1)
+    let mut mask = 0u8;
+    for e in 0..4 {
+        if old_fo[e].to_bits() != new_fo[e].to_bits() || old_pfo[e].to_bits() != new_pfo[e].to_bits() {
+            mask |= 1 << e;
+        }
+    }
+    mask
 }
 
 /// Shrinks `safe` away from the soft-edge fade bands defined by `(fade, origin)`.
@@ -217,8 +217,9 @@ impl super::PaintRec {
         (self.flags & super::REC_FLAG_KEPT_COPY) != 0
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    pub(super) fn set_kept_copy(&mut self, kept: bool) {
+    pub(in crate::runtime::paint) fn set_kept_copy(&mut self, kept: bool) {
         if kept { self.flags |= super::REC_FLAG_KEPT_COPY; } else { self.flags &= !super::REC_FLAG_KEPT_COPY; }
     }
 
@@ -299,6 +300,62 @@ impl super::PaintRec {
         }
     }
 
+    /// Rebases this record using precomputed subtree [`RebaseDeltas`], slicing `prev_extras` once
+    /// per node and copying secondary ranges directly without a bit-loop when every secondary base
+    /// delta is zero.
+    #[inline(always)]
+    pub(super) fn rebase_with_deltas(
+        self,
+        deltas: &RebaseDeltas,
+        prev_extras: &[[u32; 2]],
+        cur_extras: &mut Vec<[u32; 2]>,
+        up: u32,
+        inh: u64,
+        kept_copy: bool,
+    ) -> Self {
+        let extra_base = if self.range_mask == 0 {
+            super::NONE
+        } else {
+            let new_base = cur_extras.len() as u32;
+            let count = self.range_mask.count_ones() as usize;
+            let src = self.extra_base as usize;
+            let src_slice = &prev_extras[src..src + count];
+            if deltas.extras_zero {
+                cur_extras.extend_from_slice(src_slice);
+            } else {
+                let mut tmp = [[0u32; 2]; 7];
+                let mut rem = self.range_mask;
+                for (slot, &pair) in tmp[..count].iter_mut().zip(src_slice) {
+                    let idx = rem.trailing_zeros() as usize;
+                    let delta = deltas.extras[idx];
+                    *slot = [pair[0].wrapping_add(delta), pair[1].wrapping_add(delta)];
+                    rem &= rem - 1;
+                }
+                cur_extras.extend_from_slice(&tmp[..count]);
+            }
+            new_base
+        };
+        let flags = if kept_copy {
+            self.flags | super::REC_FLAG_KEPT_COPY
+        } else {
+            self.flags & !super::REC_FLAG_KEPT_COPY
+        };
+        super::PaintRec {
+            up,
+            inh,
+            end: self.end.wrapping_add(deltas.node),
+            inst: [
+                self.inst[0].wrapping_add(deltas.inst),
+                self.inst[1].wrapping_add(deltas.inst),
+            ],
+            extra_base,
+            flags,
+            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
+            ..self
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rebase(
@@ -313,31 +370,8 @@ impl super::PaintRec {
         up: u32,
         inh: u64,
     ) -> Self {
-        let sh = |a: [u32; 2], from: u32, to: usize| a.map(|v| v - from + to as u32);
-        let extra_base = if self.range_mask == 0 {
-            super::NONE
-        } else {
-            let new_base = cur_extras.len() as u32;
-            let mut src = self.extra_base as usize;
-            let mut rem = self.range_mask;
-            while rem != 0 {
-                let idx = rem.trailing_zeros() as usize;
-                cur_extras.push(sh(prev_extras[src], root_starts[idx], b[idx + 1]));
-                src += 1;
-                rem &= rem - 1;
-            }
-            new_base
-        };
-        super::PaintRec {
-            up,
-            inh,
-            end: self.end - o as u32 + i as u32,
-            inst: sh(self.inst, root_inst0, b[0]),
-            extra_base,
-            flags: self.flags & !super::REC_FLAG_KEPT_COPY,
-            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
-            ..self
-        }
+        let deltas = RebaseDeltas::new(root_inst0, root_starts, b, o, i);
+        self.rebase_with_deltas(&deltas, prev_extras, cur_extras, up, inh, false)
     }
 
     /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
@@ -375,6 +409,35 @@ impl super::PaintRec {
     }
 }
 
+/// Precomputed wrapping index deltas for rebasing every [`super::PaintRec`] in a kept subtree.
+#[derive(Clone, Copy)]
+pub(super) struct RebaseDeltas {
+    node: u32,
+    inst: u32,
+    extras: [u32; 7],
+    extras_zero: bool,
+}
+
+impl RebaseDeltas {
+    #[inline(always)]
+    pub(super) fn new(
+        root_inst0: u32,
+        root_starts: [u32; 7],
+        b: super::KeepBases,
+        o: usize,
+        i: usize,
+    ) -> Self {
+        let extras = core::array::from_fn(|idx| (b[idx + 1] as u32).wrapping_sub(root_starts[idx]));
+        let extras_zero = extras == [0; 7];
+        Self {
+            node: (i as u32).wrapping_sub(o as u32),
+            inst: (b[0] as u32).wrapping_sub(root_inst0),
+            extras,
+            extras_zero,
+        }
+    }
+}
+
 impl super::PaintKeep {
     /// Invalidates cached keep records so the next paint repaints fresh rather than copying
     /// against discarded side buffers (such as cleared `marks`).
@@ -382,5 +445,11 @@ impl super::PaintKeep {
     pub(in crate::runtime) fn invalidate(&mut self) {
         self.off_once = true;
         self.key = None;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_key(&self) -> bool {
+        self.key.is_some()
     }
 }

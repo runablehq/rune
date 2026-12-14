@@ -185,8 +185,14 @@ impl CxCore {
     }
 
     #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 {
+        self.keyboard_inset_read.set(true);
+        self.keyboard_inset_target
+    }
+
+    #[inline]
     pub(crate) fn visible_viewport(&self) -> [f32; 4] {
-        self.window_size_read.set(true);
+        self.note_window_read(WindowSizeRead::BOTH);
         self.keyboard_inset_read.set(true);
         crate::memo::read_visible_viewport(self.viewport_metrics.visible);
         self.viewport_metrics.visible
@@ -194,14 +200,14 @@ impl CxCore {
 
     #[inline]
     pub(crate) fn unoccluded_viewport_size(&self) -> (f32, f32) {
-        self.window_size_read.set(true);
+        self.note_window_read(WindowSizeRead::BOTH);
         crate::memo::read_unoccluded_viewport_size(self.viewport_metrics.unoccluded);
         self.viewport_metrics.unoccluded
     }
 
     #[inline]
     pub(crate) fn keyboard_resizes_viewport(&self) -> bool {
-        self.window_size_read.set(true);
+        self.note_window_read(WindowSizeRead::BOTH);
         crate::memo::read_keyboard_resizes_viewport(self.viewport_metrics.keyboard_resizes);
         self.viewport_metrics.keyboard_resizes
     }
@@ -232,7 +238,7 @@ impl RuntimeCore {
     /// derivation from host visual viewport / [`Cx::keyboard_inset`] / [`Cx::window_size`].
     pub fn set_visible_viewport(&mut self, rect: Option<[f32; 4]>) {
         if self.host.viewport_state.set_visible(rect) {
-            if self.commit.window_size_read() {
+            if self.commit.window_size_read().both() {
                 self.commit.dirty = true;
             } else if self.tree.has_above {
                 self.commit.relayout = true;
@@ -244,7 +250,7 @@ impl RuntimeCore {
     /// points reported by [`Cx::unoccluded_viewport_size`]. Passing `None` falls back to
     /// [`Cx::window_size`].
     pub fn set_unoccluded_viewport_size(&mut self, size: Option<(f32, f32)>) {
-        if self.host.viewport_state.set_unoccluded(size) && self.commit.window_size_read() {
+        if self.host.viewport_state.set_unoccluded(size) && self.commit.window_size_read().both() {
             self.commit.dirty = true;
         }
     }
@@ -252,13 +258,13 @@ impl RuntimeCore {
     /// Sets whether the host currently shrank the root layout surface for the software keyboard,
     /// reported by [`Cx::keyboard_resizes_viewport`].
     pub fn set_keyboard_resizes_viewport(&mut self, resizes: bool) {
-        if self.host.viewport_state.set_keyboard_resizes(resizes) && self.commit.window_size_read() {
+        if self.host.viewport_state.set_keyboard_resizes(resizes) && self.commit.window_size_read().both() {
             self.commit.dirty = true;
         }
     }
 
     /// Updates `keyboard_inset` and returns whether it changed (matching [`Self::set_keyboard_inset`]).
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(target_arch = "wasm32", target_os = "windows", test))]
     pub(crate) fn sync_keyboard_inset(&mut self, points: f32) -> bool {
         if !self.host.set_keyboard_inset(points) {
             return false;
@@ -287,7 +293,7 @@ impl RuntimeCore {
         }
         changed |= self.host.viewport_state.set_unoccluded(unoccluded);
         changed |= self.host.viewport_state.set_keyboard_resizes(keyboard_resizes);
-        if changed && self.commit.window_size_read() {
+        if changed && self.commit.window_size_read().both() {
             self.commit.dirty = true;
             return true;
         }
@@ -304,7 +310,7 @@ impl RuntimeCore {
     pub(crate) fn clear_web_resized_viewport(&mut self) {
         let u = self.host.viewport_state.set_unoccluded(None);
         let r = self.host.viewport_state.set_keyboard_resizes(false);
-        if (u || r) && self.commit.window_size_read() {
+        if (u || r) && self.commit.window_size_read().both() {
             self.commit.dirty = true;
         }
     }

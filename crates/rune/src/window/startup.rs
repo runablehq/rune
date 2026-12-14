@@ -32,6 +32,46 @@ pub(super) fn admit_open_spec<H: ?Sized>(
     Some(spec)
 }
 
+/// Drains pending shared secondary windows queued on every host (including hosts that finished
+/// this turn, such as a closing window reopening a shared window inside `on_close`). Returns the
+/// drained specs when at least one loop-keeping host remains alive and the app is not quitting;
+/// otherwise rejects every drained spec with `"parent window is closed"` so no `WindowHandle`
+/// leaks unbound.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn drain_host_shared_windows(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    quitting: bool,
+) -> Vec<AnyWindowSpec> {
+    let keep_alive = !quitting && hosts.iter().flatten().any(|h| !h.finished() && h.keeps_loop());
+    let mut drained = Vec::new();
+    for host in hosts.iter_mut().flatten() {
+        if host.has_pending_shared_windows() {
+            drained.extend(host.take_pending_shared_windows());
+        }
+    }
+    if keep_alive {
+        return drained;
+    }
+    for spec in crate::windows::flatten(drained) {
+        spec.reject("parent window is closed".into());
+    }
+    Vec::new()
+}
+
+/// Drains and rejects pending host `pending_shared_windows` and `open_window` specs with
+/// `"parent window is closed"` when the event loop is exiting or quit cleanup is active so no
+/// returned `WindowHandle` leaks unbound.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reject_pending_opens(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    opened: Vec<AnyWindowSpec>,
+) {
+    let _ = drain_host_shared_windows(hosts, true);
+    for spec in crate::windows::flatten(opened) {
+        spec.reject("parent window is closed".into());
+    }
+}
+
 /// Collects startup creation errors from finished hosts and returns whether any loop-keeping host
 /// remains alive. When another loop-keeping host stays alive or one has already created a window,
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
@@ -163,6 +203,11 @@ pub(super) struct Windows {
     pub(super) clipboard_watch: crate::clipboard::watch::ClipboardWatch,
     /// Desktop OS memory-pressure monitor driving `rest::low_memory()` and `App::on_memory_warning`.
     pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
+    /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.
+    pub(super) network_watch: crate::platform::network::NetworkWatch,
+    /// Lazy zero-polling OS wall-clock and time-zone watcher driving `App::on_clock_change`,
+    /// `Cx::clock_generation`, and wall-clock deadline re-evaluation.
+    pub(super) clock_watch: crate::clock::ClockWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
     /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.
@@ -210,6 +255,14 @@ impl Windows {
     pub(super) fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
         f(self);
     }
+    /// Drains and rejects any queued window/shared-window opens while exiting or running quit
+    /// cleanup so handles returned during teardown (such as `on_close` calling both
+    /// `Tx::open_shared_window` and `Tx::quit`) close immediately instead of leaking unbound.
+    pub(super) fn reject_requested_opens(&mut self) {
+        if self.factory.is_some() { return; }
+        reject_pending_opens(&mut self.hosts, crate::windows::take_opened());
+    }
+
     /// Starts the windows `crate::open_window` asked for this turn, in fresh slots, each like
     /// a window the factory returned but without `--scene` or `--size`, which describe the
     /// launch's windows.
@@ -217,11 +270,10 @@ impl Windows {
         if self.factory.is_some() { return; }
         loop {
             let mut raw = crate::windows::take_opened();
-            for host in self.hosts.iter_mut().flatten() {
-                if !host.finished() && host.has_pending_shared_windows() {
-                    raw.extend(host.take_pending_shared_windows());
-                }
-            }
+            raw.extend(drain_host_shared_windows(
+                &mut self.hosts,
+                crate::quit::quitting() || crate::quit::cleanup::has_pending_quit(),
+            ));
             let specs = crate::windows::flatten(raw);
             if specs.is_empty() { return; }
             let wayland = is_wayland(event_loop);
@@ -254,6 +306,11 @@ impl Windows {
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
+            self.network_watch.sync(&self.hosts, &self.proxy);
+            if let Some(status) = self.network_watch.latest() {
+                self.network_status(event_loop, status);
+            }
+            self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
     }
 
@@ -294,6 +351,14 @@ impl Windows {
             let ticket_proxy = proxy.clone();
             let app_woken = WakeGate::new();
             let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
+            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            let inspect_active = false;
+            overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
+                crate::tooling::dev_tooling_enabled(),
+                inspect_active,
+            ));
             overlay.set_app_wake_gate(app_woken);
             #[cfg(target_os = "windows")]
             overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
@@ -302,6 +367,9 @@ impl Windows {
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(|| {}), self.gpu.clone());
+            if self.hosts.iter().flatten().any(|host| host.has_active_file_dialog()) {
+                overlay.sync_file_dialog_suspension(event_loop, true);
+            }
             if overlay.prepare_session_lock_app_wake() {
                 self.session_lock.poll(event_loop);
             }

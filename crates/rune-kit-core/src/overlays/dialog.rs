@@ -16,8 +16,8 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 mod builder;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
-type MoveAttach = Box<dyn FnOnce(El, Rc<RefCell<ActiveDrags>>, String) -> El>;
-type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
+type MoveAttach = Box<dyn FnOnce(El, Rc<RefCell<ActiveDrags>>, String, [f32; 2], Option<MoveBounds>) -> El>;
+type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>, Option<([f32; 4], f32)>) -> El>;
 
 const MAX_ACTIVE_DRAGS: usize = 64;
 
@@ -57,12 +57,102 @@ struct Resizable {
     attach: ResizeAttach,
 }
 
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_offset([x, y]: [f32; 2]) -> [f32; 2] {
+    [finite_or_zero(x), finite_or_zero(y)]
+}
+
 fn sanitize_dim(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { fallback }
 }
 
 fn sanitize_size([w, h]: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
     [sanitize_dim(w, fallback[0]), sanitize_dim(h, fallback[1])]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MoveBounds {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl MoveBounds {
+    fn clamp(self, offset: [f32; 2]) -> [f32; 2] {
+        let [ox, oy] = sanitize_offset(offset);
+        [ox.clamp(self.min_x, self.max_x), oy.clamp(self.min_y, self.max_y)]
+    }
+}
+
+fn clamp_range_x(pos: f32, size: f32, layer_left: f32, layer_width: f32, margin: f32) -> (f32, f32) {
+    let min_edge = layer_left + margin;
+    let max_edge = layer_left + layer_width - margin;
+    let lo = min_edge - pos;
+    let hi = max_edge - (pos + size);
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        (lo, hi)
+    } else if size > layer_width {
+        // Panel is wider than the viewport: allow panning horizontally across the viewport so
+        // both the left edge and right-side close button can be brought into view without
+        // dragging the panel offscreen.
+        let pan_min = (layer_left + layer_width) - (pos + size);
+        let pan_max = layer_left - pos;
+        if pan_min.is_finite() && pan_max.is_finite() && pan_min <= pan_max {
+            (pan_min, pan_max)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn clamp_range_y(pos: f32, size: f32, layer_top: f32, layer_height: f32, margin: f32) -> (f32, f32) {
+    let min_edge = layer_top + margin;
+    let max_edge = layer_top + layer_height - margin;
+    let lo = min_edge - pos;
+    let hi = max_edge - (pos + size);
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        (lo, hi)
+    } else if pos.is_finite() && layer_top.is_finite() && pos < layer_top {
+        // Panel is taller than the viewport: pin its top to the viewport top so the header
+        // drag handle and close button stay reachable.
+        let pin_top = layer_top - pos;
+        (pin_top, pin_top)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn move_bounds(layer_rect: [f32; 4], panel_rect: [f32; 4], layer_margin: f32) -> Option<MoveBounds> {
+    if !layer_rect.iter().all(|v| v.is_finite()) || !panel_rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let margin = if layer_margin.is_finite() { layer_margin.max(0.0) } else { DEFAULT_LAYER_MARGIN };
+    let [lx, ly, lw, lh] = layer_rect;
+    let [px, py, pw, ph] = panel_rect;
+    let (min_x, max_x) = clamp_range_x(px, pw.max(0.0), lx, lw.max(0.0), margin);
+    let (min_y, max_y) = clamp_range_y(py, ph.max(0.0), ly, lh.max(0.0), margin);
+    Some(MoveBounds { min_x, max_x, min_y, max_y })
+}
+
+fn move_bounds_for_size(layer_rect: [f32; 4], panel_size: [f32; 2], layer_margin: f32) -> Option<MoveBounds> {
+    if !layer_rect.iter().all(|v| v.is_finite()) || !panel_size.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let margin = if layer_margin.is_finite() { layer_margin.max(0.0) } else { DEFAULT_LAYER_MARGIN };
+    let [lx, ly, lw, lh] = layer_rect;
+    let lw = lw.max(0.0);
+    let lh = lh.max(0.0);
+    let pw = panel_size[0].max(0.0).min((lw - 2.0 * margin).max(0.0));
+    let ph = panel_size[1].max(0.0).min((lh - 2.0 * margin).max(0.0));
+    let px = lx + (lw - pw) * 0.5;
+    let py = ly + (lh - ph) * 0.5;
+    move_bounds(layer_rect, [px, py, pw, ph], margin)
 }
 
 const DEFAULT_WIDTH: f32 = 480.0;
@@ -92,6 +182,7 @@ pub struct Dialog {
     body_padded: bool,
     body_scrollable: bool,
     header: bool,
+    header_actions: Vec<El>,
     close_label: Option<String>,
     close_disabled: bool,
     close: Option<TxHandler>,
@@ -147,7 +238,22 @@ impl Dialog {
             // Full-panel sibling shield below header/body/footer (shared headless primitive from #3857).
             panel = panel.child(crate::headless::Dialog::focus_shield());
         }
-        let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
+        let (layer_rect, clamp_bounds) = if self.movable.is_some() {
+            let layer_key = crate::headless::dialog_layer_key(&self.key);
+            let panel_key = crate::headless::dialog_key(&self.key);
+            let layer_rect = rune::memo::layout(&layer_key);
+            let panel_rect = rune::memo::layout(&panel_key);
+            let bounds = layer_rect
+                .zip(panel_rect)
+                .and_then(|(lr, pr)| move_bounds(lr, pr, self.layer_margin));
+            (layer_rect, bounds)
+        } else {
+            (None, None)
+        };
+        let movable_state = self.movable.as_ref().map(|m| {
+            let clamped = clamp_bounds.map_or(m.offset, |b| b.clamp(m.offset));
+            (clamped, Rc::clone(&m.on_move))
+        });
         let offset = movable_state.as_ref().map(|(o, _)| *o);
         if !self.header || self.movable.is_none() {
             set_dragging(&drags, &self.key, false);
@@ -165,25 +271,36 @@ impl Dialog {
                 title = title.child(text(description).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let is_movable = self.movable.is_some();
+            let has_header_actions = !self.header_actions.is_empty();
             let mut header = row().key("header").w_full().padding(dm.padding).items_start();
+            if has_header_actions {
+                header = header.gap(8.0);
+            }
             if let Some(movable) = self.movable {
                 if self.preserve_focus_on_body_press {
                     header = header.preserve_focus_on_press(true);
                 }
-                // Full-header sibling below title and close button: covers title, description, and
-                // header padding as the drag handle without making `close` inherit its `Grab`
-                // cursor, so `close` keeps normal button cursor rules (including `Cx::press_cursor`
-                // and `Cx::disabled_cursor`).
+                // Full-header sibling below title, header actions, and close button: covers title,
+                // description, and header padding as the drag handle without making header actions
+                // or `close` inherit its `Grab` cursor, so buttons keep normal cursor rules
+                // (including `Cx::press_cursor` and `Cx::disabled_cursor`).
                 let handle = el()
                     .key("header-drag")
                     .role("none")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .a11y_hidden()
                     .focusable(false);
-                header = header.child((movable.attach)(handle, drags, self.key.clone()));
+                let clamped_start = offset.unwrap_or(movable.offset);
+                header = header.child((movable.attach)(
+                    handle,
+                    drags,
+                    self.key.clone(),
+                    clamped_start,
+                    clamp_bounds,
+                ));
             }
             header = header.child(title);
-            if let Some(close) = self.close.as_ref().filter(|_| self.close_button) {
+            let close_el = self.close.as_ref().filter(|_| self.close_button).map(|close| {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
                     .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
@@ -209,6 +326,25 @@ impl Dialog {
                             || (ib.regular.icon - expected_icon).abs() > 1e-3
                             || (ib.regular.radius - def.radius).abs() > 1e-3
                     });
+                (dismiss, use_icon_button_metrics)
+            });
+            if has_header_actions {
+                let actions = self.header_actions.into_iter().map(|action| {
+                    if is_movable { action.hit() } else { action }
+                });
+                let mut trailing = row().gap(4.0).items_center().children(actions);
+                if let Some((dismiss, use_icon_button_metrics)) = close_el {
+                    if use_icon_button_metrics {
+                        trailing = trailing.child(dismiss);
+                    } else {
+                        trailing = trailing
+                            .mt(-2.0)
+                            .mr(-2.0)
+                            .child(dismiss.size(k.text_size(20.0), k.text_size(20.0)));
+                    }
+                }
+                header = header.child(trailing);
+            } else if let Some((dismiss, use_icon_button_metrics)) = close_el {
                 let dismiss = if use_icon_button_metrics {
                     dismiss
                 } else {
@@ -244,7 +380,8 @@ impl Dialog {
             if self.preserve_focus_on_body_press {
                 handle = handle.preserve_focus_on_press(true);
             }
-            panel = panel.child((resizable.attach)(handle, start_size, movable_state));
+            let resize_layer = layer_rect.map(|lr| (lr, self.layer_margin));
+            panel = panel.child((resizable.attach)(handle, start_size, movable_state, resize_layer));
         }
         let panel_fill = dm.fill.unwrap_or(k.c.layer_01);
         let mut panel_el = panel
@@ -301,3 +438,11 @@ mod cursor_tests;
 #[cfg(test)]
 #[path = "dialog_layout_tests.rs"]
 mod layout_tests;
+
+#[cfg(test)]
+#[path = "dialog_movable_clamp_tests.rs"]
+mod movable_clamp_tests;
+
+#[cfg(test)]
+#[path = "dialog_header_actions_tests.rs"]
+mod header_actions_tests;

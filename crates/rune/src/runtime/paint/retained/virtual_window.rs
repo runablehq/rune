@@ -19,19 +19,43 @@ use crate::runtime::scroll::touch::TouchScroll;
 /// against B-tree sum reassociation without rejecting the current resting offset.
 const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
 
-/// Returns `true` when `h` attaches any layout, visibility, intersection, caret, or scroll
-/// observer other than `El::on_visible_rows`.
+/// Returns `true` when `h` on a non-viewport descendant attaches any layout, visibility,
+/// intersection, caret, visually-subscribed `drawn_rect_into`, or scroll observer other than
+/// `El::on_visible_rows`.
 #[inline]
 pub(super) fn has_non_visible_rows_observer(h: &crate::el::Handlers) -> bool {
     h.on_intersection.is_some()
         || h.on_visible.is_some()
         || h.on_drawn_layout.is_some()
-        || h.drawn_rect.is_some()
+        || h.drawn_rect
+            .as_ref()
+            .is_some_and(|l| l.source.has_active_subscribers())
         || h.reveal_caret.is_some()
         || h.on_scroll_offset.is_some()
         || h.on_at_bottom.is_some()
         || h.on_far_from_bottom.is_some()
+        || h.on_near_top.is_some()
         || h.on_scroll_snap.is_some()
+        || h.on_fully_visible_rows.is_some()
+        || h.on_visible_rows_detail.is_some()
+}
+
+/// Returns `true` when `h` on a scroll viewport root attaches an observer that cannot be
+/// certified via [`VirtualWindowCertificate`] threshold bounds or quiet `drawn_rect_into` updates.
+#[inline]
+pub(super) fn has_blocking_viewport_root_observer(h: &crate::el::Handlers) -> bool {
+    h.on_scroll_offset.is_some()
+        || h.on_visible_rows.is_some()
+        || h.on_fully_visible_rows.is_some()
+        || h.on_visible_rows_detail.is_some()
+        || h.on_scroll_snap.is_some()
+        || h.on_intersection.is_some()
+        || h.on_visible.is_some()
+        || h.on_drawn_layout.is_some()
+        || h.drawn_rect
+            .as_ref()
+            .is_some_and(|l| l.source.has_active_subscribers())
+        || h.reveal_caret.is_some()
 }
 
 /// Returns `true` when `cov` satisfies all non-transient static direct-pose invariants (allowing
@@ -142,6 +166,18 @@ impl RuntimeCore {
         &self,
         viewport_idx: usize,
     ) -> Result<Option<(usize, &VirtualList)>, ()> {
+        self.structural_virtual_list_for_viewport_at(viewport_idx, None)
+    }
+
+    /// Like [`Self::structural_virtual_list_for_viewport`], evaluating `stick_bottom` distance and
+    /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
+    /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
+    /// `st.offset` validation for actual `PoseOnly` admission.
+    pub(super) fn structural_virtual_list_for_viewport_at(
+        &self,
+        viewport_idx: usize,
+        target_offset_y: Option<f32>,
+    ) -> Result<Option<(usize, &VirtualList)>, ()> {
         let Some(scroll_node) = self.tree.nodes.get(viewport_idx) else {
             return Err(());
         };
@@ -166,29 +202,43 @@ impl RuntimeCore {
         let Some(sc) = scroll_node.scroll else {
             return Err(());
         };
-        if sc.stick_bottom
-            || scroll_node.scroll_axes != crate::el::ScrollAxes::Y
-            || scroll_node.scroll_snap.is_some()
+        if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some()
         {
             return Err(());
         }
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
             return Err(());
         };
+        let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let live_held = if st.pinned() || st.laid().is_some() {
+            st.held
+        } else if let Some(p) = self.scene.presented(viewport_id) {
+            self.bottom_offset(viewport_idx, p.rect.edges()[3])
+                .is_some_and(|b| (eval_y - b).abs() < 0.5)
+        } else {
+            st.held
+        };
         if st.pinned()
-            || st.held
+            || (sc.stick_bottom
+                && (st.slack.moving()
+                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+            || live_held
             || st.slack.height() != 0.0
+            || st.laid().is_some()
             || st.glide().is_some()
-            || st.mode.wheel().is_some()
             || st.coast() != 0.0
             || st.x.carried()
             || st.x.offset != 0.0
             || st.x.max != 0.0
+            || !eval_y.is_finite()
             || !st.offset.is_finite()
             || !st.max.is_finite()
             || st.offset < -1e-3
             || st.offset > st.max + 1e-3
+            || eval_y < -1e-3
+            || eval_y > st.max + 1e-3
             || st.offset >= POSE_VIRTUAL_REBASE_LIMIT_PT
+            || eval_y >= POSE_VIRTUAL_REBASE_LIMIT_PT
         {
             return Err(());
         }
@@ -229,7 +279,6 @@ impl RuntimeCore {
             || !list_node.virtual_list()
             || list_node.virtual_items()
             || list_node.scroll.is_some()
-            || list_node.growth.is_none()
             || list_node.flow() != crate::el::Flow::Ltr
         {
             return Err(());
@@ -246,13 +295,12 @@ impl RuntimeCore {
         if v.scroll_path != scroll_node.path.as_str()
             || !v.indexed
             || v.horizontal
-            || v.is_grid()
-            || !v.uses_growth_rows()
             || v.nested
             || v.passed()
             || v.is_rebased()
             || v.has_extent_correction()
-            || v.sticky_headers.is_some()
+            // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
+            // an actively out-of-window `pinned_header` always fails closed.
             || v.pinned_header.is_some()
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
@@ -281,6 +329,30 @@ impl RuntimeCore {
         Ok(Some((list_idx, v)))
     }
 
+    /// Returns `true` when any row recorded in `v.entering` is still mid-entrance or awaiting
+    /// initial zero-height growth rather than already landed in `Phase::Present`.
+    fn has_unsettled_entering_rows(&self, list_path: &str, v: &VirtualList) -> bool {
+        if v.entering.is_empty() {
+            return false;
+        }
+        for key in &v.entering {
+            let row_path = crate::runtime::commit::path::node_path(list_path, Some(key), 0);
+            let Some(&id) = self.tree.path_ids.get(row_path.as_str()) else {
+                continue;
+            };
+            if self.scene.phase(id) != Some(rune_motion::Phase::Present)
+                || self
+                    .motion
+                    .grows
+                    .get(&id)
+                    .is_some_and(|g| g.moving() || (g.h <= 1e-4 && g.target > 1e-4))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Checks full structural AND settled/idle-fill/idle-growth eligibility for scroll viewport
     /// `viewport_idx` (excluding per-offset `needs_window` / `viewport_uncovered` checks so offset
     /// crossings classify cleanly as [`PoseRejectReason::OutsidePaintedCoverage`]).
@@ -291,12 +363,13 @@ impl RuntimeCore {
         let Some((list_idx, v)) = self.structural_virtual_list_for_viewport(viewport_idx)? else {
             return Ok(None);
         };
-        if self.commit.virtual_fill.is_active()
-            || v.has_deferred_pinned_fill()
+        let list_path = self.tree.nodes[list_idx].path.as_str();
+        if (self.commit.virtual_fill.is_active()
+            && ((!v.indexed && self.virtual_window_changed()) || self.wants_window(list_path, v)))
+            || v.has_deferred_overscan_fill()
             || v.has_stale_extents()
             || v.is_restored_pending()
-            || !v.entering.is_empty()
-            || v.anchor_delta() != 0.0
+            || self.has_unsettled_entering_rows(list_path, v)
             || v.mounted.is_none()
         {
             return Err(());
@@ -325,6 +398,14 @@ impl RuntimeCore {
                 || stack.handoff.row().is_some()
                 || !stack.runs.is_empty())
         {
+            return Err(());
+        }
+        if crate::runtime::virtual_list::enclosing_growth::has_unsettled_enclosing_growth_for_cert(
+            &self.tree.nodes,
+            list_idx,
+            viewport_idx,
+            &self.motion,
+        ) {
             return Err(());
         }
         if list_node
@@ -391,6 +472,13 @@ impl RuntimeCore {
             .handlers
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some());
+        if has_vis_obs && v.is_grid() {
+            // `VirtualWindowCertificate::observed_visible_*` compares row indices directly against
+            // `0..total_rows`, whereas `virtual_grid` reports item ranges (`0..keys.len()`); fail
+            // closed only when a grid attaches `on_visible_rows`.
+            painted_coverage.has_pose_blocking_descendants = true;
+            return None;
+        }
 
         let (obs_start, obs_end, vis_off_min, vis_off_max_excl, vis_bot_min_excl, vis_bot_max_incl) =
             if has_vis_obs {
@@ -464,12 +552,18 @@ impl RuntimeCore {
                 )
             };
 
+        if painted_coverage.has_pose_blocking_descendants {
+            return None;
+        }
+        let tb = painted_coverage.threshold_bounds;
+
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let subtree_digest = self.scrollport_subtree_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
             commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
+            nodes_gen: subtree_digest,
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
@@ -495,12 +589,16 @@ impl RuntimeCore {
             visible_offset_max_excl_pt: vis_off_max_excl,
             visible_bottom_min_excl_pt: vis_bot_min_excl,
             visible_bottom_max_incl_pt: vis_bot_max_incl,
+            offset_min_pt: tb.min_pt,
+            offset_max_pt: tb.max_pt,
+            offset_min_inclusive: tb.min_inclusive,
+            offset_max_inclusive: tb.max_inclusive,
         };
 
         let vp_size = cap.base_bounds.size();
         if !cert.validate_static(cap.root_node, win_vp, cap.dpi_scale)
             || !cert.admits_scroll_offset(st.x.offset, st.offset, vp_size)
-            || !cert.admits_scroll_offset(
+            || !cert.admits_visual_scroll_offset(
                 f64::from(base_scroll_offset.x),
                 f64::from(base_scroll_offset.y),
                 vp_size,
@@ -512,36 +610,83 @@ impl RuntimeCore {
         Some(cert)
     }
 
-    /// `O(1)` live verification of an [`ArmedPoseLayer`]'s [`VirtualWindowCertificate`] against
-    /// current runtime generations, virtual-list state, and candidate `f64` + snapped scroll offsets.
+    /// `O(1)` live verification of an [`ArmedPoseLayer`]'s [`VirtualWindowCertificate`] and
+    /// arm-time logical `f64` [`crate::present::ScrollThresholdBounds`] against current runtime
+    /// generations, observer report states, virtual-list state, and candidate `f64` + snapped
+    /// scroll offsets.
     pub(super) fn verify_armed_virtual_window_live(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
     ) -> Result<(), PoseRejectReason> {
+        let (sx, sy) = candidate_scroll.unwrap_or_else(|| {
+            self.scroll
+                .scrolls
+                .get(&armed.root_node)
+                .map_or((0.0, 0.0), |s| (s.x.offset, s.offset))
+        });
+        if let Some(&vi) = self.tree.node_index.get(&armed.root_node)
+            && self.tree.nodes[vi].scroll.is_some()
+        {
+            let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
+                return Err(PoseRejectReason::GenerationMismatch);
+            };
+            if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+            let tb = &armed.painted_coverage.threshold_bounds;
+            if st.max.to_bits() != tb.scroll_max_y_pt.to_bits() {
+                return Err(PoseRejectReason::GenerationMismatch);
+            }
+            if !tb.admits(sy) || st.pinned() {
+                return Err(PoseRejectReason::OutsidePaintedCoverage);
+            }
+            if !self.verify_viewport_observers_reported_at(vi, st, sy.clamp(0.0, st.max)) {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+        }
         let Some(cert) = &armed.virtual_window else {
             if self.commit.virtual_scroll_owner(armed.root_node).is_some() {
                 return Err(PoseRejectReason::UnsupportedSubtree);
             }
             return Ok(());
         };
-        if self.commit.commit_gen() != cert.commit_gen || self.tree.nodes_gen() != cert.nodes_gen {
-            return Err(PoseRejectReason::GenerationMismatch);
-        }
         let Some(&vi) = self.tree.node_index.get(&armed.root_node) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
-        let (list_idx, v) = match self.eligible_virtual_list_for_viewport(vi) {
-            Ok(Some(pair)) => pair,
-            Ok(None) | Err(()) => return Err(PoseRejectReason::UnsupportedSubtree),
+        let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
+            return Err(PoseRejectReason::GenerationMismatch);
+        };
+        let vp_node = &self.tree.nodes[vi];
+        let list_node = &self.tree.nodes[list_idx];
+        let live_digest = self.scrollport_subtree_digest(vi, list_idx);
+        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
+        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
+            (d[0] - armed.base_bounds.x).abs() <= 0.5
+                && (d[1] - armed.base_bounds.y).abs() <= 0.5
+                && (d[2] - armed.base_bounds.w).abs() <= 0.5
+                && (d[3] - armed.base_bounds.h).abs() <= 0.5
+        });
+        if vp_node.id != cert.owner_node
+            || list_node.id != cert.list_node
+            || live_digest != cert.nodes_gen
+            || (target_w - armed.base_bounds.w).abs() > 0.5
+            || (target_h - armed.base_bounds.h).abs() > 0.5
+            || !drawn_ok
+        {
+            return Err(PoseRejectReason::GenerationMismatch);
+        }
+        let lp = list_node.path.as_str();
+        let Some(v) = self.commit.virtuals.get(lp) else {
+            return Err(PoseRejectReason::GenerationMismatch);
         };
         let live_scroll_max = self
             .scroll
             .scrolls
             .get(&armed.root_node)
             .map(|st| st.max.to_bits());
-        if self.tree.nodes[list_idx].id != cert.list_node
-            || v.keys_gen() != cert.keys_gen
+        if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
@@ -566,19 +711,18 @@ impl RuntimeCore {
             return Err(PoseRejectReason::ViewportOrDpiChanged);
         }
 
-        let (sx, sy) = candidate_scroll.unwrap_or_else(|| {
-            self.scroll
-                .scrolls
-                .get(&armed.root_node)
-                .map_or((0.0, 0.0), |s| (s.x.offset, s.offset))
-        });
         let vp_size = armed.base_bounds.size();
         let snapped_x = f64::from(grid(sx as f32, armed.dpi_scale));
         let snapped_y = f64::from(grid(sy as f32, armed.dpi_scale));
         if !cert.admits_scroll_offset(sx, sy, vp_size)
-            || !cert.admits_scroll_offset(snapped_x, snapped_y, vp_size)
+            || !cert.admits_visual_scroll_offset(snapped_x, snapped_y, vp_size)
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
+        }
+
+        if !matches!(self.eligible_virtual_list_for_viewport(vi), Ok(Some((idx, _))) if idx == list_idx)
+        {
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
 
         #[cfg(debug_assertions)]
@@ -598,4 +742,5 @@ impl RuntimeCore {
         }
         Ok(())
     }
+
 }

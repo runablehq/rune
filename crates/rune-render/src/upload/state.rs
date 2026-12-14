@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -49,8 +49,13 @@ pub struct Uploads {
     pub baseline: Baseline,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
+    /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
+    /// `invalidate_ui_baseline` call so pre-encode UI latches fail closed on any intervening upload.
+    pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
+    /// Live drawn encoders not yet submitted or dropped, used to rotate GPU instance/glyph buffers.
+    pub outstanding_encoders: std::sync::Arc<AtomicUsize>,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
     /// false once the list's length or an instance's batch-relevant fields change.
     pub batched: bool,
@@ -67,17 +72,20 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
+    /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
+    /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
+    pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
-    /// Certified unchanged same-offset prefix proof paired with `(ptr, len)` for the next UI frame.
+    /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
     pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
-    /// Cumulative prefix-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
+    /// Cumulative prefix/span-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
     pub prefix_stats: prefix::UploadPrefixStats,
     /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
     pub stats_epoch: u64,
-    /// Force bit-for-bit `[0..prefix_len)` shadow assertions even outside `debug_assertions`.
+    /// Force bit-for-bit clean prefix/span/suffix shadow assertions even outside `debug_assertions`.
     pub strict_prefix_check: bool,
     /// The last `prepare` wrote only a loop-only frame's slots.
     pub patched: bool,
@@ -87,6 +95,10 @@ pub struct Uploads {
     pub atlas_external_rows: Vec<u32>,
     /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
     pub atlas_used_rows: Vec<u32>,
+    /// Last-uploaded `(Atlas::page_epoch(p), Atlas::page_content_rev(p))` per glyph atlas page
+    /// for this renderer so growing a GPU-backed page copies existing rows GPU-to-GPU via
+    /// `COPY_SRC` only when this renderer actually received every previously drained revision.
+    pub atlas_page_epochs: Vec<(u64, u64)>,
     /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
     pub outline_used_rows: u32,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
@@ -100,6 +112,13 @@ pub struct Uploads {
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
+    /// Precomputed per-run expanded bounds for disjoint `Rect`/`Glyph` hoisting when
+    /// `baseline` is `Baseline::Hashes` (kept empty on `Baseline::Shadow`).
+    pub run_bounds: Vec<draw::runs::RunBound>,
+    pub run_bounds_len: usize,
+    pub run_bounds_valid: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub hoist_disjoint_runs: bool,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
     pub glyph_pack: draw::GlyphPackRecorder,
     pub gauge: procwatch::Lease,
@@ -111,6 +130,12 @@ pub struct Uploads {
     pub surface_format_compiles: u64,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     pub(crate) block_images: compressed::BlockImageState,
+    /// Budgeted image atlases whose drawn heads stay pinned until `Renderer::submit` completes.
+    pub(crate) pinned_budget_atlases: head_control::PinnedBudgetAtlases,
+    /// Keeps CPU glyph-page, outline-texel, and image-page shadows and holds `OutlineStore` on
+    /// `Support::MasksOnly` across every `prepare*`, `upload_images`, and `attach_text` call
+    /// while a CPU painter still shares the runtime's atlases during Windows CPU-to-GPU handover.
+    pub retain_cpu_for_handover: bool,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -127,7 +152,9 @@ impl Default for Uploads {
             frame_writes: None,
             baseline: Baseline::Empty,
             buffer_gen: 1,
+            prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
+            outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
             batched: false,
             has_layers: false,
             first_layer: None,
@@ -135,6 +162,7 @@ impl Default for Uploads {
             srgb: None,
             lost: (0, 0),
             atlas_resets: 0,
+            atlas_clock: 0,
             next: None,
             next_prefix: None,
             shadow_stamp: None,
@@ -144,12 +172,18 @@ impl Default for Uploads {
             patched: false,
             atlas_external_rows: Vec::new(),
             atlas_used_rows: Vec::new(),
+            atlas_page_epochs: Vec::new(),
             outline_used_rows: 0,
             atlas_rect: Vec::new(),
             lists: Vec::new(),
             promoted: Vec::new(),
             dirty_spans: Vec::new(),
             occlusion: occlude::Occlusion::default(),
+            run_bounds: Vec::new(),
+            run_bounds_len: 0,
+            run_bounds_valid: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hoist_disjoint_runs: true,
             glyph_pack: draw::GlyphPackRecorder::default(),
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -159,6 +193,8 @@ impl Default for Uploads {
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
             block_images: compressed::BlockImageState::default(),
+            pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
+            retain_cpu_for_handover: false,
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -166,26 +202,49 @@ impl Default for Uploads {
 }
 
 impl Uploads {
+    /// Advances the monotonic prepare sequence (wrapping past zero so armed latches stay non-zero).
+    #[inline]
+    pub fn bump_prepare_seq(&mut self) {
+        self.prepare_seq = self.prepare_seq.wrapping_add(1).max(1);
+    }
+
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         self.shadow_stamp = None;
         self.batched = false;
         self.first_layer = None;
         self.occlusion.invalidate();
+        self.invalidate_run_bounds();
         if had {
             self.sync_gauge();
         }
     }
+
+    #[inline]
+    pub fn invalidate_run_bounds(&mut self) {
+        self.run_bounds.clear();
+        self.run_bounds_len = 0;
+        self.run_bounds_valid = false;
+    }
+
+    #[inline]
+    pub fn run_bounds_valid_for(&self, len: usize) -> bool {
+        self.run_bounds_valid && self.run_bounds_len == len
+    }
+
     pub fn invalidate_ui_baseline(&mut self) {
         self.next = None;
         self.next_prefix = None;
         self.shadow_stamp = None;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
+        self.invalidate_run_bounds();
         if self.baseline.heap_bytes() != prev {
             self.sync_gauge();
         }
@@ -209,6 +268,19 @@ impl Uploads {
         self.atlas_external_rows.get(page).copied().unwrap_or(0)
     }
 
+    #[inline]
+    pub(crate) fn atlas_page_state(&self, page: usize) -> (u64, u64) {
+        self.atlas_page_epochs.get(page).copied().unwrap_or((0, 0))
+    }
+
+    #[inline]
+    pub(crate) fn set_atlas_page_state(&mut self, page: usize, state: (u64, u64)) {
+        if self.atlas_page_epochs.len() <= page {
+            self.atlas_page_epochs.resize(page + 1, (0, 0));
+        }
+        self.atlas_page_epochs[page] = state;
+    }
+
     pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         if self.device.is_none() {
             self.device = Some(device.clone());
@@ -226,7 +298,8 @@ impl Uploads {
             let scratch = (self.lists.capacity() + self.promoted.capacity())
                 * std::mem::size_of::<Instance>()
                 + self.dirty_spans.capacity()
-                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>();
+                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
+                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -238,6 +311,9 @@ impl Uploads {
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
         self.occlusion.give_back();
+        self.run_bounds = Vec::new();
+        self.run_bounds_len = 0;
+        self.run_bounds_valid = false;
         self.sync_gauge();
     }
 
@@ -254,12 +330,22 @@ impl Uploads {
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
         self.occlusion.trim_unused();
+        if !self.run_bounds_valid || self.run_bounds.is_empty() {
+            self.run_bounds = Vec::new();
+        } else {
+            let target = self.run_bounds.len().max(16);
+            if self.run_bounds.capacity() > target.saturating_add(target >> 1) {
+                self.run_bounds.shrink_to(target);
+            }
+        }
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
-        if !self.baseline.demote_to_hashes() {
+        if self.baseline.demote_to_hashes() {
+            self.invalidate_run_bounds();
+        } else {
             self.baseline.shrink_digests();
         }
         self.clear_transient_scratch();
@@ -272,6 +358,7 @@ impl Uploads {
         let demoted = self.baseline.demote_if_quiet(now);
         if demoted {
             self.shadow_stamp = None;
+            self.invalidate_run_bounds();
         } else {
             self.baseline.shrink_if_oversized();
         }
@@ -388,6 +475,37 @@ impl Uploads {
             .as_ref()
             .map(Staging::stats)
             .unwrap_or_default()
+    }
+}
+
+impl Renderer {
+    /// Forces every `prepare*`, `upload_images`, and `attach_text` call on this renderer (including
+    /// custom compositor callbacks) to retain CPU atlas pages, image pages, and outline texels and
+    /// keep `OutlineStore` on `Support::MasksOnly` until handover commits.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retain_cpu_for_handover(&mut self, retain: bool) {
+        self.uploads.retain_cpu_for_handover = retain;
+    }
+
+    /// Whether this renderer currently forces CPU atlas/outline retention for handover.
+    #[doc(hidden)]
+    #[inline]
+    pub fn retain_cpu_for_handover(&self) -> bool {
+        self.uploads.retain_cpu_for_handover
+    }
+
+    /// Outline support reported to `Atlas`: while retaining CPU shadows for handover, keeps
+    /// Windfoil/untried renderers on `Support::MasksOnly` so CPU frames never emit direct outline
+    /// quads or bypass `fill_masks` until handover commits.
+    #[inline]
+    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
+        let support = self.uber.support();
+        if retain_cpu && support.draws_outlines() {
+            rune_text::outline::Support::MasksOnly
+        } else {
+            support
+        }
     }
 }
 

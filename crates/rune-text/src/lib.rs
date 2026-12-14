@@ -4,7 +4,7 @@
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
-//! (text, spans, style, scale, width), kept for two commits unused and then while a budget of
+//! (text, spans, style, scale, width), kept for the current commit and then while a budget of
 //! stale layouts lasts (`STALE_BYTES`), least recently used out first; a width not cached re-breaks
 //! a cached layout of the same text and style rather than shaping it again; glyph keys include
 //! the run's variation coordinates, so one variable font serves every weight.
@@ -52,6 +52,10 @@ pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
+pub use atlas::path_emit::PathGlyph;
+#[doc(hidden)]
+pub use atlas::MAX_OVERFLOW_PAGES;
+#[doc(hidden)]
 pub use atlas::fill::QueuedFill;
 #[doc(hidden)]
 pub use atlas::fill_bench;
@@ -95,11 +99,36 @@ pub use fonts::families::normalize_emoji_family;
 #[doc(hidden)]
 pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
+pub use fonts::family_features::FamilyFeatureMap;
+#[doc(hidden)]
+pub use fonts::family_features::build_family_feature_map;
+#[doc(hidden)]
+pub use fonts::family_features::choose_all_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_feature_list;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_features;
+pub use fonts::family_features::clear_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_family_feature_key;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_feature_list;
+pub use fonts::family_features::set_all_family_features;
+pub use fonts::family_features::set_family_features;
+#[doc(hidden)]
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
+#[doc(hidden)]
+pub use fonts::language::ThreadLanguageGuard;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
+#[doc(hidden)]
+pub use fonts::on_demand;
+pub use fonts::on_demand::LazyFont;
+pub use fonts::on_demand::register_lazy_font;
+pub use fonts::on_demand::register_lazy_font_for;
+pub use fonts::on_demand::register_lazy_font_with;
 #[doc(hidden)]
 pub use fonts::script_fonts::ScriptFallbackMap;
 pub use fonts::script_fonts::ScriptTag;
@@ -190,7 +219,11 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::DecoPattern;
 #[doc(hidden)]
 pub use layout::decorations::PaintedDeco;
+#[doc(hidden)]
+pub use layout::decorations::PaintedDecoKind;
 pub use layout::decorations::SPAN_RADIUS;
+#[doc(hidden)]
+pub use layout::decorations::wrapped_edge_pads;
 #[doc(hidden)]
 pub use layout::hash::byte_ordered;
 #[doc(hidden)]
@@ -199,6 +232,8 @@ pub use layout::hash::directed;
 pub use layout::hash::elide_key;
 #[doc(hidden)]
 pub use layout::hash::mix_element_features;
+#[doc(hidden)]
+pub use layout::hash::mix_family_features;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
@@ -265,6 +300,7 @@ pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
 pub use layout::span::LineHeightMode;
+pub use layout::span::LineWidgetHeight;
 #[doc(hidden)]
 pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
@@ -313,9 +349,13 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+#[doc(hidden)]
+pub use measure::MeasuredLineMetrics;
 pub use measure::MiddleFit;
 pub use measure::MiddleTruncate;
 pub use measure::TextInk;
+#[doc(hidden)]
+pub use measure::active_measurer;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
@@ -331,8 +371,16 @@ pub use measure::lend;
 #[doc(hidden)]
 pub use measure::line_starts;
 pub use measure::measure;
+#[doc(hidden)]
+pub use measure::measure_byte_x_with;
+#[doc(hidden)]
+pub use measure::measure_byte_x_with_measurer;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
+#[doc(hidden)]
+pub use measure::measure_line_metrics;
+#[doc(hidden)]
+pub use measure::measure_line_metrics_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
 #[doc(hidden)]
@@ -407,12 +455,9 @@ pub use whitespace::collapse_whitespace_owned;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
-use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
+use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-use fonts::default_fonts;
-use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
@@ -446,9 +491,12 @@ pub struct TextSystem {
     layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
+    /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
+    /// `layouts`, `shapes`, and `layout_ids`.
+    grid_layouts: layout::cache::GridLayoutCache,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again.
-    shapes: FxHashMap<u64, u64>,
+    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
+    shapes: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,
@@ -485,6 +533,12 @@ pub struct TextSystem {
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
+    /// Whether this text system has the bundled cut-Inter fallback faces registered (cleared once
+    /// full or app-supplied `"Inter"` faces replace them via `full_faces`).
+    has_embedded_inter: bool,
+    /// Optional per-instance embedded-Inter demand latch for parallel native unit tests.
+    #[cfg(test)]
+    local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     platform_font_gen: u32,
@@ -501,6 +555,17 @@ pub struct TextSystem {
     script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
     /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
     script_fonts_epoch: u64,
+    /// Per-font-family default OpenType features (`Self::set_family_features`, `set_family_features`),
+    /// scoped strictly to runs resolved to each matching family.
+    family_features: fonts::family_features::FamilyFeatureMap,
+    /// Precomputed 64-bit hash of `family_features` (`0` when empty, keeping plain keys unchanged).
+    family_features_hash: u64,
+    /// The `set_family_features` / `choose_family_features` epoch this text system last followed.
+    family_features_epoch: u64,
+    /// Predicted primary font's per-family default OpenType features per `(Family, weight, italic)`.
+    primary_family_features: FxHashMap<(Family, u32, bool), Option<Rc<[([u8; 4], u16)]>>>,
+    /// Resolved font face `(blob_id, face_index)` -> per-family default OpenType features cache.
+    family_feature_blobs: FxHashMap<(u64, u32), Option<Rc<[([u8; 4], u16)]>>>,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -589,6 +654,9 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+    /// `Emit::Outline` (`true` by default; `false` on low-fill-rate GPUs).
+    outline_gliding: bool,
     /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
     glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.
@@ -609,6 +677,13 @@ pub struct TextSystem {
     local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
     /// The `register_lazy_pua_fonts` epoch this text system last observed.
     lazy_pua_reg_epoch: u64,
+    /// Optional per-instance on-demand font state for isolated unit tests.
+    #[cfg(test)]
+    local_on_demand: Option<Box<fonts::on_demand::LocalOnDemand>>,
+    /// The `on_demand::reg_epoch` this text system last observed.
+    on_demand_reg_epoch: u64,
+    /// The `on_demand::fallback_epoch` this text system last observed.
+    on_demand_fallback_epoch: u64,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

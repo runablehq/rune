@@ -26,6 +26,7 @@ fn dialog_options_opt_out_sets_fos_dont_add_to_recent_for_every_kind() {
         (FileDialogKind::Open, true),
         (FileDialogKind::Save, false),
         (FileDialogKind::Folder, false),
+        (FileDialogKind::Folder, true),
     ] {
         let flags = dialog_options(FOS_OVERWRITEPROMPT, kind, multiple, &options);
         assert_eq!(
@@ -54,9 +55,13 @@ fn dialog_options_sets_multiselect_and_pickfolders_only_when_applicable() {
     assert_eq!(open_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
     assert_eq!(open_many & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
 
-    let folder = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, true, &opts);
-    assert_eq!(folder & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
-    assert_eq!(folder & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
+    let folder_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, false, &opts);
+    assert_eq!(folder_single & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
+    assert_eq!(folder_single & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
+
+    let folder_many = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, true, &opts);
+    assert_eq!(folder_many & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
+    assert_eq!(folder_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
 
     let save = dialog_options(FOS_OVERWRITEPROMPT, FileDialogKind::Save, true, &opts);
     assert_eq!(save & FOS_OVERWRITEPROMPT, FOS_OVERWRITEPROMPT);
@@ -161,7 +166,7 @@ fn dialog_future_wakes_and_delivers_outcome() {
         fn wake(self: Arc<Self>) { self.0.store(true, Ordering::SeqCst); }
     }
 
-    let slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let slot = Arc::new(Mutex::new(Slot::new()));
     let mut fut = DialogFuture::from_slot(Arc::clone(&slot));
     let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&flag));
@@ -220,7 +225,7 @@ fn format_filters_indexed_preserves_original_indices_across_skipped_entries() {
 
 #[test]
 fn dialog_future_delivers_saved_choice_and_cancellation() {
-    let slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let slot = Arc::new(Mutex::new(Slot::new()));
     let mut fut = DialogFuture::from_slot(Arc::clone(&slot));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let expected = SaveFileChoice { path: PathBuf::from("drawing.dxf"), filter_index: Some(2) };
@@ -230,7 +235,7 @@ fn dialog_future_delivers_saved_choice_and_cancellation() {
         other => panic!("unexpected poll result: {other:?}"),
     }
 
-    let cancel_slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let cancel_slot = Arc::new(Mutex::new(Slot::new()));
     let mut cancel_fut = DialogFuture::from_slot(Arc::clone(&cancel_slot));
     complete_slot(&cancel_slot, Ok(DialogAnswer::Saved(None)));
     match Pin::new(&mut cancel_fut).poll(&mut cx) {
@@ -240,4 +245,39 @@ fn dialog_future_delivers_saved_choice_and_cancellation() {
         }
         other => panic!("unexpected poll result: {other:?}"),
     }
+}
+
+#[test]
+fn dropping_dialog_future_marks_slot_cancelled_and_skips_completed_slots() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    let slot = Arc::new(Mutex::new(super::Slot::new()));
+    let fut = super::DialogFuture::from_slot(Arc::clone(&slot));
+    drop(fut);
+    assert!(
+        crate::sync::lock_unpoisoned(&slot).cancelled,
+        "dropping a pending Windows DialogFuture must mark cancellation so the STA worker closes or skips Show"
+    );
+    // Once a slot already has a result, completing and dropping the future must not set cancelled.
+    let done_slot = Arc::new(Mutex::new(super::Slot::new()));
+    super::complete_slot(&done_slot, Ok(crate::file_dialog::DialogAnswer::Single(None)));
+    let mut done_fut = super::DialogFuture::from_slot(Arc::clone(&done_slot));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(Pin::new(&mut done_fut).poll(&mut cx), Poll::Ready(Ok(_))));
+    drop(done_fut);
+    assert!(!crate::sync::lock_unpoisoned(&done_slot).cancelled);
+}
+
+#[test]
+fn cancelled_answer_maps_single_multi_folder_and_save_variants() {
+    assert!(matches!(cancelled_answer(FileDialogKind::Open, false), DialogAnswer::Single(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Open, true), DialogAnswer::Many(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Folder, false), DialogAnswer::Single(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Folder, true), DialogAnswer::Many(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Save, false), DialogAnswer::Saved(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Save, true), DialogAnswer::Saved(None)));
 }

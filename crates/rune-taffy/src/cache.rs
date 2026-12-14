@@ -131,6 +131,17 @@ impl CompactCache {
 
     #[inline]
     pub fn get(&mut self, overflow: u32, pool: &CacheOverflowPool, input: &LayoutInput) -> Option<LayoutOutput> {
+        self.get_with_parent_h(overflow, pool, input, false)
+    }
+
+    #[inline]
+    pub(crate) fn get_with_parent_h(
+        &mut self,
+        overflow: u32,
+        pool: &CacheOverflowPool,
+        input: &LayoutInput,
+        ignore_parent_h: bool,
+    ) -> Option<LayoutOutput> {
         let meta = self.final_entry.meta;
         if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
             return None;
@@ -141,8 +152,14 @@ impl CompactCache {
                 if (meta & FINAL_VALID_BIT) == 0 {
                     return None;
                 }
+                let parent_matches = if ignore_parent_h {
+                    CacheKey::x_axis_parent_size_with_axis(self.final_entry.parent_size)
+                        == CacheKey::x_axis_parent_size_with_axis(key.parent_size)
+                } else {
+                    self.final_entry.parent_size == key.parent_size
+                };
                 if self.final_entry.kd_available_space != key.kd_available_space
-                    || self.final_entry.parent_size != key.parent_size
+                    || !parent_matches
                     || self.final_kd_def() != key.kd_def
                 {
                     return None;
@@ -367,6 +384,24 @@ impl CompactCache {
         ClearState::Cleared
     }
 
+    /// Invalidates all `ComputeSize` entries and poisons the `PerformLayout` cache key so no
+    /// subsequent layout pass can falsely hit after a temporarily pinned subtree style is
+    /// restored, while keeping `FINAL_VALID_BIT` and `baseline_first` so `first_baseline()`
+    /// stays exact and `mark_dirty_and_ancestors` cannot early-stop beneath warm ancestors.
+    #[inline]
+    pub(crate) fn invalidate_for_style_restore(
+        &mut self,
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+    ) {
+        self.strip_overflow_measures(overflow, pool);
+        self.final_entry.meta &= !(INLINE_MEASURE_MASK | (INLINE_MEASURE_MASK << RECENT_SHIFT));
+        self.set_next_measure_entry(0);
+        // Every valid `CacheKey::from_input` sets at least one axis sign bit in `parent_size`,
+        // so `0` can never match any future `LayoutInput`.
+        self.final_entry.parent_size = 0;
+    }
+
     /// Drops overflow `ComputeSize` entries (`1..9`) during idle rest while preserving inline
     /// `m0` and `final_entry` (including any `cold_final` payload) so no warm ancestor ever sits
     /// above an emptied intermediate node and breaks `mark_dirty_and_ancestors` early-stop.
@@ -439,5 +474,15 @@ impl CompactCache {
         }
         let b = self.final_entry.baseline_first;
         (!b.is_nan()).then_some(b)
+    }
+
+    /// Updates `baseline_first` in place on a warm `PerformLayout` cache entry without changing
+    /// its cached size or key, used after a bounded subtree solve when a first-in-flow child's
+    /// baseline propagates up a baseline-inactive flex spine.
+    #[inline(always)]
+    pub(crate) fn set_final_first_baseline(&mut self, baseline: Option<f32>) {
+        if (self.final_entry.meta & FINAL_VALID_BIT) != 0 {
+            self.final_entry.baseline_first = baseline.unwrap_or(f32::NAN);
+        }
     }
 }

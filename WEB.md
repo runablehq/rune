@@ -20,13 +20,22 @@ Serve the entire output folder over HTTPS, including `snippets/`. A local HTTP s
 `localhost` also works for development. The host must serve `.wasm` as `application/wasm`.
 No application server, SharedArrayBuffer, COOP or COEP headers are required.
 `--opt` additionally runs an installed `wasm-opt -Oz`; the default build does not need it.
+`--size` selects the slower, smaller release preset (`CARGO_PROFILE_RELEASE_OPT_LEVEL=z`,
+`CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`,
+`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs `wasm-opt -Oz` whenever `wasm-opt` is on `PATH`
+(default builds remain unchanged and each `CARGO_PROFILE_RELEASE_*` variable can still be
+overridden in the environment).
 A release build drops the wasm's function-name section, so a panic's stack shows offsets
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
-The script prints the raw and gzip wasm sizes. Configure gzip or Brotli on the static host
-to get the corresponding transfer size.
+`--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
+function-name section on a temporary copy while still stripping the shipped `app_bg.wasm`, then
+prints raw, gzip, and Brotli sizes, a per-section breakdown, per-crate code bytes, and top
+functions (plus `twiggy top`/`dominators` when `twiggy` is installed). Without `--size-report`,
+the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the static host to get
+the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
@@ -59,6 +68,34 @@ failed build leaves the page as it was. Each build stages its files in `.next` a
 into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
 resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
 opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
+
+## Dual WebGPU + WebGL2 builds (`--dual-gpu`)
+
+Enabling WebGL2 (`rune/webgl`) adds wgpu's GLES backend and naga to the wasm binary. To keep the
+WebGPU download slim while still reaching WebGL2-only browsers, pass `--dual-gpu` (or its alias
+`--split-webgl`):
+
+```sh
+scripts/web-build.sh web-hello --dual-gpu --out target/web
+```
+
+`--dual-gpu` builds two wasm variants into the output folder:
+
+- `app.js` + `app_bg.wasm`: the primary WebGPU-only build (without `webgl`).
+- `app-webgl.js` + `app-webgl_bg.wasm`: the WebGL2 fallback build, compiled with the crate's own
+  `webgl` feature if declared in `Cargo.toml`, otherwise `rune/webgl` (override with
+  `--webgl-feature NAME`).
+- `loader.js`: a tiny ES module that probes `navigator.gpu && await navigator.gpu.requestAdapter()`
+  before fetching any wasm. WebGPU browsers download only `app.js` + `app_bg.wasm`; browsers
+  without a working WebGPU adapter download only `app-webgl.js` + `app-webgl_bg.wasm`. Append
+  `?renderer=webgl` (or `?renderer=webgpu`) to the page URL to force a variant for testing.
+
+Custom `--no-html` pages can reuse the generated loader directly:
+
+```js
+import { bootRune } from './loader.js';
+await bootRune();
+```
 
 ## Your own page
 
@@ -186,22 +223,94 @@ await canvas.click();
 
 ## Panics on `wasm32` (`runepanic`)
 
-On `wasm32-unknown-unknown` (`panic = "abort"`), `std::panic::catch_unwind` cannot resume
-execution or render an in-canvas fallback UI after a panic traps the WebAssembly instance. During
-startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
+During startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
 re-entrancy-guarded panic hook that chains any previously installed `std::panic::set_hook`
-handler, logs the panic and stack trace to `console.error`, latches the web host dead so no
-further frames are scheduled, invokes any registered `App::on_panic` callback when app state is
-not already borrowed on the panicking call stack, marks active canvases with
-`data-rune-panicked="true"` (or `document.documentElement` if no canvas exists yet), and
-dispatches a bubbling, cancelable `runepanic` DOM `CustomEvent` on `canvas[data-rune-canvas]`
-(falling back to `window` before a canvas exists) with `detail: { message, location, phase }`:
+handler and logs the panic and stack trace to `console.error`.
+
+### Island attribution and teardown (`panic = "abort"`)
+
+On default `wasm32-unknown-unknown` (`panic = "abort"`), a panic traps the WebAssembly instance
+and stops every island sharing that module. Before the trap lands, Rune's panic hook:
+
+1. **Disconnects all observers and listeners first.** Before dispatching `runepanic`, Rune runs
+   the same idempotent teardown exposed as `rune::web::shutdown()`: detaching JS input bridges,
+   viewport and font watchers, deferred clipboard image timers, page lifecycle/location/network/dev-state
+   listeners, WebGPU/WebGL watches, active `WasmWorker`s, pending timers/rAF callbacks, and all
+   `winit` per-canvas `ResizeObserver`, `IntersectionObserver`, `MediaQueryList`, and DOM event
+   listeners, then unconfiguring WebGPU canvases and destroying owned/shared GPU devices. Running
+   cleanup before `runepanic` guarantees no dead callbacks remain even if a host listener calls
+   `releaseInstance()` synchronously.
+2. **Attributes the island and dispatches `runepanic`.** Active-island RAII guards track which
+   canvas's view, input handler, timer/rest hook, or frame is running. `runepanic` is dispatched
+   as a bubbling, cancelable DOM `CustomEvent` with `detail: { message, location, phase, island }`
+   directly on the panicking island's `<canvas>` (which also gets `data-rune-panic-source="true"`).
+   For panics belonging to no island—such as an `AppHandle::update` closure—`detail.island` is
+   `null` and `runepanic` dispatches on `window` instead of naming the primary canvas. All
+   stopped canvases receive `data-rune-panicked="true"` (or `document.documentElement` if no
+   canvas is mounted yet), and any reachable `App::on_panic` callback runs afterward.
 
 ```js
 window.addEventListener('runepanic', (event) => {
-  const { message, location, phase } = event.detail;
-  console.error(`Rune panicked in ${phase}${location ? ` at ${location}` : ''}: ${message}`);
+  const { message, location, phase, island } = event.detail;
+  console.error(
+    `Rune panicked in ${phase}${island ? ` (island #${island})` : ''}${location ? ` at ${location}` : ''}: ${message}`,
+  );
   document.getElementById('reload-banner').hidden = false;
+});
+```
+
+### Per-island containment (`panic = "unwind"`)
+
+When built with nightly `wasm32` unwinding (`-Cpanic=unwind -Ctarget-feature=+exception-handling`
+with `-Zbuild-std=std,panic_unwind`), `App::recover_panics(true)` (and `App::recover_panics_with`
+/ `App::on_panic`) propagates to shared-state sibling `WebIsland`s and catches panics per island
+across view, commit, layout, paint, and input dispatch. While a recovery scope is active on the
+call stack, Rune's web panic hook logs the stack trace and forwards to chained hooks without
+latching the module dead or tearing down sibling islands.
+
+### Restarting a panicked instance in place
+
+To recover cleanly from an abort-mode panic without reloading the whole page:
+
+1. **Compile once asynchronously.** Use `WebAssembly.compileStreaming(fetch('./app_bg.wasm'))` at
+   page load and reuse the compiled `WebAssembly.Module` across restarts (synchronous
+   `new WebAssembly.Module(bytes)` fails on Chromium's main thread for binaries over 8 MB).
+2. **Release the dead glue module.** `scripts/web-build.sh` appends `export function releaseInstance()`
+   to the generated `app.js` (and `app-webgl.js`), clearing module-scope `wasm` / `wasmInstance`
+   / `wasmModule` / cached memory views and turning `FinalizationRegistry` callbacks into no-ops
+   so the dead instance and its linear memory can be garbage collected.
+3. **Mount fresh canvases and a fresh glue copy.** Replace the panicked `<canvas>` elements with
+   fresh `<canvas>` nodes (HTML permanently locks a canvas to its first rendering context) and
+   dynamically `import()` a fresh cache-busted glue copy (`./app.js?restart=${Date.now()}`).
+4. **Avoid top-level `await` holding the old exports.** Boot from an `async function` rather than
+   top-level `await` in a `<script type="module">`: V8 retains a finished top-level-await
+   module's generator, whose registers can keep the previous `init()` result and its
+   `WebAssembly.Memory` alive.
+
+```js
+const compiledModule = await WebAssembly.compileStreaming(fetch('./app_bg.wasm'));
+let glue = null;
+
+async function boot(ids) {
+  const next = await import(`./app.js?boot=${Date.now()}`);
+  await next.default({ module_or_path: compiledModule });
+  glue = next;
+}
+
+window.addEventListener('runepanic', () => {
+  // Defer releaseInstance() onto a microtask so the Rust panic hook finishes chained hooks and
+  // any reachable App::on_panic callback before the dead glue's module references are cleared.
+  queueMicrotask(async () => {
+    const dead = glue;
+    glue = null;
+    dead?.releaseInstance();
+    for (const id of ['island', 'second']) {
+      const fresh = document.createElement('canvas');
+      fresh.id = id;
+      document.getElementById(id)?.replaceWith(fresh);
+    }
+    await boot(['island', 'second']);
+  });
 });
 ```
 
@@ -254,8 +363,20 @@ Each width in `--html-widths` lays the page out again; the narrowest is the base
 one adds a `@media (min-width)` block where it differs, so the layout holds between the widths
 taken. `--html-template` fills `<!-- rune:css -->` and `<!-- rune:body -->` in a page that
 carries your meta tags. When Rune's first frame is on screen it removes the exported elements
-(`[data-rune-static]`), keeping the section at the top of the window where it was, and the
-canvas dispatches a bubbling `runepresent` event. An image is exported as `<img>` when its
+(`[data-rune-static]`) in both `web_document` and full-window modes, keeping the section at
+the top of the window where it was, moving focus from a focused static element with a matching
+`id` to the live accessibility mirror (or canvas), and dispatching a bubbling `runepresent`
+event.
+
+For user-specific repeat-visit first frames (a signed-in dashboard or the last open document),
+capture the current laid-out frame at run time without perturbing layout, scroll, or animations
+using `Runtime::snapshot_static_html`, `Tx::snapshot_static_html` (including synchronously
+inside `App::on_quit` on web `pagehide`), or `AppHandle::snapshot_static_html`. Each snapshot
+enforces HTML/CSS escaping, a byte cap (`StaticHtmlOptions::max_bytes`, default 512 KiB), and
+unconditional redaction of `El::secure` content (never writing passwords or masks into cached
+HTML), and records positive document scroll offsets as `data-rune-scroll-y`. On `wasm32`,
+`rune::web::store_static_html`, `load_static_html`, and `clear_static_html` persist the
+self-contained `StaticHtmlSnapshot::to_fragment` string in `localStorage`. An image is exported as `<img>` when its
 pixels came from `ImageCache::url` or `ImageCache::file`; shapes become inline SVG.
 
 For grid layout, the exporter emits `display: grid`, `grid-template-columns` (single tracks and
@@ -349,6 +470,81 @@ beyond Russian, Ukrainian, Belarusian, Serbian, Macedonian and Bulgarian) draws 
 fonts or boxes until they arrive, and stays that way, with a console warning, on a host that
 doesn't serve them.
 
+### First-frame subsetting for an app's own fonts
+
+Apps that ship their own brand or UI fonts can use the same cut-then-full pattern instead of
+embedding full font files with `include_bytes!`:
+
+1. Disable Rune's bundled fonts in `Cargo.toml` (`default-features = false`, or omit
+   `embedded-fonts`) so Inter and IBM Plex Mono are not packed into the wasm.
+2. Subset each first-frame face to the scripts needed on launch (for example with HarfBuzz's
+   `hb-subset`, keeping `--layout-features='*' --layout-scripts='*' --name-IDs='*' --name-languages='*' --no-hinting`,
+   and compress to WOFF2) so covered glyphs keep the exact family name, metrics, and kerning.
+3. Preload the first-frame subset in `index.html` so the browser fetches it in parallel with
+   `app_bg.wasm`:
+
+   ```html
+   <link rel="preload" as="font" type="font/woff2" href="fonts/brand-first.woff2" crossorigin>
+   ```
+
+4. Register the small subset with `App::font_url` (waits alongside GPU setup before frame 1)
+   and the full face of the same family with `App::font_url_later` (fetches after frame 1 and
+   replaces the earlier face with the same family, width, style, and weight in place):
+
+   ```rust
+   App::new(spec)
+       .font_url("fonts/brand-first.woff2")
+       .font_url_later("fonts/brand-full.woff2")
+   ```
+
+### On-demand font fetching
+
+For secondary families, heavy display weights, or script fallbacks (such as CJK or emoji) that
+most sessions never render, register fonts on demand instead of fetching them at startup or
+after frame 1:
+
+- `App::font_url_on_demand("Brand Display", "fonts/display.woff2")` (or dynamically via
+  `rune::web::register_lazy_font`) stays idle until a shaped run references `"Brand Display"`.
+- `App::font_url_for("fonts/noto-cjk.woff2", &[0x4E00..=0x9FFF])` (or
+  `rune::web::register_lazy_font_for`) stays idle until a shaped run contains a code point in
+  those ranges that no loaded SFNT face covers, as CSS `unicode-range` does.
+- `App::font_url_on_demand_with(LazyFont::for_family(...).with_weight_range(600.0..=900.0).with_italic(false).with_unicode_ranges(...))`
+  (or `rune::web::register_lazy_font_with`) adds optional weight, italic, and Unicode-range
+  predicates. Entries with `unicode_ranges` register additively so sliced subsets of one family
+  coexist without replacing earlier slices.
+- `rune::web::font_url_now("fonts/terminal.woff2")` starts an immediate one-shot fetch when the
+  app already knows a face is about to draw.
+
+Each URL fetches at most once: concurrent or repeated shaping runs while a fetch is in flight
+are deduplicated, successful loads decode TTF/OTF/WOFF2, register via `add_font`, advance
+`rune::text::font_epoch()`, and wake active windows so text upgrades seamlessly, and failed or
+corrupt downloads log once and latch without retry-looping.
+
+### ICU and Unicode data in the wasm build
+
+Rune's `wasm32` text pipeline links the following compiled Unicode data crates unconditionally
+(via `rune-text` and `parley_engine`; they cannot be feature-gated off because layout, bidi,
+script fallback, emoji routing, and line breaking depend on them):
+
+- **`icu_properties` (`compiled_data` / `icu_properties_data`)**: `BidiClass`
+  (`Direction::Auto`), `Script` and `ScriptWithExtensions` (script fallback routing and
+  dictionary-script detection), `GeneralCategory` and `EastAsianWidth` (whitespace and
+  monospace cell width), `LineBreak`, `WordBreak`, and `ExtendedPictographic` /
+  `EmojiPresentation` (emoji routing).
+- **`icu_segmenter` (`compiled_data` / `icu_segmenter_data`, rule tables only)**: UAX #14
+  line-break and UAX #29 non-complex-script word-break rule tables. The ~3.8 MB of ICU4X
+  complex-script dictionaries (Chinese, Japanese, Thai, Lao, Khmer, and Burmese word and line
+  dictionaries enabled by `parley/complex-scripts` on Linux) are **not** linked on `wasm32`;
+  Rune delegates those scripts to the browser's `Intl.Segmenter` instead.
+- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)** and **`parley_data` (`baked`)**:
+  Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
+
+Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
+raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`) and
+optional codecs (`png`, `svg`, `web-video`) dominate transfer size and can be dropped with
+`default-features = false`. Apps that opt into the separate `rune-i18n` crate additionally pull
+in `icu_decimal`, `icu_list`, `icu_locale`, and `icu_plurals` data for locale formatting.
+
 In a Mac's browser text draws with macOS font smoothing (`FontSmoothing::On`), as Safari,
 Chrome and Firefox draw the page's own text there, and without it elsewhere, iPhone and iPad
 included. `App::font_smoothing` sets it either way.
@@ -431,9 +627,25 @@ app routes those itself with `App::same_tab_router`: it gets the absolute URL of
 the page's origin and returns true when it handled it; otherwise, and for other origins, the
 browser loads the link with `location.assign`.
 
+For full browser history routing without app-side JavaScript:
+- **`Cx::current_url()`** (and **`rune::web::current_url()`** outside a view, such as inside `App::init`) reads `window.location.href` at startup for deep links and stays synchronized across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`. Views and memos rebuild automatically when it changes.
+- **`App::on_url_change`** runs when the user navigates with Back or Forward (`popstate`) or changes the URL fragment (`hashchange`), deduplicating `popstate` + `hashchange` double-fires for the same URL and removing both listeners on teardown.
+- **`Tx::push_url`** and **`Tx::replace_url`** (or `rune::web::push_url` / `rune::web::replace_url`) call `history.pushState` / `history.replaceState` safely (rejecting non-HTTP schemes and catching cross-origin `SecurityError` cleanly) and update `Cx::current_url()` without re-firing `App::on_url_change`. On live native windows they are safe no-ops; headless `Runtime` tests can inspect them with `Runtime::current_url`, `Runtime::set_current_url`, `Runtime::notify_url_change`, and `Runtime::take_history_requests`.
+
 ```rust,ignore
-App::new(spec).same_tab_router(|href| router.push(href)) // true: routed with pushState
-tx.open_url_same_tab("/notes/42")?;                       // from a handler
+App::new(spec)
+    .on_url_change(|s, url, tx| {
+        s.route = Route::parse(url);
+        tx.instant();
+    })
+    .same_tab_router(|href| router.push(href)); // optional: intercept Tx::open_url_same_tab
+
+// In a view (reads startup deep link on frame 1 and stays in sync on Back/Forward):
+let route = cx.current_url().map(Route::parse).unwrap_or_default();
+
+// In a handler (updates address bar and Cx::current_url() without reloading):
+tx.push_url("/notes/42")?;
+tx.replace_url("/notes/42?tab=edit")?;
 ```
  `Cx::safe_area()` returns top/right/bottom/left insets in
 points (zero on desktop; iOS and Android report real insets). Apply them inside a full-canvas background. Full-window canvases keep their layout-viewport size when `visualViewport` shrinks for an

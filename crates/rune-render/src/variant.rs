@@ -10,7 +10,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod coord;
-mod lcd;
+pub(crate) mod lcd;
 pub mod pinned;
 
 pub use lcd::Lcd;
@@ -23,12 +23,14 @@ use rune_core::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
-    // Keep `crates/rune/build.rs`'s `DXBC_PINNED_KINDS` table locked to `Kind` discriminants.
+    // Keep `crates/rune-render/build.rs`'s `DXBC_PINNED_SPECS` table locked to `Kind` discriminants.
     assert!(
         Kind::Rect.as_u8() == 0
             && Kind::Shadow.as_u8() == 1
             && Kind::Glyph.as_u8() == 2
             && Kind::Triangle.as_u8() == 6
+            && Kind::Image.as_u8() == 7
+            && Kind::Layer.as_u8() == 8
     );
 };
 
@@ -72,8 +74,9 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12).
-pub const PINNED_SLOTS: usize = 8;
+/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// plain/circular-rounded rect).
+pub const PINNED_SLOTS: usize = 10;
 pub const PINNED_SLOT_RECT: usize = 0;
 pub const PINNED_SLOT_SHADOW: usize = 1;
 pub const PINNED_SLOT_GLYPH: usize = 2;
@@ -82,6 +85,8 @@ pub const PINNED_SLOT_IMAGE_FAST: usize = 4;
 pub const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
 pub const PINNED_SLOT_LAYER: usize = 6;
 pub const PINNED_SLOT_TRIANGLE: usize = 7;
+pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
+pub const PINNED_SLOT_RECT_FAST: usize = 9;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
 /// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
@@ -98,21 +103,25 @@ pub struct DxbcPinnedSpec {
 
 /// Internal DX12 pinned fragment table in `uber.fs-*.dxbc` / `dxbc_pinned_hash.rs` order.
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
-pub const DXBC_PINNED: [DxbcPinnedSpec; 5] = [
+pub const DXBC_PINNED: [DxbcPinnedSpec; 7] = [
     DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32(), classic: false, tag: "k0" },
     DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32(), classic: false, tag: "k1" },
     DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32(), classic: false, tag: "k2" },
     DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32(), classic: false, tag: "k6" },
     DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH_ATLAS, kind: Kind::Glyph.as_u32(), classic: true, tag: "k2-atlas" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_IMAGE, kind: Kind::Image.as_u32(), classic: true, tag: "k7" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_LAYER, kind: Kind::Layer.as_u32(), classic: true, tag: "k8" },
 ];
 
 /// Primitive kinds compiled by `examples/regen_dxbc.rs`, in `DXBC_PINNED` order.
-pub const DXBC_PINNED_KINDS: [u32; 5] = [
+pub const DXBC_PINNED_KINDS: [u32; 7] = [
     DXBC_PINNED[0].kind,
     DXBC_PINNED[1].kind,
     DXBC_PINNED[2].kind,
     DXBC_PINNED[3].kind,
     DXBC_PINNED[4].kind,
+    DXBC_PINNED[5].kind,
+    DXBC_PINNED[6].kind,
 ];
 
 const _: () = {
@@ -120,9 +129,9 @@ const _: () = {
     while i < DXBC_PINNED.len() {
         let slot = DXBC_PINNED[i].slot;
         assert!(slot < PINNED_SLOTS);
-        assert!(slot != PINNED_SLOT_IMAGE);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
-        assert!(slot != PINNED_SLOT_LAYER);
+        assert!(slot != PINNED_SLOT_RECT_OPAQUE);
+        assert!(slot != PINNED_SLOT_RECT_FAST);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
@@ -132,11 +141,21 @@ const _: () = {
         i += 1;
     }
     assert!(PINNED_SLOT_TRIANGLE != Kind::Triangle.as_u32() as usize);
+    assert!(PINNED_SLOT_IMAGE != Kind::Image.as_u32() as usize);
+    assert!(PINNED_SLOT_LAYER != Kind::Layer.as_u32() as usize);
 };
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+
+/// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+
+/// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
 /// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
 /// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
@@ -224,7 +243,7 @@ pub enum Uber {
     /// shader.wgsl alone, and no outline store.
     Classic,
     /// shader.wgsl and outline.wgsl, with the outline store's texture and the atlas fill pass.
-    Windfoil { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Windfoil { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil was asked for and couldn't be built: Classic from now on.
     Unavailable,
 }
@@ -234,7 +253,7 @@ pub enum Event {
     /// Text drew glyphs from outlines.
     OutlinesWanted,
     /// Windfoil's pipeline was built.
-    Built { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Built { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil's pipeline couldn't be built, and why.
     Refused(String),
 }
@@ -374,7 +393,12 @@ impl Renderer {
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
     pub fn attach_text(&self, atlas: &mut Atlas) {
-        atlas.outlines.set_support(self.uber.support());
+        if self.is_software_adapter {
+            atlas.ensure_cpu_outlines();
+        }
+        atlas
+            .outlines
+            .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
         atlas.outlines.limit_rows(self.max_texture_dim);
     }
 
@@ -402,7 +426,7 @@ impl Renderer {
             match effect {
                 Effect::Build => {
                     use super::pipelines::cache;
-                    let outlines = Self::outline_texture(device, outlines::MIN_ROWS);
+                    let outlines = rune_staging::OwnedTexture::from(Self::outline_texture(device, outlines::MIN_ROWS));
 
                     #[cfg(any(test, feature = "test-hooks"))]
                     let refuse_windfoil = super::shader_check::refuse_windfoil();
@@ -438,26 +462,8 @@ impl Renderer {
                         };
                         let next = match uber_pipe {
                             Ok(pipeline) => {
-                                let fill_pipe = c.get_fill_pipeline(uber_key).unwrap_or_else(|| {
-                                    let p = match &shader {
-                                        Some(s) => fill::FillPass::build_pipeline(device, &cached.layout, s),
-                                        None => {
-                                            let (s, p) = Self::compile_uber_for_key(device, uber_key, |s| fill::FillPass::build_pipeline(device, &cached.layout, s));
-                                            c.set_uber_shader(uber_key, s.clone());
-                                            shader = Some(s);
-                                            p
-                                        }
-                                    };
-                                    c.put_fill_pipeline(uber_key, p.clone());
-                                    p
-                                });
-                                let fill = fill::FillPass::from_pipeline(device, fill_pipe, fill::FillBindings {
-                                    layout: &cached.bind_layout,
-                                    globals: cx.globals,
-                                    outlines: &outlines,
-                                    stand_in: cx.stand_in,
-                                    image_sampler: cx.image_sampler,
-                                });
+                                // FillPass stays lazy until the first pending outline fill arrives.
+                                let fill = fill::FillPass::lazy();
                                 let event = Event::Built { source: cached.source, outlines, fill };
                                 built = Some(Built {
                                     bind_layout: cached.bind_layout,
@@ -474,19 +480,11 @@ impl Renderer {
                         continue;
                     }
 
-                    let fill_pass = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in, image_sampler: cx.image_sampler })
-                    };
-                    // The fill pass's pipeline is made while the uber pipeline is (`beside`).
-                    let made = std::sync::Mutex::new(None);
-                    let with = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        *made.lock().unwrap_or_else(|e| e.into_inner()) = Some(fill_pass(layout, bind_layout, shader));
-                    };
-                    let next = match Self::build_windfoil(device, cx.format, cx.vertex_entry, &with) {
+                    // Build only the Windfoil uber pipeline before Frame 1; FillPass compiles its
+                    // R8Unorm PSO and allocates its buffers lazily on the first pending outline fill.
+                    let next = match Self::build_windfoil_only(device, cx.format, cx.vertex_entry) {
                         Ok(b) => {
-                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| {
-                                fill_pass(&b.layout, &b.bind_layout, b.shader.as_ref().expect("fresh build carries shader"))
-                            });
+                            let fill = fill::FillPass::lazy();
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: b.bind_layout.clone(),
@@ -495,7 +493,6 @@ impl Renderer {
                                     source: b.source,
                                 });
                                 c.put_uber_pipeline(pipe_key, b.pipeline.clone());
-                                c.put_fill_pipeline(uber_key, fill.pipeline().clone());
                             }
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
@@ -568,22 +565,24 @@ impl Renderer {
             atlas_changed = true;
         }
         let page_height = |page: usize, cur: u32, ext: u32| {
+            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
             let rows = atlas.page_rows(page);
             if rows == 0 && ext == 0 {
-                ATLAS_START_ROWS
+                min_rows
             } else {
-                cur.max(rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE))
+                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
             }
         };
         let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0);
+        self.atlas = Self::atlas_texture(device, true, h0).into();
         for (i, page) in self.atlas_pages.iter_mut().enumerate() {
             let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi);
+            page.0 = Self::atlas_texture(device, true, hi).into();
         }
         if !self.atlas_pages.is_empty() {
             glyph_dropped_or_replaced = true;
         }
+        self.uploads.atlas_page_epochs.clear();
         self.layers.bump_all_glyph_versions(self.atlas_pages.len());
         self.rebind_all(device);
         atlas.invalidate();
@@ -605,13 +604,24 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
+        Self::build_windfoil_with(device, format, vertex_entry, Some(with))
+    }
+
+    fn build_windfoil_only(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
+        Self::build_windfoil_with(device, format, vertex_entry, None)
+    }
+
+    fn build_windfoil_with(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: Option<&With<'_>>) -> Result<Built, String> {
         #[cfg(any(test, feature = "test-hooks"))]
         if super::shader_check::refuse_windfoil() {
             return Err("windfoil shader refused by test hook".into());
         }
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &windfoil_bind_entries() });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
-        let make_pipeline = |shader: &dxbc::Shaders| beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver));
+        let make_pipeline = |shader: &dxbc::Shaders| match with {
+            Some(with) => beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver)),
+            None => Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver),
+        };
         #[cfg(target_os = "windows")]
         if let Some((shader, pipeline)) = dxbc::uber(device, make_pipeline) {
             return Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Precompiled });
@@ -665,9 +675,15 @@ impl Renderer {
         self.backdrop_blur = None;
         self.reset_lcd();
         self.rebind_compact_glyphs_for_uber(device);
-        // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.
+        // The pinned pipelines again from the new shader once Frame 1 has submitted (avoiding
+        // background PSO mutex contention during Frame 1).
         self.pinned_extra.clear();
-        self.start_pinned(device);
+        if self.first_frame_submitted() {
+            self.start_pinned(device);
+        } else {
+            self.pinned = None;
+            self.pinned_building.cancel_active();
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Keyboard, IME, focused-field editing and clipboard paste routing.
 use super::*;
 mod focused;
+mod scroll;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandDispatch {
@@ -116,7 +117,9 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if focus::navigates(ev) { self.kbd.focus.step(focus_machine::FocusEvent::Navigated); }
+        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        }
         // With no focused element, app-owned navigation (e.g. a toolbar)
         // gets first refusal before Rune starts a new Tab traversal.
         let app_first = self.kbd.focus.path().is_none();
@@ -129,6 +132,7 @@ impl RuntimeCore {
             self.cancel_pending_keymap();
             return Handled;
         }
+        if !repeat && !composing && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
@@ -248,8 +252,10 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let mac = key_platform == crate::KeyPlatform::Mac;
+        let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
-        if ev.key == crate::edit::Key::Tab
+        if !ext_mod
+            && ev.key == crate::edit::Key::Tab
             && !ev.mods.cmd
             && !ev.mods.alt
             && !ev.mods.ctrl
@@ -265,15 +271,22 @@ impl RuntimeCore {
                 return Handled;
             }
         }
-        if self.focus_key(app, ev, shown, layer_scope, one) { return Handled; }
-        if ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
+        if !ext_mod {
+            match self.focus_key(app, ev, shown, layer_scope, one) {
+                focus::FocusKeyOutcome::Handled => return Handled,
+                focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
+                focus::FocusKeyOutcome::Ignored => {}
+            }
+        }
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
             one.local_only = true;
             return Handled;
         }
-        if let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
+        if !ext_mod
+            && let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
             && self.copy_or_cut_focused(app, cmd == 'x', one)
         {
             if cmd == 'c' { one.local_only = true; }
@@ -285,16 +298,15 @@ impl RuntimeCore {
         {
             return Handled;
         }
-        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText {
-            false
-        } else if matches!(&ev.key, crate::edit::Key::Text(_))
-            && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta())
+        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
+            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
         {
             false
-        } else if ev.control_binding_on(key_platform).is_some() {
+        } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
             true
-        } else if matches!(&ev.key, crate::edit::Key::Command(_))
-            || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some())
+        } else if !ext_mod
+            && (matches!(&ev.key, crate::edit::Key::Command(_))
+                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
         {
             match ev.edit_command_on(key_platform) {
                 Some('a') => true,
@@ -363,12 +375,14 @@ impl RuntimeCore {
     ) -> input::KeyOutcome {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let key_platform = self.kbd.key_platform;
+        let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
+        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
         one.physical_key = None;
-        if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
@@ -498,160 +512,6 @@ impl RuntimeCore {
         true
     }
 
-    /// Page Up and Page Down scroll by most of a viewport, and Home and End to the top and
-    /// bottom, as an NSScrollView does, when nothing else took the key. The scroll view is the
-    /// nearest one around the focused element, else around the pointer, else the first in the
-    /// tree, skipping any whose content fits (nothing to scroll): a chat's short composer passes
-    /// the keys to the message list beside it. A view that overflows keeps them even at the edge
-    /// a key moves toward, where it does nothing, as an NSTextView does; an app that wants
-    /// another view paged there routes the key itself with `Tx::scroll_page`.
-    pub(in crate::runtime) fn page_scroll(&mut self, app: &dyn AppDriver, ev: &KeyEvent) -> bool {
-        use crate::Key::*;
-        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.logo { return false; }
-        // A step's key (`Play::press`) pages only the stage, never the playground around it.
-        let staged = app.playground().is_some_and(|p| p.pressing());
-        // A focused field in a virtual row that scrolled out has no node: page its list.
-        let focused = self.kbd.focus.path().and_then(|path| {
-            std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(head, _)| head))
-                .find_map(|p| self.tree.find_path(p, |_| true))
-        });
-        if let Some(f) = focused
-            && self.kbd.focus.is(&self.tree.nodes[f].path)
-            && (!staged || self.under(f, crate::playground::is_stage))
-            && self.scroller_key(f, ev)
-        {
-            return true;
-        }
-        if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
-        let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::playground::is_stage));
-        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
-        let i = focused.and_then(around)
-            .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
-            .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
-        let Some(i) = i else { return false };
-        let directional = matches!(ev.key, PageUp | PageDown);
-        if !self.page_to_axis_dyn_mode(i, false, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
-        log_event!(self, "page {:?}", ev.key);
-        true
-    }
-
-    /// Up and Down by a line of 40 points and Space (Shift+Space back) by a page on a focused
-    /// vertical scroll view, Left and Right by a line of 40 points (following `Flow` direction)
-    /// on a focused horizontal (`scroll_x` / `scroll_xy`) scroll view, and Page Up/Down/Home/End
-    /// on x when a focused scroll view overflows only horizontally.
-    fn scroller_key(&mut self, i: usize, ev: &KeyEvent) -> bool {
-        use crate::Key::*;
-        const LINE: f64 = 40.0;
-        let can_y = self.pageable_axis(i, false);
-        let can_x = self.pageable_axis(i, true);
-        if !can_y && !can_x { return false; }
-        let space = ev.key == Text(" ".into());
-        let page_x = !can_y && can_x && matches!(ev.key, PageUp | PageDown | Home | End);
-        if ev.mods.shift && !space && !page_x { return false; }
-        let moved = match &ev.key {
-            Up if can_y => self.page_to(i, |offset, _, _| offset - LINE),
-            Down if can_y => self.page_to(i, |offset, _, _| offset + LINE),
-            _ if can_y && space && ev.mods.shift => self.page_to(i, |offset, _, page| offset - page),
-            _ if can_y && space => self.page_to(i, |offset, _, page| offset + page),
-            Left | Right if can_x => {
-                let id = self.tree.nodes[i].id;
-                let phys = if ev.key == Left { LINE } else { -LINE };
-                let Some(delta) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(phys)) else {
-                    return false;
-                };
-                self.page_to_x(i, true, |offset, _, _| offset + delta)
-            }
-            PageUp | PageDown | Home | End if page_x => {
-                let directional = matches!(ev.key, PageUp | PageDown);
-                self.page_to_x(i, directional, |offset, max, page| match ev.key {
-                    PageUp => offset - page,
-                    PageDown => offset + page,
-                    Home => 0.0,
-                    _ => max,
-                })
-            }
-            _ => return false,
-        };
-        if moved { log_event!(self, "scroll {:?}", ev.key); }
-        moved
-    }
-
-    /// A focused scroll view that presses nothing passes Space on to scroll itself.
-    pub(in crate::runtime) fn scrolls_on_space(&self, i: usize) -> bool {
-        self.tree.nodes[i].handlers.on_press.is_none() && self.pageable(i)
-    }
-
-    /// Whether focused scroll viewport `i` uses arrow `key` to scroll itself rather than
-    /// yielding it to enclosing directional focus navigation.
-    pub(in crate::runtime) fn scroller_owns_arrow(&self, i: usize, key: &crate::Key) -> bool {
-        match key {
-            crate::Key::Up | crate::Key::Down => self.pageable_axis(i, false),
-            crate::Key::Left | crate::Key::Right => self.pageable_axis(i, true),
-            _ => false,
-        }
-    }
-
-    /// Whether node `i` is a live scroll view whose content overflows it vertically.
-    pub(in crate::runtime) fn pageable(&self, i: usize) -> bool {
-        self.pageable_axis(i, false)
-    }
-
-    /// Whether node `i` is a live scroll view whose content overflows it on `horizontal` (or vertical).
-    pub(in crate::runtime) fn pageable_axis(&self, i: usize, horizontal: bool) -> bool {
-        self.is_scroll_viewport(i, horizontal)
-            && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(|st| {
-                (if horizontal { st.x.max } else { st.max }) > 0.5
-            })
-    }
-
-    /// Moves scroll view `i` to `to(offset, max, page)`, clamped, a page being 90% of its
-    /// height. The hand moved it: any fling or glide stops, and a `stick_bottom` view that
-    /// lands on its end follows it again.
-    #[inline]
-    pub(in crate::runtime) fn page_to(&mut self, i: usize, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
-        self.page_to_with(i, crate::ScrollSource::Direct, to)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn page_to_with(&mut self, i: usize, source: crate::ScrollSource, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
-        let mut to = Some(to);
-        self.page_to_axis_dyn_mode(i, false, source, true, &mut |offset, max, page| to.take().expect("page_to runs once")(offset, max, page))
-    }
-
-    #[inline]
-    fn page_to_x(&mut self, i: usize, directional: bool, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
-        let mut to = Some(to);
-        self.page_to_axis_dyn_mode(i, true, crate::ScrollSource::Direct, directional, &mut |offset, max, page| to.take().expect("page_to_x runs once")(offset, max, page))
-    }
-
-    fn page_to_axis_dyn_mode(&mut self, i: usize, horizontal: bool, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
-        self.release_hover_hold();
-        self.drop_scroll_holds();
-        let id = self.tree.nodes[i].id;
-        self.interrupt_scroll_coast(Some((id, horizontal)));
-        if horizontal {
-            let page = f64::from(self.tree.nodes[i].local.w * 0.9);
-            let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| (st.x.offset, st.x.max, to(st.x.offset, st.x.max, page).clamp(0.0, st.x.max))) else { return false };
-            let snapped = self.snap_step_target(i, true, before, raw, max, (raw - before).signum(), directional && raw != before);
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-            st.x.offset = snapped;
-            st.x.motion = XMotion::Rest;
-            st.moved();
-            if (st.x.offset - before).abs() > 1e-6 { st.note_source(source); }
-            return true;
-        }
-        let (page, stick) = (f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
-        self.cancel_glide_reveal_for(id);
-        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
-        let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-        st.offset = snapped;
-        st.moved();
-        if (st.offset - before).abs() > 1e-6 { st.note_source(source); }
-        st.land(stick);
-        true
-    }
-
     fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
         const DEFAULT_PAGE_LINES: usize = 10;
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
@@ -729,7 +589,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         if self.focused_input_disabled() { return false; }
-        let Some(path) = self.kbd.focus.owned() else { return false };
+        if self.kbd.focus.path().is_none() { return false; }
         let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
@@ -747,14 +607,14 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let Some((saved_overrides, before, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
-            let before = change.as_ref().map(|_| zeroize::Zeroizing::new(edit.text.clone()));
-            (saved, before, edit.carets())
+            let before_fp = change.as_ref().map(|_| edit.text_fingerprint());
+            (saved, before_fp, edit.caret_stamp())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -769,13 +629,13 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && access(app.states()).is_some_and(|e| before.as_ref().map(|s| s.as_str()) != Some(e.text.as_str()))
+            && access(app.states()).is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
-        let after = access(app.states()).map(|e| (e.carets(), e.has_any_selection()));
-        if let Some((after_sel, _has_sel)) = after && before_sel != after_sel {
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
+        if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 selection_change(app.states(), tx);
             }
@@ -788,13 +648,17 @@ impl RuntimeCore {
             tx.copy(c);
         }
         if out.blur {
-            self.set_focus(app, None, self.kbd.focus.keyboard());
+            if self.kbd.preserve_host_focus {
+                let _ = self.exit_host_focus(app, crate::FocusExit::Escape, tx);
+            } else {
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+            }
         }
         let mut delegated_default = false;
         if out.submit
             && let Some(sub) = submit
         {
-            log_event!(self, "submit {path}");
+            log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
             sub(app.states(), tx);
         } else if out.submit {

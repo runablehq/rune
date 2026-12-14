@@ -144,12 +144,13 @@ impl TextSystem {
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
+        let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
+        if face.skew != 0 || tt_hinted || !cg_hint {
+            return (radius as f32, 0, None);
+        }
         let font = &face.font;
         let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
-        let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
-        let hint = if face.skew != 0 || tt_hinted || !cg_hint { None } else {
-            self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius)
-        };
+        let hint = self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius);
         let values = hint.map(|t| t.values);
         (radius as f32, values.map_or(0, |v| self.atlas.outlines.hint(v)), values)
     }
@@ -384,6 +385,7 @@ impl TextSystem {
 /// per-face caches across all reconstructed masks.
 pub(crate) struct GpuMaskScratch {
     store: outline::OutlineStore,
+    texels: Vec<[u32; 4]>,
     face_kinds: FxHashMap<(u64, u32), FaceKind>,
     hint_metrics: FxHashMap<(u64, u32, u64), Option<super::macos::smoothing::HintMetrics>>,
     pub(crate) bytes: Vec<u8>,
@@ -394,6 +396,7 @@ impl GpuMaskScratch {
     fn unbounded() -> Self {
         Self {
             store: outline::OutlineStore::default(),
+            texels: Vec::new(),
             face_kinds: FxHashMap::default(),
             hint_metrics: FxHashMap::default(),
             bytes: Vec::new(),
@@ -421,6 +424,7 @@ impl Default for GpuMaskScratch {
         store.limit_rows(64);
         Self {
             store,
+            texels: Vec::new(),
             face_kinds: FxHashMap::default(),
             hint_metrics: FxHashMap::default(),
             bytes: Vec::new(),
@@ -567,14 +571,11 @@ fn reconstruct_gpu_mask_inner(
         hinted: hinting.key(),
     };
     let hint_need = if hint_values.is_some() { 3 } else { 0 };
-    let remaining = scratch.store.remaining_texels();
-    let mut saved_built = None;
-    let first_og = match scratch.store.glyph(okey, || {
-        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
-        if built.texels.len().saturating_add(hint_need) > remaining {
-            saved_built = Some(built.clone());
-        }
-        Some(built)
+    let mut extracted_meta = None;
+    let first_og = match scratch.store.glyph_with(okey, &mut scratch.texels, |buf| {
+        let meta = outline::extract_into(&font_ref, key.font, index, coords, glyph as u16, skew, hinting, buf)?;
+        extracted_meta = Some(meta);
+        Some(meta)
     }) {
         outline::Found::Outline(og) => Some(og),
         outline::Found::Empty => return false,
@@ -599,14 +600,15 @@ fn reconstruct_gpu_mask_inner(
         // (preserving its allocated buffer) so `scratch.store` stays clean (`full = false`) for
         // subsequent glyphs, then fit into the reset store or a one-shot full-capacity fallback.
         scratch.store.begin_frame(false);
-        let Some(built) = saved_built
-            .take()
-            .or_else(|| outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting))
-        else {
+        let Some(meta) = extracted_meta.or_else(|| {
+            outline::extract_into(&font_ref, key.font, index, coords, glyph as u16, skew, hinting, &mut scratch.texels)
+        }) else {
             return false;
         };
-        if built.texels.len().saturating_add(hint_need) <= scratch.store.remaining_texels() {
-            let outline::Found::Outline(og) = scratch.store.glyph(okey, || Some(built)) else {
+        if scratch.texels.len().saturating_add(hint_need) <= scratch.store.remaining_texels() {
+            let outline::Found::Outline(og) =
+                scratch.store.insert_glyph_texels(okey, &scratch.texels, meta.bbox, meta.upem)
+            else {
                 scratch.store.begin_frame(false);
                 return false;
             };
@@ -626,7 +628,9 @@ fn reconstruct_gpu_mask_inner(
             // Single complex glyph (plus optional hint) exceeds the steady row cap: reconstruct
             // once in a full-capacity `OutlineStore::default()` without polluting `scratch.store`.
             let mut full = outline::OutlineStore::default();
-            let outline::Found::Outline(og) = full.glyph(okey, || Some(built)) else {
+            let outline::Found::Outline(og) =
+                full.insert_glyph_texels(okey, &scratch.texels, meta.bbox, meta.upem)
+            else {
                 return false;
             };
             let h_rec = match hint_values {

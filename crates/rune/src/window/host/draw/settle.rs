@@ -42,12 +42,28 @@ pub(super) fn evaluate_window_keep_active(
 /// counters into a borrowed [`crate::FrameFastPaths`] and delivers it strictly when a gated
 /// `FrameObservation` consumer is enabled for this `Drawn` attempt, immediately before the
 /// corresponding `FrameObservation::Encoded` report can trigger an armed freeze.
+#[cfg_attr(
+    not(any(test, target_os = "windows", target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 #[inline]
 pub(crate) fn emit_fast_paths_if_observed(
     reports: &crate::frame::encoded::FrameReports,
     encoded: Option<Instant>,
     rt: &RuntimeCore,
     renderer: Option<&crate::render::Renderer>,
+) {
+    emit_fast_paths_full_if_observed(reports, encoded, rt, renderer, None, None);
+}
+
+#[inline]
+pub(super) fn emit_fast_paths_full_if_observed(
+    reports: &crate::frame::encoded::FrameReports,
+    encoded: Option<Instant>,
+    rt: &RuntimeCore,
+    renderer: Option<&crate::render::Renderer>,
+    damage: Option<crate::DamageFastPathSnapshot>,
+    pacing: Option<crate::frame::stage::PacingFastPathSnapshot>,
 ) {
     if encoded.is_none() {
         return;
@@ -60,18 +76,24 @@ pub(crate) fn emit_fast_paths_if_observed(
         seq,
         rt.fast_path_remount_snapshot(),
         renderer.map(crate::render::Renderer::fast_path_upload_snapshot),
-    );
+    )
+    .with_damage(damage)
+    .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
+    .with_pose(Some(rt.fast_path_pose_snapshot()))
+    .with_pacing(pacing);
     reports.deliver_fast_paths(&snapshot);
 }
 
 impl WindowFrame<'_> {
     pub(super) fn settle_window_frame(&mut self, submitted: Instant, info: &StepInfo) {
         if self.host.poll_gpu_loss() {
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             return;
         }
         let now = self.state.now.unwrap_or(submitted);
         if self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
             self.state.frame_scope.end();
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             #[cfg(target_os = "windows")]
             self.host
                 .on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
@@ -118,10 +140,20 @@ impl WindowFrame<'_> {
         self.host.meter.presented();
         if !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
+            crate::platform::ready_signal::note_ready(
+                crate::platform::ready_signal::ReadySource::Presented,
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if self.from_display_tick
+            && let Some(l) = self.host.win.as_mut()
+        {
+            l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
+            l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);
@@ -144,17 +176,55 @@ impl WindowFrame<'_> {
             }
         }
         self.state.frame_scope.end();
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        #[cfg(target_os = "macos")]
+        if let (Some(frame_seq), Some(drawable_seq)) =
+            (self.host.frame_reports.next_seq(), self.state.drawable)
+        {
+            gpu_telemetry::record_macos_submitted_present(
+                self.host,
+                drawable_seq,
+                frame_seq,
+                info.presents_at,
+            );
+        }
+        let is_pose_arm = gpu_telemetry::pending_whole_why(self.host) == Some("retained pose arm");
+        gpu_telemetry::deliver_post_frame_telemetry(self.host, self.state.encoded);
         let cache = if self.state.ran_loop_step {
             crate::FrameCacheCounts::default()
         } else {
             self.host.app.rt().cache_counts()
         };
         self.host.frame_reports.set_cache_counts(cache);
-        emit_fast_paths_if_observed(
+        let exec_path = if self.state.pose_plan.is_some() {
+            crate::frame::stage::FrameExecPath::PoseOnly
+        } else if is_pose_arm {
+            crate::frame::stage::FrameExecPath::PoseArm
+        } else if self.state.ran_loop_step {
+            crate::frame::stage::FrameExecPath::LoopOnly
+        } else {
+            self.host.app.rt().last_frame_exec_path()
+        };
+        let paint_passes = if self.state.ran_loop_step || self.state.pose_plan.is_some() {
+            0
+        } else {
+            self.host.app.rt().last_frame_paint_passes()
+        };
+        let pacing_code = self.current_pacing_code();
+        self.host.frame_reports.set_exec_path(exec_path);
+        self.host.frame_reports.set_pacing_code(pacing_code);
+        self.host.frame_reports.set_paint_passes(paint_passes);
+        let pacing_snap = gpu_telemetry::sync_and_snapshot_pacing(self.host, submitted);
+        emit_fast_paths_full_if_observed(
             &self.host.frame_reports,
             self.state.encoded,
             self.host.app.rt(),
             self.host.gpu.as_ref().map(|(_, renderer)| renderer),
+            self.host
+                .gpu_telemetry
+                .as_deref()
+                .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
+            pacing_snap,
         );
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(
@@ -165,6 +235,7 @@ impl WindowFrame<'_> {
             info.update_ms,
             self.state.urgent_admitted,
         );
+        self.host.a11y_turn.note_drawn(frame_seq);
         if crate::render::residency_tracking_enabled()
             && let Some((_, renderer)) = &self.host.gpu
         {
@@ -320,6 +391,7 @@ impl WindowFrame<'_> {
         }
         let window_moving = self.host.window_motion_moving();
         let trace_frames = self.host.has_trace_frames();
+        let record_moving = Presented::records_active_ticks(self.host.is_x11_window());
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -337,15 +409,26 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        self.host.idle = Presented::settle_surface(
+        #[cfg(feature = "media")]
+        let surfaces_advanced = Presented::surface_revisions_advanced(
+            self.host.app.rt(),
+            &self.state.pre_prepare_surface_revs,
+        );
+        #[cfg(not(feature = "media"))]
+        let surfaces_advanced = false;
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
             surface,
-            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
+            info.animating
+                || window_moving
+                || self.host.app.rt().retained_present_animating()
+                || surfaces_advanced,
             next_tick,
-            rests,
+            rests && !surfaces_advanced,
             self.host.app.compositor_draws_own(),
+            record_moving,
         );
         if !self.state.hidden {
             let _ = rest::step(
@@ -376,6 +459,9 @@ impl WindowFrame<'_> {
         } else {
             l.coast_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));
+            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+                renderer.core.trim_unused_surfaces();
+            }
         }
         self.state
             .profile
@@ -387,6 +473,7 @@ impl WindowFrame<'_> {
             let frame_time = self.state.target.unwrap_or(now);
             self.host.latch_post_frame_requests(frame_time);
         }
+        self.host.apply_post_frame_cold_trim();
     }
 }
 
@@ -507,4 +594,49 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
     if resolved_now && let Some(w) = host.win.as_ref() {
         w.request_redraw();
     }
+}
+
+/// Per-frame memo of a synchronous `PollType::wait_indefinitely()` drain after submit/present so
+/// sequential post-present gates poll the device at most once in the same frame.
+#[derive(Default)]
+pub(in crate::window::host) struct FrameIdleWait {
+    polled_ok: Option<bool>,
+}
+
+impl FrameIdleWait {
+    pub(in crate::window::host) fn wait_live(
+        &mut self,
+        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+        is_lost: impl FnOnce() -> bool,
+    ) -> bool {
+        let ok = *self
+            .polled_ok
+            .get_or_insert_with(|| should_commit_rebind(&poll(), false));
+        ok && !is_lost()
+    }
+}
+
+/// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
+/// may be committed over the window's previous content.
+pub(in crate::window::host) fn should_commit_rebind(
+    polled: &Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    lost: bool,
+) -> bool {
+    polled.is_ok() && !lost
+}
+
+/// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.
+/// Clears any owed Wayland recovery present on success (`note_presented`) or marks one owed on
+/// loss (`note_lost`). A single healthy frame never resets `surface_retries` — earlier losses
+/// decay only through `FORGIVE_LOSS` (1 per 5 minutes).
+pub(in crate::window::host) fn finalize_present_retries(
+    lost: bool,
+    surface_retries: &mut crate::window::surface::SurfaceRetries,
+) -> bool {
+    if lost {
+        surface_retries.note_lost();
+    } else {
+        surface_retries.note_presented();
+    }
+    !lost
 }

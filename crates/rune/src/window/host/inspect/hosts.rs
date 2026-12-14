@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;
 use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_OVERLOADED, ERR_WINDOW};
+use crate::tooling::inspect_socket::query::MAX_RESIZE_DIMENSION;
 use crate::tooling::inspect_socket::transport::{
     ReplyHandle, SnapWriteJob, SnapWriter, try_increment_bounded,
 };
@@ -55,7 +56,18 @@ pub(super) fn summarize_windows(
     let mut first_key: Option<(String, u64)> = None;
     let mut matched_default: Option<(String, u64)> = None;
     for host in hosts.iter().flatten() {
-        let Some(h) = host.as_inspect_host_ref() else { continue };
+        let Some(h) = host.as_inspect_host_ref() else {
+            if let Some(ov) = host.as_inspect_overlay_ref()
+                && !ov.finished()
+            {
+                let key = ov.name();
+                if cli_default == Some(key) {
+                    matched_default = Some((key.to_owned(), ov.inspect_presented_frame()));
+                }
+                out.push(ov.inspect_summary());
+            }
+            continue;
+        };
         if h.life.finished() {
             continue;
         }
@@ -149,10 +161,71 @@ pub(super) fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<Str
     hosts
         .iter()
         .flatten()
-        .filter_map(|h| h.as_inspect_host_ref())
-        .filter(|h| !h.life.finished())
-        .map(|h| h.native_handle.key().to_owned())
+        .filter_map(|h| {
+            if let Some(win) = h.as_inspect_host_ref() {
+                (!win.life.finished()).then(|| win.native_handle.key().to_owned())
+            } else if let Some(ov) = h.as_inspect_overlay_ref() {
+                (!ov.finished()).then(|| ov.name().to_owned())
+            } else {
+                None
+            }
+        })
         .collect()
+}
+
+pub(super) fn find_overlay_by_key_ref<'a>(
+    hosts: &'a [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a crate::overlay::OverlayHost> {
+    hosts.iter().flatten().find_map(|slot| {
+        slot.as_inspect_overlay_ref()
+            .filter(|ov| !ov.finished() && ov.name() == key)
+    })
+}
+
+pub(super) fn find_overlay_by_key_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a mut crate::overlay::OverlayHost> {
+    hosts.iter_mut().flatten().find_map(|slot| {
+        slot.as_inspect_overlay()
+            .filter(|ov| !ov.finished() && ov.name() == key)
+    })
+}
+
+pub(super) fn find_overlay_with_file_dialog_mut(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+) -> Option<&mut crate::overlay::OverlayHost> {
+    hosts.iter_mut().flatten().find_map(|slot| {
+        slot.as_inspect_overlay()
+            .filter(|ov| !ov.finished() && ov.inspect_has_file_dialog())
+    })
+}
+
+pub(super) fn is_file_dialog_only_batch(events: &[Ev]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_)))
+}
+
+/// Dispatches an `--inspect-socket` input batch targeting a live overlay host.
+pub(super) fn dispatch_overlay_inspect_batch(
+    ov: &mut crate::overlay::OverlayHost,
+    events: &[Ev],
+) -> Result<(String, u64, usize), String> {
+    let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target = None;
+    let mut active_drag_out = None;
+    let mut dispatched = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(ev.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) {
+            continue;
+        }
+        ov.inspect_dispatch_event(idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)?;
+        dispatched += 1;
+    }
+    Ok((ov.name().to_owned(), ov.inspect_presented_frame(), dispatched))
 }
 
 pub(super) fn request_inspect_redraws(
@@ -255,14 +328,17 @@ impl Host {
         active_drag_out: &mut Option<SyntheticDragOut>,
     ) -> Result<(), String> {
         if let Kind::Resize(dw, dh) = ev.kind {
-            let (cw, ch) = self.app.rt().window_viewport();
-            let scale = self.app.rt().window_scale();
-            let nw = (cw + dw).clamp(1.0, 16_384.0);
-            let nh = (ch + dh).clamp(1.0, 16_384.0);
-            if let Some(w) = &self.win {
-                let _ = crate::window::chrome::request_inner_size(&w.window, (nw, nh));
-            }
-            self.app.rt_mut().set_viewport((nw, nh), scale);
+            let win = self.win.as_ref();
+            apply_live_inspect_resize(
+                self.app.rt_mut(),
+                &mut self.inspect.resize_from,
+                (dw, dh),
+                |target| {
+                    if let Some(w) = win {
+                        let _ = crate::window::chrome::request_inner_size(&w.window, target);
+                    }
+                },
+            );
             return Ok(());
         }
         let key = self.native_handle.key();
@@ -370,3 +446,37 @@ impl Host {
         true
     }
 }
+
+/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime.
+///
+/// `eased_input::resize` emits `(0, 0)` on the opening step followed by cumulative offsets from
+/// that starting size. Captures the current logical viewport into `resize_from` on `(0, 0)` (or
+/// lazily when a non-zero offset arrives without a preceding anchor), clamps the target size to
+/// `[1.0, MAX_RESIZE_DIMENSION]`, forwards the target to `request_size`, and updates `rt`'s
+/// viewport immediately.
+pub(super) fn apply_live_inspect_resize(
+    rt: &mut crate::runtime::RuntimeCore,
+    resize_from: &mut Option<(f32, f32)>,
+    (dw, dh): (f32, f32),
+    request_size: impl FnOnce((f32, f32)),
+) {
+    let from = if (dw, dh) == (0.0, 0.0) {
+        let current = rt.window_viewport();
+        *resize_from = Some(current);
+        current
+    } else {
+        *resize_from.get_or_insert_with(|| rt.window_viewport())
+    };
+    let clamp_axis = |base: f32, delta: f32| {
+        let sum = if delta.is_nan() { base } else { base + delta };
+        sum.clamp(1.0, MAX_RESIZE_DIMENSION)
+    };
+    let target = (clamp_axis(from.0, dw), clamp_axis(from.1, dh));
+    let scale = rt.window_scale();
+    request_size(target);
+    rt.set_viewport(target, scale);
+}
+
+#[cfg(test)]
+#[path = "hosts_tests.rs"]
+mod tests;

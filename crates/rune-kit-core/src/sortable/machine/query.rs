@@ -1,11 +1,23 @@
 //! Read-only accessors and presentation geometry of [`SortableState`].
 
-use super::{AutoScrollConfig, SortablePhase, SortableState, SortableTarget};
+use super::{
+    AutoScrollConfig, SortableCancelXPolicy, SortableHitPolicy, SortablePhase, SortableState, SortableTarget,
+};
 
 impl SortableState {
     /// Current auto-scroll configuration.
     pub fn auto_scroll_config(&self) -> &AutoScrollConfig {
         &self.auto_scroll
+    }
+
+    /// Current horizontal cancel policy, if configured.
+    pub fn cancel_x_policy(&self) -> Option<SortableCancelXPolicy> {
+        self.cancel_x
+    }
+
+    /// Current vertical pointer hit-testing policy.
+    pub fn current_hit_policy(&self) -> SortableHitPolicy {
+        self.hit_policy
     }
 
     /// Current state-machine phase.
@@ -111,6 +123,19 @@ impl SortableState {
             && self.drop_onto.as_ref().is_some_and(|d| d.target_group.as_deref() == group && d.target_id == item_id)
     }
 
+    /// Current window-space pointer coordinate while pointer-dragging, if any.
+    pub(crate) fn pointer_drag_point(&self) -> Option<[f32; 2]> {
+        match &self.phase {
+            SortablePhase::PointerDragging { pointer, .. } => Some(*pointer),
+            _ => None,
+        }
+    }
+
+    /// Scroll offset recorded at the latest pointer drag update.
+    pub(crate) fn current_scroll_offset(&self) -> f32 {
+        self.current_scroll_offset
+    }
+
     /// Pointer travel `[dx, dy]` from the press point while pointer-dragging.
     pub fn pointer_delta(&self) -> Option<[f32; 2]> {
         match &self.phase {
@@ -147,6 +172,20 @@ impl SortableState {
         let x = pointer[0] - grab_offset[0];
         let y = pointer[1] - grab_offset[1];
         Some([if x.is_finite() { x } else { 0.0 }, if y.is_finite() { y } else { 0.0 }])
+    }
+
+    /// Locked horizontal window origin `x` for the floating ghost when horizontal axis lock is
+    /// enabled: the dragged item's left edge, falling back to `start_point[0] - grab_offset[0]`.
+    pub(crate) fn ghost_locked_x(&self) -> Option<f32> {
+        let SortablePhase::PointerDragging { start_point, grab_offset, .. } = &self.phase else {
+            return None;
+        };
+        let x = self
+            .dragged_rect
+            .filter(|r| r[0].is_finite() && r[2].is_finite() && r[2] > 0.0)
+            .map(|r| r[0])
+            .unwrap_or(start_point[0] - grab_offset[0]);
+        Some(if x.is_finite() { x } else { 0.0 })
     }
 
     /// Vertical displacement in points for the item at `(group, index)` during a

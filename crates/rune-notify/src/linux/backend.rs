@@ -1,11 +1,13 @@
 //! Connects to the notification portal or FDO daemon and sends notification requests.
 
 use super::{
-    PROBE_TIMEOUT, Post, classify_zbus_error, fdo_hints, portal_notification, publish_status, timeout,
+    DeliveredCallback, PROBE_TIMEOUT, Post, classify_zbus_error, fdo_hints, portal_notification,
+    publish_status, timeout,
 };
+use crate::caught;
 use crate::linux_format::{
-    BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, actions_for,
-    body_for, portal_probe_fallback, status_from_error_kind,
+    BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, ProbeOutcome,
+    actions_for, body_for, combine_sandboxed_probe, fdo_expire_timeout, portal_probe_fallback,
 };
 use std::time::Duration;
 use zbus::proxy::SignalStream;
@@ -63,14 +65,29 @@ async fn connect_fdo(
     Ok((proxy, signals, Caps::from_list(&caps)))
 }
 
-pub(super) async fn probe_fdo(conn: &Connection) -> (ActiveBackend, BackendStatus) {
+pub(super) struct ProbeResult {
+    pub(super) active: ActiveBackend,
+    pub(super) outcome: ProbeOutcome,
+    pub(super) portal_denied: bool,
+}
+
+pub(super) async fn probe_fdo(conn: &Connection) -> ProbeResult {
     match timeout(PROBE_TIMEOUT, Box::pin(connect_fdo(conn))).await {
-        Some(Ok((proxy, signals, caps))) => (
-            ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
-            BackendStatus::Ready,
-        ),
-        Some(Err(err)) => (ActiveBackend::None, status_from_error_kind(classify_zbus_error(&err))),
-        None => (ActiveBackend::None, BackendStatus::Unavailable),
+        Some(Ok((proxy, signals, caps))) => ProbeResult {
+            active: ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
+            outcome: ProbeOutcome::Ready,
+            portal_denied: false,
+        },
+        Some(Err(err)) => ProbeResult {
+            active: ActiveBackend::None,
+            outcome: ProbeOutcome::from_error_kind(classify_zbus_error(&err)),
+            portal_denied: false,
+        },
+        None => ProbeResult {
+            active: ActiveBackend::None,
+            outcome: ProbeOutcome::Transient,
+            portal_denied: false,
+        },
     }
 }
 
@@ -78,36 +95,53 @@ pub(super) async fn probe_backend(
     conn: &Connection,
     sandboxed: bool,
     portal_shown: Option<PortalShown>,
-) -> (ActiveBackend, BackendStatus) {
+) -> ProbeResult {
+    let mut portal_outcome = None;
     if sandboxed {
         match timeout(PROBE_TIMEOUT, Box::pin(connect_portal(conn))).await {
             Some(Ok((proxy, signals, version))) => {
-                return (
-                    ActiveBackend::Portal {
+                return ProbeResult {
+                    active: ActiveBackend::Portal {
                         proxy,
                         signals,
                         version,
                         shown: portal_shown.unwrap_or_else(PortalShown::new),
                     },
-                    BackendStatus::Ready,
-                );
+                    outcome: ProbeOutcome::Ready,
+                    portal_denied: false,
+                };
             }
             Some(Err(err)) => {
-                if portal_probe_fallback(classify_zbus_error(&err))
-                    == PortalProbeFallback::ReportDenied
-                {
-                    return (ActiveBackend::None, BackendStatus::Denied);
+                let kind = classify_zbus_error(&err);
+                if portal_probe_fallback(kind) == PortalProbeFallback::ReportDenied {
+                    return ProbeResult {
+                        active: ActiveBackend::None,
+                        outcome: ProbeOutcome::Denied,
+                        portal_denied: true,
+                    };
                 }
+                portal_outcome = Some(ProbeOutcome::from_error_kind(kind));
             }
-            None => {}
+            None => {
+                portal_outcome = Some(ProbeOutcome::Transient);
+            }
         }
     }
-    probe_fdo(conn).await
+    let mut result = probe_fdo(conn).await;
+    if let Some(portal) = portal_outcome {
+        result.outcome = combine_sandboxed_probe(portal, result.outcome);
+    }
+    result
 }
 
-fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {
+fn apply_rpc_error(active: &mut ActiveBackend, portal_denied: &mut bool, kind: DbusErrorKind) {
     match kind {
-        DbusErrorKind::AccessDenied => publish_status(BackendStatus::Denied),
+        DbusErrorKind::AccessDenied => {
+            if matches!(active, ActiveBackend::Portal { .. }) {
+                *portal_denied = true;
+            }
+            publish_status(BackendStatus::Denied);
+        }
         DbusErrorKind::ServiceUnavailable => {
             *active = ActiveBackend::None;
             publish_status(BackendStatus::Unavailable);
@@ -116,15 +150,18 @@ fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {
     }
 }
 
-pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
+pub(super) async fn handle_post(active: &mut ActiveBackend, portal_denied: &mut bool, post: Post) {
     let outcome = match active {
         ActiveBackend::None => return,
         ActiveBackend::Portal { proxy, version, shown, .. } => {
-            let notification = portal_notification(&post.n, *version);
-            let args = (post.n.id.as_str(), notification);
-            match timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await {
+            let res = {
+                let notification = portal_notification(&post.n, *version);
+                let args = (post.n.id.as_str(), notification);
+                timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await
+            };
+            match res {
                 Some(Ok(())) => {
-                    shown.record(post.n.id, post.n.info);
+                    shown.record_with_meta(post.n.id, post.n.group, post.n.title, post.n.info);
                     Some(Ok(()))
                 }
                 Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
@@ -132,23 +169,43 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
             }
         }
         ActiveBackend::Fdo { proxy, caps, shown, .. } => {
-            let replaces = shown.replaces_id(&post.n.id);
-            let actions = actions_for(&post.n, *caps);
-            let body = body_for(&post.n.body, *caps);
-            let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
-            let args = (
-                post.app_name.as_str(),
-                replaces,
-                post.app_icon.as_str(),
-                post.n.title.as_str(),
-                body.as_str(),
-                actions,
-                hints,
-                -1i32,
-            );
-            match timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await {
+            let res = {
+                let replaces = shown.replaces_id(&post.n.id);
+                let actions = actions_for(&post.n, *caps);
+                let body = body_for(&post.n.body, *caps);
+                let avatar_icon = if post.n.image.is_some() {
+                    post.n
+                        .avatar
+                        .as_ref()
+                        .and_then(crate::image::resolve_local_file_path)
+                        .and_then(|p| p.into_os_string().into_string().ok())
+                } else {
+                    None
+                };
+                let app_icon = avatar_icon.as_deref().unwrap_or(post.app_icon.as_str());
+                let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
+                let expire_timeout = fdo_expire_timeout(post.n.expires_after);
+                let args = (
+                    post.app_name.as_str(),
+                    replaces,
+                    app_icon,
+                    post.n.title.as_str(),
+                    body.as_str(),
+                    actions,
+                    hints,
+                    expire_timeout,
+                );
+                timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await
+            };
+            match res {
                 Some(Ok(server)) => {
-                    shown.record(post.n.id, server, post.n.info);
+                    shown.record_with_meta(
+                        post.n.id,
+                        server,
+                        post.n.group,
+                        post.n.title,
+                        post.n.info,
+                    );
                     Some(Ok(()))
                 }
                 Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
@@ -157,13 +214,22 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
         }
     };
     match outcome {
-        Some(Ok(())) => publish_status(BackendStatus::Ready),
-        Some(Err(kind)) => apply_rpc_error(active, kind),
+        Some(Ok(())) => {
+            if matches!(active, ActiveBackend::Portal { .. }) {
+                *portal_denied = false;
+            }
+            publish_status(BackendStatus::Ready);
+        }
+        Some(Err(kind)) => apply_rpc_error(active, portal_denied, kind),
         None => {}
     }
 }
 
-pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) {
+pub(super) async fn handle_remove(
+    active: &mut ActiveBackend,
+    portal_denied: &mut bool,
+    ids: Vec<String>,
+) {
     let mut rpc_err = None;
     match active {
         ActiveBackend::None => return,
@@ -203,6 +269,69 @@ pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) 
         }
     }
     if let Some(kind) = rpc_err {
-        apply_rpc_error(active, kind);
+        apply_rpc_error(active, portal_denied, kind);
     }
+}
+
+pub(super) async fn handle_remove_group(
+    active: &mut ActiveBackend,
+    portal_denied: &mut bool,
+    group: String,
+) {
+    let mut rpc_err = None;
+    match active {
+        ActiveBackend::None => return,
+        ActiveBackend::Portal { proxy, shown, .. } => {
+            for id in shown.group_ids(&group) {
+                match timeout(
+                    RPC_TIMEOUT,
+                    proxy.call::<_, _, ()>("RemoveNotification", &(id.as_str(),)),
+                )
+                .await
+                {
+                    Some(Ok(())) => shown.remove(&id),
+                    Some(Err(err)) => {
+                        let kind = classify_zbus_error(&err);
+                        if kind != DbusErrorKind::Other {
+                            rpc_err = Some(kind);
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        ActiveBackend::Fdo { proxy, shown, .. } => {
+            for (id, server) in shown.group_members(&group) {
+                match timeout(
+                    RPC_TIMEOUT,
+                    proxy.call::<_, _, ()>("CloseNotification", &(server,)),
+                )
+                .await
+                {
+                    Some(Ok(())) => shown.remove_entry(&id, server),
+                    Some(Err(err)) => {
+                        let kind = classify_zbus_error(&err);
+                        if kind != DbusErrorKind::Other {
+                            rpc_err = Some(kind);
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    if let Some(kind) = rpc_err {
+        apply_rpc_error(active, portal_denied, kind);
+    }
+}
+
+pub(super) fn handle_delivered(active: &ActiveBackend, cb: DeliveredCallback) {
+    let list = match active {
+        ActiveBackend::None => Vec::new(),
+        ActiveBackend::Portal { shown, .. } => shown.delivered(),
+        ActiveBackend::Fdo { shown, .. } => shown.delivered(),
+    };
+    caught("a delivered-notifications callback", (), || cb(list));
 }

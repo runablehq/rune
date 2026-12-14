@@ -50,6 +50,7 @@ pub(crate) mod remote_notification;
 mod remote_notification_tests;
 mod requests;
 mod run;
+pub(crate) mod saved_state;
 pub(crate) mod service;
 #[cfg(test)]
 mod service_tests;
@@ -61,18 +62,22 @@ pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
+pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
-pub use web::{GpuFallback, GpuFallbackStage};
+pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
-
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) use web_island::RedrawKey;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))] pub(crate) use web_island::{WebWindowEventTarget, classify_web_window_event};
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
-pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
+pub(crate) use requests::{window_request_order, Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
+pub(crate) use saved_state::SavedStateHooks;
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
 pub(crate) use web::normalize_test_id_attribute;
@@ -85,6 +90,9 @@ pub(crate) type OnWindow = Box<dyn FnMut(&crate::WindowHandle)>;
 /// `App::on_display_close`'s hook, run once on the UI thread before the event loop drops windows
 /// and closes the native display connection.
 pub(crate) type OnDisplayClose = Box<dyn FnOnce()>;
+/// Default key identifying an app's primary window when [`App::window_key`] is unset.
+pub(crate) const DEFAULT_WINDOW_KEY: &str = "main";
+
 /// `App::on_displays`'s hook, run on the UI thread whenever connected displays change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
@@ -111,6 +119,8 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) prewarm_effects_explicit: bool,
     pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
@@ -139,6 +149,7 @@ pub struct App<S: 'static> {
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
@@ -158,6 +169,8 @@ pub struct App<S: 'static> {
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) redraw_key: Option<RedrawKey<S>>,
     pub(crate) on_window: Option<OnWindow>,
     pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
@@ -193,6 +206,7 @@ pub struct App<S: 'static> {
     pub(crate) windows_window: crate::WindowsWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
+    pub(crate) system_chrome: crate::SystemChrome,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) confirm_leave: bool,
     pub(crate) color_scheme: crate::ColorScheme,
@@ -207,9 +221,12 @@ pub struct App<S: 'static> {
     pub(crate) wide_color_depth: crate::WideColorDepth,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
+    pub(crate) window_key: Option<String>,
     pub(crate) canvas_id: Option<String>,
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
@@ -226,6 +243,9 @@ pub struct App<S: 'static> {
     /// `App::font_url_later`'s fonts, which a web app fetches after its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) late_font_urls: Vec<String>,
+    /// `App::font_url_on_demand` / `App::font_url_for` fonts, fetched on web only when needed.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(crate) float_on_open: bool,
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -248,9 +268,12 @@ pub struct App<S: 'static> {
     pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
     pub(crate) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) inspect_socket: Option<String>,
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
+    pub(crate) saved_state: SavedStateHooks<S>,
 }
 
 impl<S: 'static> App<S> {
@@ -275,6 +298,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_effects_explicit: false,
             prewarm_shaders: Vec::new(),
             accessory: false,
             standard_menus: false,
@@ -296,6 +320,7 @@ impl<S: 'static> App<S> {
             on_open_files: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: service::ServiceHandlers::default(),
             on_remote_notification_token: None,
             on_remote_notification: None,
@@ -308,6 +333,7 @@ impl<S: 'static> App<S> {
             web_overlays: Vec::new(),
             windows: Vec::new(),
             web_islands: Vec::new(),
+            redraw_key: None,
             on_window: None,
             on_window_released: None,
             on_ready: None,
@@ -334,6 +360,7 @@ impl<S: 'static> App<S> {
             windows_window: crate::WindowsWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
+            system_chrome: crate::SystemChrome::default(),
             confirm_leave: false,
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
@@ -342,9 +369,11 @@ impl<S: 'static> App<S> {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),
+            window_key: None,
             canvas_id: None,
             full_viewport: false,
             fit_content_height: false,
@@ -358,6 +387,8 @@ impl<S: 'static> App<S> {
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             late_font_urls: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            on_demand_fonts: Vec::new(),
             float_on_open: false,
             app_id: None,
             flash_wait: None,
@@ -369,9 +400,27 @@ impl<S: 'static> App<S> {
             settle_ready: None,
             frame_sink: None,
             gpu_frame_sink: None,
+            inspect_socket: None,
             #[cfg(debug_assertions)]
             dev_state: None,
+            saved_state: SavedStateHooks::with_staged_root(),
         }
+    }
+
+    /// Creates an [`App`] from `spec`, building the first state with `init` instead of
+    /// [`AppSpec::init`].
+    ///
+    /// Unlike [`AppSpec::init`] (`fn() -> S`), `init` may capture and move non-`Copy` handles
+    /// created before `App::run` (such as channels, observers, or frame gates) into `S` without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    /// Equivalent to `App::new(spec).init(init)`.
+    pub fn new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self {
+        Self::new(spec).init(init)
+    }
+
+    /// Resolved key for this app's primary window (`App::window_key`, defaulting to `"main"`).
+    pub(crate) fn primary_window_key(&self) -> &str {
+        self.window_key.as_deref().unwrap_or(DEFAULT_WINDOW_KEY)
     }
 
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
@@ -389,6 +438,9 @@ impl<S: 'static> App<S> {
             }
             if spec.runtime.script_fallbacks.is_empty() {
                 spec.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
+            }
+            if spec.runtime.family_features.is_empty() {
+                spec.runtime.family_features = self.runtime.family_features.clone();
             }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
@@ -423,6 +475,7 @@ impl<S: 'static> App<S> {
             families: self.spec.families,
             emoji_family: self.runtime.emoji_family.clone(),
             script_fallbacks: self.runtime.script_fallbacks.clone(),
+            family_features: self.runtime.family_features.clone(),
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,
@@ -587,6 +640,13 @@ impl<S: 'static> App<S> {
     }
 }
 
+mod memory;
+pub use memory::{
+    IslandMemory, IslandMemorySharing, RuntimeMemory, SharedIslandMemory, SurfaceConfigSummary,
+};
+
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]

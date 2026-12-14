@@ -4,31 +4,6 @@
 use super::*;
 
 impl Scene {
-    /// Maximum concurrent presence transitions (`Transition::blur`) allowed to run Gaussian
-    /// blur layers at once. Entrances, exits, or revives starting while the budget is full keep
-    /// their opacity, scale, offset, and reveal motion intact and drop only their transient blur
-    /// (decided once at transition start, so elements never flicker mid-animation). Explicit
-    /// `El::blur` (`prop::BLUR`) is unaffected.
-    pub const MAX_CONCURRENT_PRESENCE_BLURS: usize = 8;
-
-    /// Number of currently in-flight presence transitions (`Entering` or `Exiting`) carrying a
-    /// non-zero Gaussian blur effect.
-    #[inline]
-    pub fn active_presence_blurs(&self) -> usize {
-        self.presences.active_blurs()
-    }
-
-    /// Whether a presence transition (or `slot` transitioning in place) may carry a Gaussian blur
-    /// without exceeding [`Self::MAX_CONCURRENT_PRESENCE_BLURS`].
-    #[inline]
-    pub(super) fn can_admit_presence_blur(&self, slot: Option<usize>) -> bool {
-        let other_blurs = self
-            .presences
-            .active_blurs()
-            .saturating_sub(usize::from(slot.is_some_and(|i| self.presence_has_active_blur(i))));
-        other_blurs < Self::MAX_CONCURRENT_PRESENCE_BLURS
-    }
-
     /// A keyed node appears. On `Mount::Animated` it enters with its transition's insertion
     /// effect; on `Mount::Initial` (or under an entering ancestor when it uses only the plain
     /// default fade, or under an exiting ancestor) it rides without playing its own entrance.
@@ -42,6 +17,190 @@ impl Scene {
         self.insert_delayed(id, spec, mount, 0.0);
     }
 
+    /// Returns the internal node slot for `id` if mounted in this scene, allowing tree-order
+    /// callers to pass it directly to [`Self::insert_resting_child`] for descendants.
+    #[inline]
+    pub fn slot_of(&self, id: NodeId) -> Option<u32> {
+        self.index.get(&id.0).copied()
+    }
+
+    /// Fast-path mount for a brand-new resting node (`Mount::Initial`, `delay = 0.0`) whose parent
+    /// slot hint in [`Scene`] is already known from [`Self::slot_of`] or an earlier call, returning
+    /// the newly allocated slot `u32` for descendants.
+    ///
+    /// `parent_slot` is validated against `parent`'s [`NodeId`] (falling back to an index lookup on
+    /// mismatch) so free-list reuse or compaction can never alias another parent. Produces
+    /// bit-for-bit identical [`Scene`] state to [`Self::insert_delayed`] with `Mount::Initial` and
+    /// `delay = 0.0`, followed by [`Self::set_ride_trailing`] and [`Self::set_ride_vertical`]. If
+    /// `id` is already mounted or a custom transition mounts while another presence transition is
+    /// active, falls back to [`Self::insert_delayed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_resting_child(
+        &mut self,
+        id: NodeId,
+        parent: Option<NodeId>,
+        parent_slot: Option<u32>,
+        frame: Rect,
+        opacity: f32,
+        radius: Corners,
+        fill: Color,
+        transition: Option<Transition>,
+        ride_trailing: bool,
+        ride_vertical: f32,
+    ) -> u32 {
+        let parent = self.resolve_active_parent(parent, parent_slot);
+        if transition.is_some() && self.presences.live_len() > 0 {
+            return self.insert_resting_fallback(
+                id,
+                parent,
+                frame,
+                opacity,
+                radius,
+                fill,
+                transition,
+                ride_trailing,
+                ride_vertical,
+            );
+        }
+        let inserted = match self.index.entry(id.0) {
+            std::collections::hash_map::Entry::Occupied(_) => None,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                let (transition_id, presence, custom_anchor, custom_reveal) = match transition {
+                    None => (
+                        self.transitions.intern_default_fresh(id),
+                        PresenceSlot::LandedTransition,
+                        None,
+                        None,
+                    ),
+                    Some(t) => {
+                        let tid = self.transitions.intern(id, t);
+                        let ins = t.insertion.kit_rules(false);
+                        let pres = if storage::fx_bits_eq(&phase::fx_of(&ins), &phase::FX_ID) {
+                            PresenceSlot::LandedIdentity
+                        } else {
+                            PresenceSlot::LandedTransition
+                        };
+                        let anc = (!is_default_anchor(ins.anchor)).then_some(ins.anchor);
+                        (tid, pres, anc, ins.reveal)
+                    }
+                };
+                let visual = self.visuals.intern_fresh(id, radius, fill);
+                let mut node = Node {
+                    id,
+                    parent,
+                    first_child: NONE,
+                    last_child: NONE,
+                    next_sibling: NONE,
+                    prev_sibling: NONE,
+                    frame,
+                    opacity,
+                    transition: transition_id,
+                    visual,
+                    presence,
+                    generation: 0,
+                    hot_slot: NONE,
+                    track_mask: 0,
+                    node_flags: FLAG_ALIVE,
+                    world: Rect::ZERO,
+                    origin: Vec2::ZERO,
+                    last: LastPose::NONE,
+                };
+                if ride_trailing {
+                    node.set_ride_trailing(true);
+                }
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.nodes[i as usize] = node;
+                        self.rests[i as usize] = REST_ZERO;
+                        i
+                    }
+                    None => {
+                        self.nodes.push(node);
+                        self.rests.push(REST_ZERO);
+                        (self.nodes.len() - 1) as u32
+                    }
+                };
+                // Link as the last child (siblings keep insertion order).
+                let tail = if parent == NONE { self.root_tail } else { self.nodes[parent as usize].last_child };
+                self.nodes[i as usize].prev_sibling = tail;
+                if tail == NONE {
+                    if parent == NONE {
+                        self.root_head = i;
+                    } else {
+                        self.nodes[parent as usize].first_child = i;
+                    }
+                } else {
+                    self.nodes[tail as usize].next_sibling = i;
+                }
+                if parent == NONE {
+                    self.root_tail = i;
+                } else {
+                    self.nodes[parent as usize].last_child = i;
+                }
+                entry.insert(i);
+                Some((i, custom_anchor, custom_reveal))
+            }
+        };
+        let Some((i, custom_anchor, custom_reveal)) = inserted else {
+            return self.insert_resting_fallback(
+                id,
+                parent,
+                frame,
+                opacity,
+                radius,
+                fill,
+                transition,
+                ride_trailing,
+                ride_vertical,
+            );
+        };
+        if let Some(a) = custom_anchor {
+            self.set_node_anchor(i as usize, a);
+        }
+        if custom_reveal.is_some() {
+            self.set_node_reveal(i as usize, custom_reveal);
+        }
+        let rv = if ride_vertical.is_finite() { ride_vertical.clamp(0.0, 1.0) } else { 0.0 };
+        if rv != 0.0 {
+            self.set_node_ride_vertical(i as usize, rv);
+        }
+        self.order_dirty = true;
+        self.mark_dirty(i as usize);
+        if self.store.has(id, prop::PRESENCE) {
+            self.track_set(i as usize, prop::PRESENCE, 1.0);
+        }
+        i
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_resting_fallback(
+        &mut self,
+        id: NodeId,
+        parent: u32,
+        frame: Rect,
+        opacity: f32,
+        radius: Corners,
+        fill: Color,
+        transition: Option<Transition>,
+        ride_trailing: bool,
+        ride_vertical: f32,
+    ) -> u32 {
+        let mut spec = NodeSpec::new(frame).opacity(opacity).radius(radius).fill(fill);
+        if parent != NONE {
+            spec = spec.parent(self.nodes[parent as usize].id);
+        }
+        if let Some(t) = transition {
+            spec = spec.transition(t);
+        }
+        self.insert_delayed(id, spec, Mount::Initial, 0.0);
+        self.set_ride_trailing(id, ride_trailing);
+        self.set_ride_vertical(id, ride_vertical);
+        self.index.get(&id.0).copied().unwrap_or(NONE)
+    }
+
     /// [`insert`](Self::insert), with a new node's entrance held `delay` seconds of its own
     /// clock: it waits whole at its insertion effect (offset, scale, blur, opacity and reveal
     /// together), then plays the entrance on the transition's enter spring. A node that mounts
@@ -50,7 +209,7 @@ impl Scene {
     /// once if its insertion effect is invisible, or else leaves from that effect.
     pub fn insert_delayed(&mut self, id: NodeId, spec: NodeSpec, mount: Mount, delay: f32) {
         self.bump_mutation_gen();
-        if let Some(i) = self.slot(id) {
+        if let Some(i) = self.active_or_promote(id) {
             self.set_node_transition(i, spec.transition);
             let exiting = self.presence_exiting(i);
             if exiting && mount == Mount::Initial {
@@ -73,7 +232,7 @@ impl Scene {
         }
         // A parent removed since the app asked to insert: the node roots, as it would have on
         // its own, rather than aborting the app for a stale id.
-        let parent = match spec.parent.and_then(|p| self.slot(p)) {
+        let parent = match spec.parent.and_then(|p| self.active_or_promote(p)) {
             Some(i) => i as u32,
             None => NONE,
         };
@@ -155,13 +314,6 @@ impl Scene {
                 rides_parent = true;
             }
         }
-        if mount == Mount::Animated
-            && !rides_parent
-            && ins.blur > 0.0
-            && !self.can_admit_presence_blur(None)
-        {
-            ins.blur = 0.0;
-        }
         // An entrance that changes nothing on screen (an identity insertion) has nothing to play.
         let animate = mount == Mount::Animated && !rides_parent && !ins.shows_nothing();
         let mut entrance = Anim { delay: total_delay, ..base_enter };
@@ -238,10 +390,14 @@ impl Scene {
     /// leaves with, and how it enters if it revives. An entrance already running keeps its look;
     /// an exiting node keeps the transition it is leaving with.
     pub fn set_transition(&mut self, id: NodeId, transition: Transition) {
-        if let Some(i) = self.slot(id)
-            && !self.presence_exiting(i)
-        {
-            self.set_node_transition(i, transition);
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => {
+                if !self.presence_exiting(i) {
+                    self.set_node_transition(i, transition);
+                }
+            }
+            Some(SlotRef::Resting(r)) => self.set_resting_transition(r, transition),
+            None => {}
         }
     }
 
@@ -376,17 +532,14 @@ impl Scene {
     /// entering ignores the delay so it does not freeze mid-entrance, and re-inserting while it
     /// waits cancels the exit cleanly.
     pub fn remove_delayed(&mut self, id: NodeId, delay: f32) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(i) = self.active_or_promote(id) else { return };
         if self.presence_exiting(i) {
             return;
         }
         self.bump_mutation_gen();
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let mut rem = self.node_transition(i).removal.kit_rules(true);
-        if rem.blur > 0.0 && !self.can_admit_presence_blur(Some(i)) {
-            rem.blur = 0.0;
-        }
+        let rem = self.node_transition(i).removal.kit_rules(true);
         let extra_delay = if self.presence_entering(i) || !delay.is_finite() {
             0.0
         } else {
@@ -421,8 +574,10 @@ impl Scene {
     /// The app removed a keyed node with no exit: it and its subtree unmount now and are reported
     /// in the next frame's `exited`.
     pub fn unmount(&mut self, id: NodeId) {
-        if let Some(i) = self.slot(id) {
-            self.remove_now(i);
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.remove_now(i),
+            Some(SlotRef::Resting(r)) => self.remove_resting_node(r),
+            None => {}
         }
     }
 
@@ -451,7 +606,7 @@ impl Scene {
     /// A present node enters again from nothing, as if just mounted: one nobody saw that a
     /// change brings into view.
     pub fn reenter(&mut self, id: NodeId) {
-        if let Some(i) = self.slot(id)
+        if let Some(i) = self.active_or_promote(id)
             && self.presence_resting(i)
         {
             self.bump_mutation_gen();
@@ -466,10 +621,7 @@ impl Scene {
     fn revive(&mut self, i: usize) {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let mut ins = self.node_transition(i).insertion.kit_rules(false);
-        if ins.blur > 0.0 && !self.can_admit_presence_blur(Some(i)) {
-            ins.blur = 0.0;
-        }
+        let ins = self.node_transition(i).insertion.kit_rules(false);
         let mut entrance = self.enter_anim(i);
         if !ins.is_opacity_only() {
             entrance.preserve_reduced_easing = false;

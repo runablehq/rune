@@ -115,7 +115,7 @@ fn rest_forgets_unshown_live_slots_and_animation_starts_on_shared_pages() {
     let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
     let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
     let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
-    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb }));
+    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb, opaque: false }));
 
     // Frame 0: draw all three on page 0.
     let pin = atlas.place(&persistent, [32.0; 2]).unwrap();
@@ -341,7 +341,8 @@ fn mid_frame_resize_keeps_first_draw_and_reclaims_old_rect_next_frame() {
 #[test]
 fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_reclaims_after_shrink() {
     for &(w, h, label) in &[(900u32, 900u32, "900x900 shelf"), (1200u32, 1200u32, "1200x1200 standalone")] {
-        let count = IMAGE_ATLAS_MAX_PAGES + 4;
+        let overflow = (IMAGE_ATLAS_MAX_PAGES / 2).clamp(1, 4);
+        let count = IMAGE_ATLAS_MAX_PAGES + overflow;
         let imgs: Vec<Pixels> = (0..count)
             .map(|i| {
                 let p = Pixels::new();
@@ -360,7 +361,6 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
 
         // Steady state: all 20 images remain shown across 5 consecutive frames.
         for frame in 1..=5usize {
-            #[cfg(debug_assertions)]
             let copies_before = atlas.copies;
             let mut moved = 0usize;
             let mut rows_copied = 0usize;
@@ -375,10 +375,7 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
             }
             let dirty_pages = atlas.pages.iter().filter(|p| p.dirty.is_some()).count();
             let bytes_copied = rows_copied * (w as usize) * 4;
-            #[cfg(debug_assertions)]
             let copies_delta = atlas.copies - copies_before;
-            #[cfg(not(debug_assertions))]
-            let copies_delta = if rows_copied > 0 { 1 } else { 0 };
             assert_eq!(atlas.pages.len(), count, "{label} frame {frame}: page count stays stable");
             assert_eq!(moved, 0, "{label} frame {frame}: no steady-state overflow slot may move");
             assert_eq!(copies_delta, 0, "{label} frame {frame}: steady-state overflow must not re-copy slots on CPU");
@@ -387,8 +384,9 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
             atlas.end_frame();
         }
 
-        // Shrink visible set to IMAGE_ATLAS_MAX_PAGES (keep 6 from 0..10 + the 4 overflow images 10..14).
-        let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+        // Shrink visible set to IMAGE_ATLAS_MAX_PAGES (keep head pages + all overflow images).
+        let keep_head = IMAGE_ATLAS_MAX_PAGES - overflow;
+        let kept: Vec<usize> = (0..keep_head).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
         for &i in &kept {
             assert!(atlas.place(&imgs[i], [w as f32, h as f32]).is_some());
         }
@@ -436,7 +434,7 @@ fn gpu_backing_holds_zero_cpu_page_bytes_and_uploads_dirty_rects_and_full_rebuil
     let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
     let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
     let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
-    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb }));
+    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb, opaque: false }));
     let tall = Pixels::new();
     tall.set(256, 200, [70, 80, 90, 255].repeat(256 * 200));
     let standalone = Pixels::new();
@@ -620,7 +618,7 @@ fn held_confirms_unchanged_still_and_rejects_updates_eviction_relocate_and_anima
     let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
     let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
     let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
-    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb }));
+    anim.store_mips(Arc::new(crate::Decoded { mips: f0, blocks: None, motion: Some(Box::new(motion)), intrinsic: None, gamut: crate::ColorGamut::Srgb, opaque: false }));
     let (_, next_anim, held_anim) = atlas.place_at_filtered_held(&anim, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
     assert!(next_anim.is_some());
     assert_eq!(held_anim, None, "animated image must not return Held");
@@ -846,7 +844,7 @@ fn static_rgba_fast_path_invalidates_on_eviction_mutation_resize_gamut_and_reloc
 
         // 8. Transitioning Rgba -> Mips bumps generation and disables static_rgba fast path.
         let mips = crate::mip_chain(32, 32, &[11, 22, 33, 255].repeat(32 * 32)).unwrap().mips;
-        px.store_mips(Arc::new(crate::Decoded { mips, blocks: None, motion: None, intrinsic: None, gamut: crate::ColorGamut::Srgb }));
+        px.store_mips(Arc::new(crate::Decoded { mips, blocks: None, motion: None, intrinsic: None, gamut: crate::ColorGamut::Srgb, opaque: false }));
         let p_mip = atlas.place(&px, [32.0, 32.0]).expect("after store_mips");
         assert!(p_mip.premultiplied, "Mips placement must report premultiplied=true");
         assert_eq!(atlas.frame_locks, 9);

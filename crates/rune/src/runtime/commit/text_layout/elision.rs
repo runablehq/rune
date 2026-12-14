@@ -48,7 +48,7 @@ impl Elision {
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
-        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail + (i - self.after()) }
+        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail.saturating_add(i - self.after()) }
     }
 
     /// The drawn byte at content byte `i`. A hidden byte lands before the ellipsis, or after it
@@ -111,20 +111,20 @@ impl Elision {
         } else if start < after {
             self.head
         } else {
-            self.tail + (start - after)
+            self.tail.saturating_add(start - after)
         };
         let b = if end <= self.head {
             end
         } else if end <= after {
             self.tail
         } else {
-            self.tail + (end - after)
+            self.tail.saturating_add(end - after)
         };
         (a, b.max(a))
     }
 
     /// The ellipsis string inserted between `content[..head]` and `content[tail..]`.
-    pub(crate) fn ellipsis_str<'a>(self, spec: &'a TextSpec) -> &'a str {
+    pub(crate) fn ellipsis_str(self, spec: &TextSpec) -> &str {
         if self.ellipsis_len == 0 {
             ""
         } else if self.ascii_ellipsis {
@@ -383,6 +383,21 @@ impl Elision {
         }
     }
 
+    /// Maps a collapsed caret byte offset onto the drawn (elided) string, returning `None` when
+    /// the caret lies inside the hidden elided cut.
+    pub(crate) fn caret_byte(self, at: usize, content_len: usize) -> Option<usize> {
+        if self.head == self.tail {
+            return Some(at.min(content_len));
+        }
+        if self.head > 0 && at <= self.head {
+            Some(at)
+        } else if self.tail < content_len && at >= self.tail {
+            Some(self.after() + (at - self.tail))
+        } else {
+            None
+        }
+    }
+
     /// `highlights` moved onto the drawn string.
     pub(in crate::runtime) fn highlights(self, highlights: &[crate::text::TextHighlight]) -> Vec<crate::text::TextHighlight> {
         highlights.iter().filter_map(|h| {
@@ -490,7 +505,7 @@ impl CutScratch {
         if spec.cold.live.is_some() {
             text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align)
         } else {
-            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, true)
+            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, false)
         }
     }
 }

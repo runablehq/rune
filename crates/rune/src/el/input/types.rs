@@ -1,4 +1,4 @@
-//! HTML `inputmode` and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
+//! HTML `inputmode`, `enterkeyhint`, and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
 
 use super::*;
 
@@ -112,6 +112,37 @@ html_token_enum! {
         StreetAddress => "street-address",
         /// Postal or ZIP code (`autocomplete="postal-code"`).
         PostalCode => "postal-code",
+    }
+
+    /// Action label hint for the virtual keyboard's Enter / Return key ([`El::enter_key_hint`]),
+    /// following HTML's `enterkeyhint` attribute.
+    ///
+    /// Defaults to `None`. On the web, [`InputMode::Search`] implies `enterkeyhint="search"` when
+    /// no explicit hint is set, while an explicit `enter_key_hint` overrides it (on both plain and
+    /// [`secure`](El::secure) fields).
+    ///
+    /// ```
+    /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let composer = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .enter_key_hint(EnterKeyHint::Send);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum EnterKeyHint ("The corresponding HTML `enterkeyhint` attribute value.") {
+        /// Inserts a new line (`enterkeyhint="enter"`).
+        Enter => "enter",
+        /// Finishes editing and closes the virtual keyboard (`enterkeyhint="done"`).
+        Done => "done",
+        /// Navigates to the entered target or URL (`enterkeyhint="go"`).
+        Go => "go",
+        /// Moves focus to the next field (`enterkeyhint="next"`).
+        Next => "next",
+        /// Moves focus to the previous field (`enterkeyhint="previous"`).
+        Previous => "previous",
+        /// Submits a search query (`enterkeyhint="search"`).
+        Search => "search",
+        /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
+        Send => "send",
     }
 }
 
@@ -287,6 +318,9 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
+    /// concealed ranges and active IME preedit.
+    pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
@@ -295,6 +329,8 @@ pub struct InputSpec {
     pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     /// [`El::no_wrap_range`] / [`El::no_wrap_ranges`] ranges over `edit.text`, mapped onto the drawn text.
     pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    /// [`El::span_family`] / [`El::span_style`] overrides over `edit.text`, mapped onto the drawn text.
+    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -325,6 +361,12 @@ pub struct InputSpec {
     pub(crate) reveal_caret_on_focus: bool,
     /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
     pub(crate) select_all_on_focus: bool,
+    /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
+    pub(crate) drag_selection: bool,
+    /// [`El::accepts_text_drop`]: built-in plain-text drag-and-drop insertion into this field.
+    pub(crate) accepts_text_drop: bool,
+    /// [`El::multi_caret_click`]: modifier key mode for additive pointer multi-caret clicks/drags.
+    pub(crate) multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -333,13 +375,34 @@ pub struct InputSpec {
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
+    /// [`El::enter_key_hint`]: virtual keyboard Enter/Return key action hint (HTML `enterkeyhint`).
+    pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
+    /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
+    /// own `TextEdit::substitutions` untouched, off by default).
+    pub(crate) substitutions_override: Option<crate::edit::TextSubstitutions>,
+    /// Optional per-field text replacement entries applied ahead of system text replacements.
+    pub(crate) text_replacements: Option<std::sync::Arc<[crate::edit::TextReplacement]>>,
     /// [`El::text_geometry`]: where the app draws the field's characters.
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl InputSpec {
+    /// Effective text-substitution flags after enforcing automatic suppression on secure/password
+    /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+    #[inline]
+    pub(crate) fn effective_substitutions(
+        &self,
+        model: crate::edit::TextSubstitutions,
+    ) -> crate::edit::TextSubstitutions {
+        if self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            return crate::edit::TextSubstitutions::NONE;
+        }
+        self.substitutions_override.unwrap_or(model)
+    }
+
     #[inline]
     pub(crate) fn has_pixel_closures(&self) -> bool {
         self.pill_image.is_some() || self.pill_inline_image.is_some()
@@ -413,6 +476,113 @@ impl InputSpec {
                 !self.is_spellcheck_skipped(a, b) && pause_caret.is_none_or(|c| c < a || c > b)
             })
             .collect()
+    }
+}
+
+/// Modifier key mode for adding or toggling carets with a pointer click in a [`text_input`]
+/// ([`El::multi_caret_click`]).
+///
+/// Defaults to [`MultiCaretClick::Off`] on plain text fields and [`MultiCaretClick::Primary`] on
+/// code editors. Accepts `bool` via `From<bool>` (`false => Off`, `true => Primary`).
+///
+/// ```
+/// # use rune::{MultiCaretClick, TextEdit, TextStyle, text_input};
+/// # let edit = TextEdit::default();
+/// let field = text_input(&edit, TextStyle::new(14.0, 400.0))
+///     .multi_caret_click(MultiCaretClick::Primary);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MultiCaretClick {
+    /// Pointer clicks always replace the selection (default for ordinary text fields).
+    #[default]
+    Off,
+    /// Primary modifier + click (`⌘+click` on macOS, `Ctrl+click` on Windows and Linux) adds a
+    /// caret or toggles an existing collapsed caret off.
+    Primary,
+    /// `Alt+click` (`Option+click` on macOS) adds a caret or toggles an existing collapsed caret
+    /// off.
+    Alt,
+}
+
+impl From<bool> for MultiCaretClick {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Primary } else { Self::Off }
+    }
+}
+
+impl InputSpec {
+    pub(crate) fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
+        Self {
+            animate_layout: false,
+            edit,
+            placeholder: String::new(),
+            placeholder_color: Color::WHITE.alpha(0.4),
+            placeholder_style: None,
+            caret: Color::WHITE,
+            selection: DEFAULT_SELECTION,
+            single_line: false,
+            input_budget: None,
+            placeholder_inked: false,
+            caret_inked: false,
+            caret_blink: true,
+            caret_style: None,
+            selection_inked: false,
+            model_flags,
+            revealed_override: None,
+            line_home_end_override: None,
+            return_inserts_newline_override: None,
+            concealed_override: None,
+            replacements_override: None,
+            byte_order_override: None,
+            decorations: Vec::new(),
+            decoration_strikes: Vec::new(),
+            decoration_double_strikes: Vec::new(),
+            decoration_double_underlines: Vec::new(),
+            decoration_overlines: Vec::new(),
+            decoration_lines: Vec::new(),
+            highlights: Vec::new(),
+            line_fills: Vec::new(),
+            line_widgets: Vec::new(),
+            line_layouts: Vec::new(),
+            no_wrap_ranges: Vec::new(),
+            span_styles: Vec::new(),
+            rich_style: crate::edit::RichStyle::default(),
+            code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
+            pill_icon: None,
+            pill_image: None,
+            pill_inline_image: None,
+            pill_style: None,
+            pill_copy_text: None,
+            on_pill_press: None,
+            on_pill_secondary: None,
+            on_input_press: None,
+            access: None,
+            submit: None,
+            key: None,
+            change: None,
+            selection_change: None,
+            paste: None,
+            copy: None,
+            field_menu: None,
+            field_menu_disabled: false,
+            spellcheck: false,
+            spellcheck_skip: Vec::new(),
+            reveal_caret_on_focus: false,
+            select_all_on_focus: false,
+            drag_selection: true,
+            accepts_text_drop: true,
+            multi_caret_click: MultiCaretClick::Off,
+            read_only: false,
+            local_only: false,
+            selection_style: None,
+            input_mode: InputMode::Text,
+            enter_key_hint: None,
+            autofill: None,
+            substitutions_override: None,
+            text_replacements: None,
+            geometry: None,
+        }
     }
 }
 

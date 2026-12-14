@@ -35,6 +35,7 @@ fn long_html_paragraph() -> String {
 #[derive(Clone)]
 struct NativeHtmlState {
     views: Rc<Cell<u64>>,
+    bar: Rc<RefCell<Option<Rc<Bar>>>>,
     clicks: Vec<usize>,
     paragraph: String,
     style: ScrollBarStyle,
@@ -46,6 +47,7 @@ impl NativeHtmlState {
     fn new(style: ScrollBarStyle, dir: Direction, retained: bool) -> Self {
         Self {
             views: Rc::new(Cell::new(0)),
+            bar: Rc::new(RefCell::new(None)),
             clicks: Vec::new(),
             paragraph: long_html_paragraph(),
             style,
@@ -57,6 +59,7 @@ impl NativeHtmlState {
 
 fn native_html_view(s: &NativeHtmlState, _: &mut Cx<NativeHtmlState>) -> El {
     s.views.set(s.views.get() + 1);
+    *s.bar.borrow_mut() = Some(kept("#0/html-scroller-scroll-area"));
     let rows = (0..28usize).map(|i| {
         let bg = if i % 2 == 0 { ROW_EVEN } else { ROW_ODD };
         row()
@@ -99,7 +102,7 @@ fn native_html_view(s: &NativeHtmlState, _: &mut Cx<NativeHtmlState>) -> El {
 
     if s.retained {
         let spec = RetainedLayerSpec::new(RetainedLayerId(1))
-            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2_400.0), 0.0));
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 4_000.0), 0.0));
         scroller = scroller.retained_layer(spec);
     }
 
@@ -153,7 +156,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
         let _ = rt.present_arm_pose_headless(target_px).expect("revealed vertical native bar must arm PoseOnly");
         let views_before = rt.state.views.get();
 
-        for (step, dy) in [-110.0f32, -130.0].into_iter().enumerate() {
+        for (step, dy) in [-260.0f32, -340.0].into_iter().enumerate() {
             let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };
             rt.wheel_event(WheelEvent::new(0.0, dy).at(120.0, 100.0).phase(phase).precise(true).notch(false));
             let plan = rt.present_step_pose_headless(target_px).expect("wheel inside coverage must step PoseOnly");
@@ -185,7 +188,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
         rt.pointer_down(grab_x, grab_y);
         let _ = rt.frame(1.0 / 60.0);
         assert!(
-            (scrolled_y(&rt) - 240.0).abs() < 0.5,
+            (scrolled_y(&rt) - 600.0).abs() < 0.5,
             "grabbing thumb at its visual centre must not jump or page (got {})",
             scrolled_y(&rt)
         );
@@ -208,7 +211,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
             scrolled_y(&rt),
             scrolled_y(&ref_rt)
         );
-        assert!(scrolled_y(&rt) > 300.0, "dragging thumb scrolled content further down");
+        assert!(scrolled_y(&rt) > 660.0, "dragging thumb scrolled content further down");
 
         // Re-arm at current scrolled offset, scroll further in PoseOnly, then click the OLD
         // top-of-track coordinate (`initial_thumb` centre): must PAGE UPWARD, never grab a ghost!
@@ -308,7 +311,6 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
     //    horizontal, 2-axis) all reject fail-closed!
     let non_native_styles = [
         ("from_kit", ScrollBarStyle::from_kit(&k).always_visible()),
-        ("scroll_view", ScrollBarStyle::scroll_view(&k)),
         ("menu_scroll", ScrollBarStyle::menu_scroll(THUMB_REST, THUMB_HOVER)),
         ("windows_arrows", ScrollBarStyle::windows(&k)),
         ("track_fill", ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside().always_visible().track(ROW_EVEN)),
@@ -319,7 +321,7 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
                 .always_visible()
                 .track_border(1.0, VIEWPORT_BORDER),
         ),
-        ("hover_target", ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside().hover_target()),
+        ("unrevealed_hover_target", ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside().hover_target()),
     ];
     for (label, style) in non_native_styles {
         let mut rt = Runtime::new(
@@ -393,16 +395,383 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
         Err(PoseRejectReason::UnsupportedSubtree),
         "user on_scroll_offset must veto PoseOnly even when paired with a certified native bar"
     );
-    let slot_before = kept("#0/obs-scroll-scroll-area").slot.get()[1];
+    let mut slot_before = None;
+    rt_obs.update(|_, _| slot_before = Some(kept("#0/obs-scroll-scroll-area").slot.get()[1]));
+    let slot_before = slot_before.unwrap();
     rt_obs.wheel(80.0, 60.0, -60.0);
     let _ = rt_obs.frame(1.0 / 60.0);
-    let slot_after = kept("#0/obs-scroll-scroll-area").slot.get()[1];
+    let mut slot_after = None;
+    rt_obs.update(|_, _| slot_after = Some(kept("#0/obs-scroll-scroll-area").slot.get()[1]));
+    let slot_after = slot_after.unwrap();
     let entries = log.borrow();
     let &(off_y, src, seen_bar_y) = entries.last().expect("observer fired");
     assert_eq!(off_y, 60.0);
     assert_eq!(src, ScrollSource::Direct);
     assert_eq!(seen_bar_y, slot_before, "user observer must run strictly BEFORE kit chrome updates bar.slot");
     assert!(slot_after > slot_before, "kit chrome updated bar.slot right after user observer");
+}
+
+#[test]
+fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_at_deadline() {
+    #[derive(Clone)]
+    struct TimelineState {
+        views: Rc<Cell<u64>>,
+        targeted: bool,
+        fill_vp: bool,
+    }
+
+    fn timeline_view(s: &TimelineState, _: &mut Cx<TimelineState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let mut style = ScrollBarStyle::scroll_view(&k);
+        if s.targeted {
+            style = style.hover_target();
+        }
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("tl-row-{i}")).w_full().h(28.0).fill(if i % 2 == 0 { ROW_EVEN } else { ROW_ODD })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        let scroller = col()
+            .key("tl-scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows)
+            .retained_layer(spec);
+        let scroller = if s.fill_vp { style.fill_viewport(scroller) } else { scroller.scroll_bar_styled(style) };
+
+        let mut pane = col().key("tl-pane").absolute(20.0, 20.0).size(220.0, 160.0).fill(VIEWPORT_BG).child(scroller);
+        if s.targeted {
+            pane = pane.scroll_bar_hover("tl-scroll");
+        }
+        el().w_full().h_full().fill(WINDOW_BG).child(pane)
+    }
+
+    let bar_opacity = |rt: &Runtime<TimelineState>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("scroll-bar")).expect("scroll-bar").opacity
+    };
+
+    for (targeted, fill_vp) in [(false, false), (true, false), (true, true)] {
+        let mut rt = Runtime::new(
+            TimelineState { views: Rc::new(Cell::new(0)), targeted, fill_vp },
+            timeline_view,
+            (280.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        assert_eq!(bar_opacity(&rt), 0.0, "targeted={targeted}: hidden at rest");
+        assert_eq!(
+            rt.present_arm_pose_headless([280, 220]),
+            Err(PoseRejectReason::UnsupportedSubtree),
+            "targeted={targeted}: unrevealed scroll_view bar must reject PoseOnly"
+        );
+
+        rt.pointer_move(100.0, 100.0);
+        let _ = rt.frame(1.0 / 60.0);
+        let mid_op = bar_opacity(&rt);
+        assert!(mid_op > 0.001 && mid_op < 0.999, "targeted={targeted}: mid-CSS_FADE opacity {mid_op}");
+        let mid_arm = rt
+            .present_arm_pose_headless([280, 220])
+            .expect("mid-CSS_FADE scroll_view bar must admit PoseOnly without veto");
+        assert_eq!(mid_arm.chrome_count, 1);
+        assert!((mid_arm.chrome[0].instance.params[3] - mid_op).abs() < 1e-3);
+        rt.wheel_event(WheelEvent::new(0.0, -20.0).at(100.0, 100.0).precise(true).notch(false));
+        let mid_step = rt
+            .present_step_pose_headless([280, 220])
+            .expect("mid-CSS_FADE scroll_view bar must step PoseOnly with thumb alpha + rect parity");
+        assert_eq!(mid_step.chrome_count, 1);
+        assert!(mid_step.chrome[0].instance.rect[1] > mid_arm.chrome[0].instance.rect[1]);
+        assert!(mid_step.chrome[0].instance.params[3] > mid_op);
+        assert!((mid_step.chrome[0].instance.params[3] - bar_opacity(&rt)).abs() < 1e-3);
+        assert!(mid_step.chrome[0].instance.fill[3] > mid_arm.chrome[0].instance.fill[3]);
+
+        for _ in 0..24 {
+            let _ = rt.frame(1.0 / 60.0);
+        }
+        assert!(bar_opacity(&rt) > 0.999);
+
+        let arm_plan = rt
+            .present_arm_pose_headless([280, 220])
+            .expect("settled scroll_view bar (including hover_target) must arm PoseOnly");
+        assert_eq!(arm_plan.chrome_count, 1);
+
+        let thumb0 = find_rect(&rt, "thumb");
+        let views0 = rt.state.views.get();
+        let mut cur_clock = 26.0 / 60.0 + 1.0 / 120.0;
+
+        rt.wheel_event(
+            WheelEvent::new(0.0, -90.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true).notch(false),
+        );
+        let _ = rt.present_step_pose_headless([280, 220]).unwrap();
+        cur_clock += 1.0 / 120.0;
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true).notch(false),
+        );
+        let _ = rt.present_step_pose_headless([280, 220]).unwrap();
+        cur_clock += 1.0 / 120.0;
+        rt.wheel_event(WheelEvent::new(0.0, -110.0).at(100.0, 100.0).precise(false).notch(true));
+        let mut last_changed_clock = cur_clock;
+        let mut prev_thumb_y = find_rect(&rt, "thumb")[1];
+        for _ in 0..30 {
+            let Ok(plan_n) = rt.present_step_pose_headless([280, 220]) else {
+                break;
+            };
+            cur_clock += 1.0 / 120.0;
+            assert_eq!(plan_n.chrome_count, 1);
+            let ty = find_rect(&rt, "thumb")[1];
+            if (ty - prev_thumb_y).abs() > 1e-5 {
+                prev_thumb_y = ty;
+                last_changed_clock = cur_clock;
+            }
+        }
+        assert_eq!(rt.state.views.get(), views0, "0 view rebuilds");
+
+        let thumb1 = find_rect(&rt, "thumb");
+        assert!(
+            thumb1[1] > thumb0[1] + 20.0,
+            "targeted={targeted}: thumb moved down in PoseOnly ({thumb0:?} -> {thumb1:?})"
+        );
+        let hit_key = rt
+            .element_at_with(thumb1[0] + thumb1[2] * 0.5, thumb1[1] + thumb1[3] * 0.5, Pick::new().interactive(true))
+            .and_then(|p| p.key().map(str::to_owned));
+        assert!(
+            matches!(hit_key.as_deref(), Some("press-hover" | "press-strip")),
+            "targeted={targeted}: moved thumb must hit overlay drag target, got {hit_key:?}"
+        );
+
+        rt.pointer_move(5.0, 5.0);
+        let _ = rt.frame(0.20);
+        assert!(
+            bar_opacity(&rt) > 0.99,
+            "targeted={targeted}: thumb must remain held at opacity 1.0 during remaining 800 ms post-PoseOnly hold"
+        );
+        let wake = rt.wake_deadline().expect("fade-out wake must be scheduled at hold_until");
+        assert!(
+            (wake - (last_changed_clock + 0.80)).abs() < 0.05,
+            "targeted={targeted}: wake deadline {wake} must target hold_until {}",
+            last_changed_clock + 0.80
+        );
+
+        for _ in 0..60 {
+            let _ = rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(bar_opacity(&rt), 0.0, "targeted={targeted}: scroll_view bar must fade out to 0.0 after hold_until");
+    }
+}
+
+#[test]
+fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_at_800ms() {
+    #[derive(Clone)]
+    struct HoldState {
+        views: Rc<Cell<u64>>,
+    }
+
+    fn hold_view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let style = ScrollBarStyle::scroll_view(&k).hover_target();
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("hs-row-{i}")).w_full().h(28.0).fill(if i % 2 == 0 { ROW_EVEN } else { ROW_ODD })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        let scroller = style.fill_viewport(
+            col()
+                .key("hs-scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children(rows)
+                .retained_layer(spec),
+        );
+        el().w_full().h_full().fill(WINDOW_BG).child(
+            col()
+                .key("hs-pane")
+                .absolute(20.0, 20.0)
+                .size(220.0, 160.0)
+                .fill(VIEWPORT_BG)
+                .scroll_bar_hover("hs-scroll")
+                .child(scroller),
+        )
+    }
+
+    let bar_opacity = |rt: &Runtime<HoldState>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("scroll-bar")).expect("scroll-bar").opacity
+    };
+
+    let mut rt =
+        Runtime::new(HoldState { views: Rc::new(Cell::new(0)) }, hold_view, (280.0, 220.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    let _ = rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    for _ in 0..25 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    assert!(bar_opacity(&rt) > 0.999);
+
+    let _ = rt.present_arm_pose_headless([280, 220]).expect("settled scroll_view bar must arm");
+    rt.wheel_event(WheelEvent::new(0.0, -96.0).at(100.0, 100.0).precise(false).notch(true));
+    let mut clock_s = 25.0 / 60.0;
+    for _ in 0..10 {
+        let _ = rt.present_step_pose_headless([280, 220]).expect("WheelEase step in PoseOnly");
+        clock_s += 1.0 / 120.0;
+    }
+
+    // Simulate an unrevealed `Phase::HeldScrolled { hold_until: clock_s + 0.80 }` bar entering the
+    // 100 ms `HAND_HOLD` Full frame without any new pointer-leave event on that frame (so
+    // `try_skip_idle_build` / `step_motion` must preserve `post_pose_hold_wake_at`!).
+    rt.update(|_, _| {
+        let bar = kept("#0/hs-pane/hs-scroll-scroll-area");
+        bar.target.set(false);
+        bar.inside.set(false);
+        assert!(!bar.revealed(), "bar is now unrevealed while still in Phase::HeldScrolled");
+    });
+
+    // Advance past remaining WheelEase + the 100 ms `HAND_HOLD` deadline (`0.14 s`), plus an extra
+    // idle `0.05 s` frame hitting `try_skip_idle_build(true)`.
+    let _ = rt.frame(0.14);
+    clock_s += 0.14;
+    let _ = rt.frame(0.05);
+    clock_s += 0.05;
+    assert!(
+        bar_opacity(&rt) > 0.99,
+        "thumb must stay visible at opacity 1.0 after the 100 ms HAND_HOLD frame while hold_until is pending"
+    );
+    let wake = rt
+        .wake_deadline()
+        .expect("100 ms HAND_HOLD and idle-skip frames must NOT drop the 800 ms post-PoseOnly hold_until wake");
+    assert!(
+        wake > clock_s + 0.45 && wake < clock_s + 0.85,
+        "wake_deadline {wake} must target ~800 ms hold_until (now={clock_s})"
+    );
+
+    // Advance past `hold_until` (`+0.70 s`): `poll_expired_pose_hold` transitions straight to
+    // `Phase::Hidden` + `Opacity::Set(0.0)` (`200 ms` `CSS_FADE`), NOT a second 800 ms hold!
+    let _ = rt.frame(0.70);
+    let _ = rt.frame(0.08);
+    let mid_opacity = bar_opacity(&rt);
+    assert!(
+        mid_opacity > 0.01 && mid_opacity < 0.99,
+        "at +80 ms after hold_until, bar must be mid-200 ms CSS_FADE (not stuck in a second 800 ms pulse): {mid_opacity}"
+    );
+    for _ in 0..24 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(bar_opacity(&rt), 0.0, "bar must complete fade-out to 0.0 after 200 ms CSS_FADE");
+}
+
+#[test]
+fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
+    use std::time::Duration;
+
+    use rune::{Anim, AnimExt, Curve, Easing, Spring};
+
+    let k = Kit::neutral(true);
+    let native = ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside();
+
+    // Zero-delay instant curves stay certified for instant native PoseOnly; delayed leave or timed
+    // curves reject fail-closed unless on a scroll_view pill.
+    assert!(native.fade(Spring::NONE, Curve::tween(0.0, Easing::Linear)).is_certified_vertical_native());
+    assert!(native.fade(Curve::tween(-0.1, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
+    assert!(native.fade(Anim::INSTANT.delay(0.1), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.fade(Anim::INSTANT, Anim::INSTANT.delay(0.1)).is_certified_vertical_native());
+    assert!(!native.fade(Curve::tween(0.2, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.hold(Duration::from_millis(300)).is_certified_vertical_native());
+    assert!(
+        ScrollBarStyle::scroll_view(&k)
+            .hold(Duration::from_millis(300))
+            .fade(Curve::tween(0.05, Easing::Linear), Curve::tween(0.10, Easing::Linear))
+            .is_certified_vertical_native()
+    );
+
+    // 1. Native vertical PoseOnly + min_thumb_ratio(0.35): effective min_thumb matches full-frame
+    //    bar geometry and vertical_thumb_metrics (captured inside the runtime's companion scope).
+    let (vp_w, vp_h) = (280.0f32, 200.0f32);
+    let target_px = [280u32, 200u32];
+    let ratio_style = native.always_visible().min_thumb_ratio(0.35);
+    let mut rt = Runtime::new(
+        NativeHtmlState::new(ratio_style, Direction::Ltr, true),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(false);
+    let _ = rt.frame(0.0);
+
+    let track_len = find_rect(&rt, "scroll-bar")[3];
+    let expected_min_thumb = (track_len * 0.35).max(32.0);
+    let expected_drawn_h = expected_min_thumb - 4.0; // NATIVE_TRACK clear border = 2.0 on each end
+    assert!(
+        (find_rect(&rt, "thumb")[3] - expected_drawn_h).abs() < 0.02,
+        "ratio thumb height matches expected {expected_drawn_h}"
+    );
+    let bar = rt.state.bar.borrow().clone().expect("bar captured inside runtime companion scope");
+    let driver = super::pose_chrome::driver(bar, false);
+    let metrics = driver.vertical_thumb_metrics(0.0).expect("vertical_thumb_metrics");
+    assert!((metrics.0 - expected_min_thumb).abs() < 1e-3, "vertical_thumb_metrics uses min_thumb_for(track_len)");
+    let snap = driver.snapshot_vertical_native(0.0).expect("snapshot_vertical_native");
+    assert!((snap.spec.min_thumb - expected_min_thumb).abs() < 1e-3, "snapshot uses min_thumb_for(track_len)");
+
+    let mut ref_rt = Runtime::new(
+        NativeHtmlState::new(ratio_style, Direction::Ltr, false),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    ref_rt.check_live_only(false);
+    let _ = ref_rt.frame(0.0);
+
+    let arm = rt.present_arm_pose_headless(target_px).expect("ratio native bar arms PoseOnly");
+    assert_eq!(arm.chrome_count, 1);
+    let wheel = WheelEvent::new(0.0, -180.0).at(110.0, 95.0).phase(GesturePhase::Began).precise(true).notch(false);
+    rt.wheel_event(wheel);
+    let _ = rt.present_step_pose_headless(target_px).expect("ratio bar steps PoseOnly");
+    ref_rt.wheel_event(wheel);
+    let _ = ref_rt.frame(1.0 / 60.0);
+    let (pose_thumb, ref_thumb) = (find_rect(&rt, "thumb"), find_rect(&ref_rt, "thumb"));
+    for i in 0..4 {
+        assert!((pose_thumb[i] - ref_thumb[i]).abs() < 0.02, "thumb[{i}] diverged: {pose_thumb:?} vs {ref_thumb:?}");
+    }
+
+    // 2. Custom hold (300 ms) + fade on ScrollBarStyle::scroll_view advances PoseOnly hold_until by
+    //    300 ms (not hardcoded 800 ms) and completes fade-out cleanly.
+    let custom_sv = ScrollBarStyle::scroll_view(&k)
+        .hold(Duration::from_millis(300))
+        .fade(Curve::tween(0.05, Easing::Linear), Curve::tween(0.10, Easing::Linear));
+    let mut sv_rt = Runtime::new(
+        NativeHtmlState::new(custom_sv, Direction::Ltr, true),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    sv_rt.check_live_only(false);
+    let _ = sv_rt.frame(0.0);
+    sv_rt.pointer_move(110.0, 95.0);
+    for _ in 0..8 {
+        let _ = sv_rt.frame(1.0 / 60.0);
+    }
+    let _ = sv_rt.present_arm_pose_headless(target_px).expect("settled custom scroll_view arms PoseOnly");
+    sv_rt.wheel_event(
+        WheelEvent::new(0.0, -90.0).at(110.0, 95.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    let _ = sv_rt.present_step_pose_headless(target_px).expect("custom scroll_view steps PoseOnly");
+    let step_clock = 8.0 / 60.0;
+    sv_rt.pointer_move(2.0, 2.0);
+    let _ = sv_rt.frame(0.10);
+    let wake = sv_rt.wake_deadline().expect("custom 300 ms hold wake scheduled");
+    assert!(
+        (wake - (step_clock + 0.30)).abs() < 0.05,
+        "wake deadline {wake} must target custom 300 ms hold ({})",
+        step_clock + 0.30
+    );
+    for _ in 0..24 {
+        let _ = sv_rt.frame(1.0 / 60.0);
+    }
+    let op = sv_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("scroll-bar")).unwrap().opacity;
+    assert_eq!(op, 0.0, "custom scroll_view bar fades to 0.0 after 300 ms hold + 100 ms leave");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

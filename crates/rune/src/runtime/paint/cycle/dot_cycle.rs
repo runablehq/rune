@@ -91,12 +91,46 @@ pub(in crate::runtime::paint) struct DotCycleSlot {
     pub(in crate::runtime::paint) scale: f32,
     pub(in crate::runtime::paint) srgb: bool,
     pub(in crate::runtime::paint) first_rect: [f32; 4],
+    pub(in crate::runtime::paint) sampled_clock_bits: u64,
+    pub(in crate::runtime::paint) reduced_motion: bool,
 }
 
 impl DotCycleSlot {
     #[inline]
     pub(in crate::runtime::paint) fn apply(&self, clock: f64, reduced_motion: bool, instances: &mut [Instance]) {
         resample_dot_slice(&mut instances[self.first_inst..self.first_inst + self.count], &self.spec, self.color, self.scale, self.srgb, clock, reduced_motion);
+    }
+
+    /// Whether this slot's already-painted GPU dots match `clock` and `reduced_motion` under
+    /// [`crate::DotCycle::sample_clock`] quantization.
+    #[inline]
+    pub(in crate::runtime::paint) fn matches_sample(&self, clock: f64, reduced_motion: bool) -> bool {
+        self.reduced_motion == reduced_motion
+            && (self.spec.held(reduced_motion)
+                || self.spec.sample_clock(clock).to_bits() == self.sampled_clock_bits)
+    }
+
+    /// Whether `self` and `other` represent the exact same painted GPU dot instances at
+    /// `(clock, reduced_motion)` with zero shift.
+    #[inline]
+    pub(in crate::runtime::paint) fn same_painted_sample(
+        &self,
+        other: &Self,
+        clock: f64,
+        reduced_motion: bool,
+    ) -> bool {
+        self.matches_sample(clock, reduced_motion)
+            && other.matches_sample(clock, reduced_motion)
+            && self.first_inst == other.first_inst
+            && self.count == other.count
+            && self.spec == other.spec
+            && self.color.r.to_bits() == other.color.r.to_bits()
+            && self.color.g.to_bits() == other.color.g.to_bits()
+            && self.color.b.to_bits() == other.color.b.to_bits()
+            && self.color.a.to_bits() == other.color.a.to_bits()
+            && self.scale.to_bits() == other.scale.to_bits()
+            && self.srgb == other.srgb
+            && self.first_rect.iter().zip(&other.first_rect).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     #[inline]
@@ -186,8 +220,9 @@ pub(in crate::runtime::paint) fn resample_dot_slice(
     reduced_motion: bool,
 ) {
     let held = spec.held(reduced_motion);
+    let sampled_clock = spec.sample_clock(clock);
     for (inst, dot) in slice.iter_mut().zip(spec.dots.iter()) {
-        let v = sample_dot_opacity(dot, clock, held);
+        let v = sample_dot_opacity(dot, sampled_clock, held);
         let dot_o = scale * v;
         let base = blend::flat_base(color, srgb, color.a * dot_o < 1.0);
         inst.fill = base.map(|c| c * dot_o);
@@ -328,10 +363,11 @@ fn emit_gpu_dots(
     let ur = ux.min(uy);
     let start = out.len();
     let held = spec.held(reduced_motion);
+    let sampled_clock = spec.sample_clock(clock);
     for dot in spec.dots {
         let (dw, dh) = (dot.size * ux, dot.size * uy);
         if !(dw > 0.0 && dh > 0.0) { continue; }
-        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, held);
+        let dot_o = opacity_scale * sample_dot_opacity(dot, sampled_clock, held);
         let fill = blend::flat_base(ink, srgb, ink.a * dot_o < 1.0).map(|c| c * dot_o);
         if fill[3] <= 0.0005 { continue; }
         let dx = if mirror_x { (spec.view - dot.x - dot.size) * ux } else { dot.x * ux };
@@ -418,16 +454,17 @@ impl CyclePaint {
 }
 
 impl RuntimeCore {
-    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
+    pub(in crate::runtime::paint) fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
-            let dt32 = dt as f32;
-            match ambient_slot {
-                Some(amb) => *amb = Some(amb.map_or(dt32, |a| a.min(dt32))),
-                None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt32, |a| a.min(dt32))),
+            if node_time_scale > 0.0 {
+                match ambient_slot {
+                    Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
+                    None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
+                }
+                self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
             }
-            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         } else if self.time_scale > 0.0 && node_time_scale > 0.0 {
             self.motion.mark_loops_active(true);
         }
@@ -465,7 +502,7 @@ impl RuntimeCore {
             && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
-            && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && n.vis.rotate_y == 0.0
+            && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && !n.vis.has_3d_static()
             && n.vis.blend_mode.is_normal() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
             && n.vis.motion_blur.is_none() && n.vis.shader.is_none() && n.vis.effect.is_none() && !n.vis_flags.cache()
             && n.text().is_none_or(|t| !t.truncate_fade && t.cold.live.is_none())
@@ -504,9 +541,12 @@ impl RuntimeCore {
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && no_filter
             && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle();
         if wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
+        let sampled_clock_bits = spec.sample_clock(self.clock).to_bits();
         let slot = (count > 0).then(|| DotCycleSlot {
             node: p.i, first_inst, count, spec, color: spec.color, scale: p.o, srgb,
             first_rect: self.instances[first_inst].rect,
+            sampled_clock_bits,
+            reduced_motion: self.reduced_motion,
         });
         if steppable && let Some(s) = slot { self.paint.keep.cycles.dot_cycles.push(s); }
         if self.paint.keep.recording && !self.paint.keep.in_lifted {
@@ -539,7 +579,11 @@ impl RuntimeCore {
                     g.slot.first_inst = g.slot.first_inst - was_inst0 as usize + new_inst0;
                     g.slot.first_rect[0] += shift_px[0];
                     g.slot.first_rect[1] += shift_px[1];
-                    g.slot.apply(self.clock, self.reduced_motion, &mut self.instances);
+                    if shift_px != [0.0, 0.0] || !g.slot.matches_sample(self.clock, self.reduced_motion) {
+                        g.slot.apply(self.clock, self.reduced_motion, &mut self.instances);
+                        g.slot.sampled_clock_bits = g.slot.spec.sample_clock(self.clock).to_bits();
+                        g.slot.reduced_motion = self.reduced_motion;
+                    }
                     self.arm_dot_cycle_wake(&g.slot.spec, g.wakes, g.node_time_scale, None);
                     if g.wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
                     if g.steppable { self.paint.keep.cycles.dot_cycles.push(g.slot); }
@@ -562,12 +606,18 @@ impl RuntimeCore {
         }
     }
 
-    /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
-    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8) {
+    /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` with `layer_opacity` folds
+    /// into its lone primitive, shifting indices down and preserving the folded opacity scale.
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(
+        k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
+    ) {
         for kd in &mut k.dot_cycles {
             if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
-                KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
+                KeptDotKind::Gpu(g) if g.slot.first_inst > start => {
+                    g.slot.first_inst -= 1;
+                    g.slot.scale *= layer_opacity;
+                }
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}
             }
@@ -627,7 +677,7 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
-    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f32>) {
+    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
@@ -697,6 +747,8 @@ impl RuntimeCore {
                         self.paint.keep.cycles.dot_cycles.push(DotCycleSlot {
                             node: cand.node, first_inst: at, count, spec: cand.spec,
                             color: cand.color, scale: cand.opacity, srgb: cand.srgb, first_rect,
+                            sampled_clock_bits: cand.spec.sample_clock(self.clock).to_bits(),
+                            reduced_motion: self.reduced_motion,
                         });
                     }
                 }

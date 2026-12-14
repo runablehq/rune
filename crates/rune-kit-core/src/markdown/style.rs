@@ -120,6 +120,8 @@ pub struct MarkdownStyle {
     pub(super) highlight_current_ring: Option<(Color, f32)>,
     pub(super) task: TaskPaint,
     pub(crate) diagram: DiagramPaint,
+    #[cfg(feature = "mermaid")]
+    pub(crate) diagram_flowchart: rune_mermaid::FlowchartGeometry,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -160,7 +162,7 @@ const MAX_DIAGRAM_ITEMS: usize = 1_500;
 
 /// Colours and sizes diagrams draw with (see [`MarkdownStyle::diagram`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DiagramPaint {
+pub struct DiagramPaint {
     pub text: Color,
     pub muted: Color,
     pub surface: Color,
@@ -308,6 +310,8 @@ impl MarkdownStyle {
                 hover: k.alpha(c.text_base, 0.9),
                 hover_neighbours: false,
             },
+            #[cfg(feature = "mermaid")]
+            diagram_flowchart: rune_mermaid::FlowchartGeometry::default(),
         }
     }
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
@@ -355,6 +359,43 @@ impl MarkdownStyle {
         // `marker_w + 2 * sp`.
         let pad = if self.list_outside { sp } else { 2.0 * sp };
         (base.max((marker_w + pad).ceil()), Some(sp))
+    }
+
+    /// Resolved diagram palette, font, and layout limits (for runtime diagram renderers).
+    #[inline]
+    pub fn diagram_paint(&self) -> &DiagramPaint {
+        &self.diagram
+    }
+
+    /// Resolved flowchart plain-rectangle and spacing geometry (for runtime diagram renderers).
+    #[cfg(feature = "mermaid")]
+    #[inline]
+    pub fn diagram_flowchart(&self) -> rune_mermaid::FlowchartGeometry {
+        self.diagram_flowchart
+    }
+
+    /// Rasterisation pixel scale for math rendering (default `2.0`).
+    #[inline]
+    pub fn math_raster_scale(&self) -> f32 {
+        self.math_scale
+    }
+
+    /// Horizontal scroll edge-fade width in points for wide blocks.
+    #[inline]
+    pub fn wide_edge_fade(&self) -> f32 {
+        self.wide_fade
+    }
+
+    /// Resolved body text style.
+    #[inline]
+    pub fn body_text_style(&self) -> TextStyle {
+        self.body
+    }
+
+    /// Resolved base body text ink colour.
+    #[inline]
+    pub fn base_text_color(&self) -> Color {
+        self.text
     }
 }
 

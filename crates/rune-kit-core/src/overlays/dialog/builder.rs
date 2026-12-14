@@ -9,23 +9,16 @@ use crate::IconButtonVariant;
 
 use super::{
     DEFAULT_HEIGHT, DEFAULT_LAYER_MARGIN, DEFAULT_WIDTH, Dialog, DialogHeight, Movable, MoveFn,
-    Resizable, is_dragging, sanitize_dim, sanitize_size, set_dragging,
+    Resizable, is_dragging, move_bounds_for_size, sanitize_dim, sanitize_offset, sanitize_size,
+    set_dragging,
 };
-
-fn finite_or_zero(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
-}
-
-fn sanitize_offset([x, y]: [f32; 2]) -> [f32; 2] {
-    [finite_or_zero(x), finite_or_zero(y)]
-}
 
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
             modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
             layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
-            close_label: None, close_disabled: false, close: None,
+            header_actions: Vec::new(), close_label: None, close_disabled: false, close: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
             movable: None, resizable: None }
@@ -56,10 +49,14 @@ impl Dialog {
     /// The draggable header area shows [`Cursor::Grab`] when idle and switches to
     /// [`Cursor::Grabbing`] while a drag is held (leaving the header's close button with the
     /// normal button cursor when not dragging); dragging it calls `on_move` with the offset at
-    /// the press plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there
-    /// immediately without a spring. A cancelled drag (Escape, window focus loss) calls `on_move`
-    /// with the offset the drag began at. The app owns the offset (and may clamp it to the
-    /// viewport) and passes it back on the next build. Works on both modal and non-modal dialogs.
+    /// the press plus pointer travel (`[start_x + dx, start_y + dy]`), clamped against the
+    /// measured dialog layer and panel bounds (including [`Self::fit`] panels and
+    /// [`Self::layer_margin`]) so the header drag handle and close button stay reachable on
+    /// screen during drags and viewport resizes. The panel moves immediately without a spring,
+    /// and a cancelled drag (Escape, window focus loss) calls `on_move` with the clamped offset
+    /// the drag began at. The app owns the offset (and may apply tighter constraints in
+    /// `on_move`) and passes it back on the next build. Works on both modal and non-modal
+    /// dialogs.
     ///
     /// ```
     /// # use rune_kit_core::{Dialog, Kit};
@@ -90,22 +87,26 @@ impl Dialog {
         self.movable = Some(Movable {
             offset: start,
             on_move: move_any,
-            attach: Box::new(move |handle, drags, key| {
+            attach: Box::new(move |handle, drags, key, clamped_start, bounds| {
                 let cursor = if is_dragging(&drags, &key) { Cursor::Grabbing } else { Cursor::Grab };
                 handle.cursor(cursor).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
                     Phase::Down => {
                         set_dragging(&drags, &key, true);
-                        d.set_data_xy(start);
+                        d.set_data_xy(clamped_start);
                     }
                     Phase::Move => {
                         let [ox, oy] = d.data_xy();
+                        let next = sanitize_offset([ox + d.dx, oy + d.dy]);
+                        let next = bounds.map_or(next, |b| b.clamp(next));
                         tx.instant();
-                        move_header(s, sanitize_offset([ox + d.dx, oy + d.dy]));
+                        move_header(s, next);
                     }
                     Phase::Up if d.cancelled() => {
                         set_dragging(&drags, &key, false);
                         tx.instant();
-                        move_header(s, d.data_xy());
+                        let restored = sanitize_offset(d.data_xy());
+                        let restored = bounds.map_or(restored, |b| b.clamp(restored));
+                        move_header(s, restored);
                     }
                     Phase::Up => {
                         set_dragging(&drags, &key, false);
@@ -154,7 +155,7 @@ impl Dialog {
     ) -> Self {
         self.resizable = Some(Resizable {
             size,
-            attach: Box::new(move |handle, start_size, movable| {
+            attach: Box::new(move |handle, start_size, movable, resize_layer| {
                 let start_offset = movable.as_ref().map_or([0.0, 0.0], |(o, _)| *o);
                 let move_fn = movable.map(|(_, f)| f);
                 handle.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
@@ -177,7 +178,11 @@ impl Dialog {
                             let dh = clamped[1] - sh;
                             let next_ox = if rtl { ox - dw * 0.5 } else { ox + dw * 0.5 };
                             let next_oy = oy + dh * 0.5;
-                            on_move(s, sanitize_offset([next_ox, next_oy]));
+                            let next = sanitize_offset([next_ox, next_oy]);
+                            let next = resize_layer
+                                .and_then(|(lr, margin)| move_bounds_for_size(lr, clamped, margin))
+                                .map_or(next, |b| b.clamp(next));
+                            on_move(s, next);
                         }
                     }
                     Phase::Up if d.cancelled() => {
@@ -185,7 +190,11 @@ impl Dialog {
                         tx.instant();
                         on_resize(s, [sw, sh]);
                         if let Some(on_move) = move_fn.as_ref() {
-                            on_move(s, [ox, oy]);
+                            let restored = sanitize_offset([ox, oy]);
+                            let restored = resize_layer
+                                .and_then(|(lr, margin)| move_bounds_for_size(lr, [sw, sh], margin))
+                                .map_or(restored, |b| b.clamp(restored));
+                            on_move(s, restored);
                         }
                     }
                     Phase::Up => {}
@@ -300,11 +309,12 @@ impl Dialog {
         self.body_scrollable = scrollable;
         self
     }
-    /// Shows the built-in header row (title, optional description, and close button) — the
-    /// default. `false` omits the header row (and its [`Self::movable`] drag handle, while still
-    /// applying the panel offset) so the body starts at the panel's top edge, keeping `title`
-    /// (and any [`Self::description`]) as the dialog's accessible name and description and
-    /// preserving the scrim, modal focus trap, Escape/outside-click dismissal, and panel chrome.
+    /// Shows the built-in header row (title, optional description, any [`Self::header_action`]
+    /// items, and close button) — the default. `false` omits the header row (and its
+    /// [`Self::movable`] drag handle, while still applying the panel offset) so the body starts
+    /// at the panel's top edge, keeping `title` (and any [`Self::description`]) as the dialog's
+    /// accessible name and description and preserving the scrim, modal focus trap,
+    /// Escape/outside-click dismissal, and panel chrome.
     ///
     /// ```
     /// # use rune_kit_core::{Dialog, Kit};
@@ -320,6 +330,49 @@ impl Dialog {
     ///     .build(&kit, &mut layer);
     /// ```
     pub fn header(mut self, shown: bool) -> Self { self.header = shown; self }
+    /// Appends a control or indicator (such as a help button, search toggle, or status badge) to
+    /// the trailing end of the built-in header, placed before the close button and aligned with
+    /// it. May be called multiple times to append actions in logical order (mirrored in RTL).
+    /// When [`Self::movable`] is set, `.hit()` is applied so pressing or dragging a header action
+    /// button does not start a header drag or inherit its grab cursor. Omitted when
+    /// [`Self::header`] is `false`.
+    ///
+    /// ```
+    /// # use rune_kit_core::{Badge, Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .header_action(Badge::new("Beta").build(&kit))
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn header_action(mut self, action: El) -> Self {
+        self.header_actions.push(action);
+        self
+    }
+    /// Appends multiple header action elements to the trailing end of the built-in header before
+    /// the close button, in iteration order. Equivalent to calling [`Self::header_action`] for
+    /// each element.
+    ///
+    /// ```
+    /// # use rune_kit_core::{Badge, Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .header_actions([Badge::new("Beta").build(&kit)])
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn header_actions(mut self, actions: impl IntoIterator<Item = El>) -> Self {
+        self.header_actions.extend(actions);
+        self
+    }
     pub fn click_outside(mut self, close: bool) -> Self { self.outside = close; self }
     /// The accessible name for the header's close button (the web's `aria-label`), `"Close"` by
     /// default. Accessibility-only (not drawn); blank values fall back to `"Close"`.

@@ -11,9 +11,10 @@ mod tree_state;
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,11 +112,30 @@ impl AnimSource {
     pub const ICON_ANIM: u16 = 2048;
     pub const SHADER_CLOCK: u16 = 4096;
     pub const CARET_PULSE: u16 = 8192;
-    pub const NAMES: [&'static str; 14] =
-        ["tracks", "growth", "scroll", "reveal", "loop", "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim", "shader-clock", "caret-pulse"];
+    pub const NAMES: [&'static str; 14] = [
+        "tracks",
+        "growth",
+        "scroll",
+        "reveal",
+        "loop",
+        "scale-settle",
+        "video",
+        "text-flight",
+        "live",
+        "virtual-fill",
+        "text-fill",
+        "icon-anim",
+        "shader-clock",
+        "caret-pulse",
+    ];
 
     pub fn names(bits: u16) -> Vec<&'static str> {
-        Self::NAMES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect()
+        Self::NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
     }
 }
 
@@ -141,7 +161,10 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to) => Some(to),
+            GlideTo::Offset(to)
+            | GlideTo::OffsetDetached(to)
+            | GlideTo::ShrunkEnd(to)
+            | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -156,6 +179,8 @@ pub(crate) struct ScrollState {
     pub(super) at_bottom: Option<bool>,
     /// State last sent to `El::on_far_from_bottom`.
     pub(super) far_from_bottom: Option<bool>,
+    /// State last sent to `El::on_near_top`.
+    pub(super) near_top: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
     /// Content shrank out from under a reader who had scrolled up, clamping them to its new
@@ -192,6 +217,27 @@ pub(crate) struct ScrollState {
     pub(super) stop: super::scroll::stop::StopState,
     /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
     pub(super) snap: super::scroll::snap::SnapState,
+    /// Direct/user or explicit scroll (`ScrollState::moved`) ran since the last scroll step;
+    /// promoted into `user_scrolling` by `step_scroll` independently of scroll observers.
+    pub(super) user_direct: bool,
+    /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
+    /// cleared on every `step_scroll` independently of scroll observers.
+    pub(super) user_scrolling: bool,
+    /// Net keep/anchor/fold-hold vertical scroll shift (points) committed during the current frame.
+    pub(crate) frame_keep_y: f64,
+    /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
+    pub(crate) frame_scroll_motion: bool,
+    /// Whether an in-flight `Tx::fling` momentum or elastic edge return owns `[x, y]` with
+    /// touch-parity `TOUCH_END_COAST_VEL` stop cutoff and rubber-band rebound
+    /// (`runtime/scroll/fling.rs`).
+    pub(super) coast_elastic: [bool; 2],
+    /// Per-axis constant deceleration (`pt/s²`) for an in-flight `Tx::fling_with` linear coast
+    /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
+    /// until exact rest `v == 0.0`).
+    pub(super) coast_decel: [f32; 2],
+    /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
+    /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
+    pub(super) fling_snap: [bool; 2],
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -204,7 +250,12 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool, snap: bool },
+    Glide {
+        v: f32,
+        aim: f64,
+        direct: bool,
+        snap: bool,
+    },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }
@@ -224,18 +275,28 @@ impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
     pub(in crate::runtime) fn shift(&self) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
+        match self.flow {
+            crate::el::Flow::Ltr => self.offset,
+            crate::el::Flow::Rtl => -self.offset,
+        }
     }
 
     /// `delta` points of physical movement (positive moving content right) as a change of
     /// `offset`.
     pub(crate) fn toward(&self, delta: f64) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => -delta, crate::el::Flow::Rtl => delta }
+        match self.flow {
+            crate::el::Flow::Ltr => -delta,
+            crate::el::Flow::Rtl => delta,
+        }
     }
 
     /// Current target offset: in-flight glide aim or wheel-ease target, else `offset`.
     pub(in crate::runtime) fn target(&self) -> f64 {
-        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        let hi = if self.max.is_finite() && self.max > 0.0 {
+            self.max
+        } else {
+            0.0
+        };
         match self.motion {
             XMotion::Glide { aim, .. } => aim.clamp(0.0, hi),
             XMotion::Wheel(curve) => curve.target().clamp(0.0, hi),
@@ -245,7 +306,10 @@ impl AxisScroll {
 
     /// Its momentum (points a second), 0 unless coasting.
     pub(super) fn coast(&self) -> f32 {
-        match self.motion { XMotion::Momentum(v) => v, _ => 0.0 }
+        match self.motion {
+            XMotion::Momentum(v) => v,
+            _ => 0.0,
+        }
     }
 
     /// A glide or a wheel's ease moves it on its own.
@@ -255,7 +319,71 @@ impl AxisScroll {
 
     /// Coasting at `v` from here; at 0 a coast stops, and a glide or a wheel's ease runs on.
     pub(super) fn set_coast(&mut self, v: f32) {
-        if v != 0.0 { self.motion = XMotion::Momentum(v); } else if matches!(self.motion, XMotion::Momentum(_)) { self.motion = XMotion::Rest; }
+        if v != 0.0 {
+            self.motion = XMotion::Momentum(v);
+        } else if matches!(self.motion, XMotion::Momentum(_)) {
+            self.motion = XMotion::Rest;
+        }
+    }
+}
+
+/// Per-row vertical margins owned by a growth [`Stack`], interpolated linearly from
+/// `(start_top, start_bottom)` at `start_h` to `(top, bottom)` at `scale_ref_h` while opening,
+/// resurrecting, or closing (`scale_ref_h == 0.0` = full margins held steady).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RowMargin {
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) start_top: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_h: f32,
+    /// Reference height for opening/resurrecting/closing margin scaling (`0.0` = full margins).
+    pub(super) scale_ref_h: f32,
+}
+
+impl RowMargin {
+    #[inline]
+    pub(in crate::runtime) fn settled(top: f32, bottom: f32) -> Self {
+        Self { top, bottom, start_top: 0.0, start_bottom: 0.0, start_h: 0.0, scale_ref_h: 0.0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scaling(
+        top: f32,
+        bottom: f32,
+        start_top: f32,
+        start_bottom: f32,
+        start_h: f32,
+        scale_ref_h: f32,
+    ) -> Self {
+        Self { top, bottom, start_top, start_bottom, start_h, scale_ref_h }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scale(self, h: f32) -> f32 {
+        let span = self.scale_ref_h - self.start_h;
+        if self.scale_ref_h > 1e-4 && span > 1e-4 {
+            ((h - self.start_h) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn effective(self, h: f32) -> (f32, f32) {
+        let k = self.scale(h);
+        (
+            self.start_top + (self.top - self.start_top) * k,
+            self.start_bottom + (self.bottom - self.start_bottom) * k,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn settle(&mut self) {
+        self.start_top = 0.0;
+        self.start_bottom = 0.0;
+        self.start_h = 0.0;
+        self.scale_ref_h = 0.0;
     }
 }
 
@@ -267,6 +395,8 @@ pub(super) struct Stack {
     pub(super) closing: HashMap<NodeId, f64>,
     /// Last known target top (container-relative) per row, for rows that left.
     pub(super) tops: HashMap<NodeId, f32>,
+    /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
+    pub(super) margins: HashMap<NodeId, RowMargin>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,
@@ -297,7 +427,80 @@ impl Stack {
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
         g.target > g.h + 1.0 / 128.0
-            || self.pending_heights.get(id).is_some_and(|&h| h > g.h + 1.0 / 128.0)
+            || self
+                .pending_heights
+                .get(id)
+                .is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
+
+    /// Effective `(top, bottom)` vertical margins for row `id` at presented height `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin(&self, id: &NodeId, h: f32) -> (f32, f32) {
+        if self.margins.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.margins.get(id).map_or((0.0, 0.0), |m| m.effective(h))
+    }
+
+    /// Whether row `id`'s effective vertical margins still differ from its settled margins.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_unsettled(&self, id: &NodeId, h: f32) -> bool {
+        if self.margins.is_empty() {
+            return false;
+        }
+        self.margins.get(id).is_some_and(|m| {
+            let (mt, mb) = m.effective(h);
+            (mt - m.top).abs() > 1e-4 || (mb - m.bottom).abs() > 1e-4
+        })
+    }
+
+    /// Signed difference `(effective_top + effective_bottom) - (top + bottom)` for row `id` at `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_delta(&self, id: &NodeId, h: f32) -> f32 {
+        if self.margins.is_empty() {
+            return 0.0;
+        }
+        self.margins.get(id).map_or(0.0, |m| {
+            let (mt, mb) = m.effective(h);
+            (mt + mb) - (m.top + m.bottom)
+        })
+    }
+
+    /// Container-relative presented top edge of `target_id` along `order` (points), including
+    /// `pad_top`, inter-row `gap`, preceding rows' heights and margins, and `target_id`'s own
+    /// effective top margin. Returns `None` when `target_id` is not in `order`.
+    #[inline]
+    pub(in crate::runtime) fn presented_row_top(
+        &self,
+        order: &[NodeId],
+        grows: &HashMap<NodeId, GrowTrack>,
+        target_id: NodeId,
+    ) -> Option<f64> {
+        let mut y = f64::from(self.pad_top);
+        let mut first_row = true;
+        for id in order {
+            let Some(g) = grows.get(id) else {
+                if *id == target_id {
+                    if !first_row {
+                        y += f64::from(self.gap);
+                    }
+                    let (mt, _) = self.row_margin(id, 0.0);
+                    return Some(y + f64::from(mt));
+                }
+                continue;
+            };
+            if !first_row {
+                y += f64::from(self.gap);
+            }
+            first_row = false;
+            let (mt, mb) = self.row_margin(id, g.h);
+            y += f64::from(mt);
+            if *id == target_id {
+                return Some(y);
+            }
+            y += f64::from(g.h) + f64::from(mb);
+        }
+        None
     }
 }
 
@@ -319,7 +522,10 @@ impl WidthHold {
 
     /// The width changed at `now`.
     pub(super) fn rewrap(now: f64) -> WidthHold {
-        WidthHold::Rewrap { until: now + Self::HOLD, shrink_from: now + Self::SHRINK }
+        WidthHold::Rewrap {
+            until: now + Self::HOLD,
+            shrink_from: now + Self::SHRINK,
+        }
     }
 
     /// Whether a height set at `at` waits for the width to settle.
@@ -342,6 +548,9 @@ pub enum TitlebarAction {
     DoubleClick,
 }
 
+/// Runtime frame statistics. The `remount_blocked_*` counters and
+/// `remount_cross_boundary_reasons` count bounded-remount admission attempts, including
+/// attempts whose measurement later settles layout reads or rebuilds the view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     /// View commits run since the runtime started (always equals `rebuilds + relayouts + remounts`).
@@ -395,6 +604,8 @@ pub struct FrameStats {
     /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
     /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
     pub remount_blocked_cross_boundary: u64,
+    /// Breakdown of `remount_blocked_cross_boundary`; each rejected attempt counts once.
+    pub remount_cross_boundary_reasons: CrossBoundaryCounts,
     /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
     /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
     pub remount_blocked_post_check: u64,

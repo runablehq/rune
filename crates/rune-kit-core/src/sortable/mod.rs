@@ -12,6 +12,7 @@
 
 mod announce;
 mod auto_scroll;
+mod ghost;
 mod handlers;
 mod items;
 mod keyboard;
@@ -26,11 +27,17 @@ mod virtual_rows;
 #[cfg(test)]
 mod description_tests;
 #[cfg(test)]
+mod drag_handle_tests;
+#[cfg(test)]
 mod drop_indicator_tests;
 #[cfg(test)]
 mod drop_onto_tests;
 #[cfg(test)]
 mod focus_and_return_tests;
+#[cfg(test)]
+mod ghost_and_bounds_tests;
+#[cfg(test)]
+mod hit_policy_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
@@ -39,6 +46,8 @@ mod machine_tests;
 mod multi_drag_tests;
 #[cfg(test)]
 mod press_and_hooks_tests;
+#[cfg(test)]
+mod scroll_resync_tests;
 #[cfg(test)]
 mod tree_dnd_tests;
 #[cfg(test)]
@@ -51,14 +60,16 @@ pub use auto_scroll::{
 };
 pub use labels::SortableLabel;
 pub use layout::{
-    KeyboardStep, SortableGroupLayout, SortableItemLayout, SortableLayout, resolve_pointer_target, step_keyboard_target,
+    KeyboardStep, SortableGroupLayout, SortableItemLayout, SortableLayout, resolve_pointer_target,
+    resolve_pointer_target_with_policy, step_keyboard_target,
 };
 pub use list::{
-    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableItem,
-    SortableList, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_key, scroll_viewport_key,
+    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableHandle,
+    SortableItem, SortableList, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_handle_key,
+    item_key, scroll_viewport_key,
 };
 pub use machine::{
-    SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,
-    SortablePhase, SortableReveal, SortableState, SortableTarget,
+    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableHitPolicy, SortableKeyboardMode,
+    SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
 };
-pub use measure::watch_scroll_viewport;
+pub use measure::{watch_ghost_host, watch_scroll_viewport};

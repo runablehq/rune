@@ -43,6 +43,8 @@ fn continuous_subpixel_scroll_glides_every_frame_and_lands_snapped() {
     let scale = 1.5f32;
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.frame(0.0);
 
     let y0 = fill_y_by_alpha(&rt, 0.85);
@@ -356,6 +358,8 @@ fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
     let scale = 1.5f32;
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_wheel_glide(true);
     rt.set_wheel_curve(WheelCurve::FastStart);
     rt.frame(0.0);
@@ -585,6 +589,8 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_trackpad_momentum(true);
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
@@ -836,6 +842,8 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     // 1. GPU keeps full continuous 1/64-px subpixel RigidGlide during wheel scroll.
     let mut rt_gpu = Runtime::new((), view, (320.0, 256.0), Env::new(true, scale));
     rt_gpu.set_system_reduced_motion(false);
+    rt_gpu.set_font_smoothing(FontSmoothing::Windfoil);
+    rt_gpu.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt_gpu.set_wheel_glide(true);
     rt_gpu.set_wheel_curve(WheelCurve::FastStart);
     rt_gpu.frame(0.0);
@@ -935,4 +943,32 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     assert!(moved_frames >= 3, "expected multiple CPU scroll steps, got {moved_frames}");
     assert!(scroll_blits >= 3, "expected CpuPainter scroll blits on CPU scroll, got {scroll_blits}/{moved_frames}");
     assert!(max_kept > 0, "expected PaintKeep shift reuse on CPU scroll");
+}
+
+#[test]
+fn rigid_glide_hold_corr_keeps_resting_grid_phase_across_growth_travel() {
+    let id = rune_motion::NodeId(103);
+    let mut g = super::Glides::default();
+    // Resting at half-pixel offset -2427.50 px (scale 1.25): rest_corr = +0.50 px.
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (_, gl0) = g.rigid_glide_with(id, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl0, [false, false]);
+
+    // Pinned growth moves by > 1 px while holding its resting pixel phase (+0.50 px).
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide_with(id, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - 0.5).abs() < 1e-4, "must hold resting +0.50 px phase during growth: {c1:?}");
+
+    // Continues gliding sub-pixel while keeping constant +0.50 px phase.
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide_with(id, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl2, [false, true]);
+    assert!((c2[1] - 0.5).abs() < 1e-4, "must hold +0.50 px phase mid-glide: {c2:?}");
+
+    // Growth lands at -1167.50 px (rest_corr = +0.50 px): lands directly at Rest with zero RIGID_SETTLE drift.
+    g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+    let (_, gl3) = g.rigid_glide_with(id, [0.0, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl3, [false, false]);
+    assert!(!g.easing(), "matching rest phase must not enter RIGID_SETTLE");
 }

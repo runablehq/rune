@@ -2,6 +2,8 @@
 //! GPU buffer ownership, explicit [`CompactGpuSync`] state machine, incremental delta upload,
 //! and trim/shrink lifecycle for the `24 B` compact gray-glyph stream.
 
+mod pipelines;
+
 use std::num::NonZeroU64;
 use std::ops::Range;
 
@@ -10,9 +12,7 @@ use rune_staging::{GrowBuffer, Staging};
 use super::super::classify::{COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES};
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
 pub use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
-use super::pipeline::{get_or_build_base, get_or_build_pipeline, supports_compact_glyphs};
 use super::{COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle};
-use crate::pipelines::cache::UberKey;
 
 /// Explicit synchronization state of the GPU compact glyph & style buffers relative to
 /// [`CompactGlyphGpu::plan`].
@@ -82,8 +82,18 @@ impl CompactGpuSync {
     }
 }
 
+/// Explicit state of the `24 B` compact dual-source LCD glyph pipeline for `pipeline_format`.
+pub enum CompactLcdPipeline {
+    /// Not yet requested on the current format.
+    Unbuilt,
+    /// Built and ready for `pipeline_format`.
+    Built(wgpu::RenderPipeline),
+    /// Device lacks `DUAL_SOURCE_BLENDING` or compact LCD pipeline compilation failed.
+    Unsupported,
+}
+
 /// Per-renderer GPU resources, cached pipelines, and incremental upload state for the `24 B`
-/// compact gray-glyph stream. Allocated lazily on the first frame containing an eligible run.
+/// compact gray and dual-source LCD glyph streams. Allocated lazily on the first eligible run.
 pub struct CompactGlyphGpu {
     pub plan: CompactGlyphPlan,
     pub sync: CompactGpuSync,
@@ -97,14 +107,24 @@ pub struct CompactGlyphGpu {
     prev_styles: Vec<CompactGlyphStyle>,
     last_uploaded: rune_core::time::Instant,
     pub vertex_buffer: GrowBuffer,
-    pub style_buffer: wgpu::Buffer,
+    pub style_buffer: rune_staging::OwnedBuffer,
     pub style_bind_group: wgpu::BindGroup,
     pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
     style_capacity_blocks: u32,
+    force_recreate: bool,
     pub(super) pipeline_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
+    /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
+    pub unfaded_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) extra_unfaded_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(crate) lcd_pipeline: CompactLcdPipeline,
+    /// Optional SIMD32 unfaded dual-source LCD pipeline (`glyph_compact_lcd_unfaded.wgsl`).
+    pub(crate) lcd_unfaded_pipeline: Option<wgpu::RenderPipeline>,
+    /// Precompiled/device-cached single-source grayscale fallbacks (`fs_glyph_compact_lcd_gray`)
+    /// for packed 3-texel LCD runs drawn onto non-LCD secondary targets.
+    pub(super) lcd_gray_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     gauge: procwatch::Lease,
 }
 
@@ -140,24 +160,29 @@ impl CompactGlyphGpu {
         style_bgl: &wgpu::BindGroupLayout,
         blocks: u32,
         stride: u64,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
         let size = u64::from(blocks.max(1)).saturating_mul(stride);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compact glyph styles"),
             size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let bind_group = Self::style_bind(device, style_bgl, &buffer);
         (buffer, bind_group)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_parts(
         device: &wgpu::Device,
         style_bgl: wgpu::BindGroupLayout,
         pipeline_format: wgpu::TextureFormat,
         pipeline: wgpu::RenderPipeline,
+        unfaded_pipeline: Option<wgpu::RenderPipeline>,
         extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        extra_unfaded_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        lcd_pipeline: CompactLcdPipeline,
+        lcd_unfaded_pipeline: Option<wgpu::RenderPipeline>,
     ) -> Self {
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(4);
         let style_block_stride = COMPACT_STYLE_BLOCK_BYTES.next_multiple_of(align);
@@ -191,40 +216,17 @@ impl CompactGlyphGpu {
             style_bgl,
             style_block_stride,
             style_capacity_blocks,
+            force_recreate: false,
             pipeline_format,
             pipeline,
+            unfaded_pipeline,
             extra_pipelines,
+            extra_unfaded_pipelines,
+            lcd_pipeline,
+            lcd_unfaded_pipeline,
+            lcd_gray_pipelines: Vec::new(),
             gauge: procwatch::Lease::empty(&crate::upload::UPLOADS_GAUGE),
         }
-    }
-
-    pub fn try_new(
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-        extra_formats: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    ) -> Option<Self> {
-        if !supports_compact_glyphs(device) {
-            return None;
-        }
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let pipeline = get_or_build_pipeline(device, uber_key, &mut base, format)?;
-        let mut extra_pipelines = Vec::with_capacity(extra_formats.len());
-        for &(extra_fmt, _) in extra_formats {
-            if extra_fmt == format || extra_pipelines.iter().any(|(f, _)| *f == extra_fmt) {
-                continue;
-            }
-            let p = get_or_build_pipeline(device, uber_key, &mut base, extra_fmt)?;
-            extra_pipelines.push((extra_fmt, p));
-        }
-        Some(Self::from_parts(
-            device,
-            base.style_bgl,
-            format,
-            pipeline,
-            extra_pipelines,
-        ))
     }
 
     /// Drives [`CompactGpuSync::step`] and applies the returned cleanup effect.
@@ -266,126 +268,6 @@ impl CompactGlyphGpu {
         byte_offset as u32
     }
 
-    #[inline]
-    pub fn pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        if format == self.pipeline_format {
-            Some(&self.pipeline)
-        } else {
-            self.extra_pipelines
-                .iter()
-                .find(|(f, _)| *f == format)
-                .map(|(_, p)| p)
-        }
-    }
-
-    /// Ensures a cached compact pipeline exists for `format`.
-    pub fn ensure_extra_format(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if format == self.pipeline_format || self.extra_pipelines.iter().any(|(f, _)| *f == format)
-        {
-            return true;
-        }
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, format) else {
-            return false;
-        };
-        self.extra_pipelines.push((format, p));
-        true
-    }
-
-    /// Promotes `new_primary` to `self.pipeline` (removing any duplicate from `extra_pipelines`)
-    /// and stashes the previous primary in `extra_pipelines`.
-    pub fn promote_format(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        new_primary: wgpu::TextureFormat,
-    ) -> bool {
-        if self.pipeline_format == new_primary {
-            return true;
-        }
-        let next = match self
-            .extra_pipelines
-            .iter()
-            .position(|(f, _)| *f == new_primary)
-        {
-            Some(i) => self.extra_pipelines.swap_remove(i).1,
-            None => {
-                let mut base = get_or_build_base(device, uber_key, uber_bgl);
-                let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, new_primary)
-                else {
-                    return false;
-                };
-                p
-            }
-        };
-        let old_primary = std::mem::replace(&mut self.pipeline_format, new_primary);
-        let old = std::mem::replace(&mut self.pipeline, next);
-        if !self.extra_pipelines.iter().any(|(f, _)| *f == old_primary) {
-            self.extra_pipelines.push((old_primary, old));
-        }
-        true
-    }
-
-    /// Ensures `primary` and every format present in `extra` (including formats inserted by
-    /// `breaker` or `effect_warm`) have compact pipelines before wide writes are skipped.
-    pub fn reconcile_extra_formats(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    ) -> bool {
-        if !self.promote_format(device, uber_key, uber_bgl, primary) {
-            return false;
-        }
-        for &(fmt, _) in extra {
-            if !self.ensure_extra_format(device, uber_key, uber_bgl, fmt) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Rebuilds pipelines after `Renderer::adopt` transitions `Classic -> Windfoil` (changing
-    /// group 0's `BindGroupLayout`). Preserves `style_buffer` and `vertex_buffer` contents.
-    pub fn rebuild_for_uber(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    ) -> bool {
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary) else {
-            return false;
-        };
-        let mut next_extra = Vec::with_capacity(extra.len());
-        for &(fmt, _) in extra {
-            if fmt == primary || next_extra.iter().any(|(f, _)| *f == fmt) {
-                continue;
-            }
-            let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, fmt) else {
-                return false;
-            };
-            next_extra.push((fmt, p));
-        }
-        self.style_bgl = base.style_bgl;
-        self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
-        self.pipeline_format = primary;
-        self.pipeline = primary_pipe;
-        self.extra_pipelines = next_extra;
-        true
-    }
-
     /// Ensures GPU capacities and uploads only the changed slice of `plan.glyphs` and each
     /// active block of `plan.styles`. Returns `(uploaded_glyphs, uploaded_style_bytes)`.
     pub fn upload_delta(&mut self, device: &wgpu::Device, staging: &Staging) -> (u64, u64) {
@@ -410,14 +292,17 @@ impl CompactGlyphGpu {
             return (0, 0);
         }
 
-        if self.vertex_buffer.ensure(device, self.plan.glyphs.len()) {
+        let force_recreate = std::mem::take(&mut self.force_recreate);
+        if self.vertex_buffer.ensure_or_recreate(device, self.plan.glyphs.len(), force_recreate) {
             self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
         let needed_blocks = self.plan.style_blocks.max(1);
-        if needed_blocks > self.style_capacity_blocks {
-            self.style_capacity_blocks = needed_blocks
-                .checked_next_power_of_two()
-                .unwrap_or(needed_blocks);
+        if force_recreate || needed_blocks > self.style_capacity_blocks {
+            if needed_blocks > self.style_capacity_blocks {
+                self.style_capacity_blocks = needed_blocks
+                    .checked_next_power_of_two()
+                    .unwrap_or(needed_blocks);
+            }
             let (sb, bg) = Self::style_buffer_and_bind(
                 device,
                 &self.style_bgl,
@@ -504,6 +389,14 @@ impl CompactGlyphGpu {
     pub fn forget(&mut self) {
         self.apply_sync(CompactSyncEvent::Forgotten);
         self.sync_gauge();
+    }
+
+    /// Marks the compact vertex and style GPU buffers for mandatory reallocation on the next
+    /// non-empty upload so held unsubmitted encoders retain sole ownership of the prior buffers.
+    #[inline]
+    pub fn mark_force_recreate(&mut self) {
+        self.force_recreate = true;
+        self.forget();
     }
 
     /// Logical GPU buffer residency: `(vb_alloc, vb_used, sb_alloc, sb_used)`.

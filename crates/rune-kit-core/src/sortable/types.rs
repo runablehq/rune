@@ -19,6 +19,53 @@ pub enum SortableKeyboardMode {
     Disabled,
 }
 
+/// Pointer vertical hit-testing policy controlling when an active pointer drag crosses from one
+/// insertion gap to the next across a target item.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SortableHitPolicy {
+    /// Triggers once the pointer crosses each target item's vertical midpoint
+    /// (`top + height * 0.5`).
+    #[default]
+    Midpoint,
+    /// Triggers once the pointer crosses `band` points (clamped to `0.0..=(height * 0.5)`) past
+    /// the target item's approached edge: `top + clamped` when approaching from above, and
+    /// `bottom - clamped` when approaching from below.
+    ///
+    /// Negative or non-finite values sanitize to `0.0`, triggering immediately upon crossing the
+    /// target item's approached edge. Useful for mixed-height lists where dragging a short item
+    /// past a tall item should not require travelling halfway through the tall item.
+    EdgeBand(f32),
+}
+
+impl SortableHitPolicy {
+    /// Sanitizes non-finite or negative edge-band distances to `0.0`.
+    #[inline]
+    pub(crate) fn sanitize(self) -> Self {
+        match self {
+            Self::Midpoint => Self::Midpoint,
+            Self::EdgeBand(band) => Self::EdgeBand(if !band.is_finite() || band <= 0.0 { 0.0 } else { band }),
+        }
+    }
+}
+
+/// Horizontal cancel policy controlling how far the pointer may drift horizontally before an
+/// active pointer drag clears its drop target and cancels on release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum SortableCancelXPolicy {
+    /// Cancels while `(pointer_x - start_point_x).abs() > max_dx`, measuring symmetrically around
+    /// the press point (the default [`SortableState::cancel_outside_x`](super::SortableState::cancel_outside_x)
+    /// behaviour).
+    StartDelta(f32),
+    /// Cancels while `pointer_x` lies outside `[left - margin, right + margin]` of the list or
+    /// scroll viewport's visible horizontal bounds. Prefer this with edge-aligned drag handles
+    /// ([`SortableItem::with_handle`](super::SortableItem::with_handle)) so dragging across the
+    /// list width never cancels prematurely while leaving either container edge cancels
+    /// symmetrically.
+    ContainerBounds(f32),
+}
+
 /// A committed reorder within one list/group or across two groups.
 ///
 /// `to_index` is the post-removal destination index in `to_group`, matching:

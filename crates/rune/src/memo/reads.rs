@@ -15,9 +15,11 @@ mod api;
 mod dep_scratch;
 
 pub(crate) use api::{
-    read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
-    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
-    read_unoccluded_viewport_size, read_visible_viewport, read_window_size,
+    read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
+    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_window_size, read_window_width,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -40,6 +42,10 @@ pub(super) enum Read {
     FieldSelection(String, Rc<[[f32; 4]]>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
+    /// A `Cx::window_width` read, and the width in view points it returned.
+    WindowWidth(f32),
+    /// A `Cx::window_height` read, and the height in view points it returned.
+    WindowHeight(f32),
     /// A `Cx::visible_viewport` read, and the unoccluded rect in view points it returned.
     VisibleViewport([f32; 4]),
     /// A `Cx::unoccluded_viewport_size` read, and the pre-keyboard size in view points it returned.
@@ -51,6 +57,19 @@ pub(super) enum Read {
     PopupOpen(Rc<Cell<bool>>, bool),
     /// A `Cx::edr_headroom` read: its live shared cell and the sanitized headroom it returned.
     EdrHeadroom(Rc<Cell<crate::EdrHeadroom>>, crate::EdrHeadroom),
+    /// A `Cx::shader_status` / `Cx::is_shader_ready` read: its live shared store, shader hash,
+    /// and the status it returned.
+    ShaderStatus(crate::runtime::ShaderStatusCell, u64, crate::ShaderStatus),
+    /// A `Cx::network_status` read: its live shared cell and the sanitized status it returned.
+    NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
+    /// A `Cx::clock_generation` read: its live shared generation cell and the value it returned.
+    ClockGeneration(Rc<Cell<u64>>, u64),
+    /// A `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request: the live wall-time cell and the
+    /// armed wall-clock deadline (nanoseconds since `UNIX_EPOCH`). Holds until wall time reaches
+    /// the deadline, and replays the deadline toward the enclosing view on memo reuse.
+    WallWake(Rc<Cell<i128>>, i128),
+    /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
+    SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
 }
 
 impl PartialEq for Read {
@@ -62,11 +81,18 @@ impl PartialEq for Read {
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
+            (Read::WindowWidth(a), Read::WindowWidth(b)) => a == b,
+            (Read::WindowHeight(a), Read::WindowHeight(b)) => a == b,
             (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
+            (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -90,11 +116,18 @@ impl Seen {
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
             Read::WindowSize(size) => self.window_size == *size,
+            Read::WindowWidth(width) => self.window_size.0 == *width,
+            Read::WindowHeight(height) => self.window_size.1 == *height,
             Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
+            Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
+            Read::NetworkStatus(cell, value) => cell.get() == *value,
+            Read::ClockGeneration(cell, generation) => cell.get() == *generation,
+            Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
+            Read::SystemChrome(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -118,12 +151,26 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
+            Read::WindowWidth(_) => replayed.window_size.width = true,
+            Read::WindowHeight(_) => replayed.window_size.height = true,
             Read::WindowSize(_)
             | Read::VisibleViewport(_)
             | Read::UnoccludedViewportSize(_)
-            | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
+            | Read::KeyboardResizesViewport(_) => {
+                replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
+            }
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
+            Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
+            Read::NetworkStatus(..) => replayed.network_status = true,
+            Read::ClockGeneration(..) => replayed.clock_generation = true,
+            Read::WallWake(_, deadline_ns) => {
+                replayed.wall_wake = Some(match replayed.wall_wake {
+                    Some(cur) => cur.min(*deadline_ns),
+                    None => *deadline_ns,
+                });
+            }
+            Read::SystemChrome(..) => {}
         }
     }
 }
@@ -170,8 +217,12 @@ pub(super) fn note_reads(
 #[derive(Default)]
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
-    pub(crate) window_size: bool,
+    pub(crate) window_size: crate::runtime::WindowSizeRead,
     pub(crate) edr_headroom: bool,
+    pub(crate) shader_statuses: Vec<u64>,
+    pub(crate) network_status: bool,
+    pub(crate) clock_generation: bool,
+    pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
@@ -194,6 +245,15 @@ impl std::fmt::Debug for Reads {
 }
 
 impl Reads {
+    /// Whether this read set recorded at least one `Tracked` cell, `Selector` dependency, or
+    /// deferred virtual-row tracked read.
+    #[inline]
+    pub(crate) fn has_tracked(&self) -> bool {
+        !self.states.is_empty()
+            || !self.deps.is_empty()
+            || self.deferred.iter().any(super::deferred::Deferred::has_tracked)
+    }
+
     /// Whether everything read still reads the same. Checks clean selector dependencies inline
     /// with zero allocation and releases `SCOPES` only when a selector requires pull-validation.
     pub(crate) fn hold(&self) -> bool {
@@ -292,11 +352,18 @@ impl Reads {
                 }
                 Read::Selection(_)
                 | Read::WindowSize(_)
+                | Read::WindowWidth(_)
+                | Read::WindowHeight(_)
                 | Read::VisibleViewport(_)
                 | Read::UnoccludedViewportSize(_)
                 | Read::KeyboardResizesViewport(_)
                 | Read::PopupOpen(..)
-                | Read::EdrHeadroom(..) => {}
+                | Read::EdrHeadroom(..)
+                | Read::ShaderStatus(..)
+                | Read::NetworkStatus(..)
+                | Read::ClockGeneration(..)
+                | Read::WallWake(..)
+                | Read::SystemChrome(..) => {}
             }
         }
     }
@@ -333,6 +400,93 @@ fn end_recording(
     reads.shrink_to_fit();
     SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
     reads
+}
+
+/// Per-retained-region reads isolated from the enclosing view so `CommitKind::Retained` splices
+/// can both latch and release them without a full rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedRegionReads {
+    pub(crate) window_size: crate::runtime::WindowSizeRead,
+    pub(crate) clock_generation: bool,
+    pub(crate) wall_wake: Option<i128>,
+}
+
+impl RetainedRegionReads {
+    pub(crate) const NONE: Self = Self {
+        window_size: crate::runtime::WindowSizeRead::NONE,
+        clock_generation: false,
+        wall_wake: None,
+    };
+
+    #[inline]
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            window_size: self.window_size.merge(other.window_size),
+            clock_generation: self.clock_generation || other.clock_generation,
+            wall_wake: match (self.wall_wake, other.wall_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.window_size == crate::runtime::WindowSizeRead::NONE
+            && !self.clock_generation
+            && self.wall_wake.is_none()
+    }
+}
+
+/// Runs `f` scoped to retained region `region_id`, isolating and returning window-size,
+/// clock-generation, and wall-wake reads replayed by memos reused inside `f` without leaking
+/// them into the enclosing scope's `Replayed`.
+pub(crate) fn in_retained_region_reads<R>(
+    region_id: u64,
+    f: impl FnOnce() -> R,
+) -> (R, RetainedRegionReads) {
+    struct Restore(Option<RetainedRegionReads>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                SCOPES.with_borrow_mut(|scopes| {
+                    if let Some(s) = scopes.last_mut() {
+                        s.replayed.window_size = prev.window_size;
+                        s.replayed.clock_generation = prev.clock_generation;
+                        s.replayed.wall_wake = prev.wall_wake;
+                    }
+                });
+            }
+        }
+    }
+    let prev = SCOPES.with_borrow_mut(|scopes| {
+        scopes.last_mut().map(|s| RetainedRegionReads {
+            window_size: std::mem::replace(
+                &mut s.replayed.window_size,
+                crate::runtime::WindowSizeRead::NONE,
+            ),
+            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false),
+            wall_wake: s.replayed.wall_wake.take(),
+        })
+    });
+    let mut restore = Restore(prev);
+    let out = super::in_retained_region(region_id, f);
+    let inner = SCOPES.with_borrow_mut(|scopes| {
+        if let Some(s) = scopes.last_mut() {
+            let prev = restore.0.take().unwrap_or(RetainedRegionReads::NONE);
+            RetainedRegionReads {
+                window_size: std::mem::replace(&mut s.replayed.window_size, prev.window_size),
+                clock_generation: std::mem::replace(
+                    &mut s.replayed.clock_generation,
+                    prev.clock_generation,
+                ),
+                wall_wake: std::mem::replace(&mut s.replayed.wall_wake, prev.wall_wake),
+            }
+        } else {
+            RetainedRegionReads::NONE
+        }
+    });
+    (out, inner)
 }
 
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.

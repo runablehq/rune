@@ -193,6 +193,11 @@ impl CpuPainter {
         self.image_stamps.clear_observed();
     }
 
+    /// Whether this painter currently holds retained tile state for `size`.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn has_retained_size(&self, size: (u32, u32)) -> bool { !self.hashes.is_empty() && self.size == size }
+
     /// Syncs retained `El::cache()` `(node_id, signature)` entries into `out`
     /// (`Atlas::resident_caches`) for pan/zoom elision, matching `Renderer::sync_resident_caches`.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32", test)), allow(dead_code))]
@@ -441,6 +446,9 @@ impl CpuPainter {
         report.tiles = bins.tile_count();
         report.binned = bins.len();
         report.culled = bins.culled;
+        let (isolated_layers, inline_cutout_layers) = super::bin::layer_counts(&bins.layers);
+        report.isolated_layers = isolated_layers;
+        report.inline_cutout_layers = inline_cutout_layers;
         damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.rect_scratch, &mut self.dirty_rects);
         // Tile-aligned bounding box of the clean tiles moved in `touched(s, _)`: every tile is
         // either completely inside it (moved cleanly or overwritten by `dirty_rects`) or disjoint

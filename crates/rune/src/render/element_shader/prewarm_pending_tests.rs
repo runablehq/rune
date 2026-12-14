@@ -468,6 +468,7 @@ fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_fr
         wide_color_blend: crate::WideColorBlend::Linear,
         wide_color_depth: crate::WideColorDepth::Float16,
         vsync: true,
+        present_mode: None,
         frame_latency: 2,
         prewarm_effects: crate::PrewarmEffects::NONE,
         prewarm_shaders: &specs,
@@ -656,7 +657,7 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
     assert!(renderer.breakers.health(BreakerFeature::Isolation).working());
 
     let rgba2 = render_live_frame(&mut renderer, &mut rt);
-    assert!(renderer.layers.hazards.has_shader, "active ready shader must keep hazards.has_shader after settle");
+    assert!(!renderer.layers.hazards.has_shader && renderer.layers.hazards.entries.len() == 1, "active ready shader must move from pending blocker to spatial hazard entry");
     assert_eq!(renderer.layer_stats().extra_passes, 2, "settled isolation must render isolated subtree + shader pass");
     assert_rgba_near(
         pixel_at(&rgba2, 64, 24, 24),
@@ -687,8 +688,8 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
 
     let rgba_broken = render_live_frame(&mut broken_renderer, &mut rt);
     assert!(
-        !broken_renderer.layers.hazards.has_shader,
-        "settled Broken isolation must clear hazards.has_shader once shader falls back unshaded",
+        !broken_renderer.layers.hazards.has_shader && broken_renderer.layers.hazards.entries.is_empty(),
+        "settled Broken isolation must clear pending and spatial shader hazards once shader falls back unshaded",
     );
     assert_rgba_near(
         pixel_at(&rgba_broken, 64, 24, 24),

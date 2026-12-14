@@ -20,6 +20,7 @@ pub(crate) struct PaintCarry<'a> {
     wayland_blur_materials: bool,
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
+    suppress_under_punch: bool,
     materials_len: usize,
     material_fallbacks_len: usize,
     wayland_material_blurs_len: usize,
@@ -29,7 +30,7 @@ pub(crate) struct PaintCarry<'a> {
     native_views_len: usize,
     ca_dot_candidates_len: usize,
     host_dot_cycles_len: usize,
-    dot_cycle_ambient: Option<f32>,
+    dot_cycle_ambient: Option<f64>,
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,
@@ -54,7 +55,7 @@ pub(crate) struct PaintCarry<'a> {
     inh_clips_len: usize,
     inh_cold_len: usize,
     turn_scratch_len: usize,
-    offset_snap_now: Vec<Option<[f32; 2]>>,
+    offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
@@ -87,6 +88,7 @@ impl Drop for PaintCarry<'_> {
             paint.windows_acrylic_materials = self.windows_acrylic_materials;
             paint.windows_material_draws.truncate(self.windows_material_draws_len);
         }
+        paint.suppress_under_punch = self.suppress_under_punch;
         paint.materials.truncate(self.materials_len);
         paint.material_fallbacks.truncate(self.material_fallbacks_len);
         paint.wayland_material_blurs.truncate(self.wayland_material_blurs_len);
@@ -146,6 +148,7 @@ impl RuntimeCore {
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
+            suppress_under_punch: std::mem::replace(&mut self.paint.suppress_under_punch, true),
             materials_len: self.paint.materials.len(),
             material_fallbacks_len: self.paint.material_fallbacks.len(),
             wayland_material_blurs_len: self.paint.wayland_material_blurs.len(),

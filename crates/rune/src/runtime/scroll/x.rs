@@ -478,7 +478,7 @@ impl RuntimeCore {
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
             self.scroll.wheel_curve(),
-            f64::from(self.env.scale * self.zoom()),
+            f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),
         );
@@ -518,24 +518,35 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
+            if self.paint.has_active_retained_layers() {
+                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+            }
             return;
         }
         let delta = st.x.toward(f64::from(dx));
         st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
-        st.x.motion = XMotion::Rest;
-        st.moved();
         let moved = st.x.offset != before;
+        let interrupted_motion = !matches!(st.x.motion, XMotion::Rest);
+        if moved || interrupted_motion {
+            st.x.motion = XMotion::Rest;
+        }
         if moved {
+            st.moved();
             st.note_source(if momentum {
                 crate::ScrollSource::Momentum
             } else {
                 crate::ScrollSource::Direct
             });
+            if track_hand {
+                self.note_hand_scroll_step(id, now);
+            }
         }
-        if moved && track_hand {
-            self.note_hand_scroll_step(id, now);
+        if moved || interrupted_motion {
+            self.note_wheel_direct_snap(id, true, before, delta, phased);
         }
-        self.note_wheel_direct_snap(id, true, before, delta, phased);
+        if moved && notch {
+            self.paint.pixel_snap.snap_rigid_x(id);
+        }
         self.wheel_input_begins();
         let new_offset = self
             .scroll
@@ -555,6 +566,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(delta as f32, 0.0),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -570,6 +583,12 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at_axis(x, y, true) else {
             return;
         };
+        self.interrupt_scroll_coast(Some((id, true)));
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[0] = false;
+            st.coast_decel[0] = 0.0;
+            st.fling_snap[0] = false;
+        }
         if let Some(v) = self
             .scroll
             .scrolls
@@ -580,6 +599,20 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.x.motion = XMotion::Momentum(v);
+            }
+            if vx != 0.0
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && bridge
+                    .pose_state()
+                    .armed_or_pending()
+                    .is_some_and(|armed| armed.root_node != id)
+            {
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(
+                    crate::present::PoseRejectReason::ScrollChainHandoff,
+                    None,
+                    rune_motion::Vec2::ZERO,
+                );
             }
             if vx != 0.0 && self.tracks_hand_scroll_hover() {
                 let now = self.now_clock();

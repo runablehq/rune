@@ -4,33 +4,184 @@
 
 use super::*;
 
+thread_local! {
+    static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the UI-thread persistent `loop_step` patched-indices buffer (preserving capacity).
+#[inline]
+pub(super) fn take_loop_patched_scratch() -> Vec<u32> {
+    LOOP_PATCHED_SCRATCH.with(|buf| {
+        let mut out = std::mem::take(&mut *buf.borrow_mut());
+        out.clear();
+        out
+    })
+}
+
+/// Recycles a `loop_step` patched-indices buffer back into the UI-thread scratch slot (bounded).
+#[inline]
+pub(super) fn recycle_loop_patched_scratch(mut buf: Vec<u32>) {
+    buf.clear();
+    if buf.capacity() > 0 && buf.capacity() <= 4096 {
+        LOOP_PATCHED_SCRATCH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if buf.capacity() > slot.capacity() {
+                *slot = buf;
+            }
+        });
+    }
+}
+
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
 /// wrote and the seconds it stepped, or why it takes an ordinary frame. The frame clock takes
 /// the step only when the runtime does.
 ///
 /// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
 /// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
-pub(super) fn loop_step(
+pub(in crate::window) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     at: Instant,
 ) -> Result<(Vec<u32>, f64), &'static str> {
-    let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
-    let patched = {
-        let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
-        rt.loop_step(dt)?
-    };
-    clock.frame_step(at, true);
-    rt.frame.set_frame_target(at);
+    let mut patched = Vec::new();
+    let dt = loop_step_into(clock, rt, at, &mut patched)?;
     Ok((patched, dt))
 }
 
-/// Whether an untouched `DisplayTick` may enter `Gate::QuietTimer` (`quiet_tick`) to step before
+/// Zero-allocation steady-state variant of [`loop_step`] filling caller-owned `patched`.
+pub(super) fn loop_step_into(
+    clock: &mut FrameClock,
+    rt: &mut RuntimeCore,
+    at: Instant,
+    patched: &mut Vec<u32>,
+) -> Result<f64, &'static str> {
+    let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
+    {
+        let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
+        rt.loop_step_into(dt, patched)?;
+    }
+    clock.frame_step(at, true);
+    rt.frame.set_frame_target(at);
+    Ok(dt)
+}
+
+/// Resolved frame-path decision produced by [`resolve_pose_frame_decision`] for
+/// `WindowFrame::gate`.
+pub(super) struct ResolvedPoseDecision {
+    pub(super) decision: crate::window::surface::FrameDecision,
+    pub(super) app_wake_pending: bool,
+    pub(super) pose_touch: crate::window::surface::TouchKind,
+    pub(super) has_active_retained: bool,
+    pub(super) runtime_pose: Result<(), crate::present::PoseRejectReason>,
+    pub(super) pre_polled: bool,
+}
+
+/// Evaluates `FrameDecision` for a window frame, pre-polling a due non-mutating `poll` timer or
+/// pure `app_wake_pending` before disarming an armed `PoseOnly` retained layer while failing
+/// closed on `TouchKind::Other` and whenever `pre_poll_for_pose` reports `needs_full`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_pose_frame_decision(
+    app: &mut dyn super::super::WindowApp,
+    app_woken: &crate::window::WakeGate,
+    mut loop_gate: crate::window::surface::LoopGate,
+    touch: crate::window::surface::TouchKind,
+    compositor_draws_own: bool,
+    srgb_matches: bool,
+    virtual_clock: bool,
+) -> ResolvedPoseDecision {
+    let has_active_retained = app.rt().has_active_retained_layers();
+    if !has_active_retained {
+        let has_busy_retained = app.rt().has_busy_retained_layers();
+        let decision = crate::window::surface::decide_frame_path(
+            loop_gate,
+            crate::window::surface::PoseGate {
+                touch,
+                has_active_retained: false,
+                has_busy_retained,
+                runtime_allows_pose: false,
+                compositor_draws_own,
+                srgb_matches,
+            },
+        );
+        return ResolvedPoseDecision {
+            decision,
+            app_wake_pending: loop_gate.app_wake_pending,
+            pose_touch: touch,
+            has_active_retained: false,
+            runtime_pose: Err(crate::present::PoseRejectReason::NoArmedLayer),
+            pre_polled: false,
+        };
+    }
+    let host_clean_except_wake = !loop_gate.hidden
+        && !loop_gate.live_resize
+        && !loop_gate.tracing
+        && !loop_gate.window_frame_pending
+        && !loop_gate.frame_moving
+        && !loop_gate.compositor_animating
+        && !loop_gate.native_blocking
+        && !compositor_draws_own
+        && srgb_matches
+        && !virtual_clock;
+    let pose_touch = touch;
+    let touch_ok = matches!(
+        pose_touch,
+        crate::window::surface::TouchKind::Untouched | crate::window::surface::TouchKind::WheelOnly
+    );
+    let can_drain_app_wake = loop_gate.app_wake_pending && !app.has_updates();
+    let mut pre_polled = false;
+    let mut pre_poll_needs_full = false;
+    if host_clean_except_wake
+        && touch_ok
+        && (!loop_gate.app_wake_pending || can_drain_app_wake)
+        && app.rt().can_pre_poll_for_pose(can_drain_app_wake)
+    {
+        if can_drain_app_wake {
+            app_woken.clear();
+        }
+        let needs_full = app.driver(|rt, drv| rt.pre_poll_for_pose(drv));
+        pre_polled = true;
+        pre_poll_needs_full = needs_full;
+        if !needs_full && !app.has_updates() && !app_woken.is_pending() {
+            loop_gate.app_wake_pending = false;
+        } else if can_drain_app_wake {
+            loop_gate.app_wake_pending = true;
+        }
+    }
+    let has_busy_retained = app.rt().has_busy_retained_layers();
+    let runtime_pose = if pre_poll_needs_full {
+        Err(crate::present::PoseRejectReason::UnrelatedDirtyOrCommit)
+    } else {
+        app.rt().can_pose_only_frame()
+    };
+    let decision = crate::window::surface::decide_frame_path(
+        loop_gate,
+        crate::window::surface::PoseGate {
+            touch: pose_touch,
+            has_active_retained: true,
+            has_busy_retained,
+            runtime_allows_pose: runtime_pose.is_ok(),
+            compositor_draws_own,
+            srgb_matches,
+        },
+    );
+    ResolvedPoseDecision {
+        decision,
+        app_wake_pending: loop_gate.app_wake_pending,
+        pose_touch,
+        has_active_retained: true,
+        runtime_pose,
+        pre_polled,
+    }
+}
+
+/// Whether an untouched pacing redraw may enter `Gate::QuietTimer` (`quiet_tick`) to step before
 /// acquiring a drawable.
 ///
-/// Never hijacks [`crate::window::surface::FrameDecision::PoseOnly`]: an armed 16-byte GPU
-/// pose-only retained-layer scroll frame must run through `Gate::Draw` so `select_quiet_or_draw`
-/// never downgrades `PoseOnly` to `Full` or disarms the GPU pose fast path.
+/// Never hijacks [`crate::window::surface::FrameDecision::PoseOnly`] or active scroll coasting
+/// (`AnimSource::SCROLL` / wheel ease / momentum / glide): coasting frames route straight to
+/// `Gate::Draw` (preserving `loop_step` for valid `cycles.scrolls` and avoiding `QuietTimer`'s
+/// `PassiveShapeMode::Hold` + full `Presented::instances_digest` + post-acquire rebuild).
 #[inline]
 pub(super) fn quiet_tick_eligible(
     rt: &RuntimeCore,
@@ -40,6 +191,7 @@ pub(super) fn quiet_tick_eligible(
 ) -> bool {
     host_ready
         && frame_decision != crate::window::surface::FrameDecision::PoseOnly
+        && !rt.has_active_scroll_coast()
         && !rt.paint.has_compositor_markers()
         && rt.live_visible()
         && !rt.has_pending_input()
@@ -101,10 +253,8 @@ pub(super) fn settle_unchanged_core(
     if !hidden && keep_active {
         *idle_out = idle;
         Presented::clear_valid(presented);
-        let request_immediate_redraw = rt.stale()
-            || rt.has_pending_input()
-            || rt.keys_queued()
-            || rt.drag_ends_pending();
+        let request_immediate_redraw =
+            rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending();
         return (
             UnchangedPacing::KeepActive {
                 request_immediate_redraw,
@@ -174,12 +324,12 @@ impl WindowFrame<'_> {
             false
         } else {
             let virtual_clock = self.host.virtual_clock_enabled();
-            if let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) {
+            if let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
+            {
                 quiet_tick_eligible(
                     self.host.app.rt(),
                     self.state.frame_decision,
-                    self.from_display_tick
-                        && untouched
+                    untouched
                         && !app_wake_pending
                         && !urgent_admitted
                         && !hidden
@@ -194,6 +344,9 @@ impl WindowFrame<'_> {
                         && !self.host.app.compositor_draws_own()
                         && !window_frame_pending
                         && !frame_moving
+                        && ((self.from_display_tick && self.may_skip_native_present(l))
+                            || (!renderer.async_pipelines_pending()
+                                && self.desktop_quiet_redraw(l)))
                         && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
                             && crate::window::is_wide_color_config(&l.config)),
                     renderer.srgb_blend(),
@@ -205,7 +358,9 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
-        if quiet_timer_or_app || quiet_tick {
+        if (quiet_timer_or_app || quiet_tick)
+            && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly
+        {
             self.state.quiet_origin = quiet_timer_or_app.then_some(quiet_origin).flatten();
             self.state.quiet_tick = quiet_tick;
             #[cfg(target_os = "macos")]
@@ -213,17 +368,28 @@ impl WindowFrame<'_> {
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
             {
-                let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing);
+                let nd =
+                    Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing);
                 let p = &mut self.host.app.rt_mut().paint;
                 p.set_native_materials(l.native.materials.native());
                 p.set_native_dot_cycles(nd);
             }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             {
-                self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native());
+                self.host
+                    .app
+                    .rt_mut()
+                    .paint
+                    .set_windows_acrylic_materials(l.native.materials.native());
             }
-            if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
-                self.state.frame_decision = crate::window::surface::FrameDecision::Full;
+            #[cfg(target_os = "windows")]
+            {
+                let suppress = crate::window::win32::alpha::should_suppress_under_punch(
+                    l.native.mode.handover().is_some(),
+                    l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    l.native.under_alpha.is_refused(),
+                );
+                self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
             }
             if self.host.frame_reports.wanted() {
                 self.host.frame_reports.set_refresh(display_hz(l));
@@ -233,10 +399,33 @@ impl WindowFrame<'_> {
             #[cfg(target_os = "macos")]
             if self.state.deferred && l.native.pacing.is_some() {
                 let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
+                crate::platform::display_link::DisplayLink::start_deferred_slot(
+                    &mut l.native.pacing,
+                    &l.window,
+                );
             }
+            #[cfg(target_os = "windows")]
+            l.start_deferred_compositor_frame(crate::time::now());
             Gate::Draw
         }
+    }
+
+    fn desktop_quiet_redraw(&self, win: &Win) -> bool {
+        desktop_quiet_redraw_eligible(
+            cfg!(any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                )
+            )),
+            self.host.life.uncovered(),
+            Presented::has_shown(&win.presented),
+            self.may_skip_native_present(win),
+            self.host.in_unsolicited_os_paint(),
+        )
     }
 
     pub(super) fn run_step_quiet(&mut self) -> StepInfo {
@@ -250,7 +439,9 @@ impl WindowFrame<'_> {
         {
             self.state.frame_time = Some(at);
         }
-        if self.host.flush_edr_for_frame() {
+        let edr_changed = self.host.flush_edr_for_frame();
+        let shaders_changed = self.host.flush_element_shader_statuses();
+        if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
@@ -261,30 +452,37 @@ impl WindowFrame<'_> {
                 // When a versioned shape is dirty on a LoopOnly tick, try `loop_step` in `Live`
                 // mode so same-length passive/active shapes splice atomically in place; any
                 // decline restores `Hold` cleanly and falls through to `clock_advance`.
-                let use_loop = h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
+                let use_loop =
+                    h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
+                let mut patched = take_loop_patched_scratch();
                 let step = if use_loop {
                     if h.host.app.rt().has_dirty_versioned_shape() {
                         crate::runtime::RuntimeCore::with_passive_shape_mode_in(
                             h,
                             |h| h.host.app.rt_mut(),
                             crate::el::PassiveShapeMode::Live,
-                            |h| loop_step(&mut h.host.clock, h.host.app.rt_mut(), at),
+                            |h| loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched),
                         )
                     } else {
-                        loop_step(&mut h.host.clock, h.host.app.rt_mut(), at)
+                        loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched)
                     }
                 } else {
                     Err("")
                 };
                 match step {
-                    Ok((patched, dt)) => {
+                    Ok(dt) => {
                         h.state.ran_loop_step = true;
                         if !patched.is_empty() {
-                            h.state.looped = Some(patched);
+                            if let Some(prev) = h.state.looped.replace(patched) {
+                                recycle_loop_patched_scratch(prev);
+                            }
+                        } else {
+                            recycle_loop_patched_scratch(patched);
                         }
                         (h.host.app.rt().animating, dt)
                     }
                     Err(why) => {
+                        recycle_loop_patched_scratch(patched);
                         if !why.is_empty() {
                             h.state.profile.set_loop_why(why);
                         }
@@ -297,18 +495,25 @@ impl WindowFrame<'_> {
         self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
-        StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
+        StepInfo {
+            runtime_animating: animating,
+            animating,
+            dt,
+            update_ms: 0.0,
+            presents_at: self.state.target,
+        }
     }
 
     pub(super) fn check_unchanged(&self, info: &StepInfo) -> bool {
         if !self.state.quiet_tick {
             return self.quiet_is_unchanged(info);
         }
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else {
+        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
+        else {
             return false;
         };
         let surface = quiet_app::presented_surface(l, self.state.corners);
-        if !l.surface_ok || surface.swap == 0 {
+        if !l.surface_ok || surface.swap == 0 || !self.may_skip_native_present(l) {
             return false;
         }
         #[cfg(x11)]
@@ -347,6 +552,7 @@ impl WindowFrame<'_> {
     }
 
     pub(super) fn handle_unchanged(&mut self, info: &StepInfo) {
+        self.host.app.rt_mut().restore_unchanged_upload_prefix();
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
         let menu_scheme = self.host.effective_menu_scheme();
@@ -362,7 +568,9 @@ impl WindowFrame<'_> {
                 reacquire::DeferredIme::None
             };
         }
-        let Some(l) = self.host.win.as_mut() else { return };
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
         sync_platform_core(
             l,
             self.host.app.rt_mut(),
@@ -373,7 +581,15 @@ impl WindowFrame<'_> {
             menu_scheme,
         );
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some((gpu, renderer)) = &mut self.host.gpu {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, self.host.app.rt_mut());
+        }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);
         let window_moving = self.host.window_motion_moving();
@@ -384,12 +600,16 @@ impl WindowFrame<'_> {
             .gpu
             .as_ref()
             .is_some_and(|(_, r)| r.async_pipelines_pending());
-        let Some(l) = self.host.win.as_mut() else { return };
-        #[cfg(target_os = "macos")]
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        gpu_telemetry::drain_macos_present_time_if_observed(self.host);
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.from_display_tick {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.state.quiet_tick {
             l.unclaim_pacing();
         }
@@ -447,8 +667,12 @@ impl WindowFrame<'_> {
         if let Some(l) = self.host.win.as_ref() {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));
         }
+        if let Some(buf) = self.state.looped.take() {
+            recycle_loop_patched_scratch(buf);
+        }
         self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
+        self.host.a11y_turn.note_unchanged();
         #[cfg(target_os = "windows")]
         self.flush_deferred_win32_ime();
     }
@@ -457,8 +681,14 @@ impl WindowFrame<'_> {
         if self.host.app.rt().has_dirty_versioned_shape() {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
             let started = crate::time::now();
-            if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
-                self.state.looped = None;
+            let repainted = {
+                let _paint = StageGuard::enter(FrameStage::Paint);
+                self.host.app.rt_mut().repaint_dirty_versioned_shapes()
+            };
+            if repainted {
+                if let Some(buf) = self.state.looped.take() {
+                    recycle_loop_patched_scratch(buf);
+                }
                 self.state.ran_loop_step = false;
             }
             if let Some(prev) = self.state.quiet_step.as_mut() {
@@ -472,10 +702,230 @@ impl WindowFrame<'_> {
         self.state.now = None;
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
-        if self.state.deferred && let Some(l) = self.host.win.as_mut() && l.native.pacing.is_some() {
+        if self.state.deferred
+            && let Some(l) = self.host.win.as_mut()
+            && l.native.pacing.is_some()
+        {
             let _dl = StageGuard::enter(FrameStage::DisplayLink);
-            crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
+            crate::platform::display_link::DisplayLink::start_deferred_slot(
+                &mut l.native.pacing,
+                &l.window,
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(l) = self.host.win.as_mut() {
+            l.start_deferred_compositor_frame(crate::time::now());
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
+    }
+}
+
+/// Computes `(update_ms, report_started)` for `FrameReports::drawn_with_present`.
+///
+/// On `Gate::QuietTimer` frames that draw, the runtime stepped before `on_quiet_will_draw`
+/// (`DisplayLink`) and `acquire`. Adding the recorded `quiet_step` duration to the post-acquire
+/// span and shifting `report_started` back by `quiet_step` keeps both `update_ms` and
+/// `encode_ms = (encoded - started) - update_ms` free of `DisplayLink` and `Acquire` waits.
+pub(in crate::window::host) fn quiet_adjusted_timing(
+    post_acquire: Instant,
+    sync_at: Instant,
+    quiet_step: Option<std::time::Duration>,
+) -> (f64, Instant) {
+    let post_acquire_dur = sync_at.saturating_duration_since(post_acquire);
+    match quiet_step {
+        Some(quiet) => {
+            let total_update = quiet.saturating_add(post_acquire_dur);
+            let report_started = post_acquire.checked_sub(quiet).unwrap_or(post_acquire);
+            (total_update.as_secs_f64() * 1000.0, report_started)
+        }
+        None => (post_acquire_dur.as_secs_f64() * 1000.0, post_acquire),
+    }
+}
+
+/// Whether a non-display-tick desktop redraw (Windows or Wayland) may enter `Gate::QuietTimer`
+/// (`quiet_tick`) before acquiring a swapchain drawable.
+///
+/// Admits requested active and resting (`self.host.idle == true`) non-expose redraws once a
+/// frame has already been shown (`has_shown`), while failing closed on unsolicited OS/Wayland
+/// redraws (`unsolicited_os_redraw`, such as Wayland configure commits or OS exposes arriving
+/// while `Redraw::Idle`), Win32 `repaint_owed`, probing/cloaked slots, covered windows, and X11
+/// (`may_skip_present`).
+#[inline]
+pub(super) const fn desktop_quiet_redraw_eligible(
+    desktop_non_macos: bool,
+    uncovered: bool,
+    has_shown: bool,
+    may_skip_present: bool,
+    unsolicited_os_redraw: bool,
+) -> bool {
+    desktop_non_macos && uncovered && has_shown && may_skip_present && !unsolicited_os_redraw
+}
+
+/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
+/// invalidation step can skip acquisition and presentation only when neither loop patching,
+/// compositor animation/custom drawing, uncomposited retained layers, nor a blend change occurred
+/// and the built frame still matches `presented` on the same swap-chain generation and surface.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(in crate::window::host) fn quiet_frame_unchanged(
+    app: &dyn super::super::WindowApp,
+    presented: Option<&Presented>,
+    config: &wgpu::SurfaceConfiguration,
+    renderer_srgb: bool,
+    looped: bool,
+    animating: bool,
+    next_tick: Option<Instant>,
+) -> bool {
+    quiet_app::quiet_frame_unchanged_with(
+        app,
+        presented,
+        config,
+        crate::window::surface::PresentedSurface::default(),
+        renderer_srgb,
+        looped,
+        animating,
+        next_tick,
+        crate::window::surface::QuietOrigin::Timer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quiet_app::quiet_gate_runtime_eligible;
+    use super::{desktop_quiet_redraw_eligible, quiet_tick_eligible};
+
+    #[test]
+    fn quiet_tick_declines_active_scroll_coasting_without_scroll_slots_and_re_admits_at_rest() {
+        use crate::window::surface::FrameDecision;
+        use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, WheelEvent, col, el};
+
+        // Scrollport with `on_scroll_offset` declines `cycles.scrolls` recording, matching
+        // virtualized / observer-driven scrollports that cannot step via `loop_step`.
+        fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+            let rows = (0..40).map(|i| {
+                el().key(format!("row-{i}"))
+                    .size(240.0, 32.0)
+                    .fill(if i % 2 == 0 {
+                        Color::WHITE
+                    } else {
+                        Color::WHITE.alpha(0.5)
+                    })
+            });
+            col().size(240.0, 160.0).child(
+                col()
+                    .key("list")
+                    .size(240.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .on_scroll_offset(|_| {})
+                    .gap(4.0)
+                    .children(rows),
+            )
+        }
+
+        let mut rt = Runtime::new((), scroll_view, (240.0, 160.0), Env::new(true, 1.0));
+        rt.set_live_visible(true);
+        rt.frame(0.0);
+        let srgb = rt.core().srgb_blend();
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb)
+                && quiet_gate_runtime_eligible(rt.core()),
+            "resting scrollport must remain eligible for Gate::QuietTimer"
+        );
+
+        // 1. Notched wheel ease (`WheelEase` + `AnimSource::SCROLL`): both untouched pacing ticks
+        //    (`quiet_tick_eligible`) and timer-origin ticks (`quiet_gate_runtime_eligible`) must
+        //    decline `Gate::QuietTimer`.
+        rt.wheel_event(WheelEvent::new(0.0, -48.0).at(120.0, 80.0).notch(true));
+        rt.frame(1.0 / 120.0);
+        assert!(
+            rt.core().has_active_scroll_coast(),
+            "notched wheel ease must report active scroll coasting mid-glide"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "active WheelEase coasting must decline Gate::QuietTimer on LoopOnly ticks"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb),
+            "active WheelEase coasting must decline Gate::QuietTimer on Full ticks"
+        );
+        assert!(
+            !quiet_gate_runtime_eligible(rt.core()),
+            "active WheelEase coasting must decline timer-origin Gate::QuietTimer"
+        );
+
+        // Settle the wheel ease to rest -> both gates re-admit cleanly.
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!rt.core().has_active_scroll_coast());
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb)
+                && quiet_gate_runtime_eligible(rt.core()),
+            "settled scrollport must re-admit Gate::QuietTimer after WheelEase finishes"
+        );
+
+        // 2. Momentum fling (`ScrollMode::Momentum` + `AnimSource::SCROLL`): must likewise
+        //    decline both `quiet_tick_eligible` and `quiet_gate_runtime_eligible` while coasting.
+        rt.update(|_, tx| tx.fling("list", [0.0, -900.0]));
+        rt.frame(1.0 / 120.0);
+        assert!(
+            rt.core().has_active_scroll_coast(),
+            "active fling momentum must report active scroll coasting"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "active Momentum coasting must decline Gate::QuietTimer"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb),
+            "active Momentum coasting must decline Gate::QuietTimer on Full ticks"
+        );
+        assert!(
+            !quiet_gate_runtime_eligible(rt.core()),
+            "active Momentum coasting must decline timer-origin Gate::QuietTimer"
+        );
+
+        for _ in 0..240 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!rt.core().has_active_scroll_coast());
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb)
+                && quiet_gate_runtime_eligible(rt.core()),
+            "settled scrollport must re-admit Gate::QuietTimer after Momentum finishes"
+        );
+    }
+
+    #[test]
+    fn desktop_quiet_redraw_admits_resting_non_expose_and_rejects_expose_or_unshown() {
+        assert!(
+            desktop_quiet_redraw_eligible(true, true, true, true, false),
+            "requested resting Windows/Wayland redraw with shown frame must admit Gate::QuietTimer"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(true, true, true, true, true),
+            "unsolicited OS/Wayland configure redraw (Redraw::Idle) must always draw and commit"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(true, true, false, true, false),
+            "unshown / invalidated surface must draw and present"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(true, true, true, false, false),
+            "OS expose, Win32 repaint_owed, or X11 must never skip native present"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(true, false, true, true, false),
+            "covered window must not enter desktop quiet redraw"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(false, true, true, true, false),
+            "macOS/mobile display-link path is handled separately"
+        );
     }
 }

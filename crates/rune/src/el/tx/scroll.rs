@@ -68,6 +68,45 @@ impl ScrollGlide {
     }
 }
 
+/// Options for [`Tx::fling_with`].
+///
+/// Fields are private so options can be added without breaking callers.
+/// `ScrollFling::default()` (and [`ScrollFling::new`]) matches [`Tx::fling`]: touch-parity
+/// exponential decay with the touch stop cutoff. [`ScrollFling::deceleration`] instead brakes at a
+/// constant deceleration in logical points per second squared (`pt/s²`) until exact rest
+/// (`v == 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollFling {
+    deceleration: Option<f32>,
+}
+
+impl Default for ScrollFling {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollFling {
+    /// Default fling options: touch-parity exponential decay (matching [`Tx::fling`]).
+    pub const fn new() -> Self {
+        Self { deceleration: None }
+    }
+
+    /// Constant linear deceleration in logical points per second squared (`pt/s²`), braking to
+    /// exact rest (`v == 0`) over `|v| / a` seconds across `v² / (2a)` points (decomposed
+    /// radially along the 2D velocity vector on `scroll_xy` viewports).
+    ///
+    /// Non-positive or non-finite values fall back cleanly to zero travel at rest (while still
+    /// letting an already-overscrolled viewport rebound).
+    pub const fn deceleration(pt_per_s2: f32) -> Self {
+        Self { deceleration: Some(pt_per_s2) }
+    }
+
+    pub(crate) const fn constant_deceleration(self) -> Option<f32> {
+        self.deceleration
+    }
+}
+
 impl Tx {
     /// Let newly inserted and resizing rows at the visible end of this virtual growth stack
     /// grow through a linear feather on their usual springs. For a live arrival, not a page
@@ -369,6 +408,42 @@ impl Tx {
     /// ```
     pub fn stop_scroll(&mut self, key: impl Into<String>) {
         self.cold_mut().scroll_stops.push(key.into());
+    }
+    /// Release the scroll viewport keyed `key` (or the nearest one containing it) into the
+    /// runtime's decaying momentum with `velocity` in logical pointer/content points per second
+    /// (`+x` moves content right, `+y` moves content down), matching [`crate::Drag::velocity`].
+    ///
+    /// Axes the viewport does not scroll are ignored; non-finite components normalize to `0.0`
+    /// and finite components clamp to `±8000.0` pt/s. Horizontal velocity respects [`El::dir`]
+    /// flow (LTR/RTL). Respects [`El::overscroll_behavior`] (elastic overscroll and spring
+    /// rebound unless [`crate::OverscrollBehavior::None`]) and CSS Scroll Snap targets; a new
+    /// mouse press or [`Tx::stop_scroll`] halts the coast. Under [`Tx::instant`], [`Tx::settle`],
+    /// reduced motion, or a settled frame, momentum is skipped and any active CSS Scroll Snap
+    /// target lands at rest.
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Release a mouse-dragged viewport into decaying momentum on drag end:
+    /// tx.fling("list", [0.0, -900.0]);
+    /// ```
+    pub fn fling(&mut self, key: impl Into<String>, velocity: [f32; 2]) {
+        self.fling_with(key, velocity, ScrollFling::new());
+    }
+    /// Like [`Tx::fling`], configured with `options` ([`ScrollFling`]).
+    ///
+    /// Pass [`ScrollFling::new`] for the default touch-parity exponential decay, or
+    /// [`ScrollFling::deceleration`] for constant linear deceleration in logical points per second
+    /// squared (`pt/s²`). On 2D [`El::scroll_xy`] viewports, constant deceleration is decomposed
+    /// radially along the 2D velocity vector so diagonal flings travel in a straight line and stop
+    /// simultaneously; CSS Scroll Snap projects the exact `v² / (2a)` landing distance.
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Brake at a constant 1500 pt/s² to exact rest:
+    /// tx.fling_with("list", [0.0, -600.0], rune::ScrollFling::deceleration(1500.0));
+    /// ```
+    pub fn fling_with(&mut self, key: impl Into<String>, velocity: [f32; 2], options: ScrollFling) {
+        self.cold_mut().scroll_flings.push((key.into(), velocity, options));
     }
     /// Release `stick_bottom` bottom-following on the vertical scroll viewport keyed `key` (or
     /// the nearest one containing it) without changing its current scroll offset. Also halts any

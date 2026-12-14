@@ -10,6 +10,8 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) srgb_blend: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
@@ -24,6 +26,8 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) unfocused_period: Option<std::time::Duration>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) prewarm_effects_explicit: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -31,6 +35,7 @@ pub(crate) struct SharedWindowDefaults {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<std::sync::Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
 }
 
 impl Default for SharedWindowDefaults {
@@ -42,6 +47,7 @@ impl Default for SharedWindowDefaults {
             font_smoothing: crate::FontSmoothing::default(),
             srgb_blend: true,
             vsync: true,
+            present_mode: None,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
@@ -53,11 +59,13 @@ impl Default for SharedWindowDefaults {
             ambient_period: None,
             unfocused_period: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_effects_explicit: false,
             prewarm_shaders: Vec::new(),
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             recover_panics: false,
+            capture_panic_location: false,
         }
     }
 }
@@ -71,6 +79,7 @@ impl SharedWindowDefaults {
             font_smoothing: app.runtime.font_smoothing,
             srgb_blend: app.runtime.srgb_blend,
             vsync: app.vsync,
+            present_mode: app.present_mode,
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
@@ -82,11 +91,13 @@ impl SharedWindowDefaults {
             ambient_period: app.ambient_period,
             unfocused_period: app.unfocused_period,
             prewarm_effects: app.prewarm_effects,
+            prewarm_effects_explicit: app.prewarm_effects_explicit,
             prewarm_shaders: app.prewarm_shaders.clone(),
             gpu_loss_policy: app.gpu_loss_policy,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: app.gpu_loss_latch.clone(),
             recover_panics: app.runtime.recover_panics,
+            capture_panic_location: app.runtime.capture_panic_location,
         }
     }
 }

@@ -93,6 +93,8 @@ impl Windows {
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
+            this.network_watch.sync(&this.hosts, &this.proxy);
+            this.clock_watch.sync(&mut this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -144,21 +146,35 @@ impl Windows {
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);
+                for host in this.hosts.iter_mut().flatten() {
+                    host.poll_file_dialog();
+                }
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
                 animating |= host.about_to_wait(event_loop);
             }
+            if !event_loop.exiting() {
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
+            }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
                 wayland_wake::dispatch_pending_queues(&mut this.hosts);
             }
-            // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
+            // A window or overlay that closed, or a window/overlay queued this turn,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
-                || crate::quit::cleanup::has_pending_quit()
-                || this.needs_wayland_flash_cleanup()
-            {
+            if needs_turn_cleanup(
+                this.hosts.iter().flatten().map(|host| TurnCleanupHostFlags {
+                    finished: host.finished(),
+                    pending_overlays: host.has_pending_overlays(),
+                    pending_shared_windows: host.has_pending_shared_windows(),
+                    pending_focus_window: host.has_pending_focus_window(),
+                }),
+                crate::windows::has_opened(),
+                crate::quit::cleanup::has_pending_quit(),
+                this.needs_wayland_flash_cleanup(),
+            ) {
                 this.cleanup(event_loop);
             }
             this.poll_quit_cleanup(event_loop);
@@ -182,10 +198,18 @@ impl Windows {
                     host.apply_pending(event_loop);
                 }
                 if !event_loop.exiting() {
+                    reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
                     inspect.poll_waits(&mut this.hosts, now);
                 }
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() {
+                this.network_watch.sync(&this.hosts, &this.proxy);
+                if let Some(status) = this.network_watch.latest() {
+                    this.network_status(event_loop, status);
+                }
+                this.clock_watch.sync(&mut this.hosts, &this.proxy);
+            }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
@@ -193,31 +217,33 @@ impl Windows {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) =
+            let (primary_watch, primary_pending, drop_watch, drop_pending) =
                 if wayland && !event_loop.exiting() {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
-                    let cw = crate::platform::wayland::drop::needs_clipboard_wake();
-                    let cp = cw && crate::platform::wayland::drop::has_pending_clipboard_events();
-                    (pw, pp, cw, cp)
+                    let dw = crate::platform::wayland::drop::needs_wayland_wake();
+                    let dp = crate::platform::wayland::drop::has_pending_wayland_events();
+                    (pw, pp, dw, dp)
                 } else {
                     (false, false, false, false)
                 };
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) = (false, false, false, false);
+            let (primary_watch, primary_pending, drop_watch, drop_pending) = (false, false, false, false);
             let has_display_watch = wayland
                 && !event_loop.exiting()
                 && (display_queue::has_watches()
                     || this.display_watch.needs_wayland_wake()
                     || this.session_lock.needs_wayland_wake()
                     || primary_watch
-                    || clipboard_watch);
-            let has_pending_display = has_display_watch
-                && (display_queue::has_pending()
-                    || this.display_watch.has_pending_wayland_events()
-                    || this.session_lock.has_pending_wayland_events()
-                    || primary_pending
-                    || clipboard_pending);
+                    || drop_watch);
+            let has_pending_display = wayland
+                && !event_loop.exiting()
+                && (drop_pending
+                    || (has_display_watch
+                        && (display_queue::has_pending()
+                            || this.display_watch.has_pending_wayland_events()
+                            || this.session_lock.has_pending_wayland_events()
+                            || primary_pending)));
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
@@ -235,6 +261,21 @@ impl Windows {
                 .chain(this.quit_cleanup.deadline())
                 .chain(inspect_deadline)
                 .min();
+            if !event_loop.exiting()
+                && !crate::quit::quitting()
+                && this.startup_error.is_none()
+                && this.factory.is_none()
+                && !crate::platform::ready_signal::is_ready()
+                && !this
+                    .hosts
+                    .iter()
+                    .flatten()
+                    .any(|host| host.has_shown() || host.reopen_candidate().visible)
+            {
+                crate::platform::ready_signal::note_ready(
+                    crate::platform::ready_signal::ReadySource::WindowlessTurn,
+                );
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
@@ -312,6 +353,8 @@ impl Windows {
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
+        self.network_watch.shutdown();
+        self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,
@@ -326,6 +369,14 @@ impl Windows {
         );
         #[cfg(not(target_arch = "wasm32"))]
         if step == app_events::ExitStep::FastExit && let Some(last) = fast_hook {
+            #[cfg(target_os = "windows")]
+            for host in self.hosts.iter_mut().flatten() {
+                if let Some(window_host) = host.as_inspect_host()
+                    && let Some(w) = window_host.win.as_mut()
+                {
+                    w.shutdown_cpu_presenter();
+                }
+            }
             app_events::prepare_fast_exit_wayland(&mut self.hosts, event_loop);
             crate::quit::end_fast(last);
         }
@@ -339,7 +390,10 @@ impl Windows {
             matches!(step, app_events::ExitStep::Orderly { relaunch: true }),
             || {
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::tray::remove_all();
+                {
+                    crate::tray::remove_all();
+                    crate::native_menu::shutdown();
+                }
             },
             || {
                 self.session_lock.release_wayland();
@@ -354,5 +408,40 @@ impl Windows {
                 crate::open_url::instance::exited();
             },
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TurnCleanupHostFlags {
+    pub(super) finished: bool,
+    pub(super) pending_overlays: bool,
+    pub(super) pending_shared_windows: bool,
+    pub(super) pending_focus_window: bool,
+}
+
+/// Whether `Windows::finish_event_loop_turn` must run `Windows::cleanup` before sleeping so
+/// closed hosts, pending overlays, dynamically opened windows or shared windows, focus requests,
+/// pending quit cleanup, or Wayland flash-close waits are reconciled immediately.
+pub(super) fn needs_turn_cleanup(
+    hosts: impl IntoIterator<Item = TurnCleanupHostFlags>,
+    has_opened: bool,
+    has_pending_quit: bool,
+    needs_wayland_flash_cleanup: bool,
+) -> bool {
+    has_opened
+        || has_pending_quit
+        || needs_wayland_flash_cleanup
+        || hosts.into_iter().any(|h| {
+            h.finished || h.pending_overlays || h.pending_shared_windows || h.pending_focus_window
+        })
+}
+
+fn reconcile_file_dialog_suspension(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    event_loop: &ActiveEventLoop,
+) {
+    let active = hosts.iter().flatten().any(|host| host.has_active_file_dialog());
+    for host in hosts.iter_mut().flatten() {
+        host.sync_file_dialog_suspension(event_loop, active);
     }
 }

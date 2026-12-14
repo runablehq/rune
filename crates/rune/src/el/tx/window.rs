@@ -14,9 +14,9 @@ pub enum Shell {
     Relaunch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Shell {
     /// What follows the app's exit for this request, when it quits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn after(self) -> Option<crate::quit::After> {
         match self {
             Shell::Close => None,
@@ -89,21 +89,6 @@ impl Tx {
     /// `App::on_close_request` before closing. Programmatic app code calls `Self::close_window`.
     pub(crate) fn request_user_close(&mut self) {
         self.cold_mut().user_close_request = true;
-    }
-
-    /// Quit the app after this handler, whether or not it keeps running without a window. Every
-    /// open window's `App::on_quit` runs as it ends; no `on_close` does.
-    pub fn quit(&mut self) {
-        let cold = self.cold_mut();
-        cold.shell = cold.shell.max(Some(Shell::Quit));
-    }
-
-    /// Quit the app as [`Tx::quit`] does, then start it again, with the same arguments, once
-    /// this process has exited, as Electron's `app.relaunch()` and `app.quit()` do: a menu's
-    /// Restart, or an update put in place. A system shutdown or logoff that ends the app first
-    /// doesn't start it again.
-    pub fn relaunch(&mut self) {
-        self.cold_mut().shell = Some(Shell::Relaunch);
     }
 
     /// Minimize this window after this handler, as its minimize button would (winit's
@@ -376,6 +361,43 @@ impl Tx {
         Ok(())
     }
 
+    /// On web, pushes a new browser history entry via `history.pushState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without reloading the page or re-firing
+    /// [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Accepts relative paths, queries, and fragments (`/notes/42`, `?tab=info`, `#top`) or
+    /// same-origin `http:`/`https:` URLs. Malformed URLs, `mailto:`, and non-HTTP schemes are
+    /// refused here with [`OpenUrlError`](crate::OpenUrlError); cross-origin targets and browser
+    /// `SecurityError` rejections are caught cleanly without updating the cached URL.
+    ///
+    /// Headless runs resolve relative URLs against [`Runtime::current_url`](crate::Runtime::current_url),
+    /// update it, and record the request for
+    /// [`Runtime::take_history_requests`](crate::Runtime::take_history_requests). Clean no-op on
+    /// live native windows.
+    pub fn push_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Push,
+        });
+        Ok(())
+    }
+
+    /// On web, replaces the current browser history entry via `history.replaceState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without pushing a new Back/Forward entry or
+    /// re-firing [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Uses the same URL validation, cross-origin safety, headless recording, and native no-op
+    /// behavior as [`Self::push_url`].
+    pub fn replace_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Replace,
+        });
+        Ok(())
+    }
+
     /// iOS: asks UIKit to register for remote (APNs) notifications via
     /// `UIApplication.sharedApplication.registerForRemoteNotifications` once this handler's
     /// transaction commits.
@@ -470,6 +492,18 @@ impl Tx {
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
         self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
+    /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
+    /// visibility and style, home indicator auto-hide, and deferred system-gesture edges); the
+    /// last call in a turn wins.
+    ///
+    /// Applied immediately on iOS via `UIViewController` appearance and orientation refresh hooks;
+    /// tracked in [`Cx::system_chrome`](crate::Cx::system_chrome) and
+    /// [`Runtime::system_chrome`](crate::Runtime::system_chrome) as a zero-overhead no-op on
+    /// desktop and web.
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.cold_mut().system_chrome = Some(chrome);
     }
 
     /// Resize this window's content to `size` points, as an onboarding window changes height
@@ -611,8 +645,9 @@ impl Tx {
 
     /// The key of the window this handler or hook is running in: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and
     /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

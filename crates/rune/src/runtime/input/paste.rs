@@ -70,7 +70,14 @@ pub(crate) struct PasteQueue {
     buffered_count: usize,
 }
 
-fn is_paste_key_action(action: &Action, platform: crate::KeyPlatform) -> bool {
+fn is_paste_key_action(
+    action: &Action,
+    platform: crate::KeyPlatform,
+    ext: crate::KeyModifierState,
+) -> bool {
+    if ext.hyper() || ext.xkb_meta() {
+        return false;
+    }
     match action {
         Action::Key { ev, .. } => ev.edit_command_on(platform) == Some('v'),
         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
@@ -205,12 +212,17 @@ impl PasteQueue {
     /// off macOS), key releases, and modifier transitions pass through so rapid repeated pastes
     /// enqueue immediately without a round-trip stall. Once any keystroke or IME action is
     /// buffered, all subsequent keyboard/IME actions (except `FocusLost`) wait behind it.
-    pub(in crate::runtime) fn should_buffer(&self, action: &Action, platform: crate::KeyPlatform) -> bool {
+    pub(in crate::runtime) fn should_buffer(
+        &self,
+        action: &Action,
+        platform: crate::KeyPlatform,
+        ext: crate::KeyModifierState,
+    ) -> bool {
         if self.pending.is_empty() {
             return false;
         }
         if self.buffered_count == 0 {
-            if is_paste_key_action(action, platform) || is_modifier_key_action(action) {
+            if is_paste_key_action(action, platform, ext) || is_modifier_key_action(action) {
                 return false;
             }
             matches!(
@@ -253,7 +265,7 @@ impl PasteQueue {
                 match front.resolved {
                     Some(Some(content)) => {
                         self.outbound.retain(|r| r.id != front.id);
-                        out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                        out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                     }
                     Some(None) => {
                         self.outbound.retain(|r| r.id != front.id);
@@ -297,7 +309,7 @@ impl PasteQueue {
                 let Some(front) = self.pending.pop_front() else { break };
                 self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
                 if let Some(Some(content)) = front.resolved {
-                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                    out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                 }
                 out.extend(front.buffered);
             }
@@ -307,7 +319,7 @@ impl PasteQueue {
         let expired = self.expired.remove(pos)?;
         self.outbound.retain(|r| r.id != id);
         let out = match content {
-            Some(content) => vec![Queued::new(Action::Paste(content, Some(expired.target)))],
+            Some(content) => vec![Queued::new(Action::Paste(content, PasteTarget::Targeted(expired.target)))],
             None => Vec::new(),
         };
         Some(out)
@@ -329,7 +341,7 @@ impl PasteQueue {
             match front.resolved {
                 Some(Some(content)) => {
                     self.outbound.retain(|r| r.id != front.id);
-                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                    out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                 }
                 Some(None) => {
                     self.outbound.retain(|r| r.id != front.id);

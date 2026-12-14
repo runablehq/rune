@@ -5,7 +5,7 @@ use crate::{ControlSize, Kit, State};
 
 #[allow(deprecated)]
 use super::ButtonSize;
-use super::{ActionCommon, ButtonSkin, ButtonVariant, Size};
+use super::{ActionCommon, ButtonSkin, ButtonVariant, Size, SkinOverride};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum IconButtonVariant {
@@ -21,6 +21,10 @@ pub enum IconButtonVariant {
     /// danger hover and press surface fills. Active (`expanded(true)` / `pressed(true)`) and
     /// disabled states match [`Self::Ghost`].
     GhostDanger,
+    /// Transparent surface with a 1 point inset ring (`c.border_muted`) and `c.text_base` glyph,
+    /// matching [`ButtonVariant::Outline`]; hover, press, active toggle, and disabled opacity
+    /// match [`Self::Ghost`].
+    Outline,
     Contrast,
     Submit,
     Ghost,
@@ -39,22 +43,36 @@ enum IconGlyph {
     ElWith(Box<dyn FnMut(Color) -> El>),
 }
 
-/// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)` or
+/// An icon-only button: `IconButton::new(&icons::PLUS).build(&kit)` or
 /// `IconButton::from_el(swatch).label("Pick colour").build(&kit)`.
 ///
-/// Per-[`ControlSize`] dimensions, corner radii and glyph sizes default to
+/// Per-[`ControlSize`] square dimensions, corner radii, and glyph sizes default to
 /// [`IconButtonMetrics::kit`](crate::IconButtonMetrics::kit) and can be themed via
-/// [`Kit::metrics`](crate::Kit::metrics).
+/// [`Kit::metrics`](crate::Kit::metrics) (alongside toggle-active surface and ink tokens in
+/// [`IconButtonLook`](crate::IconButtonLook)). Use [`Self::size_px`], [`Self::side`],
+/// [`Self::width`], or [`Self::height`] for explicit rectangular or custom-size boxes outside the
+/// `ControlSize` tiers.
 pub struct IconButton {
     glyph: IconGlyph,
     variant: IconButtonVariant,
     label: Option<String>,
+    width: Option<f32>,
+    height: Option<f32>,
+    mirror_in_rtl: bool,
     common: ActionCommon,
 }
 
 impl IconButton {
     fn with_glyph(glyph: IconGlyph) -> IconButton {
-        IconButton { glyph, variant: IconButtonVariant::Neutral, label: None, common: ActionCommon::default() }
+        IconButton {
+            glyph,
+            variant: IconButtonVariant::Neutral,
+            label: None,
+            width: None,
+            height: None,
+            mirror_in_rtl: false,
+            common: ActionCommon::default(),
+        }
     }
     pub fn new(i: &'static Icon) -> IconButton { Self::with_glyph(IconGlyph::Icon(i)) }
     /// Square button carrying a custom glyph element (e.g. a rasterized icon via
@@ -103,9 +121,41 @@ impl IconButton {
         /// "Add file". An icon says nothing to a screen reader, so give every icon button one,
         /// here or through [`Self::help`].
         [some_into] label(l: impl Into<String>) => label;
+        /// Flip the button's glyph horizontally when laid out in [`rune::Direction::Rtl`] via
+        /// [`El::mirror_in_rtl`](rune::El::mirror_in_rtl) (default `false`), for directional
+        /// icons such as back/forward navigation, sidebar toggles, or indent/outdent controls.
+        [set] mirror_in_rtl(on: bool) => mirror_in_rtl;
+    }
+    /// Overrides the button's width in points while keeping the [`ControlSize`] tier's corner
+    /// radius, glyph size, and (unless [`Self::height`] is also set) height. Negative or
+    /// non-finite values clamp to `0.0`.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+    /// Overrides the button's height in points while keeping the [`ControlSize`] tier's corner
+    /// radius, glyph size, and (unless [`Self::width`] is also set) width. Negative or
+    /// non-finite values clamp to `0.0`.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+    /// Overrides the button's width and height in points (for rectangular buttons such as narrow
+    /// panel edge toggles or one-off pixel sizes outside [`ControlSize`] tiers), keeping the
+    /// tier's corner radius and glyph size. Negative or non-finite values clamp to `0.0`.
+    pub fn size_px(mut self, width: f32, height: f32) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+    /// Shorthand for a square button of `px × px` points (`self.size_px(px, px)`), keeping the
+    /// [`ControlSize`] tier's corner radius and glyph size. Negative or non-finite values clamp
+    /// to `0.0`.
+    pub fn side(self, px: f32) -> Self {
+        self.size_px(px, px)
     }
 
-    pub fn build(self, k: &Kit) -> El {
+    pub fn build(mut self, k: &Kit) -> El {
         #[allow(deprecated)]
         let size = match self.common.size {
             Size::Legacy(ButtonSize::Small) => ControlSize::Small,
@@ -114,83 +164,129 @@ impl IconButton {
             Size::Control(c) => c,
         };
         let m = k.icon_button_metrics(size);
-        let (side, radius, glyph) = (m.size, m.radius, m.icon);
-        let mut s = match self.variant {
-            IconButtonVariant::Neutral => ButtonSkin::for_variant(k, ButtonVariant::Neutral),
-            IconButtonVariant::Danger => ButtonSkin {
-                fill: k.c.danger.bg, ring: Some((1.0, k.c.danger.border)),
-                ink: k.c.danger.fg, icon: k.c.danger.fg, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-            },
-            IconButtonVariant::GhostDanger => ButtonSkin {
-                hover: k.c.danger.bg, pressed: crate::over(k.c.pressed, k.c.danger.bg),
-                icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-            },
-            IconButtonVariant::Contrast | IconButtonVariant::Submit => ButtonSkin {
-                icon: k.c.submit_icon, ..ButtonSkin::for_variant(k, ButtonVariant::Submit)
-            },
-            IconButtonVariant::Ghost => ButtonSkin::for_variant(k, ButtonVariant::Ghost),
-            IconButtonVariant::GhostMuted => ButtonSkin {
-                icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-            },
+        let width = self.width.map(crate::tokens::metrics::non_neg).unwrap_or(m.size);
+        let height = self.height.map(crate::tokens::metrics::non_neg).unwrap_or(m.size);
+        let (radius, glyph) = (m.radius, m.icon);
+        let state = self.common.state;
+        let active = self.common.is_active();
+        let toggle_active = active
+            && matches!(
+                self.variant,
+                IconButtonVariant::Ghost
+                    | IconButtonVariant::GhostMuted
+                    | IconButtonVariant::GhostDanger
+                    | IconButtonVariant::Outline
+            );
+        let (mut s, allow_variant_hover_ink) = match self.common.skin.take() {
+            Some(SkinOverride::Fixed(mut custom)) => {
+                if toggle_active {
+                    custom.fill = custom.pressed;
+                }
+                (custom, false)
+            }
+            other => {
+                let mut s = match self.variant {
+                    IconButtonVariant::Neutral => ButtonSkin::for_variant(k, ButtonVariant::Neutral),
+                    IconButtonVariant::Danger => ButtonSkin {
+                        fill: k.c.danger.bg, ring: Some((1.0, k.c.danger.border)),
+                        ink: k.c.danger.fg, icon: k.c.danger.fg, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                    },
+                    IconButtonVariant::GhostDanger => ButtonSkin {
+                        hover: k.c.danger.bg, pressed: crate::over(k.c.pressed, k.c.danger.bg),
+                        icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                    },
+                    IconButtonVariant::Outline => ButtonSkin::for_variant(k, ButtonVariant::Outline),
+                    IconButtonVariant::Contrast | IconButtonVariant::Submit => ButtonSkin {
+                        icon: k.c.submit_icon, ..ButtonSkin::for_variant(k, ButtonVariant::Submit)
+                    },
+                    IconButtonVariant::Ghost => ButtonSkin::for_variant(k, ButtonVariant::Ghost),
+                    IconButtonVariant::GhostMuted => ButtonSkin {
+                        icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                    },
+                };
+                if toggle_active {
+                    let look = k.icon_button_look();
+                    s.fill = look.active_fill.unwrap_or(s.pressed);
+                    match self.variant {
+                        IconButtonVariant::GhostMuted => s.icon = k.c.icon_base,
+                        IconButtonVariant::GhostDanger => {
+                            s.hover = k.c.hover;
+                            s.pressed = k.c.pressed;
+                            s.icon = k.c.danger.fg;
+                        }
+                        _ => {}
+                    }
+                    if let Some(hover) = look.active_hover {
+                        s.hover = hover;
+                    }
+                    if let Some(ink) = look.active_ink {
+                        s.icon = ink;
+                    }
+                }
+                match other {
+                    Some(SkinOverride::With(f)) => {
+                        let base_icon = s.icon;
+                        let s = f(s);
+                        let keep_hover_ink = s.icon == base_icon;
+                        (s, keep_hover_ink)
+                    }
+                    _ => (s, true),
+                }
+            }
         };
         let has_hover_fill = s.hover.a > 0.0;
-        let state = self.common.state;
-        if self.variant == IconButtonVariant::GhostMuted
-            && (state == State::Pressed || (state == State::Hover && has_hover_fill))
-        {
-            s.icon = k.c.icon_base;
-        }
-        if matches!(state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
-            s.icon = k.c.danger.fg;
-        }
-        let active = self.common.is_active();
-        if active && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted | IconButtonVariant::GhostDanger) {
-            s.fill = s.pressed;
-            match self.variant {
-                IconButtonVariant::GhostMuted => s.icon = k.c.icon_base,
-                IconButtonVariant::GhostDanger => {
-                    s.hover = k.c.hover;
-                    s.pressed = k.c.pressed;
-                    s.icon = k.c.danger.fg;
-                }
-                _ => {}
+        if allow_variant_hover_ink && !toggle_active {
+            if self.variant == IconButtonVariant::GhostMuted
+                && (state == State::Pressed || (state == State::Hover && has_hover_fill))
+            {
+                s.icon = k.c.icon_base;
+            }
+            if matches!(state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
+                s.icon = k.c.danger.fg;
             }
         }
         let (ink, disabled_alpha) = (s.icon, s.disabled_opacity);
         let enabled = state != State::Disabled;
-        let live_inactive = state == State::Rest && !active;
-        let danger_live = self.variant == IconButtonVariant::GhostDanger && live_inactive;
-        let muted_live = self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
+        let live_inactive = state == State::Rest && !self.common.aria_disabled && !active;
+        let danger_live = allow_variant_hover_ink && self.variant == IconButtonVariant::GhostDanger && live_inactive;
+        let muted_live = allow_variant_hover_ink && self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
         let icon_hover_ink = match self.glyph {
             IconGlyph::Icon(_) if danger_live => Some(k.c.danger.fg),
             IconGlyph::Icon(_) if muted_live && ink != k.c.icon_base => Some(k.c.icon_base),
             _ => None,
         };
         let danger_custom_live = danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
-        let mut e = s.paint(k, row().size(side, side).center().radius(radius), state, true);
+        let paint_interactive = !self.common.aria_disabled || state == State::Focus;
+        let mut e = s.paint(k, row().size(width, height).center().radius(radius), state, paint_interactive);
         if let Some(hi) = icon_hover_ink {
             e = e.hover_group_pointer().press_color(hi);
         } else if danger_custom_live {
             e = e.hover_group_pointer();
         }
+        let mirror = self.mirror_in_rtl;
+        let maybe_mirror = |el: El| if mirror { el.mirror_in_rtl() } else { el };
         e = match self.glyph {
             IconGlyph::Icon(i) => {
-                let mut ic = icon(i, glyph).key("icon").color(ink).a11y_hidden();
+                let mut ic = maybe_mirror(icon(i, glyph).key("icon").color(ink).a11y_hidden());
                 if let Some(hi) = icon_hover_ink {
                     ic = ic.group_color(hi);
                 }
                 e.child(ic)
             }
-            IconGlyph::El(el) => e.child(el.a11y_hidden()),
+            IconGlyph::El(el) => e.child(maybe_mirror(el).a11y_hidden()),
             IconGlyph::ElWith(mut f) if danger_custom_live => {
                 let pin_layer = |key, from, to, child| {
                     row().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().group_opacity(from, to).a11y_hidden().child(child)
                 };
-                e.child(pin_layer("glyph-rest", 1.0, 0.0, f(ink)))
-                    .child(pin_layer("glyph-hover", 0.0, 1.0, f(k.c.danger.fg)))
+                e.child(pin_layer("glyph-rest", 1.0, 0.0, maybe_mirror(f(ink))))
+                    .child(pin_layer("glyph-hover", 0.0, 1.0, maybe_mirror(f(k.c.danger.fg))))
             }
-            IconGlyph::ElWith(mut f) => e.child(f(ink).a11y_hidden()),
+            IconGlyph::ElWith(mut f) => e.child(maybe_mirror(f(ink)).a11y_hidden()),
         };
         self.common.finish(k, e, self.label, enabled, disabled_alpha)
     }
 }
+
+#[cfg(test)]
+#[path = "icon_button_tests.rs"]
+mod tests;

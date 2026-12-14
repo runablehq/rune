@@ -22,7 +22,9 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
+        isolated: false,
         blur: 0.0,
+        blur_atlas: false,
         shader: None,
         mask: None,
         motion_blur: None,
@@ -39,6 +41,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
+        inline_cutout: cutout::InlineCutout::None,
     }
 }
 

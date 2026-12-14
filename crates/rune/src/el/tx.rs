@@ -23,6 +23,7 @@ mod keymap;
 mod keys;
 mod pick;
 mod press;
+mod quit;
 mod rects;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,7 +42,7 @@ pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::ScrollGlide;
+pub use scroll::{ScrollFling, ScrollGlide};
 pub use wake::WakeKey;
 pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
@@ -179,10 +180,17 @@ pub struct Tx {
     pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
+    /// Current wall-clock timestamp in nanoseconds since `UNIX_EPOCH` when constructed by a
+    /// runtime (`Tx::wall_time`, `Tx::unix_ms`). `None` falls back to `crate::time::system_now`.
+    pub(crate) wall_time_ns: Option<i128>,
     /// `Tx::t`.
     pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
+    /// `Tx::press_clicks` (1-based consecutive pointer press count; 0 outside pointer presses).
+    pub(crate) press_clicks: u32,
+    /// `Tx::double_click_interval` (0 when unset on `Tx::default()`, which reads as 0.5).
+    pub(crate) double_click_interval: f64,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).
@@ -388,6 +396,26 @@ impl Tx {
         self.clock
     }
 
+    /// The current wall-clock time as this handler or `poll` runs (from the runtime's virtual
+    /// wall clock in headless tests when configured via
+    /// [`Runtime::set_wall_time`](crate::Runtime::set_wall_time), or
+    /// [`rune::time::system_now`](crate::time::system_now) live).
+    pub fn wall_time(&self) -> crate::time::SystemTime {
+        match self.wall_time_ns {
+            Some(ns) => crate::clock::unix_ns_to_system_time(ns),
+            None => crate::time::system_now(),
+        }
+    }
+
+    /// The current wall-clock time in milliseconds since `UNIX_EPOCH` (matching
+    /// [`LocalTime::at`](crate::time::LocalTime::at)).
+    pub fn unix_ms(&self) -> i64 {
+        let ns = self
+            .wall_time_ns
+            .unwrap_or_else(|| crate::clock::system_time_to_unix_ns(crate::time::system_now()));
+        crate::clock::unix_ns_to_unix_ms(ns)
+    }
+
     /// The window's scaled animation time in seconds (`Runtime::t`) as this handler or `poll`
     /// runs, slowed or paused by [`Cx::time_scale`](crate::Cx::time_scale) and the playground's
     /// stage time controls. Use this beside [`Self::clock`] for app-stepped motion so it slows,
@@ -441,9 +469,9 @@ impl Tx {
     /// re-run the view or lay it out. The frame still draws the new live values, hit tests
     /// against where they put elements, and reports [`El::on_drawn_layout`]. Whatever else the
     /// handler asked of its `Tx` (a scroll, a copy, `wake_after`) still happens. It works in
-    /// pointer, gesture, key, press and hover handlers, in [`El::on_layout_tx`] and
-    /// [`El::on_drawn_layout_tx`], and in pick and read callbacks such as [`Tx::element_at`] and
-    /// [`Tx::read_layout`].
+    /// pointer, gesture, key, press and hover handlers, in [`App::on_ime`](crate::App::on_ime),
+    /// in [`El::on_layout_tx`] and [`El::on_drawn_layout_tx`], and in pick and read callbacks
+    /// such as [`Tx::element_at`] and [`Tx::read_layout`].
     /// Editing, paste and file-drop actions still commit Rune's own changes. A handler that
     /// declines its event (returns false) takes it back, and an event several handlers take is
     /// live-only only if each says so. It's the handler form of

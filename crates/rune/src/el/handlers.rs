@@ -1,5 +1,6 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod closure_bytes;
 mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
@@ -18,7 +19,9 @@ mod pointer;
 #[cfg(test)]
 mod pointer_tests;
 mod press_drag;
+mod selection_menu;
 mod setters;
+mod system_context_menu;
 mod text;
 
 pub use drag_drop::{
@@ -37,7 +40,7 @@ pub use keymap::ActionHandler;
 pub use observers::{
     AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
     ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler,
+    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsDetailHandler, VisibleRowsHandler,
 };
 pub(crate) use pointer::PointerTelemetry;
 #[cfg(any(test, target_os = "ios"))]
@@ -45,9 +48,13 @@ pub(crate) use pointer::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use pointer::android_tilt_orientation_to_tilt;
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
+pub use selection_menu::{SelectionMenuBuildHandler, SelectionMenuPickHandler};
+pub(crate) use selection_menu::{SelectionMenuBuildFn, SelectionMenuPickFn};
+pub use system_context_menu::{SystemContextMenuActionHandler, SystemContextMenuBuildHandler};
+pub(crate) use system_context_menu::{SystemContextMenuActionFn, SystemContextMenuBuildFn};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 
@@ -284,19 +291,30 @@ impl Drag {
     }
 }
 
-/// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`,
-/// `El::window_resize`).
+/// What a press on an element does to the window (`El::window_drag`, `El::window_drag_only`,
+/// `El::no_window_drag`, `El::window_resize`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WindowDrag {
     /// Nothing of its own: a press goes to what's under it.
     #[default]
     None,
-    /// A press moves the window, and a double press zooms it.
+    /// A press moves the window, and a double press zooms or minimises it.
     Drag,
-    /// A press stays here, inside a `Drag` or `Resize` element, and does nothing to the window.
+    /// A press moves the window, and a double press does not zoom or minimise it.
+    DragOnly,
+    /// A press stays here, inside a `Drag`, `DragOnly`, or `Resize` element, and does nothing to the window.
     NoDrag,
     /// A press starts an OS/compositor-driven window resize from this edge or corner.
     Resize(crate::ResizeEdge),
+}
+
+impl WindowDrag {
+    /// Whether this element moves the window on press (`El::window_drag` or
+    /// `El::window_drag_only`).
+    #[inline(always)]
+    pub(crate) const fn is_drag(self) -> bool {
+        matches!(self, Self::Drag | Self::DragOnly)
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
@@ -322,6 +340,7 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 pub(crate) type A11yActionFn =
     Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
+pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
 pub(crate) type InputKeyFn =

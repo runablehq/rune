@@ -7,6 +7,7 @@ pub(super) mod bottom;
 pub(super) mod drag_edge;
 pub(super) mod drawn;
 pub(super) mod edge;
+pub(super) mod fling;
 pub(super) mod mode;
 pub(super) mod nudge;
 pub(super) mod offset;
@@ -23,3 +24,5 @@ pub(super) mod x;
 
 #[cfg(test)]
 mod overscroll_tests;
+#[cfg(test)]
+mod touch_coast_tests;

@@ -6,7 +6,9 @@ use rune_present::{PosePlan, PoseSubmit};
 
 use super::types::PoseBindMode;
 use super::{ArmedPoseDraw, PoseArmInput};
-use crate::draw::{RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask};
+use crate::draw::{
+    RunKind, RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask,
+};
 use crate::{BatchBind, Renderer, pass, variant};
 
 impl Renderer {
@@ -47,13 +49,14 @@ impl Renderer {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.last_submit = None;
         }
-        if !self.can_execute_pose_plan(&plan) {
+        if !self.can_execute_pose_plan(&plan)
+            || !self.pose.as_deref().is_some_and(|p| p.targets_encoded)
+            || view.texture().mip_level_count() != 1
+        {
             return None;
         }
-        let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone(),
-            None => return None,
-        };
+        rune_staging::track_encoder(encoder);
+        let proj_buf = self.pose.as_deref()?.projection_buf.clone_handle();
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
         // Record the 16-byte pose projection uniform write plus any changed bounded chrome slots
         // directly into this frame's encoder ahead of the render pass (0 child-instance uploads).
@@ -71,6 +74,11 @@ impl Renderer {
         let load = wgpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
         {
+            let ts = self.claim_active_gpu_timestamp_writes();
+            if ts.is_some() {
+                self.frame_draw_counters.mark_timestamps_written();
+            }
+            self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -83,24 +91,55 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass::apply_subrect_viewport(&mut pass, view, target_size);
+            let unscaled_viewport = pass::apply_subrect_viewport(&mut pass, view, target_size);
             let [vw, vh] = target_size;
             if vw > 0 && vh > 0 {
+                let has_layers = !self.layers.plan_is_empty();
+                let tex = view.texture();
+                let (cw, ch) = (vw.min(tex.width()), vh.min(tex.height()));
                 // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
+                //    When stationary chrome layers live in prefix/suffix, composite their already-
+                //    resident textures via `draw_layer_range` with 0 offscreen passes.
                 if !prefix.is_empty() {
-                    self.draw_pose_span(&mut pass, self.format, prefix, PoseBindMode::Normal);
+                    if has_layers {
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                            .with_unscaled_viewport(unscaled_viewport);
+                        self.draw_layer_range(
+                            &mut active,
+                            self.format,
+                            prefix,
+                            None,
+                            &mut |_, _| {},
+                        );
+                    } else {
+                        self.draw_pose_span(
+                            &mut pass,
+                            self.format,
+                            prefix,
+                            PoseBindMode::Normal,
+                            unscaled_viewport,
+                        );
+                    }
                 }
                 // 2. Retained range [retained_start..retained_end) with 16 B pose projection and
-                //    fixed device-space hardware scissor.
+                //    fixed device-space hardware scissor. Fractional scroll offsets, non-zero
+                //    `projection.z`, or a shrunk hardware viewport disable write-only
+                //    `PinnedRectOpaque` so edges stay antialiased through blended `PinnedRectFast`.
+                let opaque_safe_pose = unscaled_viewport
+                    && plan.projection[0].is_finite()
+                    && plan.projection[1].is_finite()
+                    && plan.projection[0].fract() == 0.0
+                    && plan.projection[1].fract() == 0.0
+                    && plan.projection[2] == 0.0;
                 let [sx, sy, sw, sh] = plan.scissor_px;
-                let x0 = sx.min(vw);
-                let y0 = sy.min(vh);
-                let x1 = sx.saturating_add(sw).min(vw);
-                let y1 = sy.saturating_add(sh).min(vh);
+                let x0 = sx.min(cw);
+                let y0 = sy.min(ch);
+                let x1 = sx.saturating_add(sw).min(cw);
+                let y1 = sy.saturating_add(sh).min(ch);
                 if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                     self.draw_pose_span(
@@ -108,18 +147,35 @@ impl Renderer {
                         self.format,
                         plan.retained_start..plan.retained_end,
                         PoseBindMode::RetainedPose,
+                        opaque_safe_pose,
                     );
-                    // Restore scissor cleanly before suffix.
-                    pass.set_scissor_rect(0, 0, vw, vh);
+                    // Restore scissor strictly within the attachment bounds before suffix.
+                    pass.set_scissor_rect(0, 0, cw, ch);
+                } else if has_layers && cw > 0 && ch > 0 {
+                    pass.set_scissor_rect(0, 0, cw, ch);
                 }
                 // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
                 if plan.retained_end < plan.total_instances {
-                    self.draw_pose_span(
-                        &mut pass,
-                        self.format,
-                        plan.retained_end..plan.total_instances,
-                        PoseBindMode::Normal,
-                    );
+                    let suffix = plan.retained_end..plan.total_instances;
+                    if has_layers {
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                            .with_unscaled_viewport(unscaled_viewport);
+                        self.draw_layer_range(
+                            &mut active,
+                            self.format,
+                            suffix,
+                            None,
+                            &mut |_, _| {},
+                        );
+                    } else {
+                        self.draw_pose_span(
+                            &mut pass,
+                            self.format,
+                            suffix,
+                            PoseBindMode::Normal,
+                            unscaled_viewport,
+                        );
+                    }
                 }
             }
         }
@@ -168,7 +224,7 @@ impl Renderer {
         if let Some(submit) =
             self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
         {
-            self.layers.tick_retained_age();
+            self.tick_retained_age_and_expire_spares(device);
             return Some(submit);
         }
         // Defensive fallback if GPU state drifted between prepare and draw.
@@ -191,11 +247,19 @@ impl Renderer {
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
+        // Reject pose-incompatible scroll-fade/effect/backdrop markers BEFORE clearing side tables
+        // so scroll-fade-blur layers can never lose their side-table entry and silently degrade.
+        if super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
+        {
+            self.disarm_pose();
+            return None;
+        }
         self.set_fade_stops(input.fade_stops);
         self.set_element_shaders(input.element_shaders);
         self.set_layer_masks(input.layer_masks);
         self.set_layer_motion_blurs(input.layer_motion_blurs);
         self.set_layer_drop_shadows(input.layer_drop_shadows);
+        self.set_layer_scroll_fade_blurs(&[]);
         self.set_backdrop_filters(&[]);
         if self.arm_pose_ui(
             device,
@@ -209,6 +273,12 @@ impl Renderer {
         ) {
             if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
                 armed.base_stream_rev = input.base_stream_rev;
+            }
+            if !self.layers.plan_is_empty() {
+                let _ = self.encode_layers_timed_inner(encoder, None, &mut |_, _| {});
+                if let Some(pose) = self.pose.as_deref_mut() {
+                    pose.targets_encoded = true;
+                }
             }
             if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
                 let (atlas_epoch, binding_epoch) = self.pose_epochs();
@@ -228,15 +298,17 @@ impl Renderer {
         format: wgpu::TextureFormat,
         range: Range<u32>,
         mode: PoseBindMode,
+        opaque_safe: bool,
     ) {
         if range.is_empty() {
             return;
         }
         let frame_pipeline = self.draw_pipeline(format, None);
-        let lcd_pipeline = match &self.lcd {
-            variant::Lcd::Built(lcd) => Some(lcd),
-            _ => None,
-        };
+        let lcd_pipeline = self.lcd.uber();
+        let lcd_atlas_pipeline = self.lcd.atlas();
+        #[cfg(feature = "frame-profile")]
+        let lcd_atlas_pipeline =
+            lcd_atlas_pipeline.filter(|_| crate::pinned_forced() != Some(false));
         let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
         let pinned_enabled = can_use_pinned(
             std::ptr::eq(frame_pipeline, &self.pipeline),
@@ -245,11 +317,22 @@ impl Renderer {
             format == self.format,
         );
         let pinned = self.pinned.as_deref().and_then(|p| {
-            let ready = pinned_mask(p);
+            let mut ready = pinned_mask(p);
+            if !opaque_safe {
+                ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
+            }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
+        // Frame-profile builds: `RUNE_PINNED=off` draws every span with the general shader,
+        // `all` splits every span whatever its runs (strictly after applying `opaque_safe`).
+        #[cfg(feature = "frame-profile")]
+        let pinned = pinned.filter(|_| crate::pinned_forced() != Some(false));
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
+        #[cfg(not(feature = "frame-profile"))]
+        let force_split = false;
+        #[cfg(feature = "frame-profile")]
+        let force_split = crate::pinned_forced() == Some(true);
         let pose_state = self.pose.as_deref();
 
         let mut bound: Option<&wgpu::RenderPipeline> = None;
@@ -270,34 +353,46 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 vertex_bound = true;
             }
-            if bound_group != Some(*bind_kind) {
-                let bind = match (mode, *bind_kind) {
-                    (PoseBindMode::Normal, BatchBind::Image(page)) => self
-                        .images
+            let bind_opt = match (mode, *bind_kind) {
+                (PoseBindMode::Normal, BatchBind::Image(page)) => Some(
+                    self.images
                         .get(page)
                         .and_then(Option::as_ref)
                         .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::Normal, BatchBind::Glyph(page)) => self
-                        .atlas_pages
-                        .get(page)
-                        .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::RetainedPose, BatchBind::Image(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.image_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                    (PoseBindMode::RetainedPose, BatchBind::Glyph(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.glyph_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                };
+                ),
+                (PoseBindMode::Normal, BatchBind::Glyph(page)) => {
+                    crate::draw::runs::resolve_glyph_bind(
+                        self.atlas_pages.get(page).map(|(_, b)| b),
+                        &self.bind_group,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    )
+                }
+                (PoseBindMode::RetainedPose, BatchBind::Image(page)) => Some(
+                    pose_state.map_or(&self.bind_group, |ps| {
+                        ps.image_binds
+                            .get(page)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&ps.base_bind)
+                    }),
+                ),
+                (PoseBindMode::RetainedPose, BatchBind::Glyph(page)) => {
+                    let (bound, base) = match pose_state {
+                        Some(ps) => (ps.glyph_binds.get(page).and_then(Option::as_ref), &ps.base_bind),
+                        None => (None, &self.bind_group),
+                    };
+                    crate::draw::runs::resolve_glyph_bind(
+                        bound,
+                        base,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    )
+                }
+            };
+            let Some(bind) = bind_opt else {
+                continue;
+            };
+            if bound_group != Some(*bind_kind) {
                 pass.set_bind_group(0, bind, &[]);
                 bound_group = Some(*bind_kind);
             }
@@ -306,13 +401,37 @@ impl Renderer {
                 span,
                 pinned_ready,
                 is_lcd_pass,
-                false,
+                force_split,
+                self.span_run_policy,
                 |run, slot| {
+                    let resolve_lcd = |r: &Range<u32>| {
+                        if let Some(atlas_pipe) = lcd_atlas_pipeline
+                            && self
+                                .kinds
+                                .get(r.start as usize..r.end as usize)
+                                .is_some_and(|ks| {
+                                    !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
+                                })
+                        {
+                            atlas_pipe
+                        } else {
+                            lcd_pipeline.unwrap_or(frame_pipeline)
+                        }
+                    };
                     let pipeline = match (pinned_slice, slot) {
                         (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
+                        (None, RunPipeline::Lcd) => resolve_lcd(&run),
                         (None, _) => frame_pipeline,
                         (Some(p), RunPipeline::PinnedRect) => p
                             .get(variant::PINNED_SLOT_RECT)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedRectFast) => p
+                            .get(variant::PINNED_SLOT_RECT_FAST)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedRectOpaque) => p
+                            .get(variant::PINNED_SLOT_RECT_OPAQUE)
                             .and_then(Option::as_ref)
                             .unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedShadow) => p
@@ -340,12 +459,13 @@ impl Renderer {
                             .and_then(Option::as_ref)
                             .unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
-                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                        (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
                     };
                     if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
                         pass.set_pipeline(pipeline);
                         bound = Some(pipeline);
                     }
+                    self.frame_draw_counters.add_draws(1);
                     pass.draw(0..4, run);
                 },
             );

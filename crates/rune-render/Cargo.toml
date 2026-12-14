@@ -22,7 +22,7 @@ test-gpu-counters = ["wgpu/counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["wgpu/noop"]
 # Exposes internal renderer modules and counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = []
+test-hooks = ["rune-image/test-hooks"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
 webgl = ["wgpu/webgl"]
 
@@ -65,9 +65,6 @@ wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
-
-[build-dependencies]
-blake3 = { workspace = true }
 
 [dev-dependencies]
 # WebGL2 GLSL ES 3.00 shader translation check (`webgl_shader_tests.rs`).

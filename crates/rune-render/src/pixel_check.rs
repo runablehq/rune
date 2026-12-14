@@ -38,7 +38,7 @@ pub struct Check {
     device: wgpu::Device,
     size: (u32, u32),
     format: wgpu::TextureFormat,
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     view: wgpu::TextureView,
     kept: rune_staging::Readback,
     whole: rune_staging::Readback,
@@ -51,7 +51,7 @@ pub struct Check {
 
 impl Check {
     fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat, view_format: wgpu::TextureFormat) -> Check {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("loop pixel check"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -60,7 +60,7 @@ impl Check {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[view_format],
-        });
+        }));
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
         let kept = rune_staging::Readback::new(device, "loop pixel check: kept", size.0, size.1, 4);
         let whole = rune_staging::Readback::new(device, "loop pixel check: whole", size.0, size.1, 4);
@@ -164,13 +164,15 @@ impl Renderer {
     /// whole frame paints as its partial one did.
     pub fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]], hook: Option<&mut EffectBackdropHook<'_>>) {
         if (kept.width(), kept.height()) != c.size { return; }
+        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
         match hook {
             Some(hook) => {
                 self.encode_layers_with_backdrop(encoder, hook);
-                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, &c.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                let _ = self.draw_target_range_with_timed(encoder, &c.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, None, false, false);
             }
-            None => self.draw_timed(encoder, &c.view, clear, None),
+            None => {
+                let _ = self.draw_load_inner(encoder, &c.view, wgpu::LoadOp::Clear(clear), None, false, false);
+            }
         }
         c.kept.copy_from(encoder, kept);
         c.whole.copy_from(encoder, &c.texture);

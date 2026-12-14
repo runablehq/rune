@@ -5,7 +5,7 @@ use super::imported::needs_submit_tracking;
 use super::imported::stage_wgpu_waits;
 pub use super::imported::{ImportResidency, ImportedSurface};
 #[cfg(not(target_arch = "wasm32"))]
-use super::completion::{CompletionWorker, Parked};
+use super::completion::{CompletionSlot, Parked};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,7 +48,7 @@ pub struct SurfaceImporter {
     last_prune_gen: u64,
     pending_submit: Mutex<VecDeque<Arc<Imported>>>,
     #[cfg(not(target_arch = "wasm32"))]
-    completion: Mutex<Option<CompletionWorker>>,
+    completion: CompletionSlot,
     #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
     deferred: fence::DeferredWaiter,
     #[cfg(target_os = "macos")]
@@ -59,6 +59,8 @@ pub struct SurfaceImporter {
     linux: Option<linux::Importer>,
     #[cfg(target_os = "android")]
     android: Option<android::Importer>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    web_staging: Option<web::WebStagingCanvas>,
 }
 
 impl Drop for SurfaceImporter {
@@ -66,9 +68,7 @@ impl Drop for SurfaceImporter {
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.stop();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(worker) = self.completion.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            worker.stop();
-        }
+        self.completion.stop();
         #[cfg(target_os = "linux")]
         if let Some(dmabuf) = &mut self.linux {
             dmabuf.stop();
@@ -92,7 +92,7 @@ impl SurfaceImporter {
             last_prune_gen: 0,
             pending_submit: Mutex::new(VecDeque::new()),
             #[cfg(not(target_arch = "wasm32"))]
-            completion: Mutex::new(None),
+            completion: CompletionSlot::new(device.clone(), Arc::new(Parked::default())),
             #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
             deferred: fence::DeferredWaiter::default(),
             #[cfg(target_os = "macos")]
@@ -103,6 +103,8 @@ impl SurfaceImporter {
             linux: None,
             #[cfg(target_os = "android")]
             android: None,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            web_staging: None,
         }
     }
 
@@ -135,6 +137,10 @@ impl SurfaceImporter {
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.clear();
         self.cache.clear();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            self.web_staging = None;
+        }
         let pending = std::mem::take(&mut *self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()));
         drop(pending);
         #[cfg(not(target_arch = "wasm32"))]
@@ -149,8 +155,11 @@ impl SurfaceImporter {
     /// plain `Queue::submit` is also safe.
     #[cfg(target_arch = "wasm32")]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        let enc_key = rune_staging::encoder_key(&encoder);
         self.advance_gen();
-        queue.submit([encoder.finish()])
+        let index = queue.submit([encoder.finish()]);
+        rune_staging::flush_retired_for_encoder(enc_key);
+        index
     }
 
     /// Submits `encoder` on `queue`, retaining any pooled copy leases until GPU completion,
@@ -210,7 +219,7 @@ impl SurfaceImporter {
         &mut self,
         queue: &wgpu::Queue,
         surface: &NativeSurface,
-        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionWorker>,
+        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionSlot>,
     ) -> Result<Option<ImportedSurface>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         self.prune_stale_with(completion);
@@ -237,6 +246,8 @@ impl SurfaceImporter {
             entry.direct = true;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             { entry.exported = true; }
+            #[cfg(target_arch = "wasm32")]
+            entry.imported.mark_exported();
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
             self.record_pending(&imported);
@@ -247,6 +258,8 @@ impl SurfaceImporter {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
                 self.deferred.cancel(key);
+                #[cfg(target_arch = "wasm32")]
+                imported.mark_exported();
                 let imported = Arc::new(imported);
                 self.replace_cached(key, CachedImport {
                     imported: imported.clone(),
@@ -356,7 +369,7 @@ impl SurfaceImporter {
     pub(super) fn finish_prepare(
         &mut self,
         queue: Option<&wgpu::Queue>,
-        completion: Option<&CompletionWorker>,
+        completion: Option<&CompletionSlot>,
     ) -> Vec<(usize, String)> {
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         let _ = queue;
@@ -430,7 +443,7 @@ impl SurfaceImporter {
         queue: &wgpu::Queue,
         encoder: wgpu::CommandEncoder,
         in_flight: VecDeque<Arc<Imported>>,
-        completion: Option<&CompletionWorker>,
+        completion: Option<&CompletionSlot>,
     ) -> wgpu::SubmissionIndex {
         self.advance_gen();
         #[cfg(target_os = "macos")]
@@ -474,13 +487,11 @@ impl SurfaceImporter {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn stop_own_completion(&mut self) {
-        if let Some(mut worker) = self.completion.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            worker.stop();
-        }
+        self.completion.stop();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn prune_stale_with(&mut self, completion: Option<&CompletionWorker>) {
+    fn prune_stale_with(&mut self, completion: Option<&CompletionSlot>) {
         let current_gen = *self.frame_gen.get_mut();
         if current_gen == self.last_prune_gen {
             return;
@@ -562,15 +573,11 @@ impl SurfaceImporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn wake_completion(&self, external: Option<&CompletionWorker>) {
-        if let Some(worker) = external {
-            worker.wake();
-            return;
+    fn wake_completion(&self, external: Option<&CompletionSlot>) {
+        if let Some(slot) = external {
+            slot.wake();
+        } else {
+            self.completion.wake();
         }
-        let mut slot = self.completion.lock().unwrap_or_else(|e| e.into_inner());
-        let worker = slot.get_or_insert_with(|| {
-            CompletionWorker::spawn(self.device.clone(), Arc::new(Parked::default()))
-        });
-        worker.wake();
     }
 }

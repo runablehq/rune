@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::runtime::paint::inh::quantize_px_f64;
+mod rigid;
 pub(super) use crate::runtime::paint::inh::{add_f32_err, add_f64_err, quantize_rigid_y};
 
 #[inline]
@@ -33,12 +34,13 @@ fn shift_phase_quad(cold: &mut InhCold, delta_px: f64) {
         wrap_phase_quad(r_raw, e_raw, cold.snap_shift_int.saturating_add(d_int));
 }
 
-/// Composes an inner scroll viewport's `(rigid_px, exact_px, shift_int)` triple into `cold`
-/// while preserving any inherited exact rigid phase residual `snap_phase_err`.
+/// Composes an inner scroll viewport's `(rigid_px, rigid_err, exact_px, shift_int)` quad into
+/// `cold` while preserving both inherited and incoming exact rigid phase residuals
+/// (`snap_phase_err`).
 #[inline]
-pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, i64)) {
-    let r_raw = f64::from(cold.snap_phase) + cold.snap_phase_err + f64::from(b.0);
-    let e_raw = cold.snap_phase_exact + b.1;
+pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, f64, i64)) {
+    let r_raw = f64::from(cold.snap_phase) + cold.snap_phase_err + f64::from(b.0) + b.1;
+    let e_raw = cold.snap_phase_exact + b.2;
     if !r_raw.is_finite() || !e_raw.is_finite() {
         (cold.snap_phase, cold.snap_phase_err, cold.snap_phase_exact, cold.snap_shift_int) =
             (0.0, 0.0, 0.0, 0);
@@ -50,7 +52,7 @@ pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, i64)) {
         wrap_phase_quad(
             r_rem,
             e_raw - r_int as f64,
-            cold.snap_shift_int.saturating_add(b.2).saturating_add(r_int),
+            cold.snap_shift_int.saturating_add(b.3).saturating_add(r_int),
         );
 }
 
@@ -77,7 +79,10 @@ pub(super) fn apply_row_dy(
             || virtual_sub_err != 0.0
             || cur_cold.scroll_dy_err != 0.0
             || cur_cold.scroll_rigid_err != 0.0
-            || (rdy != 0.0 && grid(rdy, s) != rdy));
+            || (rdy != 0.0
+                && (grid(rdy, s) != rdy
+                    || f64::from(pinh.dy) + f64::from(rdy) != f64::from(pinh.dy + rdy)
+                    || f64::from(pinh.rigid[1]) + f64::from(rdy) != f64::from(pinh.rigid[1] + rdy))));
     if !need_err {
         let total = (f64::from(rdy) + virtual_origin) as f32;
         pinh.dy += total;
@@ -197,11 +202,15 @@ pub(super) fn resolve_scroll_pose_y(
     if !want_scroll && !want_off {
         return fallback();
     }
-    let Some(exact) = exact_override.or_else(|| scene.exact_rect(id)) else { return fallback() };
-    let y0_raw = exact_override
-        .map(|r| f64::from(r.y))
-        .or_else(|| scene.exact_y_f64(id))
-        .unwrap_or_else(|| f64::from(exact.y));
+    let (exact, y0_raw, scene_anchor_y) = match exact_override {
+        Some(r) => (r, f64::from(r.y), None),
+        None => {
+            let Some((exact, y0_raw, anchor_y)) = scene.exact_scroll_pose(id) else {
+                return fallback();
+            };
+            (exact, y0_raw, Some(anchor_y))
+        }
+    };
     let h_raw = if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) };
     if !want_scroll {
         if !unscaled {
@@ -254,7 +263,10 @@ pub(super) fn resolve_scroll_pose_y(
         [u0 + rigid_px_y, u1 + rigid_px_y]
     };
     let unscaled_px = [raw_edges_px[0], unscaled_y[0], raw_edges_px[2], unscaled_y[1]];
-    let oy = f64::from(origin.map_or_else(|| scene.anchor_frac(id).map_or(0.5, |a| a.y), |o| o[1]));
+    let oy = f64::from(origin.map_or_else(
+        || scene_anchor_y.unwrap_or_else(|| scene.anchor_frac(id).map_or(0.5, |a| a.y)),
+        |o| o[1],
+    ));
     let pivot_raw = y0_raw + oy * f64::from(exact.h);
     let centre_y_px = (pivot_raw + non_scroll_dy) * s64 - pcold.snap_phase_exact + scroll_px;
     let prev_a = if pcold.has_exact_anchor { pcold.exact_anchor_y } else { f64::from(pcold.anchor[1]) * s64 };
@@ -350,118 +362,81 @@ pub(super) fn paint_exact_rect(
     px
 }
 
-impl RuntimeCore {
-    /// Updates inherited continuous rigid-translation glide state (`next_cold.rigid_corr` /
-    /// `next_cold.rigid_gliding`) for scroll viewports and growth stacks so all descendants
-    /// share one uniform sub-pixel shift while moving and ease smoothly onto `round(rigid)` at rest.
-    pub(super) fn step_node_rigid_glide(
-        &mut self,
-        i: usize,
-        pcold: &InhCold,
-        next_cold: &mut InhCold,
-        next_rigid: [f32; 2],
-        s: f32,
-    ) {
-        let n = &self.tree.nodes[i];
-        let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
-        let is_growth = n.growth.is_some();
-        if !is_scroll && !is_growth {
-            return;
-        }
-        let id = n.id;
-        let raw = [
-            pixel_snap::quantize_px(next_rigid[0] * s),
-            quantize_rigid_y(
-                next_rigid[1],
-                next_cold.scroll_rigid_err,
-                next_cold.snap_phase,
-                next_cold.snap_phase_err,
-                s,
-            ),
-        ];
-        if self.host.renderer_kind.is_cpu() {
-            // CPU software rendering snaps rigid scroll and growth translations to whole physical
-            // pixels (`round(raw)`) so `PaintKeep` and `CpuPainter`'s tile scroll blitter hit and
-            // glyph `subpy` stays 0. Keep `rigid_tracks` synced at `Rest` so a later CPU->GPU
-            // handover starts smoothly across half-pixel boundaries.
-            let _ = self.paint.pixel_snap.rigid_glide(
-                id,
-                raw,
-                [false, false],
-                [false, false],
-                false,
-            );
-            next_cold.rigid_corr = [0.0; 2];
-            next_cold.rigid_gliding = [false; 2];
-            return;
-        }
-        if is_scroll
-            && let Some(st) = self.scroll.scrolls.get(&id)
-        {
-            let stack_moving = self.motion.has_active_growth
-                && self.scroll_stack(i).is_some_and(|ci| {
-                    self.motion.stacks.get(&self.tree.nodes[ci].id).is_some_and(|stack| {
-                        stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-                    })
-                });
-            let touch_y = self
-                .pointer
-                .touch_scroll()
-                .is_some_and(|ts| ts.id() == id && !ts.horizontal());
-            let touch_x = self
-                .pointer
-                .touch_scroll()
-                .is_some_and(|ts| ts.id() == id && ts.horizontal());
-            let y_driven = n.scroll.is_some()
-                && (matches!(
-                    st.mode,
-                    scroll_mode::ScrollMode::Wheel { .. }
-                        | scroll_mode::ScrollMode::Glide { .. }
-                        | scroll_mode::ScrollMode::Momentum { .. }
-                ) || (st.pinned() && stack_moving)
-                    || st.slack.height() != 0.0
-                    || touch_y);
-            let x_driven = n.scroll_axes.x()
-                && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-            let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
-            let reflow_only_y = !y_driven
-                && !hand_y
-                && !stack_moving
-                && self.scene.store().active_len() == 0;
-            let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-            let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
-                id,
-                raw,
-                [x_driven, y_driven],
-                [false, reflow_only_y],
-                !fingers_held,
-            );
-            for a in 0..2 {
-                if gliding[a] {
-                    next_cold.rigid_corr[a] = corr[a];
-                    next_cold.rigid_gliding[a] = true;
-                } else if !pcold.rigid_gliding[a] {
-                    next_cold.rigid_corr[a] = 0.0;
-                    next_cold.rigid_gliding[a] = false;
-                }
-            }
-        }
-        if is_growth && !next_cold.rigid_gliding[1] {
-            let stack_moving = self.motion.has_active_growth
-                && self.motion.stacks.get(&id).is_some_and(|stack| {
-                    stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-                });
-            let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
-                id,
-                raw,
-                [false, stack_moving],
-                [false, false],
-                true,
-            );
-            if gliding[1] {
-                next_cold.rigid_corr[1] = corr[1];
-                next_cold.rigid_gliding[1] = true;
-            }
-        }
+/// Snaps an actively animating growth row's bottom edge (`row_h != rest_h`) onto the same
+/// resting bottom pixel grid and `dh_row = row_h - rest_h` rigid shift that the following sibling
+/// row uses for its top edge, so shared fold boundaries meet with zero seam or bleed into the next
+/// row's first scanline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn growth_row_snapped_bottom(
+    scene: &rune_motion::Scene,
+    id: rune_motion::NodeId,
+    exact_override: Option<rune_motion::Rect>,
+    rest: Option<rune_motion::Rect>,
+    presented_y: f32,
+    r_paint_exact_bottom: f32,
+    row_h: f32,
+    rest_h: f32,
+    off_d_rest_y: f32,
+    pinh: &Inh,
+    pcold: &InhCold,
+    rigid_px_y: f32,
+    scale: f32,
+) -> Option<f32> {
+    if row_h < 0.0 || scale <= 0.0 || !scale.is_finite() {
+        return None;
     }
+    let dh_row = row_h - rest_h;
+    if dh_row.abs() <= 1e-4 || !dh_row.is_finite() {
+        return None;
+    }
+    let mut b_rigid_pt = pinh.rigid[1];
+    let mut b_rigid_err = pcold.scroll_rigid_err;
+    if pcold.in_scroll {
+        add_f32_err(&mut b_rigid_pt, &mut b_rigid_err, dh_row);
+    } else {
+        b_rigid_pt += dh_row;
+    }
+    let b_rigid_px = quantize_rigid_y(
+        b_rigid_pt,
+        b_rigid_err,
+        pcold.snap_phase,
+        pcold.snap_phase_err,
+        scale,
+    );
+    let b_eff_shift = if pcold.rigid_gliding[1] {
+        b_rigid_px + pcold.rigid_corr[1]
+    } else {
+        (b_rigid_px + 0.5).floor()
+    };
+    let by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
+    let u1_rest = if pcold.in_scroll {
+        let y0_rest = match rest {
+            Some(rr) => scene
+                .exact_rest_with_y_f64(id)
+                .map_or_else(|| f64::from(rr.y), |(_, y64)| y64),
+            None => match exact_override {
+                Some(r) => f64::from(r.y),
+                None => scene.exact_scroll_pose(id)?.1,
+            },
+        };
+        let s64 = f64::from(scale);
+        let free_dy = (f64::from(pinh.dy) + pcold.scroll_dy_err)
+            - (f64::from(pinh.rigid[1]) + pcold.scroll_rigid_err);
+        quantize_px_f64(
+            (y0_rest + f64::from(rest_h) + free_dy) * s64
+                + f64::from(off_d_rest_y)
+                - pcold.snap_phase_exact,
+        )
+    } else {
+        pixel_snap::quantize_px((r_paint_exact_bottom - by_y - dh_row * scale) - rigid_px_y)
+    };
+    let hi = (u1_rest + 0.5).floor();
+    Some(hi + b_eff_shift + by_y)
 }
+
+#[cfg(test)]
+use rigid::{SCROLL_PIXEL_SNAP_ENV, TEST_SCROLL_PIXEL_SNAP, parse_scroll_pixel_snap_override, scroll_pixel_snap_for};
+
+#[cfg(test)]
+#[path = "scroll_pose_tests.rs"]
+mod tests;

@@ -143,6 +143,35 @@ impl<S: 'static> App<S> {
         /// state synchronously on web `pagehide` even when the tab was already backgrounded, use
         /// [`Self::on_quit`].
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => runtime.on_visibility;
+        /// Runs on the UI thread whenever the host's network reachability or active path properties
+        /// change (online/offline transitions, transport kind changes such as Wi-Fi <-> Cellular,
+        /// or metered/constrained flag changes).
+        ///
+        /// - **macOS & iOS:** `Network.framework` `nw_path_monitor` on a serial dispatch queue.
+        /// - **Windows:** IP Helper `NotifyRouteChange2` / `NotifyIpInterfaceChange` with
+        ///   `GetBestInterfaceEx` / `GetIfEntry2` and `GetNetworkConnectivityHint` when available.
+        /// - **Linux:** non-blocking `AF_NETLINK` (`NETLINK_ROUTE`) listener probing `/proc/net/route`,
+        ///   `/proc/net/ipv6_route`, and `/sys/class/net/*`.
+        /// - **Android:** `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`).
+        /// - **Web:** `navigator.onLine`, `online`/`offline` window events, and `navigator.connection`.
+        ///
+        /// Fires strictly on real sanitized [`crate::NetworkStatus`] transitions; identical
+        /// consecutive OS notifications are deduplicated. Views can also read the latest snapshot
+        /// reactively with [`Cx::network_status`](crate::Cx::network_status), and headless tests
+        /// drive transitions deterministically via
+        /// [`Runtime::set_network_status`](crate::Runtime::set_network_status).
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, NetworkStatus, el};
+        ///
+        /// #[derive(Default)]
+        /// struct State { last: NetworkStatus }
+        /// let spec = AppSpec::new("Net", (480.0, 320.0), State::default, |_, _| el());
+        /// let _app = App::new(spec).on_network_change(|s, status, _| {
+        ///     s.last = status;
+        /// });
+        /// ```
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => runtime.on_network_change;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low on macOS, Linux, or Windows), or it was hidden, minimised or covered whole (and on
         /// macOS, Linux, Windows, iOS, and Android when the OS reports memory pressure, on iOS when
@@ -196,6 +225,31 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap;
+        /// Window-level fallback handler for predictive back gestures (`Started`, `Progressed`,
+        /// `Cancelled`, `Committed`) when no live, enabled, modal-allowed element handles the
+        /// gesture via [`El::on_back_gesture`](crate::El::on_back_gesture).
+        ///
+        /// Active on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older
+        /// Android versions) and testable off-device via
+        /// [`Runtime::back_gesture`](crate::Runtime::back_gesture). Return `true` to consume the
+        /// gesture (preventing fallback to `Key::Escape`, page pop, or system back on
+        /// [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)); return `false` to
+        /// decline and let default back handling proceed.
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, BackGestureEvent, el};
+        ///
+        /// struct Nav { progress: f32, depth: usize }
+        /// let spec = AppSpec::new("Nav", (360.0, 800.0), || Nav { progress: 0.0, depth: 2 }, |_, _| el());
+        /// let _app = App::new(spec).on_back_gesture(|s, ev, _| match ev {
+        ///     BackGestureEvent::Started { .. } => { s.progress = 0.0; s.depth > 1 }
+        ///     BackGestureEvent::Progressed { progress, .. } => { s.progress = progress; s.depth > 1 }
+        ///     BackGestureEvent::Cancelled => { s.progress = 0.0; true }
+        ///     BackGestureEvent::Committed if s.depth > 1 => { s.progress = 0.0; s.depth -= 1; true }
+        ///     BackGestureEvent::Committed => false,
+        /// });
+        /// ```
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture;
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].
@@ -340,6 +394,29 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_power(f: fn(&mut S, crate::PowerEvent, &mut Tx)) => on_power;
+        /// Runs on the UI thread when the system time zone, wall clock, or sleep/wake boundary
+        /// changes ([`ClockChangeKind`](crate::ClockChangeKind)).
+        ///
+        /// Rune also increments [`Cx::clock_generation`](crate::Cx::clock_generation), invalidates
+        /// views/memos, and automatically re-evaluates all armed wall-clock deadlines
+        /// ([`Cx::wake_at_wall_time`](crate::Cx::wake_at_wall_time),
+        /// [`Tx::wake_at_wall_time`](crate::Tx::wake_at_wall_time),
+        /// [`Tx::wake_at_unix`](crate::Tx::wake_at_unix)) without polling.
+        ///
+        /// - **macOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and `NSWorkspaceDidWakeNotification`.
+        /// - **iOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and
+        ///   `UIApplicationSignificantTimeChangeNotification`.
+        /// - **Windows:** `WM_TIMECHANGE`, `WM_SETTINGCHANGE`, and
+        ///   `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`).
+        /// - **Linux:** `timerfd_create(CLOCK_REALTIME)` with `TFD_TIMER_CANCEL_ON_SET` plus
+        ///   `/etc/localtime` / `TZ` change checks.
+        /// - **Android:** `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, and
+        ///   `ACTION_DATE_CHANGED`.
+        /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
+        ///   coarse wall-clock drift detection.
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
         /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
         /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
         /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
@@ -535,6 +612,29 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_spotlight_open(f: impl Fn(&mut S, String, &mut Tx) + 'static) => on_spotlight_open;
+        /// Runs on the UI thread when another app shares content with this app (for example
+        /// Android's `Intent.ACTION_SEND` or `Intent.ACTION_SEND_MULTIPLE`).
+        ///
+        /// Delivers a [`crate::SharedContent`] containing any shared plain text, subject, HTML,
+        /// MIME type, and readable [`crate::FileHandle`]s (backed on Android by read-only
+        /// `content://` descriptors via `ContentResolver`). Shares arriving during cold launch
+        /// are buffered in FIFO order and delivered before the first frame; warm shares arriving
+        /// while running wake the host and run in a normal update transaction. With several
+        /// windows whose apps have the hook, the first still running receives shares.
+        ///
+        /// Incoming content comes from outside the app: validate text, MIME types, and files
+        /// before acting, and read [`crate::SharedContent::files`] asynchronously or on a worker
+        /// thread rather than blocking the UI thread.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, SharedContent, el};
+        ///
+        /// let spec = AppSpec::new("Inbox", (390.0, 844.0), Vec::<SharedContent>::new, |_, _| el());
+        /// let _app = App::new(spec).on_share(|received, content, _| {
+        ///     received.push(content);
+        /// });
+        /// ```
+        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut Tx) + 'static) => on_share;
         /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
         /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///

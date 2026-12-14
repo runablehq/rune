@@ -4,11 +4,11 @@
 pub mod cache;
 pub(crate) mod descriptors;
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{
-    ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warm::WarmRenderer,
@@ -75,13 +75,13 @@ impl Renderer {
         let limits = device.limits();
         let globals_target_offset =
             u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        let globals = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: globals_target_offset + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let stand_in = Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1);
+        }));
+        let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -185,8 +185,9 @@ impl Renderer {
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::host::maybe_trim_heap_post_compile();
-        let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
+        let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -236,7 +237,10 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled: true,
             count: 0,
-            layers: Default::default(),
+            span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
+            layers: super::layers::Layers::with_spare_policy(
+                super::layers::SparePolicy::for_adapter_info(&adapter_info),
+            ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
             backdrops: Vec::new(),
@@ -250,6 +254,7 @@ impl Renderer {
             uploads: Default::default(),
             fills: Default::default(),
             device_key: crate::DeviceKey::next(),
+            is_software_adapter: crate::upload::is_software_device_type(adapter_info.device_type),
             max_texture_dim: {
                 let max = limits.max_texture_dimension_2d;
                 rune_image::pixels::limit_side(max);
@@ -368,7 +373,7 @@ impl Renderer {
     pub fn draw_pipeline(&self, format: wgpu::TextureFormat, target: Option<usize>) -> &wgpu::RenderPipeline {
         if self.layer_blend(target) == Blend::PlusLighter {
             &self.layers.additive.as_ref().expect("prepared dissolve").0
-        } else if let (variant::Lcd::Built(lcd), true, None) = (&self.lcd, self.lcd_frame && format == self.format, target) {
+        } else if let (Some(lcd), true, None) = (self.lcd.uber(), self.lcd_frame && format == self.format, target) {
             // Subpixel text blends by channel over the window; inside layers it draws grayscale.
             lcd
         } else if format == self.format {
@@ -380,6 +385,7 @@ impl Renderer {
 
     fn register_dependent_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, seed_backdrop: bool) {
         if self.layers.has_targets() { self.add_layer_format(device, format); }
+        if let Some(c) = &mut self.layers.cutout { c.ensure_for_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
         // A format that joins while backdrops are active gets its copy before the next draw, at
         // the place and size of an active copy from the last frame (never an idle-counting one).
@@ -470,6 +476,7 @@ impl Renderer {
     /// GPU rejects the pipeline for `format`.
     pub fn try_set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<(), ShaderError> {
         if self.format == format { return Ok(()); }
+        let from_extra = self.extra.iter().any(|(f, _)| *f == format);
         let next = match self.extra.iter().position(|(f, _)| *f == format) {
             Some(i) => self.extra.swap_remove(i).1,
             None => {
@@ -511,13 +518,21 @@ impl Renderer {
                 }
             }
         };
+        let old_format = self.format;
+        if !self.promote_compact_glyph_format(device, old_format, format) {
+            if from_extra {
+                self.extra.push((format, next));
+            }
+            return Err(ShaderError {
+                kind: crate::shader_check::ShaderErrorKind::Rejected,
+                message: format!("compact glyph format promotion failed for {format:?} with skipped wide uploads"),
+            });
+        }
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(self.format);
         self.layers.note_explicit_format(format);
-        let old_format = self.format;
         let old = std::mem::replace(&mut self.pipeline, next);
         self.extra.push((old_format, old));
-        self.promote_compact_glyph_format(device, old_format, format);
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;
@@ -529,7 +544,11 @@ impl Renderer {
                 self.pinned_building.cancel_active();
                 self.pinned = Some(self.pinned_extra.swap_remove(i).1);
             }
-            None => self.start_pinned(device),
+            None if self.first_frame_submitted() => self.start_pinned(device),
+            None => {
+                self.pinned = None;
+                self.pinned_building.cancel_active();
+            }
         }
         self.srgb_blend = default_srgb_blend(format);
         #[cfg(feature = "media")]

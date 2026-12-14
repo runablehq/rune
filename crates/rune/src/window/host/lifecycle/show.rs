@@ -54,11 +54,13 @@ impl Host {
     }
 
     pub(in crate::window) fn show(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         self.reveal(event_loop, Reveal::Show, None);
     }
 
     pub(in crate::window) fn open(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         // Always read and clear the process's initial startup token env on the first window so
         // child processes and later windows never inherit it, while letting an explicit token win.
@@ -139,6 +141,8 @@ impl Host {
                 }
                 RevealEffect::Unminimize => if let Some(w) = &self.win {
                     unminimize_window(w, true, restore_maximized);
+                    #[cfg(target_os = "macos")]
+                    self.native_handle.refresh_macos_minimized(&w.window);
                 },
                 RevealEffect::Settle => {
                     if !built { self.app.rt_mut().settle_reveal(); }
@@ -148,6 +152,11 @@ impl Host {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     let was_shown = self.life.shown();
                     self.life.show();
+                    self.native_handle.set_shown(true);
+                    #[cfg(target_os = "macos")]
+                    if let Some(w) = &self.win {
+                        self.native_handle.refresh_macos_minimized(&w.window);
+                    }
                     #[cfg(target_os = "macos")]
                     self.sync_display_frame_latency();
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -162,6 +171,11 @@ impl Host {
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();
+                    self.native_handle.set_shown(true);
+                    #[cfg(target_os = "macos")]
+                    if let Some(w) = &self.win {
+                        self.native_handle.refresh_macos_minimized(&w.window);
+                    }
                     self.sync_recover_wake();
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();

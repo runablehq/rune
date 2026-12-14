@@ -188,13 +188,22 @@ pub struct UberPipelineKey {
     pub blend: Blend,
 }
 
-/// Key for a cached dual-source subpixel LCD `RenderPipeline`.
+/// Key for a cached dual-source subpixel LCD `RenderPipeline` bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LcdPipelineKey {
     pub uber: UberKey,
     pub format: wgpu::TextureFormat,
     pub vertex_entry: &'static str,
     pub precompiled: bool,
+}
+
+/// Cached dual-source subpixel LCD pipelines for one [`LcdPipelineKey`]: `uber` handles
+/// outline RGB/BGR glyphs and unsplit mixed spans; `atlas` handles outline-free ClearType /
+/// Windfoil `lcd_mask` atlas runs (`glyph_lcd_atlas.wgsl`).
+#[derive(Clone)]
+pub struct CachedLcdPipelines {
+    pub uber: wgpu::RenderPipeline,
+    pub atlas: Option<wgpu::RenderPipeline>,
 }
 
 /// Immutable down/up pipelines, bind-group layouts, and sampler for [`crate::backdrop_blur`].
@@ -224,6 +233,24 @@ pub struct BackdropCompositePipelines {
     /// Pass 1 for translucent targets: scales destination RGBA by `1 - cov` using a 1x1 white mask.
     pub erase: wgpu::RenderPipeline,
     /// Pass 2 for translucent targets: adds premultiplied `col * cov` onto the attenuated target.
+    pub add: wgpu::RenderPipeline,
+}
+
+/// Immutable bind-group layout, pipeline layout, and shader stages for filtered backdrop
+/// compositing (`backdrop_blur::filter`).
+#[derive(Clone)]
+pub struct BackdropFilterBase {
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub shaders: Option<dxbc::Shaders>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub shaders_precompiled: bool,
+}
+
+/// Format-specialized `SourceOver` and `Add` pipelines for filtered backdrop compositing.
+#[derive(Clone)]
+pub struct BackdropFilterPipelines {
+    pub source_over: wgpu::RenderPipeline,
     pub add: wgpu::RenderPipeline,
 }
 
@@ -278,6 +305,7 @@ pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub _empty_texture: std::sync::Arc<rune_staging::OwnedTexture>,
     pub empty_view: wgpu::TextureView,
 }
 
@@ -290,4 +318,12 @@ pub struct CompactGlyphBase {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shaders: Option<dxbc::Shaders>,
     pub shaders_precompiled: bool,
+    pub unfaded_shaders: Option<dxbc::Shaders>,
+    pub unfaded_shaders_precompiled: bool,
+    pub lcd_shaders: Option<dxbc::Shaders>,
+    pub lcd_shaders_precompiled: bool,
+    pub lcd_unfaded_shaders: Option<dxbc::Shaders>,
+    pub lcd_unfaded_shaders_precompiled: bool,
+    pub lcd_gray_shaders: Option<dxbc::Shaders>,
+    pub lcd_gray_shaders_precompiled: bool,
 }

@@ -67,11 +67,14 @@ pub struct ArmedPoseDraw {
 
 /// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`](crate::Renderer).
 pub struct PoseGpuState {
-    pub projection_buf: wgpu::Buffer,
+    pub projection_buf: rune_staging::OwnedBuffer,
     pub base_bind: wgpu::BindGroup,
     pub image_binds: Vec<Option<wgpu::BindGroup>>,
     pub glyph_binds: Vec<Option<wgpu::BindGroup>>,
     pub armed: Option<ArmedGpuLayout>,
+    /// True once any stationary prefix/suffix layer targets for `armed` have been encoded into the
+    /// active command encoder (immediately `true` when `layers.plan_is_empty()`).
+    pub targets_encoded: bool,
     pub staged: Option<StagedPoseOp>,
     pub chrome_resident: [Option<(u32, Instance)>; POSE_MAX_CHROME_QUADS],
     pub last_submit: Option<PoseSubmit>,

@@ -20,6 +20,11 @@ fn assert_still<S: 'static>(rt: &Runtime<S>, context: &str) {
     for e in rt.elements().into_iter().filter(|e| !e.exiting) {
         assert!(!e.moving, "{context}: element {:?} ({}) must not be moving", e.key, e.path);
         assert!(!e.revealing, "{context}: element {:?} ({}) must not be revealing", e.key, e.path);
+        // A drawing's pieces are placed by an offset inside its fit: the presented rect includes
+        // that offset while the layout target does not, so motion above is the check that counts.
+        if e.path.contains("/diagram/fit/") {
+            continue;
+        }
         for axis in 0..4 {
             assert!(
                 (e.rect[axis] - e.target[axis]).abs() < 1e-2,
@@ -244,13 +249,13 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     assert!(run_table(true), "default streaming(true) keeps open table column spring motion");
 
     // 2. growth_card clamping inside a GrowthSpec stack is enabled for default streaming(true)
-    //    and omitted for streaming_motion(false) on both code and diff fences.
+    //    and omitted for streaming_motion(false), even inside a row that still grows.
     let check_growth_card = |initial: &str, append: &str, motion: bool| -> (f32, f32) {
         let mut rt = Runtime::new(
             StreamState { src: initial.to_owned(), motion },
             |s: &StreamState, _| {
                 col().size(480.0, 800.0).growth(GrowthSpec::default()).child(
-                    col().key("row").w_full().streaming(true).child(
+                    col().key("row").w_full().pt(12.0).streaming(true).child(
                         Markdown::new(s.src.as_str())
                             .streaming(true)
                             .streaming_motion(s.motion)
@@ -268,8 +273,8 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
         let code_el = rt
             .elements()
             .into_iter()
-            .find(|e| !e.exiting && e.role == "code")
-            .expect("code/diff card");
+            .find(|e| !e.exiting && (e.role == "code" || e.role == "figure"))
+            .expect("fenced card");
         let inst = rt
             .instances
             .iter()
@@ -280,7 +285,10 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
                     && (i.rect[2] - code_el.rect[2]).abs() < 1.0
             })
             .expect("card KIND_RECT instance");
-        (inst.rect[3], code_el.rect[3])
+        // The inspector's rect is the painted card, already clamped to the row.
+        // Compare the submitted height with the full layout destination.
+        assert!((inst.rect[3] - code_el.rect[3]).abs() < 1.0, "inspected and painted card heights disagree");
+        (inst.rect[3], code_el.target[3])
     };
 
     let mut code_lines = String::new();
@@ -299,6 +307,12 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     let (diff_h_off, diff_full_off) = check_growth_card("```diff\n+let diff_0 = 0;\n", &diff_lines, false);
     assert!(diff_h_on < diff_full_on - 20.0, "default streaming(true) clamps diff card via growth_card ({diff_h_on} vs {diff_full_on})");
     assert!((diff_h_off - diff_full_off).abs() < 1.0, "streaming_motion(false) omits growth_card on diff card ({diff_h_off} vs {diff_full_off})");
+
+    #[cfg(feature = "mermaid")]
+    {
+        let (painted, full) = check_growth_card("```mermaid\nflowchart TD\nA-->B\n", "B-->C\nC-->D\nD-->E\n", false);
+        assert!((painted - full).abs() < 1.0, "motion off still clamps the diagram ({painted} vs {full})");
+    }
 }
 
 #[test]

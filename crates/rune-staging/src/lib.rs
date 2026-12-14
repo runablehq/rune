@@ -12,9 +12,14 @@
 //! whose buffers or textures the CPU can write in place registers a `Direct` / `DirectTexture`
 //! writer, and writes it takes skip the staging.
 
+mod batch;
 mod buffer;
+#[cfg(test)]
+mod coalesce_tests;
+mod direct;
 pub mod health;
 mod oversized;
+mod owned;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -22,50 +27,22 @@ mod trim;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
+pub use batch::StagingWriteGuard;
 pub use buffer::GrowBuffer;
 pub use buffer::Readback;
 pub use buffer::padded_row_bytes;
 pub use buffer::unpad_rows;
+pub use direct::{
+    Direct, DirectCopyTextureRows, DirectTexture, DirectTextureRect, set_direct,
+    set_direct_copy_texture_rows, set_direct_texture, set_direct_texture_rect,
+};
+pub use owned::{
+    OwnedBuffer, OwnedTexture, encoder_key, flush_retired_for_encoder, retire_buffer,
+    retire_texture, track_encoder,
+};
 pub use trim::StagingResidency;
-
-/// Writes `data` to `buffer` at `offset` in place, for the commands recorded after it, or
-/// returns false to have it staged. Commands recorded before it keep reading what they would
-/// have, so the write lands no later than a flush would land it.
-pub type Direct = fn(&wgpu::Buffer, u64, &[u8]) -> bool;
-
-static DIRECT: OnceLock<Direct> = OnceLock::new();
-
-/// Registers the process's `Direct` writer. The first one stays.
-pub fn set_direct(direct: Direct) {
-    DIRECT.set(direct).ok();
-}
-
-/// Writes tightly packed full-width rows of `texture` starting at row `y` in place, for the
-/// commands recorded after it, or returns false to have them staged. Commands recorded before it
-/// keep reading what they would have, so the write lands no later than a flush would land it.
-pub type DirectTexture = fn(&wgpu::Texture, u32, &[u8]) -> bool;
-
-static DIRECT_TEXTURE: OnceLock<DirectTexture> = OnceLock::new();
-
-/// Registers the process's `DirectTexture` writer. The first one stays.
-pub fn set_direct_texture(direct: DirectTexture) {
-    DIRECT_TEXTURE.set(direct).ok();
-}
-
-/// Writes a tightly packed `width × height` rectangle of texels into `texture` at `(x, y)` in
-/// place, for the commands recorded after it, or returns false to have it staged. Commands
-/// recorded before it keep reading what they would have, so the write lands no later than a
-/// flush would land it.
-pub type DirectTextureRect = fn(&wgpu::Texture, u32, u32, u32, u32, &[u8]) -> bool;
-
-static DIRECT_TEXTURE_RECT: OnceLock<DirectTextureRect> = OnceLock::new();
-
-/// Registers the process's `DirectTextureRect` writer. The first one stays.
-pub fn set_direct_texture_rect(direct: DirectTextureRect) {
-    DIRECT_TEXTURE_RECT.set(direct).ok();
-}
 
 /// The size of a new chunk; a larger write up to `KEEP_CHUNK_MAX` gets its next power of two.
 const CHUNK: u64 = 128 * 1024;
@@ -132,6 +109,8 @@ const _: fn() = || {
 struct StagingShared {
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_queue: wgpu::Queue,
     inner: Mutex<Inner>,
 }
 
@@ -308,6 +287,8 @@ impl Staging {
             shared: Arc::new(StagingShared {
                 atomics: Arc::default(),
                 returned: Arc::default(),
+                #[cfg(target_arch = "wasm32")]
+                wasm_queue: queue.clone(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
@@ -333,19 +314,39 @@ impl Staging {
         out
     }
 
+    #[inline]
+    fn write_buffer_wasm(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        #[cfg(target_arch = "wasm32")]
+        self.shared.wasm_queue.write_buffer(buffer, offset, data);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (buffer, offset, data);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn write_texture_wasm(&self, texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, row: u32, data: &[u8]) {
+        #[cfg(target_arch = "wasm32")]
+        self.shared.wasm_queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (texture, x, y, width, height, row, data);
+    }
+
     /// Stages a write of `data` to `buffer` at `offset`. Both are multiples of 4.
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
         if data.is_empty() { return; }
-        if let Some(direct) = DIRECT.get() && direct(buffer, offset, data) {
+        if let Some(direct) = direct::DIRECT.get() && direct(buffer, offset, data) {
             return self.lock().stats.record_direct(data.len() as u64);
         }
+        if cfg!(target_arch = "wasm32") {
+            return self.write_buffer_wasm(buffer, offset, data);
+        }
         self.with_locked(|s, atomics, returned, retired| {
-            if cfg!(target_arch = "wasm32") { return s.queue.write_buffer(buffer, offset, data); }
-            let size = data.len() as u64;
-            let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
-                view.slice(..data.len()).copy_from_slice(data);
-            });
-            s.pending.push(Pending::Write { src, offset: at, size, dst: Dst::Buffer(buffer.clone(), offset) });
+            s.stage_buffer_write(buffer, offset, data, atomics, returned, retired);
         });
     }
 
@@ -379,12 +380,14 @@ impl Staging {
         if data.len() < byte_len { return; }
         let data = &data[..byte_len];
         let full_width = x == 0 && width == texture.width();
-        if DIRECT_TEXTURE_RECT.get().is_some() || (full_width && DIRECT_TEXTURE.get().is_some()) {
+        if direct::DIRECT_TEXTURE_RECT.get().is_some()
+            || (full_width && direct::DIRECT_TEXTURE.get().is_some())
+        {
             let has_pending = self.busy() && self.lock().has_pending_texture(texture);
             if !has_pending {
-                let wrote = if let Some(direct) = DIRECT_TEXTURE_RECT.get() {
+                let wrote = if let Some(direct) = direct::DIRECT_TEXTURE_RECT.get() {
                     direct(texture, x, y, width, height, data)
-                } else if full_width && let Some(direct) = DIRECT_TEXTURE.get() {
+                } else if full_width && let Some(direct) = direct::DIRECT_TEXTURE.get() {
                     direct(texture, y, data)
                 } else {
                     false
@@ -394,15 +397,10 @@ impl Staging {
                 }
             }
         }
+        if cfg!(target_arch = "wasm32") {
+            return self.write_texture_wasm(texture, x, y, width, height, row, data);
+        }
         self.with_locked(|s, atomics, returned, retired| {
-            if cfg!(target_arch = "wasm32") {
-                return s.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    data,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                );
-            }
             let padded = u64::from(row).next_multiple_of(ROW_ALIGN);
             let size = padded * u64::from(height);
             let (src, at) = s.stage(size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
@@ -417,29 +415,6 @@ impl Staging {
                 dst: Dst::Rect { texture: texture.clone(), x, y, width, height, bytes_per_row: padded as u32 },
             });
         });
-    }
-
-    /// Stages a GPU-to-GPU copy of rows `0..rows` from `src` into `dst`, ordered strictly after
-    /// earlier staged writes to `src` and strictly before later writes to `dst`.
-    pub fn copy_texture_rows(&self, src: &wgpu::Texture, dst: &wgpu::Texture, rows: u32) {
-        let width = src.width().min(dst.width());
-        let height = rows.min(src.height()).min(dst.height());
-        if width == 0 || height == 0 { return; }
-        let mut s = self.lock();
-        if cfg!(target_arch = "wasm32") {
-            let mut encoder = s.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rune staging copy_texture_rows"),
-            });
-            encoder.copy_texture_to_texture(
-                src.as_image_copy(),
-                dst.as_image_copy(),
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-            s.queue.submit([encoder.finish()]);
-            return;
-        }
-        s.pending.push(Pending::CopyTexture { src: src.clone(), dst: dst.clone(), width, height });
-        self.shared.atomics.busy.store(true, Ordering::Release);
     }
 
     /// Records the pending writes into `encoder` here, ahead of what is recorded after them.
@@ -497,6 +472,45 @@ impl Staging {
     pub fn lost(&self) -> u64 { self.shared.atomics.lost.load(Ordering::Relaxed) }
 
     pub fn stats(&self) -> Stats { self.lock().stats }
+
+    /// Records a direct in-place write performed outside `Staging` (such as a disjoint or
+    /// ring-rotated Apple Silicon `Shared` texture `replaceRegion`) so `Staging::stats()`
+    /// accurately reflects direct GPU write counts and bytes.
+    #[doc(hidden)]
+    pub fn record_direct_write(&self, bytes: u64) {
+        self.lock().stats.record_direct(bytes);
+    }
+
+    /// Approximate Rust CPU-heap bytes owned by this staging ring's bookkeeping containers
+    /// (`StagingShared`, `StagingAtomics`, `ReturnedQueue`, and chunk/pending vector capacities).
+    /// Strictly excludes GPU backing buffer sizes (`wgpu::Buffer::size()`, tracked in `GpuLogical`).
+    pub fn cpu_heap_bytes(&self) -> usize {
+        let inner = {
+            let s = self.lock();
+            let chunks = (s.active.capacity() + s.free.capacity() + s.oversized_free.capacity())
+                .saturating_mul(std::mem::size_of::<Chunk>());
+            let pending = s
+                .pending
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Pending>());
+            chunks.saturating_add(pending)
+        };
+        let returned = self
+            .shared
+            .returned
+            .chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |v| {
+                v.capacity().saturating_mul(std::mem::size_of::<Chunk>())
+            });
+        std::mem::size_of::<StagingShared>()
+            .saturating_add(std::mem::size_of::<StagingAtomics>())
+            .saturating_add(std::mem::size_of::<ReturnedQueue>())
+            .saturating_add(inner)
+            .saturating_add(returned)
+    }
 }
 
 impl Inner {
@@ -606,7 +620,18 @@ impl Inner {
                         .map(|(i, _)| i)
                     {
                         Some(i) => self.free.swap_remove(i),
-                        None => self.alloc_chunk("rune staging", CHUNK.max(size.next_power_of_two()), true),
+                        None => {
+                            let alloc_size = CHUNK.max(size.next_power_of_two());
+                            if alloc_size >= ring::CONSOLIDATE_MIN_CHUNK_BYTES {
+                                let has_large = self.free.iter().any(|c| c.buffer.size() >= ring::CONSOLIDATE_MIN_CHUNK_BYTES)
+                                    || self.active.iter().any(|c| {
+                                        let s = c.buffer.size();
+                                        s >= ring::CONSOLIDATE_MIN_CHUNK_BYTES && s <= KEEP_CHUNK_MAX
+                                    });
+                                ring::consolidate_small_chunks(&mut self.free, retired, usize::from(!has_large));
+                            }
+                            self.alloc_chunk("rune staging", alloc_size, true)
+                        }
                     }
                 };
                 self.active.push(chunk);
@@ -632,6 +657,20 @@ impl Inner {
         self.stats.bytes += size;
         atomics.busy.store(true, Ordering::Release);
         (chunk.buffer.clone(), at)
+    }
+
+    /// Appends a buffer write to `pending`, coalescing with the previous `Pending::Write` when
+    /// staging and destination offsets are both strictly contiguous on the same buffers.
+    fn push_buffer_write(&mut self, src: wgpu::Buffer, src_offset: u64, size: u64, dst: &wgpu::Buffer, dst_offset: u64) {
+        if let Some(Pending::Write { src: ps, offset: po, size: pz, dst: Dst::Buffer(pd, pdo) }) = self.pending.last_mut()
+            && *ps == src && *pd == *dst
+            && po.checked_add(*pz) == Some(src_offset) && pdo.checked_add(*pz) == Some(dst_offset)
+            && let Some(merged) = pz.checked_add(size)
+        {
+            *pz = merged;
+            return;
+        }
+        self.pending.push(Pending::Write { src, offset: src_offset, size, dst: Dst::Buffer(dst.clone(), dst_offset) });
     }
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
@@ -770,5 +809,31 @@ impl Inner {
         self.encode(&mut encoder, atomics, returned, retired);
         self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
+    }
+}
+
+#[cfg(test)]
+mod cpu_heap_tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cpu_heap_bytes_tracks_bookkeeping_separately_from_gpu_logical_chunks() {
+        use super::*;
+        let Some((device, queue)) = crate::tests::gpu() else { return };
+        let staging = Staging::new(&device, &queue);
+        let base = staging.cpu_heap_bytes();
+        assert!(base > 0 && base < CHUNK as usize);
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cpu_heap_bytes dst"),
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for i in 0..16u64 {
+            staging.write_buffer(&dst, i * 64, &[0x5Au8; 64]);
+        }
+        let after = staging.cpu_heap_bytes();
+        assert!(after > base && after < CHUNK as usize);
+        assert!(staging.residency().allocated_bytes >= CHUNK);
+        crate::tests::flush_and_wait(&device, &queue, &staging);
     }
 }

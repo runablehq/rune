@@ -35,7 +35,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(),
+            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -201,9 +201,22 @@ impl WindowPool {
                 if is_capture && let Some(p) = changes.place { capture_place = Some(p); }
                 if changes.front && self.windows[i].visible() { self.bring_to_front(i); }
                 if changes.keys && self.windows[i].can_key() { self.focus(Some(i)); }
-                if changes.quit {
-                    self.begin_quit(crate::QuitReason::User, t);
+                if let Some(after) = changes.quit {
+                    self.handle_programmatic_quit(after, t);
                     if self.exited() { return Ok(capture_place); }
+                } else {
+                    if let Some(consent) = changes.handle_consent {
+                        self.handle_app_consent(consent, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
+                    if let Some(consent) = changes.tx_consent {
+                        self.handle_tx_consent(consent, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
+                    if changes.user_close_request && !self.quitting() {
+                        self.close_requested_at(i, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
                 }
                 i += 1;
             }
@@ -214,6 +227,37 @@ impl WindowPool {
             }
         }
         Ok(capture_place)
+    }
+
+    /// Runs pending `Tx::prepare_text` / `Tx::prepare_text_erased` idle warming for live
+    /// windows that have already completed their first frame, matching real window hosts'
+    /// post-frame idle turn (`any_host.rs` / `win32/post_frame.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::tooling::headless) fn run_text_idle_turns(&mut self, k: usize) -> bool {
+        let mut ran = false;
+        let active = self.active;
+        for idx in active.into_iter().chain((0..self.windows.len()).filter(move |&i| active != Some(i))) {
+            let w = &mut self.windows[idx];
+            if w.finished() {
+                continue;
+            }
+            if w.app.text_idle_owed() {
+                let after_first_frame = match w.opened_on_frame {
+                    None => k >= 1,
+                    Some(opened) => k > opened,
+                };
+                if after_first_frame {
+                    let _stages = w.observability.scope_stages(None);
+                    let _ = w.app.text_idle_turn();
+                    ran = true;
+                } else if active == Some(idx) {
+                    // Wait for the active window's own post-first-frame idle turn so a background
+                    // window cannot steal an erased `Tx::prepare_text_erased` request.
+                    break;
+                }
+            }
+        }
+        ran
     }
 
     pub(in crate::tooling::headless) fn compositor_features(&self) -> wgpu::Features {

@@ -9,6 +9,9 @@
 //!   every second.
 //! - [`memory_usage`]: memory counters only, skipping open file descriptor enumeration and CPU
 //!   time syscalls (zero heap allocations).
+//! - [`os_version`]: the host OS name and version (macOS/iOS `kern.osproductversion`, Windows
+//!   `RtlGetVersion`, Linux `/etc/os-release`, Android `ro.build.version.release`), read once
+//!   and cached for the process.
 //! - [`alloc::Counting`]: an optional counting global allocator for dev builds and tests.
 //! - [`Gauge`]: named byte counts for memory the allocator never sees (pixel buffers,
 //!   IOSurfaces, GPU textures). With both, [`Snapshot::unaccounted`] is the footprint nothing
@@ -19,22 +22,29 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! [`usage`] reads process memory and CPU time on macOS, Windows, and Linux; [`snapshot`] and
-//! [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
+//! [`usage`] reads process memory and CPU time on macOS, Windows, Linux, and Android;
+//! [`snapshot`] and [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 pub mod alloc;
 pub mod gauge;
+mod macos;
+mod os_version;
 mod usage;
 mod watcher;
 
+pub use gauge::GAUGES;
 pub use gauge::Gauge;
 pub use gauge::GaugeKind;
 pub use gauge::Lease;
 pub use gauge::external_gauges;
 pub use gauge::gauges;
 pub use gauge::gauges_enabled;
+pub use macos::MacosFootprint;
+pub use macos::macos_footprint;
+pub use os_version::OsVersion;
+pub use os_version::os_version;
 pub use usage::Usage;
 pub use usage::memory_usage;
 pub use usage::usage;
@@ -250,7 +260,7 @@ pub(crate) fn macos_usage() -> Usage {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
+pub(crate) fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: a zeroed buffer of the size RUSAGE_INFO_V4 fills; read only on success.
     unsafe {

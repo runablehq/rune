@@ -82,12 +82,17 @@ pub(crate) struct Held {
     /// The `on_drag` handler that began this drag, kept so a cancel still reaches it if the
     /// element leaves the tree or stops dragging.
     pub(crate) drag_handler: Option<crate::el::DragFn>,
+    /// Active modifiers captured at pointer-down when `El::on_press_with` claimed this press.
+    pub(crate) modified_press: Option<crate::Mods>,
     /// Ancestor `El::claims_drag_axis` decision state for this press.
     pub(crate) claim: super::super::pointer::claim::DragClaim,
     /// Whether the mouse press that started this gesture activated the window (`None` for touch).
     pub(crate) activation: Option<crate::PressActivation>,
     /// Rolling 2D pointer velocity history in logical window points per second.
     pub(crate) vel: super::super::pointer::velocity::DragVelocity,
+    /// Runtime-clock deadline until which a touch press inside a scrollable viewport defers its
+    /// visual pressed state (`TOUCH_PRESS_DELAY`) while waiting to see whether the finger pans.
+    pub(crate) press_visual_due: Option<f64>,
 }
 
 impl std::fmt::Debug for Held {
@@ -107,9 +112,11 @@ impl std::fmt::Debug for Held {
             .field("pressed_on_down", &self.pressed_on_down)
             .field("touch", &self.touch)
             .field("drag_handler", &self.drag_handler.is_some())
+            .field("modified_press", &self.modified_press)
             .field("claim", &self.claim)
             .field("activation", &self.activation)
             .field("vel", &self.vel)
+            .field("press_visual_due", &self.press_visual_due)
             .finish()
     }
 }
@@ -117,9 +124,12 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false) }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
     }
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
+    /// Held inside its element and ready to show visual pressed feedback (not waiting out a
+    /// touch-in-scroll disambiguation delay).
+    pub(crate) fn visual_pressed(&self) -> bool { self.inside() && self.press_visual_due.is_none() }
     /// `point` is within this press's movement drift slop (`TOUCH_SLOP` for touch, else `click_slop` or `CLICK_SLOP`).
     pub(crate) fn within_slop(&self, point: (f32, f32)) -> bool { super::super::press_run::within_drag_slop_of(self.at, point, self.touch, self.click_slop) }
     /// Began on link `link` of its text.
@@ -128,6 +138,8 @@ impl Held {
     pub(crate) fn pressed_on_down(self, pressed_on_down: bool) -> Self { Self { pressed_on_down, ..self } }
     /// Started an `on_drag` gesture on `drag_handler`.
     pub(crate) fn drag_handler(self, drag_handler: Option<crate::el::DragFn>) -> Self { Self { drag_handler, ..self } }
+    /// Claimed by an `El::on_press_with` modifier-chord handler with down-time modifiers.
+    pub(crate) fn modified_press(self, modified_press: Option<crate::Mods>) -> Self { Self { modified_press, ..self } }
     /// Records whether the mouse press that started this gesture activated the window.
     pub(crate) fn activation(self, activation: Option<crate::PressActivation>) -> Self { Self { activation, ..self } }
     /// Anchors the drag velocity tracker on the active input clock.

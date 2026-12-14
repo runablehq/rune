@@ -2,6 +2,8 @@
 //! fling distance) and the scroll-state helpers that apply a snapped offset.
 
 use super::*;
+#[cfg(test)]
+use crate::runtime::scroll_touch::DEFAULT_END_COAST_VEL;
 
 /// Computes `(port_start, port_end)` in scroll-offset coordinates along one axis, collapsing to
 /// their midpoint when `scroll_padding` exceeds the viewport extent.
@@ -104,10 +106,34 @@ pub(in crate::runtime::scroll) fn proximity_threshold(snap_type: ScrollSnapType,
 }
 
 /// Exact natural coast distance (points) of Rune's exponential decay (`SCROLL_DECAY`, stopping at
-/// `|v| <= 1.0`) for an initial offset velocity `v` (points/sec).
+/// `stop_vel` points/sec) for an initial offset velocity `v` (points/sec).
+#[inline]
+pub(in crate::runtime::scroll) fn fling_distance_to(v: f32, stop_vel: f32) -> f64 {
+    if !v.is_finite() || !stop_vel.is_finite() || stop_vel < 0.0 || v.abs() <= stop_vel {
+        0.0
+    } else {
+        f64::from(v - v.signum() * stop_vel) / f64::from(SCROLL_DECAY)
+    }
+}
+
+/// Exact natural coast distance (points) under constant linear deceleration `decel` (`pt/s²`)
+/// to exact rest (`v == 0.0`): `v * |v| / (2 * decel)`.
+#[inline]
+pub(in crate::runtime::scroll) fn fling_distance_decel(v: f32, decel: f32) -> f64 {
+    if !v.is_finite() || !decel.is_finite() || decel <= 0.0 || v == 0.0 {
+        0.0
+    } else {
+        let v64 = f64::from(v);
+        v64 * v64.abs() / (2.0 * f64::from(decel))
+    }
+}
+
+/// Exact natural coast distance (points) of Rune's exponential decay (`SCROLL_DECAY`, stopping at
+/// `|v| <= DEFAULT_END_COAST_VEL`) for an initial offset velocity `v` (points/sec).
+#[cfg(test)]
 #[inline]
 pub(in crate::runtime::scroll) fn fling_distance(v: f32) -> f64 {
-    if !v.is_finite() || v.abs() <= 1.0 { 0.0 } else { f64::from(v - v.signum()) / f64::from(SCROLL_DECAY) }
+    fling_distance_to(v, DEFAULT_END_COAST_VEL)
 }
 
 #[inline]

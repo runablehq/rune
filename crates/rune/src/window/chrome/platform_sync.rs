@@ -80,6 +80,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
         } else {
             let _ = rt.take_drop_finishes();
         }
+        if let Some(cmd) = rt.take_native_view_focus_command() {
+            l.native.native_views.schedule_focus(cmd);
+        }
     }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     let _ = rt.take_drop_finishes();
@@ -543,7 +546,11 @@ mod tests {
         assert!(gpu_loss.contains("w.reset_cursor_core(self.app.rt());"));
         assert!(!gpu_loss.contains("apply_cursor_core("));
 
-        let any_host = read("src/window/host/any_host.rs");
+        let any_host = format!(
+            "{}\n{}",
+            read("src/window/host/any_host.rs"),
+            read("src/window/host/any_host/turn.rs"),
+        );
         assert!(any_host.contains("w.reassert_cursor_core();"));
         assert!(any_host.contains("w.flush_deferred_cursor_core(event_loop, self.app.rt());"));
 

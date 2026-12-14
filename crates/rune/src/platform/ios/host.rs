@@ -70,6 +70,48 @@ pub(super) fn should_auto_prewarm(
     cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
 }
 
+/// Surface configuration extracted from [`crate::App`] for iOS `RuneView` / `LayerHost`
+/// attachment and preserved across resize, scale/orientation changes, foreground resume, and
+/// surface reattachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IosSurfaceConfig {
+    pub(super) wide_color: bool,
+    pub(super) wide_color_blend: crate::WideColorBlend,
+    pub(super) wide_color_depth: crate::WideColorDepth,
+    pub(super) frame_latency: Option<u32>,
+}
+
+impl IosSurfaceConfig {
+    pub(super) fn from_app<S: 'static>(app: &crate::App<S>) -> Self {
+        Self {
+            wide_color: app.wide_color,
+            wide_color_blend: app.wide_color_blend,
+            wide_color_depth: app.wide_color_depth,
+            frame_latency: app.frame_latency,
+        }
+    }
+
+    /// Resolves this iOS surface configuration's `desired_maximum_frame_latency` (`1` for
+    /// `.frame_latency(1)`, `2` by default or for `.frame_latency(2)`, clamped to `1..=2`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn effective_frame_latency(self) -> u32 {
+        crate::window::effective_frame_latency(
+            self.frame_latency,
+            true,
+            crate::window::FRAME_LATENCY,
+            None,
+        )
+    }
+
+    /// Resulting `CAMetalLayer.maximumDrawableCount` on iOS (`2` for `.frame_latency(1)`, `3`
+    /// by default or for `.frame_latency(2)` — always strictly inside Metal's valid `2..=3`
+    /// range so `setMaximumDrawableCount:` never raises an `NSException`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn metal_drawable_count(self) -> usize {
+        self.effective_frame_latency().clamp(1, 2) as usize + 1
+    }
+}
+
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
@@ -88,6 +130,7 @@ mod native {
     use objc2_foundation::{NSBundle, NSDictionary, NSString};
 
     use crate::app::App;
+    use crate::platform::ios::chrome;
     use crate::platform::ios::driver::{BoxedApp, IosApp};
     use crate::platform::ios::links;
     use crate::platform::ios::remote_notification;
@@ -605,13 +648,13 @@ mod native {
         app: Box<dyn IosApp>,
         bounds: CGRect,
     ) -> Option<Retained<AnyObject>> {
-        let vc_cls = AnyClass::get(c"UIViewController")?;
+        let initial_chrome = app.current_system_chrome();
         // SAFETY: called on UIKit's main thread with a live `UIWindow`.
         unsafe {
-            let vc: Retained<AnyObject> = msg_send![vc_cls, new];
+            let vc = chrome::new_root_view_controller(initial_chrome)?;
             let rune_view = create_rune_view(app, bounds);
-            let _: () = msg_send![&*vc, setView: &*rune_view];
-            let _: () = msg_send![window, setRootViewController: &*vc];
+            let () = msg_send![&*vc, setView: &*rune_view];
+            let () = msg_send![window, setRootViewController: &*vc];
             Some(rune_view)
         }
     }

@@ -5,13 +5,13 @@ use super::*;
 
 impl Tx {
     /// Show an Open dialog once this handler's frame is done. `on_answer` runs, as an action on
-    /// a later frame, with the chosen file, `Ok(None)` when the user cancels (or the window
-    /// hides or closes), or an error when no dialog could show: a second dialog asked for while
-    /// one is open, a window that stays hidden, an overlay, the web, or a build without the
-    /// `native-file-dialog` feature. Asked for in the same turn that shows a hidden window, it
-    /// shows with the window. The window keeps drawing and handling events while the dialog is
-    /// up: it's a sheet on macOS, owned by the window on Windows, and the desktop portal's
-    /// chooser on Linux.
+    /// a later frame, with the chosen file, `Ok(None)` when the user cancels (or the window or
+    /// overlay hides or closes), or an error when no dialog could show: a second dialog asked for
+    /// while one is open, a window or overlay that stays hidden, or a build without the
+    /// `native-file-dialog` feature. Asked for in the same turn that shows a hidden window or
+    /// overlay, it shows with it. From a regular window it presents as a sheet on macOS, owned by
+    /// the window on Windows, and parented to the focused window on Linux; from a desktop overlay
+    /// it opens standalone without attaching to or revealing the main window.
     ///
     /// ```
     /// # use std::path::PathBuf;
@@ -112,6 +112,45 @@ impl Tx {
     /// its filters and file name don't. A script answers it as it does a file dialog.
     pub fn open_folder<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog(FileDialogKind::Folder, options, on_answer);
+    }
+
+    /// [`Tx::open_folder`] with multiple selection enabled: the user can pick several existing
+    /// folders in one dialog. `on_answer` receives `Ok(Some(paths))` with every chosen folder,
+    /// `Ok(None)` on cancellation (or when the window or overlay hides or closes), or an error
+    /// when no dialog could show. `options`' title and directory apply; its filters and file name
+    /// don't. In headless `--tree` output `fileDialog` includes `"kind": "folder"` and
+    /// `"multiple": true`, and scripts answer it with `{"type": "file-dialog", "paths": [...]}`
+    /// or `{"type": "file-dialog-cancel"}`.
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::{FileDialogOptions, Tx, el};
+    /// # struct App { error: Option<String> }
+    /// # impl App { fn add_folders(&mut self, _: Vec<PathBuf>) {} }
+    /// # let _ = el()
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
+    ///     let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
+    ///     tx.open_folders(options, |s: &mut App, result, _| match result {
+    ///         Ok(Some(paths)) => s.add_folders(paths),
+    ///         Ok(None) => {}
+    ///         Err(e) => s.error = Some(e.to_string()),
+    ///     });
+    /// })
+    /// # ;
+    /// ```
+    pub fn open_folders<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
+        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+            // None once the playground has dropped the stage that asked.
+            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
+        });
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+            kind: FileDialogKind::Folder,
+            multiple: true,
+            handles: false,
+            options,
+            photos: None,
+            on_answer,
+        })))));
     }
 
     /// Show an Open dialog that delivers a platform-neutral [`FileHandle`] instead of a

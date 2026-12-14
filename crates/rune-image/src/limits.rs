@@ -27,7 +27,12 @@ use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 /// again before allocating the RGBA8 conversion buffer. For native JPEG XL decoding (`jxl`
 /// feature), dimensions and decoded RGBA8 size are enforced in header preflight, after
 /// `ImageHeader` parsing, and before RGBA8 allocation, while `jxl-oxide`'s working-plane tracker
-/// is sized proportionally to the validated pixel count.
+/// is sized proportionally to the validated pixel count. For native OpenEXR decoding (`exr`
+/// feature), `displayWindow` and `dataWindow` dimensions are validated in header preflight and
+/// again against the float decoder's `total_bytes()` before allocating source pixel buffers. For
+/// opt-in HEIF/HEIC still decoding (`heif` feature), coded and display dimensions plus decoded
+/// RGBA8 byte limits are enforced before calling `heif_decode_image` and again before copying pixel
+/// planes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageLimits {
     max_side: u32,
@@ -113,13 +118,12 @@ impl ImageLimits {
     }
 
     /// Opts in to a higher intermediate source buffer allocation cap (`max_source_alloc` bytes)
-    /// during scaled loads for formats that cannot stream rows or DCT-scale during decode (such as
-    /// interlaced PNG, WebP, BMP, AVIF, or 1:1 JPEG).
+    /// during scaled loads for formats that cannot stream rows during decode (such as interlaced
+    /// PNG, JPEG, WebP, BMP, or AVIF).
     ///
-    /// Non-interlaced PNGs stream row-by-row into the linear-light resampler and baseline JPEGs
-    /// use DCT scaling (1/2, 1/4, 1/8) when downscaling, so they typically stay within the default
-    /// 256 MiB allocation cap without raising this limit. Decoded outputs remain capped by
-    /// [`Self::max_alloc`].
+    /// Non-interlaced PNGs stream row-by-row into the linear-light resampler and JPEGs decode into
+    /// a 3-byte RGB8 intermediate before downsampling directly to RGBA8 (skipping a 4-byte full-
+    /// size RGBA8 buffer). Decoded outputs remain capped by [`Self::max_alloc`].
     pub const fn with_max_source_alloc(mut self, max_source_alloc: u64) -> Self {
         self.max_source_alloc = Some(max_source_alloc);
         self
@@ -298,7 +302,7 @@ impl ImageLimits {
     ///
     /// Returns `None` when the effective pixel budget is zero, because `0` disables the limit in
     /// `rav1d`; callers must reject the decode before opening `rav1d`.
-    #[cfg_attr(not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
     pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
         if px == 0 {
@@ -328,7 +332,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` fit within `max_source_side` and
     /// `max_source_pixels`. Used by codecs that stream rows or DCT-scale during decode.
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
     pub(crate) const fn source_fits_dimensions(self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 || w > self.max_source_side() || h > self.max_source_side() {
             return false;
@@ -338,7 +342,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` at `bytes_per_pixel` fit within
     /// `max_source_side`, `max_source_pixels`, and `max_source_alloc`.
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
     pub(crate) const fn source_fits_alloc(self, w: u32, h: u32, bytes_per_pixel: u64) -> bool {
         if !self.source_fits_dimensions(w, h) {
             return false;
@@ -366,7 +370,7 @@ impl ImageLimits {
         }
     }
 
-    /// Promotes source limits for [`crate::probe_raster`] so callers probing large rasters
+    /// Promotes source limits for [`crate::probe_raster`] and [`crate::probe_raster_with_format`] so callers probing large rasters
     /// before scaled loads validate against `max_source_side`, `max_source_pixels`, and
     /// `max_source_alloc` (each inheriting the corresponding output limit when unset).
     ///
@@ -418,6 +422,6 @@ impl Default for ImageLimits {
     fn default() -> Self { Self::new() }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "gif"))]
 #[path = "limits_tests.rs"]
 mod tests;

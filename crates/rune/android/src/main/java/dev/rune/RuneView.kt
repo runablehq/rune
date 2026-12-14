@@ -5,15 +5,22 @@ import android.app.Activity
 import android.app.LocaleManager
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.ClipDescription
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +29,8 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
+import android.text.format.DateFormat
+import android.util.Log
 import android.util.SparseArray
 import android.view.Choreographer
 import android.view.Display
@@ -35,6 +44,7 @@ import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -44,8 +54,13 @@ import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.function.Consumer
 import org.json.JSONObject
@@ -64,7 +79,7 @@ open class RuneView @JvmOverloads constructor(
     context: Context,
     libName: String,
     retainedHostToken: Long = 0L,
-) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
+) : SurfaceView(context), SurfaceHolder.Callback2, Choreographer.FrameCallback {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
@@ -77,6 +92,7 @@ open class RuneView @JvmOverloads constructor(
     private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
+    private var backGestureInterceptEnabled = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
     private var votedRefreshHz: Float = 0f
@@ -85,6 +101,7 @@ open class RuneView @JvmOverloads constructor(
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
     private var imeAutofillHint: String? = null
     private var imeAutofillOff: Boolean = false
+    private var imeAcceptsContent: Boolean = false
     private var autofillVirtualId: Int = 0
     private var nextAutofillVirtualId: Int = 1
     private val autofillFieldBounds = Rect()
@@ -112,15 +129,36 @@ open class RuneView @JvmOverloads constructor(
     }
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
+    private val credentials: RuneCredentials
+    private val spellChecker: RuneSpellChecker
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     @Volatile
     private var destroyed = false
     private var componentCallbacks: ComponentCallbacks2? = null
+    private var clockReceiver: BroadcastReceiver? = null
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var contrastChangeListener: Any? = null
+    private val activeImeAnimations: MutableSet<Any> =
+        Collections.newSetFromMap(IdentityHashMap())
+    private var imeAnimationPrepared = false
+    private val reconcilePreparedImeRunnable = Runnable {
+        if (detached || !imeAnimationPrepared) return@Runnable
+        imeAnimationPrepared = false
+        nativeImeAnimationCancelPrepare()
+        if (activeImeAnimations.isEmpty()) {
+            requestApplyInsets()
+        }
+    }
+    private val armReconcilePreparedImeRunnable = Runnable {
+        if (!detached && imeAnimationPrepared) {
+            post(reconcilePreparedImeRunnable)
+        }
+    }
+    private var timeFormatReceiver: BroadcastReceiver? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -210,9 +248,47 @@ open class RuneView @JvmOverloads constructor(
         allowDeviceCredential: Boolean,
     ) -> Unit)? = null
 
+    /**
+     * Optional observer invoked on the UI thread whenever Rune's back-gesture interception state
+     * changes (`true` when an `on_back_gesture` handler, poppable overlay/modal, focused text
+     * input, or stacked page is active; `false` when Android should run its native predictive
+     * back-to-home animation).
+     *
+     * [RuneActivity] wires this automatically. Assigning a non-null observer delivers the current
+     * [isBackGestureInterceptEnabled] state immediately so startup transitions during `nativeInit`
+     * or `nativeReattach` are never missed.
+     */
+    var onBackGestureInterceptChanged: ((enabled: Boolean) -> Unit)? = null
+        set(value) {
+            field = value
+            if (!detached) {
+                value?.invoke(backGestureInterceptEnabled)
+            }
+        }
+
+    /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
+    val isBackGestureInterceptEnabled: Boolean
+        get() = backGestureInterceptEnabled
+
     init {
         System.loadLibrary(libName)
+        RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
+        credentials = RuneCredentials.getOrCreate(context)
+        spellChecker = RuneSpellChecker(
+            context = context,
+            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
+                if (!detached) {
+                    nativeSpellCheckResult(
+                        requestId,
+                        offsetsUtf16,
+                        lengthsUtf16,
+                        suggestionCounts,
+                        flatSuggestions,
+                    )
+                }
+            },
+        )
         selectionOverlay = RuneSelectionOverlay(
             hostView = this,
             onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
@@ -228,20 +304,36 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
+        installWindowInsetsAnimationCallback()
         syncSystemAccessibility()
+        syncHourCycle()
         val initialLocales = localeTags()
+        val pendingSavedState = takeStagedSavedState()
+        spellChecker.updateLocale(initialLocales)
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
             nativeSetLocales(initialLocales)
         } else {
             clearParkedHostWatchdog()
             parkedHostToken = 0L
+            if (pendingSavedState != null && pendingSavedState.size <= MAX_SAVED_STATE_BYTES) {
+                nativeRestoreState(pendingSavedState)
+            } else {
+                if (pendingSavedState != null) {
+                    Log.w(
+                        TAG,
+                        "Dropping oversized saved state (${pendingSavedState.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                    )
+                }
+                nativeRestoreState(null)
+            }
             nativeInit(initialLocales)
         }
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncDarkMode()
     }
@@ -254,9 +346,13 @@ open class RuneView @JvmOverloads constructor(
         }
         registerCrossWindowBlurListener()
         registerAccessibilityObservers()
+        registerNetworkCallback()
+        registerTimeFormatReceiver()
         registerComponentCallbacks()
+        registerClockReceiver()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncDarkMode()
         syncLocales()
@@ -264,11 +360,16 @@ open class RuneView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        cancelActiveImeAnimations()
+        unregisterClockReceiver()
         unregisterComponentCallbacks()
+        unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.releaseSession()
         super.onDetachedFromWindow()
     }
 
@@ -278,6 +379,7 @@ open class RuneView @JvmOverloads constructor(
         syncTouchControls(newConfig)
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale(newConfig)
         syncLocales(newConfig)
     }
@@ -407,6 +509,13 @@ open class RuneView @JvmOverloads constructor(
         }
         outAttrs.inputType = imeInputType
         outAttrs.imeOptions = imeOptions
+        if (Build.VERSION.SDK_INT >= 25) {
+            outAttrs.contentMimeTypes = if (imeAcceptsContent && !isSensitiveInputType(imeInputType)) {
+                SUPPORTED_CONTENT_MIME_TYPES.copyOf()
+            } else {
+                emptyArray()
+            }
+        }
         val sel = nativeGetSelection()
         if (sel != null && sel.size >= 2) {
             outAttrs.initialSelStart = sel[0]
@@ -567,6 +676,7 @@ open class RuneView @JvmOverloads constructor(
         fieldTop: Int,
         fieldRight: Int,
         fieldBottom: Int,
+        acceptsContent: Boolean,
     ) {
         if (detached) return
         val wasEnabled = imeEnabled
@@ -577,10 +687,12 @@ open class RuneView @JvmOverloads constructor(
             this.imeOptions = imeOptions
             imeAutofillHint = autofillHint
             imeAutofillOff = autofillOff
+            imeAcceptsContent = acceptsContent && !isSensitiveInputType(inputType)
             autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
         } else {
             imeAutofillHint = null
             imeAutofillOff = false
+            imeAcceptsContent = false
             autofillFieldBounds.setEmpty()
         }
         syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
@@ -646,6 +758,59 @@ open class RuneView @JvmOverloads constructor(
 
     internal fun onImeCommitText(text: String) {
         if (!detached) nativeCommitText(text)
+    }
+
+    internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 25) return false
+        if (detached || !imeEnabled || !imeAcceptsContent || isSensitiveInputType(imeInputType)) {
+            return false
+        }
+        val needPermission = (flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+        var permissionGranted = false
+        if (needPermission) {
+            try {
+                inputContentInfo.requestPermission()
+                permissionGranted = true
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        return try {
+            val uri = inputContentInfo.contentUri
+            val mime = resolveCommitContentMime(inputContentInfo.description, uri) ?: return false
+            val bytes = try {
+                context.applicationContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBoundedContent(stream, MAX_COMMIT_CONTENT_BYTES)
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            if (bytes.isEmpty()) return false
+            val linkUri = inputContentInfo.linkUri?.toString()?.takeIf { it.isNotEmpty() }
+            nativeCommitContent(mime, bytes, linkUri)
+        } finally {
+            if (permissionGranted) {
+                try {
+                    inputContentInfo.releasePermission()
+                } catch (_: Throwable) {
+                    // Ignore provider/IPC teardown errors when releasing temporary read grants.
+                }
+            }
+        }
+    }
+
+    private fun resolveCommitContentMime(description: ClipDescription?, uri: Uri): String? {
+        if (description != null) {
+            for (i in 0 until description.mimeTypeCount) {
+                canonicalContentMime(description.getMimeType(i))?.let { return it }
+            }
+        }
+        val resolved = try {
+            context.applicationContext.contentResolver.getType(uri)
+        } catch (_: Throwable) {
+            null
+        }
+        return resolved?.let { canonicalContentMime(it) }
     }
 
     internal fun onImeSetComposingText(text: String, newCursorPosition: Int) {
@@ -775,7 +940,21 @@ open class RuneView @JvmOverloads constructor(
     }
 
     private fun syncLocales(config: Configuration = resources.configuration) {
-        if (!detached) nativeSetLocales(localeTags(config))
+        if (!detached) {
+            val tags = localeTags(config)
+            spellChecker.updateLocale(tags)
+            nativeSetLocales(tags)
+        }
+    }
+
+    private fun is24HourFormat(): Boolean = try {
+        DateFormat.is24HourFormat(context)
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun syncHourCycle() {
+        if (!detached) nativeSetHourCycle(is24HourFormat())
     }
 
     private fun resolveThemeColor(attr: Int): Int? {
@@ -900,6 +1079,75 @@ open class RuneView @JvmOverloads constructor(
         )
     }
 
+    private fun registerNetworkCallback() {
+        if (detached || destroyed || networkCallback != null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        syncNetworkStatus(cm)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onLost(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                postNetworkStatus(cm, capabilities)
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Throwable) {
+            // Ignore apps without ACCESS_NETWORK_STATE or restricted environments.
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(callback)
+        } catch (_: Throwable) {
+            // Ignore already-unregistered callbacks during teardown.
+        }
+    }
+
+    private fun postNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        mainHandler.post {
+            if (!detached && !destroyed) {
+                syncNetworkStatus(cm, capabilitiesOverride)
+            }
+        }
+    }
+
+    private fun syncNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        if (detached || destroyed) return
+        try {
+            val caps = capabilitiesOverride ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!online) {
+                nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
+                return
+            }
+            val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val constrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NETWORK_KIND_WIRED
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NETWORK_KIND_WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NETWORK_KIND_CELLULAR
+                else -> NETWORK_KIND_OTHER
+            }
+            nativeNetworkStatus(true, expensive, constrained, kind)
+        } catch (_: Throwable) {
+            // Ignore missing ACCESS_NETWORK_STATE permission.
+        }
+    }
+
     private fun registerAccessibilityObservers() {
         if (detached || destroyed) return
         if (accessibilitySettingsObserver == null) {
@@ -908,12 +1156,14 @@ open class RuneView @JvmOverloads constructor(
                 val observer = object : ContentObserver(mainHandler) {
                     override fun onChange(selfChange: Boolean) {
                         syncSystemAccessibility()
+                        syncHourCycle()
                     }
                 }
                 var registered = false
                 for (uri in listOfNotNull(
                     Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
                     Settings.Secure.getUriFor(SETTING_HIGH_TEXT_CONTRAST_ENABLED),
+                    Settings.System.getUriFor(Settings.System.TIME_12_24),
                 )) {
                     try {
                         resolver.registerContentObserver(uri, false, observer)
@@ -969,6 +1219,40 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
+    private fun registerTimeFormatReceiver() {
+        if (detached || destroyed || timeFormatReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                syncHourCycle()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_LOCALE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(receiver, filter)
+            }
+            timeFormatReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore restricted environments that refuse broadcast receivers.
+        }
+    }
+
+    private fun unregisterTimeFormatReceiver() {
+        val receiver = timeFormatReceiver ?: return
+        timeFormatReceiver = null
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
     private fun registerComponentCallbacks() {
         if (!autoRegisterMemoryCallbacks || detached || destroyed || componentCallbacks != null) return
         val appCtx = context.applicationContext ?: return
@@ -999,6 +1283,152 @@ open class RuneView @JvmOverloads constructor(
         val appCtx = context.applicationContext ?: return
         try {
             appCtx.unregisterComponentCallbacks(cb)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
+    private fun clearPreparedImeAnimation() {
+        imeAnimationPrepared = false
+        removeCallbacks(armReconcilePreparedImeRunnable)
+        removeCallbacks(reconcilePreparedImeRunnable)
+    }
+
+    private fun installWindowInsetsAnimationCallback() {
+        if (Build.VERSION.SDK_INT < 30) return
+        setWindowInsetsAnimationCallback(
+            object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimation) {
+                    if (detached) return
+                    if ((animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        imeAnimationPrepared = true
+                        removeCallbacks(armReconcilePreparedImeRunnable)
+                        removeCallbacks(reconcilePreparedImeRunnable)
+                        nativeImeAnimationPrepare()
+                        postOnAnimation(armReconcilePreparedImeRunnable)
+                    }
+                }
+
+                override fun onStart(
+                    animation: WindowInsetsAnimation,
+                    bounds: WindowInsetsAnimation.Bounds,
+                ): WindowInsetsAnimation.Bounds {
+                    if (!detached && (animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        clearPreparedImeAnimation()
+                        if (activeImeAnimations.add(animation)) {
+                            nativeImeAnimationStart()
+                        }
+                    }
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsets,
+                    runningAnimations: List<WindowInsetsAnimation>,
+                ): WindowInsets {
+                    if (detached) return insets
+                    var imeRunning = false
+                    for (anim in runningAnimations) {
+                        if ((anim.typeMask and WindowInsets.Type.ime()) != 0) {
+                            imeRunning = true
+                            break
+                        }
+                    }
+                    if (!imeRunning) return insets
+                    val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
+                    nativeImeAnimationProgress(imeBottom, density())
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimation) {
+                    if (activeImeAnimations.remove(animation)) {
+                        if (detached) return
+                        nativeImeAnimationEnd(-1, density())
+                        if (activeImeAnimations.isEmpty() && !imeAnimationPrepared) {
+                            requestApplyInsets()
+                        }
+                        return
+                    }
+                    if (!detached &&
+                        imeAnimationPrepared &&
+                        (animation.typeMask and WindowInsets.Type.ime()) != 0
+                    ) {
+                        clearPreparedImeAnimation()
+                        nativeImeAnimationCancelPrepare()
+                        if (activeImeAnimations.isEmpty()) {
+                            requestApplyInsets()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun cancelActiveImeAnimations() {
+        val hadPrepared = imeAnimationPrepared
+        clearPreparedImeAnimation()
+        val count = activeImeAnimations.size
+        activeImeAnimations.clear()
+        if (detached) return
+        if (hadPrepared) {
+            nativeImeAnimationCancelPrepare()
+        }
+        if (count == 0) return
+        val scale = density()
+        repeat(count) {
+            nativeImeAnimationEnd(-1, scale)
+        }
+    }
+
+    private fun registerClockReceiver() {
+        if (detached || destroyed || clockReceiver != null) return
+        val appCtx = context.applicationContext ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val code = when (action) {
+                    Intent.ACTION_TIMEZONE_CHANGED -> CLOCK_CHANGE_TIME_ZONE
+                    Intent.ACTION_TIME_CHANGED -> CLOCK_CHANGE_SYSTEM_CLOCK
+                    Intent.ACTION_DATE_CHANGED -> CLOCK_CHANGE_SIGNIFICANT_TIME
+                    else -> return
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (!detached && !destroyed && isAttachedToWindow) {
+                        nativeClockChanged(code)
+                    }
+                } else {
+                    mainHandler.post {
+                        if (!detached && !destroyed && isAttachedToWindow) {
+                            nativeClockChanged(code)
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appCtx.registerReceiver(receiver, filter)
+            }
+            clockReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore host environments whose application context rejects dynamic broadcast receivers.
+        }
+    }
+
+    private fun unregisterClockReceiver() {
+        val receiver = clockReceiver ?: return
+        clockReceiver = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterReceiver(receiver)
         } catch (_: Throwable) {
             // Ignore teardown races.
         }
@@ -1315,21 +1745,40 @@ open class RuneView @JvmOverloads constructor(
         applySurfaceFrameRate(surface, 0f)
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        if (detached) return
-        surfaceAttached = true
+    private fun attachSurface(holder: SurfaceHolder, widthPx: Int, heightPx: Int): Boolean {
+        if (detached) return false
         votedRefreshHz = 0f
         voteHighRefreshRate(holder.surface)
+        val attached = nativeSurfaceCreated(holder.surface, widthPx, heightPx, density(), isDarkMode())
+        surfaceAttached = attached
+        return attached
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        if (detached) return
         val frame = holder.surfaceFrame
         val w = if (frame.width() > 0) frame.width() else width
         val h = if (frame.height() > 0) frame.height() else height
-        nativeSurfaceCreated(holder.surface, w, h, density(), isDarkMode())
+        attachSurface(holder, w, h)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            attachSurface(holder, width, height)
+            return
+        }
         voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
+    }
+
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        } else {
+            nativeWake()
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -1437,6 +1886,19 @@ open class RuneView @JvmOverloads constructor(
 
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
     fun getClipboard(): RuneClipboard = clipboard
+
+    /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
+    fun getCredentials(): RuneCredentials = credentials
+
+    /**
+     * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
+     * `SpellCheckerSession.getSentenceSuggestions` check. Returns `false` when detached or when
+     * no system spell checker is installed or enabled.
+     */
+    fun requestSpellCheck(requestId: Long, text: String, maxSuggestions: Int): Boolean {
+        if (detached) return false
+        return spellChecker.check(requestId, text, maxSuggestions)
+    }
 
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
@@ -1561,6 +2023,192 @@ open class RuneView @JvmOverloads constructor(
         if (intent.action != Intent.ACTION_VIEW) return false
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
         return handleOpenUrl(intent.dataString)
+    }
+
+    /**
+     * Extracts shared plain text, subject, HTML, MIME type, and `content://` stream URIs from an
+     * [Intent.ACTION_SEND] or [Intent.ACTION_SEND_MULTIPLE] intent and forwards them to
+     * `App::on_share`.
+     *
+     * Returns `false` for non-share intents, intents replayed from Android Recents
+     * ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), detached views, and empty shares.
+     */
+    fun handleShareIntent(intent: Intent?): Boolean {
+        if (detached || intent == null) return false
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return false
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+
+        val text = extractSharedText(intent, action)
+        val subject = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val html = try {
+            intent.getStringExtra(Intent.EXTRA_HTML_TEXT)?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val mime = intent.type?.ifEmpty { null }
+        val uris = extractSharedContentUris(intent, action)
+
+        if (text == null && subject == null && html == null && uris.isEmpty()) {
+            return false
+        }
+
+        val uriStrings = Array(uris.size) { i -> uris[i].toString() }
+        val names = Array(uris.size) { "" }
+        val mimes = Array(uris.size) { "" }
+        val sizes = LongArray(uris.size) { -1L }
+        for (i in uris.indices) {
+            val meta = querySharedDocumentMeta(uris[i])
+            names[i] = meta.name
+            mimes[i] = meta.mime
+            sizes[i] = meta.size
+        }
+        return nativeReceiveShare(text, subject, html, mime, uriStrings, names, mimes, sizes)
+    }
+
+    private fun extractSharedText(intent: Intent, action: String): String? {
+        val single = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        if (single != null) return single
+        if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = try {
+                intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+            } catch (_: Throwable) {
+                null
+            }
+            if (list != null && list.isNotEmpty()) {
+                val joined = list.mapNotNull { it?.toString()?.ifEmpty { null } }.joinToString("\n")
+                if (joined.isNotEmpty()) return joined
+            }
+        }
+        return null
+    }
+
+    private fun extractSharedContentUris(intent: Intent, action: String): List<Uri> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<Uri>()
+        fun addUri(uri: Uri?): Boolean {
+            if (result.size >= MAX_SHARED_FILES) return false
+            if (uri == null) return true
+            val scheme = uri.scheme ?: return true
+            if (!scheme.equals("content", ignoreCase = true)) return true
+            val key = uri.toString()
+            if (key.isNotEmpty() && seen.add(key)) {
+                result.add(uri)
+            }
+            return result.size < MAX_SHARED_FILES
+        }
+
+        if (action == Intent.ACTION_SEND) {
+            val single = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            addUri(single)
+        } else {
+            val multiple = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (multiple != null && multiple.isNotEmpty()) {
+                for (uri in multiple) {
+                    if (!addUri(uri)) break
+                }
+            } else {
+                val fallbackSingle = try {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                addUri(fallbackSingle)
+            }
+        }
+
+        if (result.size < MAX_SHARED_FILES) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    if (!addUri(clip.getItemAt(i)?.uri)) break
+                }
+            }
+        }
+        return result
+    }
+
+    private class SharedDocumentMeta(
+        val name: String,
+        val mime: String,
+        val size: Long,
+    )
+
+    private fun querySharedDocumentMeta(uri: Uri): SharedDocumentMeta {
+        var displayName: String? = null
+        var size = -1L
+        val resolver = context.applicationContext.contentResolver
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        val candidate = cursor.getString(nameIdx)
+                        if (!candidate.isNullOrEmpty()) {
+                            displayName = candidate
+                        }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val candidate = cursor.getLong(sizeIdx)
+                        if (candidate >= 0L) {
+                            size = candidate
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to URI segment / unknown size when a provider refuses metadata queries.
+        }
+        val mime = try {
+            resolver.getType(uri).orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val finalName = displayName
+            ?: uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.ifEmpty { null }
+            ?: "document"
+        return SharedDocumentMeta(name = finalName, mime = mime, size = size)
     }
 
     private fun findActivity(ctx: Context): Activity? {
@@ -1765,13 +2413,19 @@ open class RuneView @JvmOverloads constructor(
 
     fun onResume() {
         if (detached) return
+        spellChecker.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
+        registerTimeFormatReceiver()
         syncLongPressTimeout()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncLocales()
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        }
         nativeResume()
     }
 
@@ -1838,8 +2492,19 @@ open class RuneView @JvmOverloads constructor(
      */
     fun onLocalesChanged(languageTags: String) {
         if (!detached) {
-            nativeSetLocales(mergeLocaleTags(applicationLocaleTags(context), languageTags))
+            val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
+            spellChecker.updateLocale(merged)
+            nativeSetLocales(merged)
+            syncHourCycle()
         }
+    }
+
+    /**
+     * Forwards Android's 12/24-hour preference (`DateFormat.is24HourFormat(context)`) into
+     * `rune::system_hour_cycle()` and `Cx::system_hour_cycle()`.
+     */
+    fun onHourCycleChanged(is24Hour: Boolean) {
+        if (!detached) nativeSetHourCycle(is24Hour)
     }
 
     /**
@@ -1850,8 +2515,86 @@ open class RuneView @JvmOverloads constructor(
         if (!detached) nativeDisplayFeatures(packed, density)
     }
 
-    /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
+    /**
+     * Called by Rust (UI thread) whenever Rune's back-gesture interception state transitions
+     * between `false` (no active `on_back_gesture` handler, poppable overlay, or stacked page —
+     * letting Android play its native predictive back-to-home animation) and `true`.
+     */
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setBackGestureInterceptEnabled(enabled) }
+            return
+        }
+        if (detached || backGestureInterceptEnabled == enabled) return
+        backGestureInterceptEnabled = enabled
+        onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
     fun handleBack(): Boolean = !detached && nativeBack()
+
+    /** Forwards Android 14+ predictive back `onBackStarted` to Rune. */
+    fun handleBackStarted(touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackStarted(touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackProgressed` to Rune. */
+    fun handleBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackProgressed(progress, touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackCancelled` to Rune. */
+    fun handleBackCancelled() {
+        if (!detached) nativeBackCancelled()
+    }
+
+    /**
+     * Forwards Android 14+ predictive back `onBackInvoked` (commit) to Rune.
+     *
+     * Returns `true` if Rune consumed the commit; `false` lets the Activity run its unhandled-back
+     * fallback.
+     */
+    fun handleBackCommitted(): Boolean = !detached && nativeBackCommitted()
+
+    /**
+     * Serializes Rune app state (`App::on_save_state`) and the in-activity page stack for
+     * [Activity.onSaveInstanceState].
+     *
+     * Returns `null` when detached/destroyed, when no app state or stacked pages need saving, or
+     * when the payload exceeds [MAX_SAVED_STATE_BYTES] (`256 KiB`), preventing Android Binder
+     * `TransactionTooLargeException`.
+     */
+    fun saveInstanceState(): ByteArray? {
+        if (detached || destroyed) return null
+        val bytes = nativeSaveState() ?: return null
+        if (bytes.isEmpty()) return null
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return null
+        }
+        return bytes
+    }
+
+    /**
+     * Delivers saved state bytes into Rune (for custom hosts embedding [RuneView] directly).
+     *
+     * Payloads larger than [MAX_SAVED_STATE_BYTES] are rejected with a warning without throwing.
+     */
+    fun restoreSavedState(bytes: ByteArray?) {
+        if (detached || destroyed) return
+        if (bytes == null || bytes.isEmpty()) return
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return
+        }
+        nativeRestoreState(bytes)
+    }
 
     /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
@@ -1864,6 +2607,8 @@ open class RuneView @JvmOverloads constructor(
         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
         hasMagnifier: Boolean, magX: Float, magY: Float,
         toolbarActions: Int,
+        spellSuggestions: Array<String>,
+        learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
         selectionOverlay.update(
@@ -1872,26 +2617,40 @@ open class RuneView @JvmOverloads constructor(
             hasCaret, caretX, caretTop, caretBottom,
             hasMagnifier, magX, magY,
             toolbarActions,
+            spellSuggestions,
+            learnSpellingLabel,
             rectLeft, rectTop, rectRight, rectBottom,
         )
     }
 
     private fun teardownViewCallbacks() {
         detached = true
+        unregisterClockReceiver()
         unregisterComponentCallbacks()
         mousePrimaryPressed = false
         imeEnabled = false
         imeAutofillHint = null
         imeAutofillOff = false
+        imeAcceptsContent = false
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
         onUserPresence = null
+        onBackGestureInterceptChanged = null
+        backGestureInterceptEnabled = false
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
+        clearPreparedImeAnimation()
+        activeImeAnimations.clear()
+        if (Build.VERSION.SDK_INT >= 30) {
+            setWindowInsetsAnimationCallback(null)
+        }
+        unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.close()
         clearRefreshRateVote(holder.surface)
         votedRefreshHz = 0f
         cancelFrame()
@@ -1921,6 +2680,17 @@ open class RuneView @JvmOverloads constructor(
         return token
     }
 
+    /**
+     * Opts into Rune's loopback-only live inspector socket (`127.0.0.1:<port>`, `[::1]:<port>`,
+     * or `localabstract:<name>`) in debuggable builds. Ignored in non-debuggable release APKs.
+     */
+    fun configureInspectSocket(endpoint: String?) {
+        if (detached || destroyed) return
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+        nativeConfigureInspectSocket(endpoint)
+    }
+
     fun onDestroy() {
         destroyed = true
         if (detached) return
@@ -1938,7 +2708,7 @@ open class RuneView @JvmOverloads constructor(
         height: Int,
         density: Float,
         dark: Boolean,
-    )
+    ): Boolean
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
     private external fun nativeFrame(lagNanos: Long)
@@ -1950,6 +2720,11 @@ open class RuneView @JvmOverloads constructor(
         imeBottom: Int,
         density: Float,
     )
+    private external fun nativeImeAnimationPrepare()
+    private external fun nativeImeAnimationCancelPrepare()
+    private external fun nativeImeAnimationStart()
+    private external fun nativeImeAnimationProgress(imeBottom: Int, density: Float)
+    private external fun nativeImeAnimationEnd(settledImeBottom: Int, density: Float)
     private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
     private external fun nativeSystemAppearance(
@@ -1971,11 +2746,16 @@ open class RuneView @JvmOverloads constructor(
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)
+    private external fun nativeSetHourCycle(is24Hour: Boolean)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
     private external fun nativeStop()
     private external fun nativeBack(): Boolean
+    private external fun nativeBackStarted(touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackCancelled()
+    private external fun nativeBackCommitted(): Boolean
     private external fun nativeTouch(
         action: Int,
         flags: Int,
@@ -2013,7 +2793,9 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeDetachForConfigChange(): Long
     private external fun nativeReattach(token: Long): Boolean
     private external fun nativeTrimMemory(level: Int)
+    private external fun nativeClockChanged(kind: Int)
     private external fun nativeDestroy()
+    private external fun nativeConfigureInspectSocket(endpoint: String?)
     private external fun nativeFilePickResult(
         requestId: Long,
         uris: Array<String>,
@@ -2023,7 +2805,24 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeFilePickError(requestId: Long, message: String)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeOpenUrl(url: String): Boolean
+    private external fun nativeReceiveShare(
+        text: String?,
+        subject: String?,
+        html: String?,
+        mime: String?,
+        fileUris: Array<String>,
+        fileNames: Array<String>,
+        fileMimes: Array<String>,
+        fileSizes: LongArray,
+    ): Boolean
+    private external fun nativeSaveState(): ByteArray?
+    private external fun nativeRestoreState(bytes: ByteArray?)
     private external fun nativeCommitText(text: String)
+    private external fun nativeCommitContent(
+        mimeType: String,
+        bytes: ByteArray,
+        linkUri: String?,
+    ): Boolean
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
     private external fun nativeFinishComposingText()
@@ -2078,8 +2877,54 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionHandleRelease()
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
+    private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
+    private external fun nativeSpellCheckResult(
+        requestId: Long,
+        offsetsUtf16: IntArray,
+        lengthsUtf16: IntArray,
+        suggestionCounts: IntArray,
+        flatSuggestions: Array<String>,
+    )
 
     companion object {
+        /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
+        const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
+        private const val TAG: String = "RuneView"
+        @Volatile
+        private var stagedSavedState: ByteArray? = null
+
+        /**
+         * Stages saved-state bytes read from `Activity.onCreate(savedInstanceState)` so
+         * [RuneView]'s `init` block attempts `nativeReattach` first, discards the staged bytes
+         * only when reattach succeeds, and otherwise forwards them to `nativeRestoreState` right
+         * before `nativeInit` (covering both cold restarts and failed reattach).
+         */
+        @JvmStatic
+        fun stageSavedState(bytes: ByteArray?) {
+            if (bytes == null || bytes.isEmpty()) {
+                stagedSavedState = null
+                return
+            }
+            if (bytes.size > MAX_SAVED_STATE_BYTES) {
+                Log.w(
+                    TAG,
+                    "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                )
+                stagedSavedState = null
+                return
+            }
+            stagedSavedState = bytes
+        }
+
+        private fun takeStagedSavedState(): ByteArray? {
+            val bytes = stagedSavedState
+            stagedSavedState = null
+            return bytes
+        }
+
+        private const val CLOCK_CHANGE_TIME_ZONE = 0
+        private const val CLOCK_CHANGE_SYSTEM_CLOCK = 1
+        private const val CLOCK_CHANGE_SIGNIFICANT_TIME = 2
         /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
         private const val BASE_REFRESH_HZ: Float = 60.5f
         /** Bounded timeout before an unclaimed config-change parked host is torn down. */
@@ -2156,6 +3001,39 @@ open class RuneView @JvmOverloads constructor(
 
         @JvmStatic
         private external fun nativeDestroyParked(token: Long): Boolean
+        private const val MAX_COMMIT_CONTENT_BYTES: Int = 25 * 1024 * 1024
+        private val SUPPORTED_CONTENT_MIME_TYPES: Array<String> = arrayOf(
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+        )
+
+        internal fun canonicalContentMime(raw: String?): String? {
+            val base = raw?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
+            return when (base) {
+                "image/png" -> "image/png"
+                "image/jpeg", "image/jpg" -> "image/jpeg"
+                "image/gif" -> "image/gif"
+                "image/webp" -> "image/webp"
+                else -> null
+            }
+        }
+
+        private fun readBoundedContent(stream: InputStream, maxBytes: Int): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
         private const val SETTING_HIGH_TEXT_CONTRAST_ENABLED = "high_text_contrast_enabled"
         /** `ComponentCallbacks2.TRIM_MEMORY_COMPLETE`, kept literal for API 34+ warning cleanliness. */
         private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80
@@ -2173,5 +3051,12 @@ open class RuneView @JvmOverloads constructor(
         private const val USER_PRESENCE_CANCELLED = 3
         private const val USER_PRESENCE_LOCKED_OUT = 4
         private const val USER_PRESENCE_FAILED = 5
+        /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
+        private const val MAX_SHARED_FILES: Int = 256
+        private const val NETWORK_KIND_OFFLINE = 1
+        private const val NETWORK_KIND_WIFI = 2
+        private const val NETWORK_KIND_CELLULAR = 3
+        private const val NETWORK_KIND_WIRED = 4
+        private const val NETWORK_KIND_OTHER = 5
     }
 }

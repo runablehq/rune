@@ -7,23 +7,24 @@ use super::*;
 
 macro_rules! app_setters {
     (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $a; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $a; self } )*
     };
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
     };
     (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
     };
     (@box $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(Box::new($a)); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(Box::new($a)); self } )*
     };
     (@rc $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(std::rc::Rc::new($a)); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(std::rc::Rc::new($a)); self } )*
     };
     (@panic_rc $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
         $(
             $(#[$m])*
+            #[inline]
             pub fn $fn(mut self, $a: $T) -> Self {
                 self.runtime.recover_panics = true;
                 self.runtime.$f = Some(std::rc::Rc::new($a));
@@ -32,7 +33,7 @@ macro_rules! app_setters {
         )*
     };
     (@map $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ = $val:expr; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $val; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $val; self } )*
     };
 }
 pub(super) use app_setters;
@@ -60,15 +61,17 @@ impl<S: 'static> App<S> {
         /// WebGPU/WebGL2)—and stays gracefully on `CpuPainter` if no GPU device can be created at
         /// all. [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting
         /// background GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only
-        /// feature still triggers GPU handover so it can render; on web, stays on the 2D canvas
-        /// without requesting WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and
-        /// opens directly on the GPU without falling back to the CPU renderer. Transparent windows
-        /// always open on the GPU on Windows and whenever a GPU surface can be made on Linux; on
-        /// Linux under `Auto`, `Gpu`, or `Only` (with automatic adapter selection), a visible
-        /// transparent window whose pre-swapchain GPU startup fails falls back to `CpuPainter` with
-        /// alpha buffers (or 24-bit opaque if X11 gives no 32-bit visual). On macOS, opens on
-        /// `CpuPainter` when no Metal device exists (under `Auto` or `Gpu`) or under
-        /// `CpuFirst::Only`. Ignored on iOS, headless runs, and inline/document web pages.
+        /// feature still triggers GPU handover so it can render; on web full-window pages, inline
+        /// `App::canvas_id` canvases, and web islands, stays on the 2D canvas without requesting
+        /// WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and opens directly on
+        /// the GPU without falling back to the CPU renderer. Transparent windows always open on the
+        /// GPU on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto`,
+        /// `Gpu`, or `Only` (with automatic adapter selection), a visible transparent window whose
+        /// pre-swapchain GPU startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit
+        /// opaque if X11 gives no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal
+        /// device exists (under `Auto` or `Gpu`) or under `CpuFirst::Only`. Inline web canvases
+        /// and islands under `Auto`/`Gpu`/`Off`, `App::web_document` pages, iOS, and headless runs
+        /// start on the GPU.
         ///
         /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
         /// rebuild (`0`/`off`, `only`, `auto`, `gpu`/`prefer-gpu`), matching `RUNE_GPU_BACKEND`.
@@ -190,6 +193,16 @@ impl<S: 'static> App<S> {
         compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
     }
 
+    /// Draw every frame of the app's window (and headless renders) through a state-free
+    /// [`EffectCompositor`](crate::compose::EffectCompositor) instead of Rune's default pass.
+    ///
+    /// Unlike [`Self::compositor`], [`EffectCompositor`](crate::compose::EffectCompositor) is not
+    /// generic over the app state `S`, so a lazily loaded GPU effect or lighting chunk can return
+    /// `Box<dyn EffectCompositor>` behind a plain function pointer.
+    pub fn effect_compositor(self, compositor: impl crate::compose::EffectCompositor) -> Self {
+        self.compositor(crate::compose::StatelessCompositor::new(compositor))
+    }
+
     app_setters! { @map
         /// Maximum number of native `El::system_material` views this window may host at once
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64).
@@ -226,19 +239,27 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
-        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
-        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
-        /// surfaces). On Wayland frame-callback-paced surfaces with vsync enabled, explicit
-        /// `.frame_latency(1)` also pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan
-        /// drivers keep the minimum swapchain image count. Ignored on Windows (fixed at `1` for
-        /// its waitable slot), mobile, and the web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces). On Apple platforms (`CAMetalLayer` on macOS and iOS),
+        /// `.frame_latency(1)` sets `maximumDrawableCount = 2` instead of `3`, saving one
+        /// full-resolution drawable (~12 MB at 3× on iOS) and persisting across resize, scale or
+        /// orientation changes, foreground resume, and surface reattach. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, explicit `.frame_latency(1)` also
+        /// pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan drivers keep the minimum
+        /// swapchain image count. Ignored on Android and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied when the surface is created (and on
-        /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
-        /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
+        /// Applied when the surface is created (and on GPU surface reattach) rather than changed
+        /// live (changing `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous
+        /// reconfigure and can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -254,12 +275,11 @@ impl<S: 'static> App<S> {
     /// `On` by default on macOS and in a Mac's browser, `WindfoilChromium` elsewhere.
     /// `OverlaySpec::font_smoothing` overrides it per overlay, and
     /// `Tx::set_font_smoothing` switches it while running.
+    #[inline]
     pub fn font_smoothing(mut self, mode: crate::FontSmoothing) -> Self {
         self.runtime.font_smoothing = mode;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_font_smoothing(mode);
-        }
+        inherit_overlays_font_smoothing(&mut self.overlays, mode);
         self
     }
 
@@ -286,9 +306,9 @@ impl<S: 'static> App<S> {
     /// let spec = AppSpec::new("Chat", (640.0, 480.0), || (), |_, _| el());
     /// App::new(spec).emoji_family("Twemoji").run();
     /// ```
+    #[inline]
     pub fn emoji_family(mut self, family: impl Into<String>) -> Self {
-        let family = family.into();
-        self.runtime.emoji_family = crate::text::normalize_emoji_family(Some(&family));
+        set_emoji_family_slot(&mut self.runtime.emoji_family, family.into());
         self
     }
 
@@ -299,15 +319,9 @@ impl<S: 'static> App<S> {
     /// Registered script fallback families are tried **after** a run's own families and **before**
     /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
     /// primary font. Repeated calls for the same script append deduplicated families in order.
+    #[inline]
     pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
-        let key = script.into().as_bytes();
-        let names = crate::text::parse_script_families(family.as_ref());
-        if !names.is_empty() {
-            let slot = self.runtime.script_fallbacks.entry(key).or_default();
-            for name in names {
-                if !slot.contains(&name) { slot.push(name); }
-            }
-        }
+        insert_script_fallback(&mut self.runtime.script_fallbacks, script.into(), family.as_ref());
         self
     }
 
@@ -318,6 +332,37 @@ impl<S: 'static> App<S> {
         F: AsRef<str>,
     {
         for (script, family) in entries { self = self.script_fallback(script, family); }
+        self
+    }
+
+    /// Registers default OpenType features (CSS `font-feature-settings`, for example
+    /// `"'ss05' 1, 'zero' 1"`) for `family` at launch.
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font. Passing an empty string
+    /// clears any earlier launch default for `family`. Switch or clear at runtime with
+    /// [`Tx::set_family_features`] or
+    /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
+    #[inline]
+    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let css = css.as_ref();
+        set_family_features_css(&mut self.runtime.family_features, family.as_ref(), css);
+        self
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` at launch (see
+    /// [`Self::family_features`]).
+    #[inline]
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            apply_family_features_slot(&mut self.runtime.family_features, key, feats);
+        }
         self
     }
 
@@ -357,12 +402,13 @@ impl<S: 'static> App<S> {
     ///     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
     ///     .run();
     /// ```
+    #[inline]
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
-        self.prewarm_effects = effects.into();
+        let effects = effects.into();
+        self.prewarm_effects = effects;
+        self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.set_prewarm_effects(self.prewarm_effects);
-        }
+        inherit_overlays_prewarm_effects(&mut self.overlays, effects);
         self
     }
 
@@ -388,16 +434,16 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }
 
+    #[inline]
     fn set_prewarm_shaders_inner(&mut self, specs: Vec<crate::ShaderSpec>) {
         self.prewarm_shaders = specs;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
-        }
+        inherit_overlays_prewarm_shaders(&mut self.overlays, &self.prewarm_shaders);
     }
 
     /// Sets an explicit idle-worker floor for Rune's shared native task pool (disabling default
@@ -454,5 +500,86 @@ impl<S: 'static> App<S> {
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
         self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_font_smoothing(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    mode: crate::FontSmoothing,
+) {
+    for overlay in overlays {
+        overlay.inherit_font_smoothing(mode);
+    }
+}
+
+#[inline(never)]
+fn set_emoji_family_slot(slot: &mut Option<String>, family: String) {
+    *slot = crate::text::normalize_emoji_family(Some(&family));
+}
+
+#[inline(never)]
+fn insert_script_fallback(
+    map: &mut crate::text::ScriptFallbackMap,
+    script: crate::ScriptTag,
+    family: &str,
+) {
+    let key = script.as_bytes();
+    let names = crate::text::parse_script_families(family);
+    if !names.is_empty() {
+        let slot = map.entry(key).or_default();
+        for name in names {
+            if !slot.contains(&name) {
+                slot.push(name);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn set_family_features_css(
+    map: &mut crate::text::FamilyFeatureMap,
+    family: &str,
+    css: &str,
+) {
+    let feats = crate::text::parse_css_features(css);
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        apply_family_features_slot(map, key, feats);
+    }
+}
+
+#[inline(never)]
+fn apply_family_features_slot(
+    map: &mut crate::text::FamilyFeatureMap,
+    key: String,
+    feats: Vec<([u8; 4], u16)>,
+) {
+    if feats.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, feats);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_prewarm_effects(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    effects: crate::PrewarmEffects,
+) {
+    for overlay in overlays {
+        overlay.set_prewarm_effects(effects);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_prewarm_shaders(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    specs: &[crate::ShaderSpec],
+) {
+    for overlay in overlays {
+        overlay.inherit_prewarm_shaders(specs);
     }
 }

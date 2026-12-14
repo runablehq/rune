@@ -18,6 +18,9 @@ pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 /// One-shot callback queued through `OverlayHandle::after_presented`.
 pub(crate) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
 
+/// One-shot callback queued through `OverlayHandle::after_committed`.
+pub(crate) type AfterCommitted<T> = Box<dyn FnOnce(&mut T, super::CommittedOutcome, &mut Tx) + Send>;
+
 /// Takes the answer to `OverlayHandle::activation_token`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
@@ -86,6 +89,7 @@ impl<F> Queue<F> {
 pub(super) type UpdateQueue<T> = Queue<Update<T>>;
 pub(super) type AfterHiddenQueue<T> = Queue<AfterHidden<T>>;
 pub(super) type AfterPresentedQueue<T> = Queue<AfterPresented<T>>;
+pub(crate) type AfterCommittedQueue<T> = Queue<AfterCommitted<T>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type TokenQueue = Queue<TokenReply>;
 
@@ -253,6 +257,7 @@ pub(crate) struct Requests {
     pub input: Option<crate::OverlayInput>,
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,
+    pub pointer_edge: Option<crate::PointerEdgePolicy>,
     pub display: Option<crate::DisplayTarget>,
     /// `request_keys` or `release_keys`: the latest wins.
     pub keys: Option<KeyRequest>,
@@ -273,6 +278,7 @@ pub(crate) struct Requests {
     pub xwayland_input: Option<bool>,
     pub inhibit_idle: Option<bool>,
     pub inhibit_shortcuts: Option<bool>,
+    pub suspend_during_file_dialog: Option<bool>,
     pub outside: Option<Option<crate::OutsideArea>>,
     pub wayland_layer: Option<crate::WaylandLayer>,
     pub exclusive_zone: Option<crate::ExclusiveZone>,
@@ -292,12 +298,14 @@ pub(crate) struct Requests {
 impl Requests {
     pub(super) fn has_pending(&self) -> bool {
         self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()
-            || self.display.is_some() || self.keys.is_some() || self.refollow
+            || self.pointer_edge.is_some() || self.display.is_some() || self.keys.is_some()
+            || self.refollow
             || self.visibility.is_some() || self.edge.is_some() || self.margin.is_some()
             || self.align.is_some() || self.size.is_some() || self.fit_size.is_some()
             || self.macos_level.is_some() || self.window_backdrop.is_some()
             || self.exclude_from_capture.is_some() || self.xwayland_input.is_some()
             || self.inhibit_idle.is_some() || self.inhibit_shortcuts.is_some()
+            || self.suspend_during_file_dialog.is_some()
             || self.outside.is_some() || self.wayland_layer.is_some()
             || self.exclusive_zone.is_some() || self.span_edge.is_some()
             || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken

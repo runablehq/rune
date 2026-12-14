@@ -12,30 +12,43 @@ use super::{
 
 impl SortableState {
     /// Updates the active pointer drag's landing target (gap or drop-onto) at `point`.
-    /// Returns `true` while dragging inside `cancel_outside_x`.
+    /// Returns `true` while dragging inside the configured horizontal cancel policy.
     fn update_pointer_drag_target(&mut self, point: [f32; 2], repeat: bool, src: &impl DragSource) -> bool {
-        let SortablePhase::PointerDragging { item_id, from_group, from_index, start_point, pointer, target, .. } =
-            &mut self.phase
-        else {
-            return false;
+        {
+            let SortablePhase::PointerDragging { item_id, from_group, from_index, pointer, .. } = &mut self.phase
+            else {
+                return false;
+            };
+            if !repeat {
+                self.guard.drag_heard(point);
+            }
+            *pointer = point;
+            self.current_scroll_offset = src.scroll_offset();
+            if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
+                self.dragged_rect = src.dragged_rect(from_group.as_deref(), *from_index, item_id);
+            }
+        }
+        let outside_x = self.is_outside_cancel_x(point[0], src.horizontal_bounds());
+        let hit_policy = self.hit_policy;
+        let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase else {
+            unreachable!("phase checked above");
         };
-        if !repeat {
-            self.guard.drag_heard(point);
-        }
-        *pointer = point;
-        self.current_scroll_offset = src.scroll_offset();
-        if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
-            self.dragged_rect = src.dragged_rect(from_group.as_deref(), *from_index, item_id);
-        }
-        let dx = point[0] - start_point[0];
-        if self.cancel_x.is_some_and(|max| dx.abs() > max) {
+        if outside_x {
             self.target_noop = true;
             self.drop_onto = None;
             *target = None;
             self.auto_scroll_clock = None;
             return false;
         }
-        match src.resolve_target(from_group.as_deref(), *from_index, item_id, &self.dragged_ids, point[1], true) {
+        match src.resolve_target(
+            from_group.as_deref(),
+            *from_index,
+            item_id,
+            &self.dragged_ids,
+            point[1],
+            true,
+            hit_policy,
+        ) {
             ResolvedDragTarget::OntoItem { target_id, target_group } => {
                 self.target_noop = true;
                 self.drop_onto = Some(DropOntoTarget { target_id, target_group });
@@ -57,6 +70,17 @@ impl SortableState {
         }
     }
 
+    /// Re-resolves the active pointer drag's landing target and scroll offset after the scroll
+    /// container moves beneath a stationary pointer, without resetting [`ReleaseGuard`].
+    pub(crate) fn refresh_pointer_target_on_scroll(&mut self, src: &impl DragSource) -> Option<[f32; 2]> {
+        let point = self.pointer_drag_point()?;
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return None;
+        }
+        let _within_x = self.update_pointer_drag_target(point, true, src);
+        Some(point)
+    }
+
     pub(in crate::sortable) fn take_drop_onto_candidate(&mut self) -> Option<DropOntoTarget> {
         self.drop_onto.take()
     }
@@ -71,8 +95,17 @@ impl SortableState {
 
     /// Falls back to gap / group-header target resolution after `can_drop_onto` rejects an item.
     pub(crate) fn resolve_gap_only(&mut self, point_y: f32, src: &impl DragSource) {
+        let hit_policy = self.hit_policy;
         if let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase {
-            match src.resolve_target(from_group.as_deref(), *from_index, item_id, &self.dragged_ids, point_y, false) {
+            match src.resolve_target(
+                from_group.as_deref(),
+                *from_index,
+                item_id,
+                &self.dragged_ids,
+                point_y,
+                false,
+                hit_policy,
+            ) {
                 ResolvedDragTarget::Gap { target: resolved, noop } => {
                     self.target_noop = noop;
                     self.drop_onto = None;

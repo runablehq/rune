@@ -16,7 +16,7 @@ use super::*;
 
 /// Pure geometry and appearance arguments passed to [`emit_shape_instances`].
 #[derive(Clone, Copy)]
-pub(in crate::runtime::paint) struct ShapeEmitArgs {
+pub(in crate::runtime) struct ShapeEmitArgs {
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
     pub(super) origin_pt: [f32; 2],
@@ -81,58 +81,6 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
     pub(super) emit: ShapeEmitArgs,
 }
 
-static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
-
-/// Per-runtime stream generation and last certified same-offset prefix/suffix proof emitted by
-/// `build()` or synchronized across in-place `loop_step` and shape-splice mutations.
-#[derive(Clone, Copy)]
-pub(in crate::runtime) struct UploadPrefixTracker {
-    pub(in crate::runtime) active_stream_gen: u64,
-    pub(in crate::runtime) active_len: usize,
-    pub(in crate::runtime) prev_paint: u64,
-    pub(in crate::runtime) prev_stream_gen: u64,
-    pub(in crate::runtime) prev_len: usize,
-    pub(in crate::runtime) loop_dirty_min_inst: usize,
-    pub(in crate::runtime) loop_dirty_max_end: usize,
-    pub(in crate::runtime) prev_loop_dirty_min: usize,
-    pub(in crate::runtime) prev_loop_dirty_max_end: usize,
-    pub(in crate::runtime) hold_build_frame: Option<u64>,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) check_mismatches_before: usize,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) verify_mismatches_before: usize,
-    pub(in crate::runtime) last_proof: Option<crate::render::UploadPrefixProof>,
-}
-
-impl Default for UploadPrefixTracker {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            active_stream_gen: 0, active_len: 0, prev_paint: 0, prev_stream_gen: 0, prev_len: 0,
-            loop_dirty_min_inst: usize::MAX, loop_dirty_max_end: 0,
-            prev_loop_dirty_min: usize::MAX, prev_loop_dirty_max_end: 0, hold_build_frame: None,
-            #[cfg(debug_assertions)] check_mismatches_before: 0,
-            #[cfg(debug_assertions)] verify_mismatches_before: 0,
-            last_proof: None,
-        }
-    }
-}
-
-impl UploadPrefixTracker {
-    #[inline]
-    pub(in crate::runtime) fn alloc_stream_gen(&self) -> u64 {
-        NEXT_UPLOAD_STREAM_GEN
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn invalidate(&mut self) {
-        *self = Self::default();
-    }
-}
-
 /// Per-runtime retained state for in-place versioned-shape splicing and idle-paint skipping.
 #[derive(Default)]
 pub(in crate::runtime) struct PaintFastState {
@@ -143,6 +91,12 @@ pub(in crate::runtime) struct PaintFastState {
     /// after non-recording or non-spliceable passes.
     pub(super) painted_revs: HashMap<NodeId, (u32, u64)>,
     pub(in crate::runtime::paint) pending_shape_slot: Option<PendingShapeSlot>,
+    pub(in crate::runtime::paint) node_unshiftable_shape: bool,
+    pub(in crate::runtime::paint) retained_unshiftable_shape: bool,
+    pub(in crate::runtime::paint) retained_unquantized_tri: bool,
+    pub(in crate::runtime::paint) retained_parent_rigid: [f32; 2],
+    pub(in crate::runtime::paint) retained_outer_fade: [f32; 4],
+    pub(in crate::runtime::paint) retained_outer_fade_origin: [f32; 4],
     pub(super) splice_scratch: Vec<Instance>,
     pub(in crate::runtime) had_any_surface: bool,
     pub(in crate::runtime) had_unkeepable_image: bool,
@@ -170,9 +124,11 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) prev_frame_missed_glyphs: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     /// Per-runtime stream generation and certified unchanged prefix proof for `Uploads`.
-    pub(in crate::runtime) upload_prefix: UploadPrefixTracker,
+    pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
+    /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
+    pub(in crate::runtime::paint) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
@@ -181,12 +137,20 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) pixels_build_skips: u64,
     #[cfg(test)]
     pub(in crate::runtime) active_shape_splices: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) quiet_loop_patches: u64,
 }
 
 impl PaintFastState {
     #[inline]
     pub(in crate::runtime) fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
+        self.node_unshiftable_shape = false;
+        self.retained_unshiftable_shape = false;
+        self.retained_unquantized_tri = false;
+        self.retained_parent_rigid = [0.0; 2];
+        self.retained_outer_fade = [0.0; 4];
+        self.retained_outer_fade_origin = crate::render::NO_CLIP;
         self.had_any_surface = false;
         self.had_unkeepable_image = false;
         self.had_painted_loop = false;
@@ -207,7 +171,16 @@ impl PaintFastState {
     #[inline]
     pub(in crate::runtime) fn invalidate_idle(&mut self) {
         self.idle_stamp = None;
-        self.upload_prefix.invalidate();
+        let t = &mut self.upload_prefix;
+        // Preserve `upload_prefix` whenever the CPU stream still matches the last GPU-uploaded
+        // generation (so `latch_post_acquire_live` and idle-skip promotions keep certified
+        // prefixes), invalidating whenever the CPU stream diverged or was never tracked on GPU.
+        if t.uploaded_stream_gen == 0
+            || t.active_stream_gen != t.uploaded_stream_gen
+            || t.active_len != t.uploaded_len
+        {
+            t.invalidate();
+        }
     }
 
     #[inline]
@@ -236,6 +209,23 @@ impl PaintFastState {
         self.shape_slots = HashMap::default();
         self.painted_revs = HashMap::default();
         self.splice_scratch = Vec::new();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.shape_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
+            .saturating_add(
+                self.painted_revs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1),
+            )
+            .saturating_add(
+                self.splice_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Instance>()),
+            )
     }
 
     #[inline]
@@ -313,14 +303,14 @@ pub(super) fn slice_overlaps_host_dot_cycles(
 /// rules shared between [`RuntimeCore::paint_box_shape_and_pixels`] and
 /// [`RuntimeCore::try_splice_dirty_versioned_shapes`].
 #[inline]
-pub(in crate::runtime::paint) fn emit_shape_instances(
+pub(in crate::runtime) fn emit_shape_instances(
     out: &mut Vec<Instance>,
     shape: &crate::Shape,
     a: &ShapeEmitArgs,
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) {
+) -> crate::runtime::paint::shape::ShapeEmitFlags {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
@@ -346,8 +336,8 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
         paint::shape::RectSnap::Window {
             origin_pt: shape.view_box.is_none().then_some(a.origin_pt),
             s,
-            rigid: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid },
-            shift: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid_shift },
+            rigid: if shape.view_box.is_some() { a.rigid_shift } else { a.rigid },
+            shift: a.rigid_shift,
         }
     } else {
         let exact_origin = match shape.view_box {
@@ -359,11 +349,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        paint::shape::push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        paint::shape::push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        paint::shape::push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     }
 }
 
@@ -520,19 +510,21 @@ impl RuntimeCore {
     }
 
     pub(super) fn splice_frame_preconditions(&self) -> bool {
-        self.quiet_splice_frame_preconditions()
+        self.paint.fast.can_reuse_keep_same_frame()
+            && self.quiet_splice_frame_preconditions()
             && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons_shown()
-            && self.paint.host_dot_cycles().is_empty()
     }
 
     /// Frame preconditions for `try_splice_dirty_versioned_shapes` on a quiet fallback draw
     /// (`Hold` -> `Live` promotion). Permits `last_build_tree_order`, `.raise()`, lifted anchors,
-    /// active painted loops, and animated icons when every spliced leaf is zero-shift (`delta == 0`)
-    /// and disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
+    /// active painted loops, animated icons, and post-build interaction/entrance mutations
+    /// (`last_build_interaction` / `last_build_landed_entrance`, which take effect on the next
+    /// frame in a normal `Live` build) when every spliced leaf is zero-shift (`delta == 0`) and
+    /// disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
     /// order and no lifted or looping passes inside `splice.rs`.
     pub(super) fn quiet_splice_frame_preconditions(&self) -> bool {
-        self.paint.fast.can_reuse_keep_same_frame() && self.loop_shape_splice_preconditions()
+        self.loop_shape_splice_preconditions()
     }
 
     /// Frame preconditions for zero-shift (`delta == 0`) in-place `VersionedShapeSlot` splicing
@@ -557,7 +549,7 @@ impl RuntimeCore {
     /// leaf under the current `PassiveShapeMode` without mutating `self.instances`, `marks`,
     /// `painted_revs`, or `PaintKeep`. Returns `Err("versioned shape changed")` on any length
     /// change, cached/culled/wrapped/conflicting shape, or failed precondition.
-    pub(in crate::runtime::paint) fn plan_loop_shape_splices(
+    pub(in crate::runtime) fn plan_loop_shape_splices_impl(
         &mut self,
     ) -> Result<LoopShapePlan, &'static str> {
         if !self.tree.has_versioned_shapes() || !self.loop_shape_splice_preconditions() {
@@ -675,9 +667,9 @@ impl RuntimeCore {
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -695,7 +687,7 @@ impl RuntimeCore {
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
+                shape_flags, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
@@ -710,7 +702,7 @@ impl RuntimeCore {
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
     /// restores the reusable scratch buffer without mutating runtime state or builder caches.
-    pub(in crate::runtime::paint) fn predict_loop_shape_splices(
+    pub(in crate::runtime) fn predict_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
         predicted: &mut [Instance],
@@ -729,7 +721,7 @@ impl RuntimeCore {
     /// publishes staged shapes into `ShapeBuilder`, records spliced ranges on `CyclePaint` so a
     /// missed drawable never desyncs `held` while keeping `held_paint` valid for `arm_loop_inline`,
     /// and restores the reusable scratch buffer.
-    pub(in crate::runtime::paint) fn apply_loop_shape_splices(
+    pub(in crate::runtime) fn apply_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
     ) {
@@ -751,7 +743,7 @@ impl RuntimeCore {
                 slot.had_overlaps = p.new_overlaps;
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
@@ -783,6 +775,7 @@ struct LoopShapePatch {
     shape_size: [f32; 2],
     staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
+    shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     abs_start: usize,
     abs_end: usize,
     scratch_start: usize,
@@ -791,12 +784,14 @@ struct LoopShapePatch {
 }
 
 /// Validated zero-shift in-place splice plan for dirty `El::shape_with_rev` leaves in `loop_step`.
-pub(in crate::runtime::paint) struct LoopShapePlan {
+pub(in crate::runtime) struct LoopShapePlan {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dot_cycle_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_tests;

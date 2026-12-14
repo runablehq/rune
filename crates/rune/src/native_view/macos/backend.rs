@@ -13,11 +13,11 @@ use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSResponder, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
-use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
+use winit::raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle};
 
 use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox};
-use super::super::{AppliedState, NativeViewId};
+use super::super::{AppliedState, NativeViewId, NativeViewPlacement};
 use super::focus::{
     enter_container, is_responder_inside_container, is_responder_inside_view, link_key_views,
 };
@@ -208,6 +208,11 @@ impl Backend {
         self.container.as_ref().is_some_and(|c| c.subviews().count() > 0)
     }
 
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
+    }
+
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         if !self.is_backed() {
             return Err(HandleError::Unavailable);
@@ -221,6 +226,16 @@ impl Backend {
         // SAFETY: `self` owns a live retained `ContainerView` (`NSView`) on the main thread; the
         // returned `WindowHandle` borrows `&self`, and `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+        // SAFETY: `AppKitDisplayHandle` carries no raw pointer and `is_backed()` verified main
+        // thread liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     pub(super) fn apply_state(&self, prev: Option<&AppliedState>, next: &AppliedState) {
@@ -238,8 +253,10 @@ impl Backend {
         if clip_changed {
             clip.setFrame(cg_rect(next.clip_frame));
         }
+        let placement_changed = prev.is_none_or(|p| p.placement != next.placement);
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
-        let mask_changed = cutouts_changed
+        let mask_changed = placement_changed
+            || cutouts_changed
             || (!next.cutouts.is_empty()
                 && prev.is_none_or(|p| {
                     p.clip_frame[2] != next.clip_frame[2]
@@ -248,15 +265,23 @@ impl Backend {
         if mask_changed {
             let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone());
             // SAFETY: main-thread `CALayer` mask update on our layer-backed `ClipView`.
+            // Under-hosted views rely on Rune's canvas compositing above them rather than a
+            // `CAShapeLayer` cutout mask, so clear `CALayer.mask` to `nil` while still updating
+            // `ClipView`'s hit-test mask for non-modal occluders.
             unsafe {
                 let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
                 if let Some(layer) = clip_layer.as_ref() {
-                    super::super::apple_mask::apply_clip_mask(
-                        layer,
-                        next.clip_frame[2],
-                        next.clip_frame[3],
-                        &mask,
-                    );
+                    if next.placement == NativeViewPlacement::Under {
+                        let nil: *const AnyObject = ptr::null();
+                        let _: () = msg_send![layer, setMask: nil];
+                    } else {
+                        super::super::apple_mask::apply_clip_mask(
+                            layer,
+                            next.clip_frame[2],
+                            next.clip_frame[3],
+                            &mask,
+                        );
+                    }
                 }
             }
             *clip.ivars().mask.borrow_mut() = mask;

@@ -20,7 +20,7 @@ use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_live,
     compute_layout_with_trailing_masked, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot,
+    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[cfg(test)]
 use leaf_measure::placeholder_height;
@@ -114,15 +114,44 @@ pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: 
     let (y0, y1) = (r[1] + inset[1], r[1] + r[3] - inset[3]);
     let (lo, hi) = layout.extent().unwrap_or((0.0, layout.full_width()));
     let th = text_height(spec, layout, scale) / scale;
-    let origin = [text_x(spec, x0, x1, layout.full_width() / scale, layout.flow()), text_y(spec, y0, y1, th)];
+    let origin = [text_x_flow(spec, x0, x1, layout.full_width() / scale, layout, 1.0 / scale), text_y(spec, y0, y1, th)];
     let x = origin[0] + lo / scale;
     (MRect::new(x, origin[1], ((hi - lo) / scale).min(x1 - x).max(0.0),
         th.min((y1 - y0).max(0.0))), origin)
 }
 
-/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text aligns each line
-/// inside the wrap width itself, so it starts at `x0`. A right-to-left paragraph (`flow`, its
-/// layout's base level) starts at its right edge; wrapped, its lines already end there.
+/// The wrap advance (in device px) that Parley aligned a wrapped layout against, or `None` when
+/// unavailable (empty, unconstrained, multi-column, or custom measurer layouts).
+fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
+    let valid = |w: f32| w.is_finite() && w > 0.0 && w < 1e6;
+    match flow {
+        TextFlow::Single(l) => Some(l.layout_max_advance()).filter(|&w| valid(w)),
+        TextFlow::Paragraphs(p) => p
+            .paragraphs
+            .iter()
+            .find_map(|q| Some(q.layout.layout_max_advance()).filter(|&w| valid(w))),
+        TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+    }
+}
+
+/// Like [`text_x`], using `flow`'s Parley wrap advance (scaled by `to_box`) for wrapped RTL
+/// `Align::Start` lines so short lines never double-align past `x1` while mid-spring width
+/// differences stay pinned flush to `x1`.
+pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: TextFlow<'_>, to_box: f32) -> f32 {
+    let dir = flow.flow();
+    if line_alignment(spec) != parley::Alignment::Start {
+        return x0;
+    }
+    if dir == crate::el::Flow::Rtl && spec.wrap {
+        return layout_wrap_width(flow).map_or(x0, |w| x1 - w * to_box);
+    }
+    text_x(spec, x0, x1, width, dir)
+}
+
+/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text with non-start
+/// alignment aligns each line inside the wrap width itself, so it starts at `x0`. A right-to-left
+/// paragraph (`flow`, its layout's base level) starts at its right edge; wrapped RTL lines use
+/// [`text_x_flow`] to align against the layout's wrap advance rather than `full_width`.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
     if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
@@ -231,8 +260,8 @@ pub(in crate::runtime) fn release_kept_layouts(
         let idx = oi;
         let o = &mut old[idx];
         oi += 1;
-        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         if !o.has_text() { continue; }
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         let laid = o.take_text_layout();
         let Some(was) = o.text_spec() else { continue };
         match laid {
@@ -311,6 +340,12 @@ pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node
     old_h != new_h
 }
 
+#[inline]
+fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tracks::ReflowState>) -> f32 {
+    let ins = tables.node_inset(old);
+    (reflow.map_or(old.local.w, |r| r.width) - ins[0] - ins[2]).max(0.0)
+}
+
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
 #[inline]
 pub(in crate::runtime) fn can_keep_live_text_layout(
@@ -320,10 +355,12 @@ pub(in crate::runtime) fn can_keep_live_text_layout(
     tables: &types::NodeTables,
     w: f32,
     epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
 ) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
-        && (!text_width_sensitive(spec) || content_width(old, tables) == w)
+        && !reflow.is_some_and(|r| r.live)
+        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
 }
 
 /// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
@@ -338,6 +375,7 @@ pub(in crate::runtime) fn release_non_paragraph_layout(node: &mut Node) {
 
 /// Whether a non-live text node moved from `old` can keep its preserved `text_layout` and
 /// `elided` state without calling `lay_out_text` again.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn can_keep_reused_text_layout(
     node: &Node,
@@ -347,15 +385,17 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
     w: f32,
     scale: f32,
     epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
 ) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
+        && !reflow.is_some_and(|r| r.live)
         && node.input.is_none()
         && !spec.redacted
         && !node.is_secure()
         && spec.cold.advance_in.is_none()
         && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && (!text_width_sensitive(spec) || content_width(old, tables) == w)
+        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
         && !seq_columns_height_changed(spec, old, node, tables)
 }
 

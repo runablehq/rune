@@ -21,13 +21,14 @@ pub(crate) use pixel::{
 };
 #[cfg(test)]
 pub(crate) use pixel::{
-    decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, u16_to_u8,
-    unpack_rgb10a2_to_rgba64le,
+    decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, hdr_png_cicp,
+    u16_to_u8, unpack_rgb10a2_to_rgba64le,
 };
 pub(crate) use video::{
     Container, ProResProfile, VideoCodec, VideoConfig, ffmpeg_args, ffmpeg_args_with,
-    parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec,
 };
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use video::{parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec};
 
 /// Readbacks and uncaptured frames in flight: rendering frame n + 1 and n + 2 overlaps frame n.
 pub(crate) const DEPTH: usize = 3;
@@ -291,7 +292,7 @@ enum SinkMsg {
 
 enum PngDepth {
     Eight,
-    Sixteen { is_hdr: bool },
+    Sixteen { color: crate::image::ColorInfo },
 }
 
 struct PngJob {
@@ -425,8 +426,13 @@ impl Writer {
     }
 
     /// Encodes `pixels` (`rgba64le`) as a 16-bit RGBA PNG at `path` on a worker thread.
-    pub(crate) fn png16(&mut self, path: PathBuf, pixels: Vec<u8>, is_hdr: bool) -> Result<(), String> {
-        self.enqueue_png(path, pixels, PngDepth::Sixteen { is_hdr })
+    pub(crate) fn png16(
+        &mut self,
+        path: PathBuf,
+        pixels: Vec<u8>,
+        color: crate::image::ColorInfo,
+    ) -> Result<(), String> {
+        self.enqueue_png(path, pixels, PngDepth::Sixteen { color })
     }
 
     fn enqueue_png(&mut self, path: PathBuf, pixels: Vec<u8>, depth: PngDepth) -> Result<(), String> {
@@ -443,7 +449,7 @@ impl Writer {
                         let Ok(PngJob { path, size, pixels, depth }) = job else { return Ok(()) };
                         let res = match depth {
                             PngDepth::Eight => crate::render::write_png(&path, size.0, size.1, &pixels),
-                            PngDepth::Sixteen { is_hdr } => write_png_rgba16le(&path, size.0, size.1, &pixels, is_hdr),
+                            PngDepth::Sixteen { color } => write_png_rgba16le(&path, size.0, size.1, &pixels, color),
                         };
                         res.map_err(|e| path_err(&path, &e))?;
                     }

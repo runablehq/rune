@@ -21,7 +21,6 @@ use crate::tooling::AppSpec;
 use super::accessibility::{self, IosAccessibilityHost};
 use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
-use super::edit_actions::EditAction;
 use super::edit_menu::EditMenuState;
 use super::field_touch::FieldTouchState;
 use super::files::SecurityScopedGuard;
@@ -35,8 +34,15 @@ use super::text::doc::TextDoc;
 use super::text::input::{self as text_input_host, TextInputHost};
 use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManager};
 use super::text::undo::UndoGestureState;
+use super::wake_timer::DispatchWakeTimer;
 
+mod bridge;
+mod context_menu;
+mod drag_drop;
+mod inspect;
+mod large_content;
 mod lifecycle;
+mod lookup;
 mod pointer;
 mod scale;
 #[cfg(test)]
@@ -48,10 +54,17 @@ mod tint;
 mod top;
 mod uiview;
 
+pub(super) use bridge::{
+    deliver_ios_drop, dispatch_drop_enter, dispatch_drop_leave, dispatch_drop_move,
+    dispatch_edit_action, dispatch_finish_drag_out, dispatch_large_content_activate,
+    dispatch_system_context_menu_action, query_begin_drag_out, query_can_perform,
+    query_has_drop_targets, query_large_content_item, query_pointer_target,
+    query_system_context_menu,
+};
 pub(super) use selection::{
-    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_floating_cursor_begin,
-    handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
-    handle_shake_choice,
+    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,
+    handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
+    handle_motion_ended, handle_shake_choice,
 };
 use step::ActiveModalPicker;
 pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
@@ -66,10 +79,12 @@ pub(super) struct ViewInner {
     pub(super) a11y: IosAccessibilityHost,
     waker: Waker,
     display_link: DisplayLink,
+    wake_timer: Option<DispatchWakeTimer>,
     pacer: TargetPacer,
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
@@ -77,15 +92,20 @@ pub(super) struct ViewInner {
     pub(super) field_touch: FieldTouchState,
     pub(super) edit_menu: EditMenuState,
     pub(super) undo_gestures: UndoGestureState,
+    pub(in crate::platform::ios::view) inspect: inspect::IosInspectController,
 }
 
 struct ViewCell {
     slot: Arc<WakeSlot>,
     pump: EventPump,
+    system_chrome: std::sync::atomic::AtomicU16,
     inner: RefCell<Option<ViewInner>>,
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
+    context_menu_host: RefCell<context_menu::ContextMenuHost>,
+    drag_drop_host: RefCell<drag_drop::DragDropHost>,
+    large_content_host: RefCell<large_content::LargeContentHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -126,94 +146,6 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
     }
     // SAFETY: `view` is a live, non-deallocating `RuneView *` on the main thread.
     unsafe { Retained::retain(view) }
-}
-
-pub(super) unsafe fn query_pointer_target(
-    view: &Retained<AnyObject>,
-    x: f32,
-    y: f32,
-) -> crate::runtime::PointerTarget {
-    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return crate::runtime::PointerTarget::default();
-    }
-    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-    let cell_ref = unsafe { &*cell };
-    if !cell_ref.slot.is_alive() {
-        return crate::runtime::PointerTarget::default();
-    }
-    // Keep the immutable `ViewInner` borrow strictly scoped inside `EventPump::guard_read` so any
-    // reentrant `Event::Destroy` fired from an app `pointer_map` callback is deferred until the
-    // borrow drops and drained even if the callback unwinds, ensuring `Effect::Shutdown` is never
-    // skipped.
-    let Some(target) = cell_ref.pump.guard_read(
-        || {
-            let Ok(guard) = cell_ref.inner.try_borrow() else {
-                return crate::runtime::PointerTarget::default();
-            };
-            guard
-                .as_ref()
-                .map_or_else(crate::runtime::PointerTarget::default, |inner| {
-                    inner.app.pointer_target_at(x, y)
-                })
-        },
-        |ev| {
-            // SAFETY: `view` is strongly retained on the main thread and `cell_ref.inner` is
-            // unborrowed once `read` exits (normally or via unwind).
-            unsafe { step_view_retained(view, ev) };
-        },
-    ) else {
-        return crate::runtime::PointerTarget::default();
-    };
-    if !cell_ref.slot.is_alive() {
-        return crate::runtime::PointerTarget::default();
-    }
-    target
-}
-
-pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
-    // SAFETY: caller guarantees `this` is null or a live `RuneView *` on the main thread.
-    let Some(view) = (unsafe { retain_live_view(this) }) else {
-        return false;
-    };
-    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let cell = unsafe { cell_ptr(&*view) };
-    if cell.is_null() {
-        return false;
-    }
-    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-    let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-        return false;
-    };
-    guard
-        .as_mut()
-        .is_some_and(|inner| inner.app.can_perform_edit_action(action))
-}
-
-pub(super) unsafe fn dispatch_edit_action(this: *mut AnyObject, action: EditAction) {
-    // SAFETY: caller guarantees `this` is null or a live `RuneView *` on the main thread.
-    let Some(view) = (unsafe { retain_live_view(this) }) else {
-        return;
-    };
-    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let cell = unsafe { cell_ptr(&*view) };
-    if cell.is_null() {
-        return;
-    }
-    let handled = {
-        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        guard
-            .as_mut()
-            .is_some_and(|inner| inner.app.perform_edit_action(action))
-    };
-    if handled {
-        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
-        unsafe { step_view_retained(&view, Event::Wake) };
-    }
 }
 
 pub(super) unsafe fn query_text_session<R>(
@@ -350,6 +282,19 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    let net_slot = Arc::clone(&slot);
+    let network_monitor = crate::platform::network::apple::AppleNetworkWatch::new(Arc::new(move |status| {
+        if !net_slot.is_alive() {
+            return;
+        }
+        let slot = Arc::clone(&net_slot);
+        main_queue::on_main(move || {
+            if let Some(view) = slot.upgrade() {
+                // SAFETY: running on main queue with a strongly retained live `RuneView`.
+                unsafe { step_view_retained(&view, Event::NetworkStatusChanged(status)) };
+            }
+        });
+    }));
     // SAFETY: main-thread UIKit setup; returned observer tokens are removed on teardown.
     observers.extend(unsafe { keyboard::register_observers(Arc::clone(&slot)) });
     #[cfg(feature = "accessibility")]
@@ -369,15 +314,28 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching `UIHoverGestureRecognizer` and
     // `UIPointerInteraction` (iPadOS 13.4+) when available on the running OS.
     let pointer_host = unsafe { pointer::PointerHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
+    let context_menu_host =
+        unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UIDragInteraction` and `UIDropInteraction`
+    // when available on the running OS.
+    let drag_drop_host = unsafe { drag_drop::DragDropHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UILargeContentViewerInteraction` (iOS 13+)
+    // when available on the running OS.
+    let large_content_host =
+        unsafe { large_content::LargeContentHost::attach(&*view, Arc::clone(&slot)) };
     let native_views = {
         let nv = crate::native_view::ios::NativeViews::default();
         let wake_nv = waker.clone();
         nv.set_wake(std::rc::Rc::new(move || wake_nv()));
         nv
     };
+    let initial_chrome = app.current_system_chrome().to_packed_u16();
+    let inspect = inspect::IosInspectController::from_launch(app.as_mut(), &waker);
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
+        system_chrome: std::sync::atomic::AtomicU16::new(initial_chrome),
         inner: RefCell::new(Some(ViewInner {
             state: State::default(),
             app,
@@ -385,10 +343,12 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             a11y,
             waker,
             display_link: DisplayLink::default(),
+            wake_timer: None,
             pacer: TargetPacer::default(),
             haptics: HapticEngine::default(),
             native_views,
             observers,
+            network_monitor,
             scroll_top,
             active_picker: None,
             security_scopes: SecurityScopeTracker::default(),
@@ -396,10 +356,14 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             field_touch: FieldTouchState::default(),
             edit_menu: EditMenuState::default(),
             undo_gestures: UndoGestureState::default(),
+            inspect,
         })),
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
+        context_menu_host: RefCell::new(context_menu_host),
+        drag_drop_host: RefCell::new(drag_drop_host),
+        large_content_host: RefCell::new(large_content_host),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers
@@ -530,6 +494,27 @@ pub(super) unsafe fn dispatch_scroll_to_top(view: *mut c_void) {
     }
     // SAFETY: main-thread call on a live `RuneView`.
     unsafe { step::step_view(view.cast::<AnyObject>(), Event::ScrollToTop) };
+}
+
+/// Reads the current [`crate::SystemChrome`] stored on a live `RuneView`.
+pub(super) unsafe fn read_view_system_chrome(view: &AnyObject) -> crate::SystemChrome {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return crate::SystemChrome::default();
+    }
+    // SAFETY: `system_chrome` is an immutable-address atomic on the live `ViewCell`.
+    let packed = unsafe { (*(&raw const (*cell).system_chrome)).load(std::sync::atomic::Ordering::Acquire) };
+    crate::SystemChrome::from_packed_u16(packed)
+}
+
+/// Reads the current [`crate::SystemChrome`] for C FFI callers on the main thread.
+pub(super) unsafe fn read_system_chrome(view: *mut c_void) -> crate::SystemChrome {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return crate::SystemChrome::default();
+    }
+    // SAFETY: caller guarantees `view` is a live `RuneView *` on the main thread.
+    unsafe { read_view_system_chrome(&*view.cast::<AnyObject>()) }
 }
 
 /// Tears down and releases a retained `RuneView *` returned by [`view`] / [`view_app`].

@@ -198,6 +198,8 @@ fn panel_publishes_fast_paths_on_cadence_pins_freeze_and_keeps_summary_schema_un
     let cpu_only = FastPathsReport {
         remount: fp_pub.remount,
         upload: None,
+        damage: None,
+        ..FastPathsReport::default()
     };
     let gpu_fp = panel.fast_paths().unwrap();
     for layout in [

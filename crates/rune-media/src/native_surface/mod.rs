@@ -50,6 +50,8 @@ mod pipeline;
 mod place_tests;
 mod reference;
 mod release;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
@@ -59,6 +61,16 @@ mod transfer_tests;
 mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vk_sync_fd;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub mod web;
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))
+))]
+#[path = "web/state.rs"]
+mod web_state;
+#[cfg(test)]
+mod web_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "windows/format.rs"]
 mod win_format;
@@ -69,9 +81,9 @@ pub mod windows;
 
 #[cfg(test)]
 pub(crate) use draw::NO_CLIP;
-pub use draw::SurfaceDraw;
 #[doc(hidden)]
 pub use draw::SurfaceStamp;
+pub use draw::{SURFACE_FLAG_INVERT, SurfaceDraw};
 pub use fence::{FenceWaitMode, ProducerFence};
 pub use gpu_frame::{GpuFrame, GpuFrameContract, GpuFrameHandle};
 pub(crate) use hdr::sanitize_peak_nits;
@@ -99,7 +111,9 @@ pub use rune_image::place::SurfacePlace;
 pub use types::Frame;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) use types::WebVideoFrame;
-pub use types::{ByteFrame, ColorInfo, Format, Matrix, Orient, Transfer};
+pub use types::{
+    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
+};
 pub(crate) use types::{Source, validate_orient};
 
 use rune_core::time::Instant;
@@ -118,7 +132,8 @@ fn next_revision() -> u64 {
 /// GPU start/end are render-pass timestamp-query seconds on the GPU clock, not `Instant`
 /// or display time. Their difference is GPU duration; the epoch is backend-specific.
 /// GPU times are absent when unsupported, overridden by caller timing, all timing slots are
-/// in flight, or no drawn surface has an observer (`set_observer`). CPU submission/completion notifications are still delivered.
+/// in flight, or no drawn surface has an observer (`set_observer`). CPU submission/completion
+/// notifications are still delivered.
 #[derive(Clone, Debug)]
 pub struct FrameTiming {
     pub frame_id: u64,
@@ -132,6 +147,8 @@ pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
 struct State {
     latest: Option<Arc<Frame>>,
+    /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
+    latest_byte_delta: Option<ByteFrameDelta>,
     revision: u64,
     waker: Option<rune_core::Waker>,
     observer: Option<FrameObserver>,
@@ -148,6 +165,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             latest: None,
+            latest_byte_delta: None,
             revision: next_revision(),
             waker: None,
             observer: None,
@@ -242,15 +260,16 @@ impl NativeSurface {
     }
 
     pub fn clear(&self) {
-        let (old, wake) = {
+        let (old, old_delta, wake) = {
             let mut s = self.state();
             let old = s.latest.take();
+            let old_delta = s.latest_byte_delta.take();
             if old.is_some() {
                 s.revision = next_revision();
             }
-            (old, s.waker.clone())
+            (old, old_delta, s.waker.clone())
         };
-        drop(old);
+        drop((old, old_delta));
         if let Some(wake) = wake {
             wake();
         }
@@ -286,7 +305,35 @@ impl NativeSurface {
     }
 
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, frame_id, Orient::UP, None)
+        self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
+    }
+
+    /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
+    pub fn push_dirty_bytes(&self, frame: DirtyByteFrame, frame_id: u64) -> Result<(), String> {
+        let (frame, delta) = frame.into_parts();
+        self.push_bytes_with_delta(frame, delta, frame_id)
+    }
+
+    /// Like [`Self::push_bytes`], attaching owned [`ByteFrameDelta`] sub-rectangle upload metadata.
+    pub fn push_bytes_with_delta(
+        &self,
+        frame: ByteFrame,
+        delta: ByteFrameDelta,
+        frame_id: u64,
+    ) -> Result<(), String> {
+        self.push_bytes_oriented_with_delta(frame, delta, frame_id, Orient::UP)
+    }
+
+    /// Like [`Self::push_bytes_oriented`], attaching owned [`ByteFrameDelta`] metadata.
+    pub fn push_bytes_oriented_with_delta(
+        &self,
+        frame: ByteFrame,
+        delta: ByteFrameDelta,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        let opt = (!delta.is_none()).then_some(delta);
+        self.push_bytes_oriented_with_peak(frame, opt, frame_id, orient, None)
     }
 
     /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
@@ -299,6 +346,7 @@ impl NativeSurface {
     ) -> Result<(), String> {
         self.push_bytes_oriented_with_peak(
             frame,
+            None,
             frame_id,
             Orient::UP,
             Some(hdr::sanitize_peak_nits(peak_nits)),
@@ -313,12 +361,13 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, frame_id, orient, None)
+        self.push_bytes_oriented_with_peak(frame, None, frame_id, orient, None)
     }
 
     fn push_bytes_oriented_with_peak(
         &self,
         frame: ByteFrame,
+        delta: Option<ByteFrameDelta>,
         frame_id: u64,
         orient: Orient,
         hdr_peak_nits: Option<f32>,
@@ -334,16 +383,19 @@ impl NativeSurface {
             return Err("video plane length does not match dimensions".into());
         }
         let (format, color) = (frame.format, frame.color);
-        self.replace(Frame::from_source(
-            frame_id,
-            Source::Bytes(frame),
-            size,
-            format,
-            color,
-            hdr_peak_nits,
-            orient,
-            crate::frame::FrameStorageKind::Cpu,
-        ));
+        self.replace_with_delta(
+            Frame::from_source(
+                frame_id,
+                Source::Bytes(frame),
+                size,
+                format,
+                color,
+                hdr_peak_nits,
+                orient,
+                crate::frame::FrameStorageKind::Cpu,
+            ),
+            delta,
+        );
         Ok(())
     }
 
@@ -455,6 +507,7 @@ impl NativeSurface {
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
+    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
     pub(crate) fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,
@@ -503,22 +556,39 @@ impl NativeSurface {
     }
 
     fn replace(&self, frame: Frame) {
-        self.replace_arc(Arc::new(frame));
+        self.replace_with_delta(frame, None);
     }
 
-    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) {
-        if let Some(wake) = self.publish_arc(frame) {
+    fn replace_with_delta(&self, frame: Frame, delta: Option<ByteFrameDelta>) {
+        if let Some(wake) = self.publish_arc_with_delta(Arc::new(frame), delta) {
             wake();
         }
     }
 
+    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) {
+        if let Some(wake) = self.publish_arc_with_delta(frame, None) {
+            wake();
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     fn publish_arc(&self, frame: Arc<Frame>) -> Option<rune_core::Waker> {
-        let (old, wake) = {
+        self.publish_arc_with_delta(frame, None)
+    }
+
+    fn publish_arc_with_delta(
+        &self,
+        frame: Arc<Frame>,
+        delta: Option<ByteFrameDelta>,
+    ) -> Option<rune_core::Waker> {
+        let clean = delta.filter(|d| !d.is_none());
+        let (old, old_delta, wake) = {
             let mut s = self.state();
             s.revision = next_revision();
-            (s.latest.replace(frame), s.waker.clone())
+            let old_delta = std::mem::replace(&mut s.latest_byte_delta, clean);
+            (s.latest.replace(frame), old_delta, s.waker.clone())
         };
-        drop(old); // CoreVideo release never runs under the mailbox lock.
+        drop((old, old_delta)); // CoreVideo release never runs under the mailbox lock.
         wake
     }
 
@@ -527,18 +597,19 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
-    ))]
-    fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
-        let s = self.state();
-        s.latest.clone().map(|f| (f, s.mirrored))
-    }
-
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
+    }
+
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn latest_draw_snapshot(
+        &self,
+    ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {
+        let s = self.state();
+        s.latest
+            .clone()
+            .map(|f| (f, s.mirrored, s.revision, s.latest_byte_delta.clone()))
     }
 
     pub(crate) fn set_error(&self, error: Option<String>) {
@@ -562,22 +633,37 @@ impl NativeSurface {
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     ))]
     fn report(&self, timing: FrameTiming) {
-        let observer = {
+        let (observer, submitted_video) = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.
             let mut s = self.state();
-            if timing.completed_at.is_some() {
+            let submitted_video = if timing.completed_at.is_some() {
                 s.completed += 1;
+                None
             } else {
                 s.submitted += 1;
-            }
+                #[cfg(target_os = "linux")]
+                {
+                    s.video.clone()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None::<Arc<crate::video::Shared>>
+                }
+            };
             if s.timing
                 .as_ref()
                 .is_none_or(|old| old.submitted_at <= timing.submitted_at)
             {
                 s.timing = Some(timing.clone());
             }
-            s.observer.clone()
+            (s.observer.clone(), submitted_video)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(video) = submitted_video {
+            crate::video::note_surface_submitted(&video, timing.frame_id);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = submitted_video;
         if let Some(f) = observer {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
         }

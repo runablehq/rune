@@ -75,6 +75,32 @@ impl RuntimeCore {
         })
     }
 
+    /// Whether any mounted active live shape (`El::live_shape` / `El::shape_with_live`), or any
+    /// passive `El::shape_with_rev` inside `retained_range`, has a revision newer than this
+    /// window's last painted pass. Stationary passive HUD shapes outside `retained_range` remain
+    /// exempt during `PoseOnly` retained scrolling and flush on settle or the next full commit.
+    #[inline]
+    pub(crate) fn has_dirty_active_or_retained_shape(
+        &self,
+        retained_range: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        let blocks_pose = sb.is_active()
+                            || (sb.is_versioned()
+                                && retained_range.as_ref().is_some_and(|r| r.contains(&i)));
+                        blocks_pose
+                            && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    })
+            })
+        })
+    }
+
     /// Whether any mounted passive versioned shape (`El::shape_with_rev`) has a revision newer
     /// than this window's last painted pass. O(1) when absent.
     #[inline]
@@ -208,20 +234,27 @@ impl RuntimeCore {
             return false;
         }
         if self.try_splice_dirty_versioned_shapes() {
+            self.paint.keep.record_shape_splice();
             return true;
         }
         let was_idle = self.paint.fast.idle_stamp.is_some();
         self.paint.fast.invalidate_idle();
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
-        // Preserve `PaintKeep` reuse across the Hold -> Live promotion whenever the Hold pass did
-        // not mutate interaction tracks or land unseen virtual entrances. Without advancing
-        // `keep.frame`, `keep_begin` sees `second == true` and repaints the entire window from
-        // scratch.
-        if self.paint.fast.can_reuse_keep_same_frame() {
-            self.paint.advance_keep_frame();
+        // Preserve `PaintKeep` reuse across the Hold -> Live fallback `build()`. If the Hold pass
+        // mutated interaction tracks or landed off-screen virtual entrances, present those scene
+        // deltas and record them in `PaintKeep::moved` before advancing `keep.frame` so only
+        // touched nodes repaint instead of disabling `PaintKeep` (`second == true`) window-wide.
+        if !self.paint.fast.can_reuse_keep_same_frame() {
+            let prev_changed = self.scene.paint_changed().len();
+            self.scene.present();
+            self.paint
+                .record_moved(self.scene.paint_changed()[prev_changed..].iter().copied());
         }
+        self.paint.advance_keep_frame();
         self.paint.keep.frame_hits = 0;
         self.paint.keep.frame_misses = 0;
+        self.paint.keep.frame_unshifted_hits = 0;
+        self.paint.keep.record_double_build_shape();
         let build_anim = self.build();
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(
@@ -245,7 +278,10 @@ impl RuntimeCore {
         self.note_atlas_miss_recovery();
         self.images.end_frame();
         if was_idle && self.motion.flights().is_empty() {
-            self.record_idle_paint_stamp(self.animating, build_anim);
+            let sources = self.motion.anim_sources();
+            let other_anim = self.animating
+                && (sources == 0 || (sources & !(AnimSource::LOOP | AnimSource::ICON_ANIM)) != 0);
+            self.record_idle_paint_stamp(other_anim, self.animating, build_anim);
         }
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);
@@ -258,7 +294,7 @@ impl RuntimeCore {
     /// independent leaf slices outside captured/transformed/retained/cached layers, validates all
     /// dirty leaves before mutating any state, and triggers a race re-wake if a concurrent bump
     /// lands between snapshot, resolve, and publish.
-    pub(in crate::runtime) fn try_splice_active_shapes(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_active_shapes_impl(&mut self) -> bool {
         struct ActivePatch {
             node_idx: usize,
             node_id: NodeId,
@@ -266,6 +302,7 @@ impl RuntimeCore {
             rev: u64,
             painted: bool,
             new_overlaps: bool,
+            shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
             abs_start: usize,
             abs_end: usize,
             scratch_start: usize,
@@ -354,6 +391,7 @@ impl RuntimeCore {
                     rev: snapped_rev,
                     painted: false,
                     new_overlaps: false,
+                    shape_flags: Default::default(),
                     abs_start: 0,
                     abs_end: 0,
                     scratch_start: 0,
@@ -388,9 +426,9 @@ impl RuntimeCore {
             let spliced_rev = sb.resolved_rev().unwrap_or(snapped_rev);
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -399,6 +437,12 @@ impl RuntimeCore {
                 ok = false; break;
             }
             shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            let host_dots = self.paint.host_dot_cycles();
+            if shape_patch::slice_overlaps_host_dot_cycles(&self.instances[abs_start..abs_end], host_dots)
+                || shape_patch::slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+            {
+                ok = false; break;
+            }
             patches.push(ActivePatch {
                 node_idx: i,
                 node_id: n.id,
@@ -406,6 +450,7 @@ impl RuntimeCore {
                 rev: spliced_rev,
                 painted: true,
                 new_overlaps,
+                shape_flags,
                 abs_start,
                 abs_end,
                 scratch_start,
@@ -441,10 +486,10 @@ impl RuntimeCore {
                     slot.had_overlaps = p.new_overlaps;
                 }
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             } else {
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
@@ -472,6 +517,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+        self.paint.fast.node_unshiftable_shape = false;
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;
@@ -536,7 +582,19 @@ impl RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                let flags = crate::runtime::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                if flags.unquantized_tri {
+                    self.paint.keep.node_unquantized_tri = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unquantized_tri = true;
+                    }
+                }
+                if flags.unshiftable {
+                    self.paint.fast.node_unshiftable_shape = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unshiftable_shape = true;
+                    }
+                }
             }
             if is_versioned {
                 self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {
@@ -550,44 +608,84 @@ impl RuntimeCore {
         }
         let n = &self.tree.nodes[i];
         if w > 0.0 && h > 0.0 && let Some(pixels) = &n.vis.pixels {
-            let (rect, crop, border, wrap_param, mip_size, fit_radii) = if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
-                let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
-                let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
-                let mode = match wrap {
-                    crate::PixelsWrap::Extend => crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
-                    crate::PixelsWrap::Repeat => crate::render::shader_consts::IMAGE_WRAP_REPEAT as f32,
-                    crate::PixelsWrap::Mirror => crate::render::shader_consts::IMAGE_WRAP_MIRROR as f32,
-                };
-                let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
-                ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false)
-            } else {
-                let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
-                let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+            let pixels_fit = n.vis.pixels_fit;
+            let surface_place = n.vis.surface_place;
+            let image_filter = n.vis.image_filter;
+            let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
+            let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+            let fit_for = |px_size: (u32, u32)| {
                 let (rect, crop) = crate::pixels::fit_in_exact(
-                    n.vis.pixels_fit,
-                    n.vis.surface_place,
+                    pixels_fit,
+                    surface_place,
                     [r[0], r[1], w, h],
                     exact_size,
-                    pixels.size(),
+                    px_size,
                     snap_u,
                 );
                 let span = [crop[2] - crop[0], crop[3] - crop[1]];
                 // The mip covers the whole image's drawn size, not just its visible window.
                 let mip = if span[0] > 0.0 && span[1] > 0.0 { [rect[2] / span[0], rect[3] / span[1]] } else { [0.0; 2] };
-                (rect, crop, [0.0; 4], 1.0, mip, n.vis.pixels_fit.is_some())
+                (rect, crop, span, mip)
             };
-            let span = [crop[2] - crop[0], crop[3] - crop[1]];
+            let is_wrap = n.vis.pixels_wrap.is_some();
+            let (mut rect, mut crop, border, wrap_param, mip_size, fit_radii, size_before) =
+                if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
+                    let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
+                    let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
+                    let mode = match wrap {
+                        crate::PixelsWrap::Extend => crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
+                        crate::PixelsWrap::Repeat => crate::render::shader_consts::IMAGE_WRAP_REPEAT as f32,
+                        crate::PixelsWrap::Mirror => crate::render::shader_consts::IMAGE_WRAP_MIRROR as f32,
+                    };
+                    let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
+                    ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false, (0, 0))
+                } else if pixels_fit.is_some() {
+                    let sz = pixels.size();
+                    let (rect, crop, _, mip) = fit_for(sz);
+                    (rect, crop, [0.0; 4], 1.0, mip, true, sz)
+                } else {
+                    ([r[0], r[1], w, h], [0.0, 0.0, 1.0, 1.0], [0.0; 4], 1.0, [w, h], false, (0, 0))
+                };
+            let mut span = [crop[2] - crop[0], crop[3] - crop[1]];
+            let mut placed = if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0 {
+                self.images.place_at_filtered_held(pixels, mip_size, Some(now), image_filter)
+            } else {
+                None
+            };
+            // Reconcile `fit_in_exact` against the exact frame placed by `place_at_filtered_held`
+            // without taking a second `Pixels` lock: block/standalone pages carry their exact
+            // `base_size`, and regular shelf pages with `!image.premultiplied` are strictly
+            // un-mipped `FrameData::Rgba` / `SharedRgba` whose `image.rect[2..4]` is exact.
+            if !is_wrap
+                && pixels_fit.is_some()
+                && let Some((image, _, held)) = &mut placed
+            {
+                let page = self.images.pages.get(image.page);
+                let placed_size = if let Some(meta) = page.and_then(|p| p.block_meta()) {
+                    Some((meta.base_size[0], meta.base_size[1]))
+                } else if let Some(meta) = page.and_then(|p| p.standalone_meta()) {
+                    Some((meta.base_size[0], meta.base_size[1]))
+                } else if !image.premultiplied && page.is_some_and(|p| p.tail_meta().is_none()) {
+                    Some((image.rect[2], image.rect[3]))
+                } else {
+                    None
+                };
+                if let Some(exact) = placed_size {
+                    if exact != size_before {
+                        (rect, crop, span, _) = fit_for(exact);
+                    }
+                } else if size_before == (0, 0)
+                    || held.as_ref().is_some_and(|h| !self.images.can_hold(h))
+                {
+                    *held = None;
+                }
+            }
             if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
-                && let Some((image, next, held)) = self.images.place_at_filtered_held(
-                    pixels,
-                    mip_size,
-                    Some(now),
-                    n.vis.image_filter,
-                )
+                && let Some((image, next, held)) = placed
             {
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
-                let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
+                let ignores_invert = n.ignores_invert_colors();
                 if let Some(at) = next {
                     self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
                 }
@@ -603,7 +701,12 @@ impl RuntimeCore {
                         flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
                         premul(tint, o, srgb)
                     }
-                    None => [0.0, 0.0, 0.0, o],
+                    None => {
+                        if self.host.system_invert_colors && ignores_invert {
+                            flags |= crate::render::shader_consts::IMAGE_FLAG_INVERT;
+                        }
+                        [0.0, 0.0, 0.0, o]
+                    }
                 };
                 self.instances.push(Instance {
                     rect,

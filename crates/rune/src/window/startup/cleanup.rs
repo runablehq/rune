@@ -10,11 +10,18 @@ impl Windows {
         }
         if !event_loop.exiting() {
             self.session_lock.poll(event_loop);
-            if !self.quit_cleanup.is_active() {
+            if !self.quit_cleanup.is_active()
+                && !crate::quit::quitting()
+                && !crate::quit::cleanup::has_pending_quit()
+            {
                 self.open_requested(event_loop);
                 self.connect_requested_overlays(event_loop);
+            } else {
+                self.reject_requested_opens();
             }
             self.focus_requested(event_loop);
+        } else {
+            self.reject_requested_opens();
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();
@@ -73,6 +80,8 @@ impl Windows {
             self.power_watch.shutdown();
             self.clipboard_watch.shutdown();
             self.memory_pressure.shutdown();
+            self.network_watch.shutdown();
+            self.clock_watch.shutdown();
         }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
             self.hosts
@@ -119,6 +128,8 @@ impl Windows {
         if !exiting && !should_exit {
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
+            self.network_watch.sync(&self.hosts, &self.proxy);
+            self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
         if should_exit && !(ok && crate::quit::programmatic_quit()) {
             event_loop.exit();
