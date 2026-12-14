@@ -107,6 +107,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -281,7 +282,7 @@ pub use pick::{Pick, Picked};
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-pub(crate) use types::{AnimSource, Node};
+pub(crate) use types::{AnimSource, Node, NodeKey};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};
@@ -596,6 +597,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
         self.hooks.playground = Some(Box::new(live));
         self.tree.attach_playground();

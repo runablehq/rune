@@ -131,14 +131,6 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn is_touch_input(&self) -> bool { self.touching() || self.touch.in_touch }
 
-    /// Whether the pointer can hover: it is in the window and is not a finger, since touch has
-    /// no hover. A finger's landing point would otherwise light every row a pan or its momentum
-    /// carries under it.
-    #[inline]
-    pub(in crate::runtime) fn hovers(&self) -> bool {
-        !self.left() && !self.is_touch_input()
-    }
-
     /// Next wake deadline on the runtime clock for an armed touch hold, or `None` when idle.
     #[inline]
     pub(in crate::runtime) fn touch_hold_deadline(&self) -> Option<f64> { self.touch.hold_deadline() }
@@ -391,6 +383,7 @@ impl RuntimeCore {
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.drop_press();
                     self.pointer_leave();
                 }
                 TouchEffect::ClaimDrag { node, horizontal, origin } => {
@@ -796,10 +789,6 @@ mod payload_drag_tests;
 #[cfg(test)]
 #[path = "touch_hold_tests.rs"]
 mod hold_tests;
-
-#[cfg(test)]
-#[path = "touch_hover_tests.rs"]
-mod hover_tests;
 
 #[cfg(test)]
 #[path = "touch_catch_tests.rs"]
