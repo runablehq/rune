@@ -5,6 +5,8 @@ mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
 #[cfg(test)]
+mod erased_setters_tests;
+#[cfg(test)]
 mod erased_tests;
 mod handles;
 #[cfg(test)]
@@ -54,7 +56,7 @@ pub use system_context_menu::{SystemContextMenuActionHandler, SystemContextMenuB
 pub(crate) use system_context_menu::{SystemContextMenuActionFn, SystemContextMenuBuildFn};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    HoverOffsetHandler, InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 
@@ -324,8 +326,8 @@ const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 #[inline]
 pub(crate) fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
     let prev_live = std::mem::take(&mut tx.live_only);
-    let prev_local = prev_live || std::mem::take(&mut tx.local_only);
-    (prev_live, prev_local)
+    let prev_local = std::mem::take(&mut tx.local_only);
+    (prev_live, prev_live || prev_local)
 }
 
 /// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds
@@ -338,7 +340,7 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 }
 
 pub(crate) type A11yActionFn =
-    Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
+    Rc<dyn Fn(crate::states::States<'_>, &str, rune_a11y::Action, &mut Tx) -> bool>;
 pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;

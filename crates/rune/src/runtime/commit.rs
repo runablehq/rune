@@ -8,10 +8,12 @@ macro_rules! measurement {
         Measurement {
             env: $core.env,
             window_key: $core.host.window_key.clone(),
+            window_title: $core.host.window_title.current(),
             current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
+            window_focused: $core.host.window_focused == Some(true),
             pointer_mode: $core.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
@@ -32,6 +34,7 @@ macro_rules! measurement {
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
             has_native_menubar: $core.host.has_native_menubar,
+            app_menu_title: $core.host.app_menu_title.clone(),
             keep_awake: $core.host.keep_awake,
             system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,
@@ -78,6 +81,7 @@ mod eager_scroll_cull_edge_tests;
 #[cfg(test)]
 mod eager_scroll_cull_tests;
 mod fired;
+pub(in crate::runtime) use fired::ArmedUnmount;
 mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
@@ -209,7 +213,11 @@ pub(crate) struct CommitState {
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     mounted_seen_spare: HashSet<NodeId>,
-    /// Commit generation at which `mounted_seen` was last completely synchronized.
+    /// Live (non-exiting, non-unmounted) elements armed with an `El::on_unmount` handler.
+    unmount_armed: Fired<ArmedUnmount>,
+    /// FIFO queue of triggered `El::on_unmount` callbacks awaiting delivery in `deliver_mounts`.
+    pending_unmounts: Vec<ArmedUnmount>,
+    /// Commit generation at which `mounted_seen` and `unmount_armed` were last synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
@@ -269,6 +277,8 @@ impl CommitState {
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
             mounted_seen_spare: HashSet::default(),
+            unmount_armed: Fired::default(),
+            pending_unmounts: Vec::new(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -439,7 +449,7 @@ impl CommitState {
     pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -450,6 +460,8 @@ impl CommitState {
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
+        self.unmount_armed.rest();
+        shrink_vec(&mut self.pending_unmounts, 16);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         self.resize_proportions.rest();
@@ -744,12 +756,20 @@ impl RuntimeCore {
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
-    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
+    /// `tree.nodes` slice.
     #[inline]
     pub(super) fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+        let after_gen = self.tree.nodes_gen();
+        self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
+        self.paint.keep.on_identity_nodes_gen(before_gen, after_gen);
+        if self.commit.apply_scratch.prev_summary.matches(
+            before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+        ) {
+            self.commit.advance_summary_gen(after_gen, false);
+        }
     }
 
     #[inline]

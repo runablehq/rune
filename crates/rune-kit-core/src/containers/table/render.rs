@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
+use super::fit::FitTarget;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
@@ -72,7 +73,7 @@ pub(super) fn build_row_el(
     let mut r = rune_headless::table::aria_row(
         row().key(id.to_owned()),
         Some(selected),
-        spec.plan.grid_coords.then_some(i + 1),
+        Some(i + 2),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
     .w_full();
@@ -111,10 +112,8 @@ pub(super) fn build_row_el(
         if let Some(c) = spec.cols.get(tv.column_index) {
             let mut el = spanned_cell_el(c, cell(&c.id), stretch_cells, spec, tv, rt)
                 .key(c.id.clone())
-                .column_span(spec.cols.len());
-            if spec.plan.grid_coords {
-                el = el.column_index(1);
-            }
+                .column_span(spec.cols.len())
+                .column_index(1);
             if spec.plan.windowing_active {
                 el = bind_focus(el, &c.id, true);
             }
@@ -130,10 +129,9 @@ pub(super) fn build_row_el(
             &ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
-                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree).key(c.id.clone());
-                if spec.plan.grid_coords {
-                    el = el.column_index(j + 1);
-                }
+                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
+                    .key(c.id.clone())
+                    .column_index(j + 1);
                 if let Some(pin) = frozen {
                     el = window::apply_frozen(el, pin, frozen_fill, style.rule);
                 }
@@ -210,6 +208,9 @@ pub(super) fn header_row(
     plan: &ColumnPlan,
     style: &TableStyle,
     bind: &dyn TableBind,
+    tree: Option<&TreeVisuals>,
+    rows_path: Option<&Rc<str>>,
+    overscan: f32,
     custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
@@ -219,7 +220,7 @@ pub(super) fn header_row(
         rule = rule.paint_order(1);
     }
     let mut h = bind.bind_header_row_layout(
-        rune_headless::table::aria_row(row().key("header"), None, None, None)
+        rune_headless::table::aria_row(row().key("header"), None, Some(1), None)
             .w_full()
             .h(style.header_height)
             .child(rule),
@@ -262,7 +263,7 @@ pub(super) fn header_row(
         }
         let mut cell = justify(
             sized(
-                rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, None).h_full().px(style.cell_pad).center_y(),
+                rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, Some(j + 1)).h_full().px(style.cell_pad).center_y(),
                 c,
                 sizes[j],
             ),
@@ -270,9 +271,6 @@ pub(super) fn header_row(
         )
         .key(c.id.clone())
         .child(inner);
-        if plan.grid_coords {
-            cell = cell.column_index(j + 1);
-        }
         cell = bind.bind_header_layout(cell, c.id.clone(), plan.windowing_active);
         if let Some(pin) = frozen {
             cell = window::apply_frozen(cell, pin, header_bg, style.rule);
@@ -289,7 +287,15 @@ pub(super) fn header_row(
         }
         if c.resizable {
             let next = columns.get(j + 1).filter(|n| n.resizable).cloned();
-            cell = cell.child(resize_handle(c.clone(), next, style.rule, j == last, bind));
+            let fit_target = FitTarget {
+                style: *style,
+                sort_chevron_w: k.text_size(14.0).ceil(),
+                has_custom_header: is_custom,
+                tree_indent: tree.filter(|tv| tv.column_index == j).map(|tv| tv.indent),
+                rows_path: rows_path.cloned(),
+                overscan,
+            };
+            cell = cell.child(resize_handle(c.clone(), next, fit_target, style.rule, j == last, bind));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -301,14 +307,21 @@ pub(super) fn header_row(
 /// The drag target on a header cell's right edge: a hairline that trades width between this
 /// column and its resizable right neighbour (or resizes this column alone when trailing or beside
 /// a non-resizable column), clamped to each column's bounds. A double click puts them back.
-fn resize_handle(c: TableColumn, next: Option<TableColumn>, rule: Color, last: bool, bind: &dyn TableBind) -> El {
+fn resize_handle(
+    c: TableColumn,
+    next: Option<TableColumn>,
+    fit_target: FitTarget,
+    rule: Color,
+    last: bool,
+    bind: &dyn TableBind,
+) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
     let handle = rune_headless::table::aria_resize_handle(row().key("resize"), c.accessible_label())
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
         .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, c, next).child(line)
+    bind.bind_resize(handle, c, next, fit_target).child(line)
 }
 
 impl<S: 'static> Table<S> {

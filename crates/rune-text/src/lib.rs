@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
-use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, PositionedLayoutItem};
+use fonts::collection::{FamilyId, FontCollection as Collection};
+use fonts::locale::{FallbackKey, Script};
+use parley::{FontContext, FontFamilyName};
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -25,6 +26,8 @@ mod atlas;
 mod block;
 mod direction;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod fonts;
 #[doc(hidden)]
 pub mod icon;
@@ -34,6 +37,7 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
+pub(crate) use rune_svg::path_stroke;
 mod positioned;
 #[doc(hidden)]
 pub mod profile;
@@ -61,6 +65,12 @@ pub use atlas::fill::QueuedFill;
 pub use atlas::fill_bench;
 #[doc(hidden)]
 pub use atlas::glyph_emit::GLIDE_PHASES;
+#[doc(hidden)]
+pub use atlas::glyph_emit::band_glyphs_exceed;
+#[doc(hidden)]
+pub use atlas::glyph_emit::certified_run_x_limits;
+#[doc(hidden)]
+pub use layout::mono_cells::center_shift_px as mono_center_shift_px;
 pub use atlas::mask_cache;
 pub use block::Block;
 #[doc(hidden)]
@@ -74,6 +84,12 @@ pub use block::code_digits_for_count;
 #[doc(hidden)]
 pub use block::code_run_digits;
 pub use direction::Direction;
+#[doc(hidden)]
+pub use engine::{
+    Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
+    ClusterView, GlyphRunView, InlineBoxKind, InlineBoxView, LineHeight, LineMetrics, LineView,
+    PositionedItem, RunView, ShapedParagraph, VerticalAlign, VisualClusterItem,
+};
 #[doc(hidden)]
 pub use direction::Flow;
 #[doc(hidden)]
@@ -201,6 +217,8 @@ pub use layout::columns::ColumnPolicy;
 pub use layout::columns::ColumnSlice;
 pub use layout::columns::TextColumns;
 #[doc(hidden)]
+pub use layout::cursor::Cursor;
+#[doc(hidden)]
 pub use layout::cursor::cursor_from_point;
 #[doc(hidden)]
 pub use layout::cursor::cursor_geometry;
@@ -223,7 +241,10 @@ pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::PaintedDecoKind;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
-pub use layout::decorations::wrapped_edge_pads;
+pub use layout::decorations::{
+    custom_fragment_byte_range, line_fragment_byte_range, snap_custom_range,
+    snap_range_to_clusters, wrapped_edge_pads,
+};
 #[doc(hidden)]
 pub use layout::hash::byte_ordered;
 #[doc(hidden)]
@@ -349,7 +370,6 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
-#[doc(hidden)]
 pub use measure::MeasuredLineMetrics;
 pub use measure::MiddleFit;
 pub use measure::MiddleTruncate;
@@ -378,16 +398,15 @@ pub use measure::measure_byte_x_with_measurer;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
+pub use measure::measure_line_heights_with;
 pub use measure::measure_line_metrics;
-#[doc(hidden)]
+pub use measure::measure_line_metrics_styled;
 pub use measure::measure_line_metrics_with;
-#[doc(hidden)]
 pub use measure::measure_lines;
-#[doc(hidden)]
+pub use measure::measure_lines_styled;
 pub use measure::measure_lines_with;
 pub use measure::measure_styled;
 pub use measure::measure_with;
-#[doc(hidden)]
 pub use measure::primary_extents;
 pub use measure::with_families;
 pub use measure::with_fonts;
@@ -446,6 +465,7 @@ pub use raster::support::SmoothingSupport;
 pub use raster::support::note_dual_source;
 #[doc(hidden)]
 pub use raster::support::with_dual_source_for_test;
+pub use rune_core::Affinity;
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
@@ -483,22 +503,44 @@ use layout::span::{HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index};
 use layout::{cursor, hash, line_break, line_metrics, span};
 use raster::{macos, support, windfoil, windows};
 
+/// Lossless conversion from Rune's engine-independent [`Affinity`] to Parley's `Affinity`.
+#[doc(hidden)]
+#[inline]
+pub const fn affinity_to_parley(affinity: Affinity) -> parley::Affinity {
+    match affinity {
+        Affinity::Downstream => parley::Affinity::Downstream,
+        Affinity::Upstream => parley::Affinity::Upstream,
+    }
+}
+
+/// Lossless conversion from Parley's `Affinity` to Rune's engine-independent [`Affinity`].
+#[doc(hidden)]
+#[inline]
+pub const fn affinity_from_parley(affinity: parley::Affinity) -> Affinity {
+    match affinity {
+        parley::Affinity::Downstream => Affinity::Downstream,
+        parley::Affinity::Upstream => Affinity::Upstream,
+    }
+}
+
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
 
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
+    pub(crate) fonts: Collection,
+    #[allow(dead_code)]
     font_cx: FontContext,
-    layout_cx: layout::shaper_gauge::TrackedLayoutCx,
+    engine_scratch: layout::shaper_gauge::TrackedEngineScratch,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
-    layouts: Cache<Rc<Layout<Ink>>>,
+    layouts: Cache<Rc<BrokenParagraph>>,
     /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
     /// `layouts`, `shapes`, and `layout_ids`.
     grid_layouts: layout::cache::GridLayoutCache,
-    /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
-    shapes: layout::cache::ShapeIndex,
+    /// `shape_key -> layout_key` index for single-line width reuse, deferred kept-touch tracking,
+    /// and O(1) superseded-layout eviction. Backed by `CACHES_GAUGE`.
+    shape_index: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,
@@ -695,6 +737,30 @@ pub struct TextSystem {
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
 
+
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
+///
+/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
+/// (x86_64 SSE2 / aarch64 NEON) for small entries (`size_of::<T>() <= 8`); for `>= 15`,
+/// `buckets = (cap * 8 / 7).next_power_of_two()` with `7/8` load factor. Gating
+/// `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations across all entry sizes and architectures.
+#[inline]
+pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 14 {
+        return 14;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
 
 #[cfg(all(test, target_os = "macos"))]
 mod core_text_tests;

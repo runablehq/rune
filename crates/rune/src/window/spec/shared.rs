@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
+use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -54,6 +54,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) open_as: OpenAs,
     pub(crate) macos_window: MacWindowOptions,
     pub(crate) windows_window: WindowsWindowOptions,
+    pub(crate) linux_window: LinuxWindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) resize_edges: ResizeEdges,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -67,7 +68,7 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -177,7 +178,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             #[cfg(not(target_arch = "wasm32"))]
             on_edr_headroom: None,
             open_as: OpenAs::Normal, macos_window: MacWindowOptions::default(),
-            windows_window: WindowsWindowOptions::default(), resize_edges: ResizeEdges::Auto,
+            windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
+            resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
@@ -204,11 +206,11 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this window,
     /// like [`App::present_mode`](crate::App::present_mode) (defaults to the primary app's
     /// setting). Updates [`Self::vsync`] to stay consistent.
-    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+    pub fn present_mode(mut self, mode: rune_gpu::PresentMode) -> Self {
         self.present_mode = Some(mode);
         self.vsync = Some(!matches!(
             mode,
-            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+            rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
         ));
         self
     }
@@ -219,6 +221,9 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
         /// Retained across native recreation and ignored on other platforms.
         macos_window(options: MacWindowOptions) => macos_window;
+        /// Linux/BSD native window policy, like [`App::linux_window`](crate::App::linux_window).
+        /// Retained across native recreation and ignored on other platforms.
+        linux_window(options: LinuxWindowOptions) => linux_window;
         /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
         chrome(chrome: Chrome) => chrome;
         /// Overrides the light/dark appearance for this window.
@@ -400,7 +405,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
     /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        options.apply_to(&mut self.options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
+        options.apply_to(&mut self.options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
         self.placement.override_from_options(&self.options);
         self
     }

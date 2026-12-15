@@ -76,11 +76,11 @@ fn relayout(
     pl
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -135,8 +135,8 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -574,7 +574,11 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
         let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec_dn, true, scale, max_w, Alignment::Start, None) else {
             panic!("{mode}: expected ParagraphLayout");
         };
-        let mut pl = Rc::new(pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof));
+        let mut pl = pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof);
+        if let Some(lz) = pl.lazy.as_mut() {
+            Rc::make_mut(lz).cost_stats.0 = types::ParagraphLayoutId::next();
+        }
+        let mut pl = Rc::new(pl);
         assert!(pl.waiting(), "{mode}: expected waiting paragraphs");
         let _ = types::take_cache_cost_scans();
         let _ = types::take_top2_scans();

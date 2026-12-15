@@ -85,6 +85,12 @@ pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
 pub use containers::description_list::DescriptionList;
 pub use containers::description_list::DescriptionListLayout;
+pub use containers::editable_grid::{
+    CellCoord, CellSelection, EditableGrid, EditableGridStyle, GridCellEdit, GridColumn,
+    GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditKeyAction,
+    GridEditPhase, GridEditState, GridEditorKeyOutcome, GridMove, format_tsv, format_tsv_range,
+    parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range, step_cell_coord, step_grid_edit,
+};
 pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
@@ -92,6 +98,7 @@ pub use containers::list::ListItem;
 pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
+pub use containers::table::ColumnFit;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;
@@ -139,6 +146,7 @@ pub use controls::link::Link;
 pub use controls::link::LinkUnderline;
 pub use controls::link::LinkVariant;
 pub use controls::number_field::CodecDraft;
+pub use controls::number_field::DecimalSymbols;
 pub use controls::number_field::FixedDecimalCodec;
 pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
@@ -164,7 +172,9 @@ pub use controls::switch::Switch;
 pub use controls::text_input::TextArea;
 pub use controls::text_input::TextField;
 pub use controls::text_input::TextInput;
+pub use controls::time_field::DateFieldFormat;
 pub use controls::time_field::DateOrder;
+pub use controls::time_field::DateSep;
 pub use controls::time_field::DateTimeField;
 pub use controls::time_field::DateTimeFieldState;
 pub use controls::time_field::DateTimeValue;
@@ -253,7 +263,10 @@ pub use overlays::dialog::Dialog;
 pub use overlays::hover_card::HoverCard;
 pub use overlays::menu::Menu;
 pub use overlays::menu::MenuEntry;
+pub use overlays::menu::MenuEvent;
 pub use overlays::menu::MenuItem;
+pub use overlays::menu::MenuPhase;
+pub use overlays::menu::MenuState;
 pub use overlays::menu::Menubar;
 pub use overlays::menu::MenubarMenu;
 pub use overlays::menu::MenubarState;

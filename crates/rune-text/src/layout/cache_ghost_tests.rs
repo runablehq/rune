@@ -9,7 +9,7 @@ use super::{
     PROB_MAX_AGE_COMMITS, PROB_STALE_BYTES, SHAPE_GHOST_CAP, STALE_BYTES, ShapeGhostRing,
     evict_shared_slru,
 };
-use crate::{Ink, Layout, ParagraphLayout, TextStyle, TextSystem};
+use crate::{BrokenParagraph, ParagraphLayout, TextStyle, TextSystem};
 
 fn layout_key(text: &TextSystem, s: &str, style: TextStyle, width: Option<f32>) -> u64 {
     crate::layout::hash::plain_layout_keys(s, style, 1.0, width, text.family_features_hash).2
@@ -37,16 +37,16 @@ fn shape_ghost_ring_is_bounded_and_releases_gauge_on_drop() {
 
 #[test]
 fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_rest_and_cold_trim() {
-    let mut layouts: Cache<Rc<Layout<Ink>>> = Cache::default();
+    let mut layouts: Cache<Rc<BrokenParagraph>> = Cache::default();
     let mut paragraphs: Cache<Rc<ParagraphLayout>> = Cache::default();
     let mut shapes = ShapeIndex::default();
     let mut layout_ids = crate::layout::id::LayoutIds::default();
 
     // Budget holds ~8 entries of 100 bytes text (5,280 B each -> 80% prot ~= 6, 20% prob ~= 2).
-    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), 0, 100, 1).cost as usize;
+    let unit = Entry::new(Rc::new(BrokenParagraph::default()), 0, 100, 1).cost as usize;
     // Seed 6 promoted warm entries (keys 1..=6, shapes 101..=106) occupying the ~80% protected cap.
     for k in 1..=6u64 {
-        let mut e = Entry::new(Rc::new(Layout::default()), 0, 100, 100 + k);
+        let mut e = Entry::new(Rc::new(BrokenParagraph::default()), 0, 100, 100 + k);
         e.touch(1);
         layouts.insert(k, e);
         shapes.insert(100 + k, k);
@@ -56,7 +56,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     for i in 0..5u64 {
         let k = 10 + i;
         let shape = 200 + k;
-        layouts.insert(k, Entry::new(Rc::new(Layout::default()), 2 + i as u32, 100, shape));
+        layouts.insert(k, Entry::new(Rc::new(BrokenParagraph::default()), 2 + i as u32, 100, shape));
         shapes.insert(shape, k);
     }
     let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
@@ -68,7 +68,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     assert!(layouts.ghost_gauge_bytes() > 0);
 
     // Re-shaping evicted key 10 (shape 210) inserts directly with PROMOTED_BIT = 1.
-    layouts.insert(10, Entry::new(Rc::new(Layout::default()), 8, 100, 210));
+    layouts.insert(10, Entry::new(Rc::new(BrokenParagraph::default()), 8, 100, 210));
     let promoted = layouts.get(&10).expect("re-shaped entry inserted");
     assert!(
         promoted.is_promoted(),
@@ -76,7 +76,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     );
 
     // A brand-new unseen shape key still enters probationary (PROMOTED_BIT = 0).
-    layouts.insert(99, Entry::new(Rc::new(Layout::default()), 8, 100, 999));
+    layouts.insert(99, Entry::new(Rc::new(BrokenParagraph::default()), 8, 100, 999));
     assert!(!layouts.get(&99).unwrap().is_promoted());
 
     // ColdTrim (`recycle = false`) clears the ghost ring immediately.
@@ -95,7 +95,7 @@ fn text_system_rest_and_cold_trim_clear_ghost_ring_and_preserve_target_budgets()
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
-    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), 0, 460, 1).cost as usize;
+    let unit = Entry::new(Rc::new(BrokenParagraph::default()), 0, 460, 1).cost as usize;
     let overflow_count = (STALE_BYTES / unit + 32) as u64;
 
     // Shape one real text layout in commit 0, then overflow STALE_BYTES in commit 1 and advance
@@ -110,7 +110,7 @@ fn text_system_rest_and_cold_trim_clear_ghost_ring_and_preserve_target_budgets()
     for i in 0..overflow_count {
         text.layouts.insert(
             0x10_0000 + i,
-            Entry::new(Rc::new(Layout::default()), g, 460, 0x20_0000 + i),
+            Entry::new(Rc::new(BrokenParagraph::default()), g, 460, 0x20_0000 + i),
         );
     }
     text.end_commit();
@@ -138,7 +138,7 @@ fn text_system_rest_and_cold_trim_clear_ghost_ring_and_preserve_target_budgets()
     for i in 0..overflow_count {
         text.layouts.insert(
             0x30_0000 + i,
-            Entry::new(Rc::new(Layout::default()), g2, 460, 0x40_0000 + i),
+            Entry::new(Rc::new(BrokenParagraph::default()), g2, 460, 0x40_0000 + i),
         );
     }
     text.end_commit();
@@ -197,12 +197,12 @@ fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
             );
         }
         assert!(
-            text.shapes.values().all(|k| text.layouts.contains_key(k)),
+            text.shape_index.values().all(|k| text.layouts.contains_key(k)),
             "commit {commit}: ShapeIndex must contain zero dangling keys after probationary eviction",
         );
     }
 
-    // Shaping a newly entering list row consumes a recycled Layout<Ink> buffer and matches cold.
+    // Shaping a newly entering list row consumes a recycled BrokenParagraph buffer and matches cold.
     let pooled_before = text.layouts.recycled_count();
     assert!(pooled_before > 0);
     let incoming = format!("incoming-dynamic-row: {body}");
@@ -210,7 +210,7 @@ fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
     assert_eq!(
         text.layouts.recycled_count(),
         pooled_before - 1,
-        "incoming dynamic list row must consume a recycled Layout<Ink> from LayoutPool",
+        "incoming dynamic list row must consume a recycled BrokenParagraph from LayoutPool",
     );
     let mut cold = TextSystem::default();
     let reference = cold.layout_rich(&incoming, &[], style, 1.0, Some(360.0));
@@ -223,12 +223,12 @@ fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
     // and ages out completely to 0 entries once age > PROB_MAX_AGE_COMMITS.
     let mut burst = TextSystem::default();
     let g = burst.generation;
-    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), g, 500, 1).cost as usize;
+    let unit = Entry::new(Rc::new(BrokenParagraph::default()), g, 500, 1).cost as usize;
     let burst_count = (PROB_STALE_BYTES / unit + 32) as u64;
     for i in 0..burst_count {
         burst.layouts.insert(
             0x50_0000 + i,
-            Entry::new(Rc::new(Layout::default()), g, 500, 0x60_0000 + i),
+            Entry::new(Rc::new(BrokenParagraph::default()), g, 500, 0x60_0000 + i),
         );
     }
     burst.end_commit();
@@ -296,7 +296,7 @@ fn protected_multi_hit_and_ghost_promoted_working_set_survives_single_hit_churn(
 
     // 3. Seed a promoted working set larger than PROB_STALE_BYTES while inside STALE_BYTES.
     let g = text.generation;
-    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), g, 500, 1).cost as usize;
+    let unit = Entry::new(Rc::new(BrokenParagraph::default()), g, 500, 1).cost as usize;
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let warm_target_bytes = PROB_STALE_BYTES + (1 << 20);
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -305,7 +305,7 @@ fn protected_multi_hit_and_ghost_promoted_working_set_survives_single_hit_churn(
     for i in 0..warm_count {
         text.layouts.insert(
             0x80_0000 + i,
-            Entry::new(Rc::new(Layout::default()), g, 500, 0x70_0000 + i).with_promoted(true),
+            Entry::new(Rc::new(BrokenParagraph::default()), g, 500, 0x70_0000 + i).with_promoted(true),
         );
     }
     text.end_commit();
@@ -422,7 +422,7 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
         text.layouts.contains_key(&shared_key),
         "layout shared with elisions (strong_count > 1) must stay pinned",
     );
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
     assert!(text.layouts.recycled_count() > 0);
 
     // Verify exact running bytes, cross-cache LayoutTracker dedup, and LAYOUTS_GAUGE.
@@ -462,12 +462,12 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
         assert_eq!(text.layouts.gauge_bytes(), text.layouts.heap_bytes());
     }
     assert_eq!(text.layouts.detached_count(), 0);
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 }
 
 #[test]
 fn oversized_probationary_entry_never_starves_promoted_working_set() {
-    let mut layouts: Cache<Rc<Layout<Ink>>> = Cache::default();
+    let mut layouts: Cache<Rc<BrokenParagraph>> = Cache::default();
     let mut paragraphs: Cache<Rc<ParagraphLayout>> = Cache::default();
     let mut shapes = ShapeIndex::default();
     let mut layout_ids = crate::layout::id::LayoutIds::default();
@@ -477,13 +477,13 @@ fn oversized_probationary_entry_never_starves_promoted_working_set() {
     // `SlruPlan::build` must reserve 0 B for it and keep the 15 MiB promoted entry intact.
     layouts.insert(
         1,
-        Entry::new(Rc::new(Layout::default()), 0, 1, 1001)
+        Entry::new(Rc::new(BrokenParagraph::default()), 0, 1, 1001)
             .with_min_cost(15 << 20)
             .with_promoted(true),
     );
     layouts.insert(
         2,
-        Entry::new(Rc::new(Layout::default()), 1, 1, 2002).with_min_cost(3 << 20),
+        Entry::new(Rc::new(BrokenParagraph::default()), 1, 1, 2002).with_min_cost(3 << 20),
     );
     let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     let budget = (16 << 20) + layouts.map_bytes() + paragraphs.map_bytes();
@@ -522,7 +522,7 @@ fn evicted_probationary_paragraphs_record_ghost_shapes_and_promote_on_revisit() 
     spec.by_line = true;
 
     // Shape once (probationary), drop external Rc, and age out past PROB_MAX_AGE_COMMITS.
-    drop(text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    drop(text.layout_text(&spec, false, 1.0, Some(480.0), crate::Alignment::Start, None));
     assert_eq!(text.paragraphs.len(), 1);
     text.end_commit();
     for _ in 0..=PROB_MAX_AGE_COMMITS {
@@ -539,7 +539,7 @@ fn evicted_probationary_paragraphs_record_ghost_shapes_and_promote_on_revisit() 
     );
 
     // Revisiting the evicted paragraph layout hits the ghost ring and promotes directly.
-    drop(text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    drop(text.layout_text(&spec, false, 1.0, Some(480.0), crate::Alignment::Start, None));
     let revisited = text
         .paragraphs
         .values()
@@ -559,7 +559,7 @@ fn evicted_probationary_paragraphs_record_ghost_shapes_and_promote_on_revisit() 
     let mut spec2 = crate::TextInput::plain(doc2, &[], style);
     spec2.by_paragraph = true;
     spec2.by_line = true;
-    drop(text.layout_text(&spec2, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    drop(text.layout_text(&spec2, false, 1.0, Some(480.0), crate::Alignment::Start, None));
     text.end_commit();
     for _ in 0..=PROB_MAX_AGE_COMMITS {
         text.end_commit();
@@ -573,18 +573,18 @@ fn evicted_probationary_paragraphs_record_ghost_shapes_and_promote_on_revisit() 
 fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_age() {
     use super::take_stale_scans;
 
-    let mut layouts: Cache<Rc<Layout<Ink>>> = Cache::default();
+    let mut layouts: Cache<Rc<BrokenParagraph>> = Cache::default();
     let mut paragraphs: Cache<Rc<crate::ParagraphLayout>> = Cache::default();
     let mut shapes = ShapeIndex::default();
     let mut layout_ids = crate::layout::id::LayoutIds::default();
     let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     // Commit 1: insert 20 entries at generation 1 and set budget to 4 entries + map_bytes so
     // `layouts.heap_bytes() > budget` while 1 stale entry still fits cleanly inside entry_budget.
-    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), 1, 100, 1).cost as usize;
+    let unit = Entry::new(Rc::new(BrokenParagraph::default()), 1, 100, 1).cost as usize;
     for i in 0..20u64 {
         let key = i + 1;
         let shape = 1000 + key;
-        layouts.insert(key, Entry::new(Rc::new(Layout::default()), 1, 100, shape));
+        layouts.insert(key, Entry::new(Rc::new(BrokenParagraph::default()), 1, 100, shape));
         shapes.insert(shape, key);
     }
     let budget = 4 * unit + layouts.map_bytes();
@@ -621,24 +621,62 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     assert_eq!(take_stale_scans(), 0, "steady promoted live cache must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
-    // Insert one new probationary entry at commit 6 and leave it untouched across commits 7..9:
-    // commits 6, 7, 8 keep it (`age <= PROB_MAX_AGE_COMMITS`); commit 9 (`age == 3`) evicts it!
-    layouts.insert(999, Entry::new(Rc::new(Layout::default()), 6, 100, 9999));
+    // Insert one new probationary entry at commit 6 and leave it untouched: commits
+    // `6..=6 + PROB_MAX_AGE_COMMITS` keep it (`age <= PROB_MAX_AGE_COMMITS`); the next commit
+    // (`age == PROB_MAX_AGE_COMMITS + 1`) evicts it!
+    layouts.insert(999, Entry::new(Rc::new(BrokenParagraph::default()), 6, 100, 9999));
     shapes.insert(9999, 999);
-    for g in 6..=8u32 {
+    let last_keep = 6 + PROB_MAX_AGE_COMMITS;
+    for g in 6..=last_keep {
         for i in 0..20u64 {
             let _ = layouts.get_hit_rc(i + 1, g).expect("warm hit");
         }
         evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, g, budget, None, true);
         assert!(layouts.contains_key(&999), "probationary entry must survive at commit {g}");
     }
+    let evict_gen = last_keep + 1;
     for i in 0..20u64 {
-        let _ = layouts.get_hit_rc(i + 1, 9).expect("warm hit");
+        let _ = layouts.get_hit_rc(i + 1, evict_gen).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 9, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, evict_gen, budget, None, true);
     assert!(
         !layouts.contains_key(&999),
         "probationary entry must evict once age crosses PROB_MAX_AGE_COMMITS",
     );
     assert_eq!(layouts.len(), 20);
+}
+
+#[test]
+fn probationary_age_1_recycles_layout_pool_across_digit_tick() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(12.0, 400.0);
+
+    // Commit 0: shape a 9-char counter label (`"slot-0 #9"`).
+    let first = text.layout_rich("slot-0 #9", &[], style, 1.0, None);
+    let first_ptr = Rc::as_ptr(&first);
+    drop(first);
+    text.end_commit();
+
+    // Commit 1 (`age == 1 <= PROB_MAX_AGE_COMMITS`): still retained; commit 2 (`age == 2`)
+    // evicts the single-hit probationary entry into `LayoutPool` and records its shape ghost.
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 0);
+    text.end_commit();
+    assert_eq!(
+        text.layouts.recycled_count(),
+        1,
+        "PROB_MAX_AGE_COMMITS=1 must recycle single-hit probationary layouts after 1 unused commit",
+    );
+    assert!(text.layouts.ghost_len() >= 1);
+
+    // Commit 3: crossing `#9 -> #10` reuses the exact pooled `Rc<BrokenParagraph>` box and matches a
+    // cold shape bit-for-bit.
+    let second = text.layout_rich("slot-0 #10", &[], style, 1.0, None);
+    assert_eq!(text.layouts.recycled_count(), 0);
+    assert_eq!(Rc::as_ptr(&second), first_ptr);
+    let mut cold = TextSystem::default();
+    let reference = cold.layout_rich("slot-0 #10", &[], style, 1.0, None);
+    assert_eq!(second.width().to_bits(), reference.width().to_bits());
+    assert_eq!(second.height().to_bits(), reference.height().to_bits());
+    drop(second);
 }
