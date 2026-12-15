@@ -144,8 +144,8 @@ pub(in crate::window) struct Win {
     /// has to go before the new one is made (a DX12 surface takes the window's one
     /// DirectComposition target, `Dx12SwapchainKind::DxgiFromVisual`) and before the device it
     /// drew with.
-    pub(in crate::window) surface: Option<wgpu::Surface<'static>>,
-    pub(in crate::window) config: wgpu::SurfaceConfiguration,
+    pub(in crate::window) surface: Option<rune_gpu::Surface<'static>>,
+    pub(in crate::window) config: rune_gpu::SurfaceConfiguration,
     /// Whether the surface's last configuration took. False after a refused one, and for a lost
     /// device: no drawable can be taken from it (`acquire`), and its next frame replaces the
     /// surface and the device it drew with (`Host::reattach`).
@@ -273,7 +273,8 @@ impl Win {
         #[cfg(target_os = "windows")]
         {
             let hz = self.cached_display_hz();
-            self.native.compositor_pace.on_display_changed(hz);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+            self.native.compositor_pace.on_display_changed(hz, monitor);
         }
     }
 
@@ -431,7 +432,10 @@ impl Win {
         {
             self.native.slot.reconfigured(configured.is_ok());
             let hz = self.cached_display_hz();
-            self.native.compositor_pace.on_surface_reconfigured(hz);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+            self.native
+                .compositor_pace
+                .on_surface_reconfigured(hz, monitor);
         }
         #[cfg(target_os = "macos")]
         if configured.is_ok() {

@@ -11,7 +11,7 @@
 use std::error::Error;
 use std::fmt;
 
-use wgpu::{
+use crate::{
     AddressMode, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Color, ColorTargetState, ColorWrites,
     CommandEncoder, Device, Features, FilterMode, FragmentState, LoadOp, MipmapFilterMode,
@@ -431,6 +431,7 @@ impl MipmapGenerator {
     /// Creates a generator bound to `device` without allocating GPU shaders or pipelines yet.
     #[must_use]
     pub fn new(device: &Device) -> Self {
+        crate::register_effects_metallib();
         Self {
             device: device.clone(),
             cache: None,

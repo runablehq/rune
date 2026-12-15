@@ -14,8 +14,9 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::fontique::{Blob, Collection};
-use parley::{FontFeature, FontFeatures, Layout, RangedBuilder, StyleProperty};
+use super::blob::BlobBytes;
+use super::collection::FontCollection as Collection;
+use parley::{FontFeature, FontFeatures, RangedBuilder, StyleProperty};
 use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
@@ -182,6 +183,7 @@ pub fn choose_family_feature_list(family: &str, features: &[([u8; 4], u16)]) {
         };
         if changed {
             chosen.epoch += 1;
+            super::families::bump_global_font_epoch();
             Some(chosen.map.clone())
         } else {
             None
@@ -202,6 +204,7 @@ pub fn choose_all_family_features(map: FamilyFeatureMap) {
         }
         chosen.epoch += 1;
         chosen.map = map;
+        super::families::bump_global_font_epoch();
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
@@ -213,6 +216,7 @@ pub(crate) fn chosen_snapshot() -> (u64, FamilyFeatureMap) {
     CHOSEN_FAMILY_FEATURES.with_borrow(|c| (c.epoch, c.map.clone()))
 }
 
+#[inline]
 pub(crate) fn chosen_epoch() -> u64 {
     CHOSEN_FAMILY_FEATURES.with_borrow(|c| c.epoch)
 }
@@ -286,6 +290,7 @@ pub(crate) fn merge_family_and_parley(
     out
 }
 
+#[allow(dead_code)]
 fn prepend_ligatures_on(feats: &[FontFeature]) -> Vec<FontFeature> {
     let mut out = Vec::with_capacity(feats.len() + LIGATURES_ON.len());
     for &lig in &LIGATURES_ON {
@@ -300,6 +305,7 @@ fn prepend_ligatures_on(feats: &[FontFeature]) -> Vec<FontFeature> {
 /// Pushes paragraph-default `StyleProperty::FontFeatures` onto Parley's `RangedBuilder`, layering
 /// explicit style/element features on top of `predicted_family_defaults` when present.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn push_default_features(
     b: &mut RangedBuilder<'_, Ink>,
     mono_style: bool,
@@ -357,6 +363,7 @@ pub(crate) fn mono_span_features<'a>(
 }
 
 /// Pushes resolved-run per-family feature overrides onto Parley's `RangedBuilder`.
+#[allow(dead_code)]
 pub(crate) fn push_family_overrides(
     b: &mut RangedBuilder<'_, Ink>,
     overrides: &[FamilyFeatureOverride],
@@ -378,14 +385,14 @@ pub(crate) fn push_family_overrides(
 fn resolve_face_family_features(
     map: &FamilyFeatureMap,
     aliases: &FamilyAliases,
-    collection: &mut Collection,
-    blob: &Blob<u8>,
+    collection: &Collection,
+    blob: &(impl BlobBytes + ?Sized),
     index: u32,
 ) -> Option<Rc<[([u8; 4], u16)]>> {
     if map.is_empty() {
         return None;
     }
-    let face = FontRef::from_index(blob.as_ref(), index).ok()?;
+    let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
     let ids = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::WWS_FAMILY_NAME, StringId::FAMILY_NAME];
     for id in ids {
         if let Some(name) = face.localized_strings(id).english_or_first() {
@@ -601,20 +608,20 @@ impl TextSystem {
     /// registered.
     pub(crate) fn face_family_features(
         &mut self,
-        blob: &Blob<u8>,
+        blob: &(impl BlobBytes + ?Sized),
         index: u32,
     ) -> Option<Rc<[([u8; 4], u16)]>> {
         if self.family_features.is_empty() {
             return None;
         }
-        let cache_key = (blob.id(), index);
+        let cache_key = (blob.blob_id(), index);
         if let Some(cached) = self.family_feature_blobs.get(&cache_key) {
             return cached.clone();
         }
         let resolved = resolve_face_family_features(
             &self.family_features,
             &self.family_aliases,
-            &mut self.font_cx.collection,
+            &self.fonts,
             blob,
             index,
         );
@@ -652,7 +659,7 @@ impl TextSystem {
             return cached.clone();
         }
         let font = self.primary_font(family, weight, italic);
-        let feats = font.and_then(|f| self.face_family_features(&f.blob, f.index));
+        let feats = font.and_then(|f| self.face_family_features(f.face.blob(), f.face.index()));
         let at_cap = self.primary_family_features.len() >= 256;
         match self.primary_family_features.entry(key) {
             std::collections::hash_map::Entry::Occupied(occ) => {
@@ -677,7 +684,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn family_feature_overrides(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         mono_style: bool,
         mono_spans: &SpanMap<()>,
@@ -702,7 +709,7 @@ impl TextSystem {
                     continue;
                 }
                 let font = run.font();
-                let actual_rc = self.face_family_features(&font.data, font.index);
+                let actual_rc = self.face_family_features(&font.blob, font.index);
                 let actual: &[([u8; 4], u16)] = actual_rc.as_deref().unwrap_or(&[]);
                 if simple {
                     if actual == pred {

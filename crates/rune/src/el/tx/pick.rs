@@ -1,11 +1,87 @@
-//! Presented-frame element picking, text hit-testing, line queries and virtual-list scroll anchor reads on [`Tx`].
+//! Presented-frame element picking, text hit-testing, line queries, virtual-list scroll anchor reads, and scroll-offset snapshots on [`Tx`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{AnchorReadFn, PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
 use crate::states::StateAccess;
 use crate::Tx;
+
+pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::Picked>, &mut Tx)>;
+pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Picked>, &mut Tx)>;
+pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
+pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
+pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
+pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
+pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
+pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
+pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
+pub(crate) type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::ScrollPos>, &mut Tx)>;
+
+#[derive(Clone)]
+pub(crate) enum PickRead {
+    Element {
+        within: Option<String>,
+        x: f32,
+        y: f32,
+        pick: crate::Pick,
+        f: Rc<std::cell::Cell<Option<PickFn>>>,
+    },
+    Stack {
+        within: Option<String>,
+        x: f32,
+        y: f32,
+        pick: crate::Pick,
+        f: Rc<std::cell::Cell<Option<PickStackFn>>>,
+    },
+    TextOffset {
+        key: String,
+        x: f32,
+        y: f32,
+        f: Rc<std::cell::Cell<Option<TextOffsetFn>>>,
+    },
+    TextLine {
+        key: String,
+        byte: usize,
+        f: Rc<std::cell::Cell<Option<TextLineFn>>>,
+    },
+    Elements {
+        f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
+    },
+    FrameDamage {
+        f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
+    },
+    Layout {
+        key: String,
+        f: Rc<std::cell::Cell<Option<LayoutReadFn>>>,
+    },
+    Presented {
+        key: String,
+        f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
+    },
+    RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
+    Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    ScrollOffset { key: String, f: Rc<std::cell::Cell<Option<ScrollOffsetReadFn>>> },
+    StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
+}
+
+impl std::fmt::Debug for PickRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Element { .. } => f.write_str("PickRead::Element"),
+            Self::Stack { .. } => f.write_str("PickRead::Stack"),
+            Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
+            Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
+            Self::Elements { .. } => f.write_str("PickRead::Elements"),
+            Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
+            Self::Layout { .. } => f.write_str("PickRead::Layout"),
+            Self::Presented { .. } => f.write_str("PickRead::Presented"),
+            Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
+            Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::ScrollOffset { .. } => f.write_str("PickRead::ScrollOffset"),
+            Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
+        }
+    }
+}
 
 impl Tx {
     /// Pick from the last presented frame, with the geometry and visibility rules of
@@ -82,6 +158,11 @@ impl Tx {
     #[inline(never)]
     fn push_read_anchor(&mut self, key: String, f: AnchorReadFn) {
         self.cold_mut().pick_reads.push(PickRead::Anchor { key, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_read_scroll_offset(&mut self, key: String, f: ScrollOffsetReadFn) {
+        self.cold_mut().pick_reads.push(PickRead::ScrollOffset { key, f: Rc::new(Cell::new(Some(f))) });
     }
 
     fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
@@ -380,6 +461,62 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<(String, f32)>, &mut Tx) + 'static,
     ) {
         self.push_read_anchor(list_key.into(), Box::new(move |s, anchor, tx| f(StateAccess::new(s), anchor, tx)));
+    }
+
+    /// Read the current scroll position ([`crate::ScrollPos`]) of the live scroll viewport named
+    /// `key` (a bare key, scoped key path, or a descendant inside one, symmetric with
+    /// [`Tx::scroll_to_y`](crate::Tx::scroll_to_y)).
+    ///
+    /// Runs `f` after this handler, before its view commit, with zero per-frame scroll cost and
+    /// without blocking `PoseOnly` retained-layer scrolling, so it captures an outgoing viewport's
+    /// scroll position before a tab or view switch unmounts it and runs synchronously inside
+    /// [`App::on_close`](crate::App::on_close) and [`App::on_quit`](crate::App::on_quit). The
+    /// snapshot carries `source: ScrollSource::None` (`offset`, `max`, `viewport`, `drawn`, and
+    /// `direction` match [`El::on_scroll_offset`](crate::El::on_scroll_offset)). `f` receives
+    /// `None` when `key` is missing, unmounted, exiting, or has no enclosing scroll viewport.
+    /// Call [`Tx::live_only`] inside `f` when nothing the view reads changed so the read does not
+    /// trigger a view commit. Queries queued by `f` itself wait until the next frame.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, ScrollPos, ScrollSpec, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { pos: Option<ScrollPos> }
+    ///
+    /// fn view(_: &State, _: &mut Cx<State>) -> El {
+    ///     col().key("scroll").size(120.0, 100.0).scroll(ScrollSpec { stick_bottom: false })
+    ///         .child(el().w_full().h(400.0))
+    /// }
+    ///
+    /// let mut rt = Runtime::new(State::default(), view, (120.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.read_scroll_offset("scroll", |s: &mut State, pos, _| s.pos = pos);
+    /// });
+    /// assert_eq!(rt.state.pos.unwrap().offset, [0.0, 55.0]);
+    /// ```
+    pub fn read_scroll_offset<S: 'static>(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<crate::ScrollPos>, &mut Tx) + 'static,
+    ) {
+        self.push_read_scroll_offset(key.into(), Box::new(move |s, pos, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, pos, tx); }
+        }));
+    }
+
+    /// [`Self::read_scroll_offset`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can read a scroll viewport's position without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_scroll_offset_erased(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(StateAccess<'_>, Option<crate::ScrollPos>, &mut Tx) + 'static,
+    ) {
+        self.push_read_scroll_offset(key.into(), Box::new(move |s, pos, tx| f(StateAccess::new(s), pos, tx)));
     }
 }
 

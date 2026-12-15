@@ -37,7 +37,7 @@ impl Measurement<'_> {
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
-            } else if slot.has_table_overflow() {
+            } else if slot.has_table_overflow() || slot.glide_layout().is_some() {
                 let mut n = Node::clone_moved(slot);
                 n.set_virtual_mount(false);
                 nodes.push(n);
@@ -154,6 +154,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,
@@ -274,22 +275,25 @@ impl Measurement<'_> {
             if list_idx.is_some_and(|i| nodes[i].hidden()) || scroll_idx.is_some_and(|i| nodes[i].hidden()) {
                 return false;
             }
-            self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
-                let (offset, pinned) = match (list_idx, scroll_idx) {
-                    (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
-                        nodes, li, si, self.motion, v, raw, held,
-                        virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
-                            tx: None,
-                            first: self.commits == 0,
-                            reduced_motion: self.reduced_motion,
-                            viewport: self.viewport,
-                        },
-                    ),
-                    _ => v.at(raw, held),
-                };
-                v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
-            })
+            let scroll = scroll_idx
+                .and_then(|si| self.scrolls.get(&nodes[si].id))
+                .or_else(|| self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)));
+            if scroll.is_none() && scroll_idx.is_none() { return false; }
+            let (raw, held) = scroll.map_or_else(
+                || (0.0, !v.horizontal && scroll_idx.and_then(|si| nodes[si].scroll).is_some_and(|sc| sc.stick_bottom)),
+                |s| if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) },
+            );
+            let (offset, pinned) = match (list_idx, scroll_idx) {
+                (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
+                    nodes, li, si, self.motion, v, raw, held,
+                    virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+                        tx: None, first: self.commits == 0,
+                        reduced_motion: self.reduced_motion, viewport: self.viewport,
+                    },
+                ),
+                _ => v.at(raw, held),
+            };
+            v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
                 && !node_idx_at(path, Node::virtual_items).is_some_and(|i| nodes[i].hidden())

@@ -13,7 +13,7 @@ use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -31,7 +31,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
         (Some(mode), _) => (
             !matches!(
                 mode,
-                wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+                rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
             ),
             Some(mode),
         ),
@@ -109,7 +109,7 @@ impl Host {
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
@@ -156,6 +156,7 @@ impl Host {
             open_as,
             macos_window,
             windows_window,
+            linux_window,
             transient,
             chrome,
             titlebar,
@@ -257,6 +258,7 @@ impl Host {
                 centered,
                 macos_window,
                 windows_window,
+                linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
                 system_chrome: crate::SystemChrome::default(),

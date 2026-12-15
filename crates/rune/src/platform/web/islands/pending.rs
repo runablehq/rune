@@ -41,7 +41,7 @@ pub(crate) struct PendingIsland {
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
     pub(super) control: Arc<IslandControl>,
-    pub(super) compositor_features: wgpu::Features,
+    pub(super) compositor_features: rune_gpu::Features,
     pub(super) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
@@ -110,7 +110,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let on_frame_encoded = app.on_frame_encoded.take();
     let on_gpu_fallback = app.on_gpu_fallback.take();
     let shared = app.shared.core.clone();
-    let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+    let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
     let dev_state_key = app
         .dev_state
@@ -170,6 +170,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     shared: Arc<SharedCore>,
 ) -> PendingIsland {
     let (state, defaults) = parent.sibling_blueprint();
+    let shared_typed = parent.shared_handle();
     let canvas_id = island.canvas_id.clone();
     let size = island.size;
     let fit_height = island.fit_content_height;
@@ -196,6 +197,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             live_wake,
             redraw_key,
         );
+        let sibling = sibling.with_shared(shared_typed);
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -241,7 +243,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         independent_shared: false,
         independent_quit_unmounts: false,
         control: handle.inner,
-        compositor_features: wgpu::Features::empty(),
+        compositor_features: rune_gpu::Features::empty(),
         extra_windows: Vec::new(),
         #[cfg(debug_assertions)]
         dev_state_key: None,
@@ -265,6 +267,7 @@ pub fn mount_island<S: 'static>(
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let app_handle = app.handle();
     let island_handle = IslandHandle::new(canvas_id.clone());
+    app_handle.shared.bind_web_island(&island_handle);
     app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;

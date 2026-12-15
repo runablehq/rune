@@ -15,6 +15,7 @@ pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod fx;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
@@ -25,6 +26,7 @@ pub mod languages;
 pub mod latest;
 pub mod lazy;
 pub mod live;
+pub mod locale;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
@@ -36,6 +38,7 @@ pub mod selector;
 pub mod shape;
 pub mod sync;
 pub mod task;
+pub mod text;
 pub mod theme;
 pub mod time;
 pub mod tok;
@@ -56,6 +59,7 @@ pub use color_matrix::ColorMatrix;
 #[doc(hidden)]
 pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
+pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
@@ -65,6 +69,11 @@ pub use hour_cycle::HourCycle;
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use locale::DateFieldFormat;
+pub use locale::DateOrder;
+pub use locale::DateSep;
+pub use locale::DecimalSymbols;
+pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
@@ -84,6 +93,7 @@ pub use shape::PathCommand;
 pub use shape::PathFallbackReason;
 pub use shape::RadialRadius;
 pub use shape::Shape;
+pub use text::Affinity;
 pub use theme::Theme;
 pub use time::LocalTime;
 pub use tok::Family;
@@ -101,10 +111,10 @@ pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLim
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Fast non-cryptographic hash map (`FxHashMap`) for runtime node ids and paths.
-pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub type HashMap<K, V> = fx::FxHashMap<K, V>;
 
 /// Fast non-cryptographic hash set (`FxHashSet`) for runtime node ids and paths.
-pub type HashSet<T> = rustc_hash::FxHashSet<T>;
+pub type HashSet<T> = fx::FxHashSet<T>;
 
 /// How a scope combines its contents. The completed scope still uses source-over on its parent
 /// unless that parent also requests additive composition.

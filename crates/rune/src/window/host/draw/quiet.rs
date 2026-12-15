@@ -398,7 +398,7 @@ impl WindowFrame<'_> {
             {
                 let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                     l.native.mode.handover().is_some(),
-                    l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                     l.native.under_alpha.is_refused(),
                 );
                 self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
@@ -749,7 +749,7 @@ pub(super) const fn desktop_quiet_redraw_eligible(
 pub(in crate::window::host) fn quiet_frame_unchanged(
     app: &dyn super::super::WindowApp,
     presented: Option<&Presented>,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     renderer_srgb: bool,
     looped: bool,
     animating: bool,
@@ -914,7 +914,7 @@ mod tests {
         use crate::window::surface::{FrameDecision, Presented, PresentedSurface};
         use crate::{Color, Env, GrowthSpec, Runtime, ScrollSpec, VirtualFill, col, el};
 
-        let keys: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        let keys: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
         let mut rt = Runtime::new(
             keys,
             |keys: &Vec<String>, _| {
@@ -925,13 +925,13 @@ mod tests {
                     .virtual_fill(VirtualFill::Budgeted)
                     .virtual_rows(
                         keys.len(),
-                        58.0,
+                        1.0,
                         |k: &Vec<String>, i| Cow::Borrowed(k[i].as_str()),
-                        |_: &Vec<String>, _| el().w_full().h(58.0).fill(Color::WHITE),
+                        |_: &Vec<String>, i| el().w_full().h(1.0).fill(if i % 2 == 0 { Color::WHITE } else { Color::BLACK }),
                     );
                 col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list)
             },
-            (640.0, 320.0),
+            (640.0, 20.0),
             Env::new(true, 1.0),
         );
         rt.set_live_visible(true);
@@ -939,14 +939,14 @@ mod tests {
         let srgb = rt.core().srgb_blend();
         assert!(quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb));
 
-        let cfg = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        let cfg = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width: 640,
-            height: 320,
-            present_mode: wgpu::PresentMode::Fifo,
+            height: 20,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         };
@@ -969,7 +969,7 @@ mod tests {
         );
 
         // Scrolling changes visible rows -> must immediately report changed and draw.
-        rt.wheel(100.0, 100.0, -60.0);
+        rt.wheel(100.0, 10.0, -5.0);
         rt.frame(1.0 / 60.0);
         assert!(
             !presented.as_ref().unwrap().unchanged_tick_surface_with(rt.core(), &cfg, surf, true),

@@ -39,6 +39,8 @@ const IDLE_BYTES: usize = 512 * 1024;
 const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
 const ENTRY_BYTES: usize = 1 << 20;
+/// Maximum glyphs one entry may hold (`ENTRY_BYTES / size_of::<Glyph>() = 32,768`).
+const MAX_ENTRY_GLYPHS: usize = ENTRY_BYTES / size_of::<Glyph>();
 /// Frames since last paint before soft trim (`GlyphCache::trim(false)`) evicts entries whose
 /// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
 const SOFT_TRIM_STALE_FRAMES: u64 = 120;
@@ -211,6 +213,14 @@ pub struct GlyphCache {
     /// Last `(inks, apple)` key parts observed in `glyphs_in_lines_cached` for O(1) `forget`.
     last_inks: u64,
     last_apple: u8,
+    /// Reusable scratch collections for `touch_text_layouts` so repeat `rest()` calls perform
+    /// zero temporary allocations.
+    touch_single: std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    touch_para_groups: HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    touch_newest: Vec<u64>,
+    touch_single_len: usize,
+    touch_para_groups_len: usize,
+    touch_newest_len: usize,
     /// Lines flattened out of Parley, a running count.
     #[doc(hidden)]
     pub flattened: u64,
@@ -231,7 +241,7 @@ struct SpareEntry {
 
 #[derive(Default)]
 struct Entry {
-    layout: Weak<Layout<Ink>>,
+    layout: Weak<BrokenParagraph>,
     inks: Vec<u8>,
     k: u32,
     /// Fast-path guard matching `Atlas::clock`; when unequal, per-page `page_gens` and
@@ -308,7 +318,7 @@ impl Glyph {
 
 impl Entry {
     fn size(&self) -> usize {
-        size_of::<Self>() + size_of::<Layout<Ink>>() + self.inks.capacity()
+        size_of::<Self>() + size_of::<BrokenParagraph>() + self.inks.capacity()
             + self.lines.capacity() * size_of::<(u32, u32)>()
             + self.glyphs.capacity() * size_of::<Glyph>()
             + self.faces.capacity() * size_of::<(Face, u32, u32)>()
@@ -364,7 +374,7 @@ impl Entry {
     /// Records line `i`'s glyphs, as [`TextSystem::glyphs_in_band`] walks them.
     /// Returns `false` if the entry's run table would exceed `MAX_FACE_IDX` faces (caller clears
     /// and re-flattens once for the visible band, or falls back directly if one band overflows).
-    fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) -> bool {
+    fn flatten(&mut self, layout: &BrokenParagraph, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) -> bool {
         let Some(line) = layout.get(i) else { return true };
         let start = self.glyphs.len() as u32;
         let faces_start = self.faces.len();
@@ -373,7 +383,7 @@ impl Entry {
         super::glyph_emit::line_glyph_bytes(&line, table);
         let mut gi = 0usize;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             if crate::is_hidden_size(glyph_run.run().font_size()) {
                 gi += glyph_run.glyphs().count();
                 continue;
@@ -386,7 +396,7 @@ impl Entry {
                 return false;
             };
             let face = Face::of(&glyph_run, coords);
-            let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
+            let shift_x = glyph_run.mono_shift_px();
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
@@ -418,7 +428,20 @@ impl GlyphCache {
             .map_or(0, Entry::size)
             .saturating_add(self.spare_ring_bytes)
             .saturating_add(spare_backing);
-        self.bytes.saturating_add(slack).saturating_add(spare)
+        let touch_scratch = self
+            .touch_single
+            .capacity()
+            .saturating_mul(size_of::<usize>() + 1)
+            .saturating_add(
+                self.touch_para_groups
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, u32)>() + 1),
+            )
+            .saturating_add(self.touch_newest.capacity().saturating_mul(size_of::<u64>()));
+        self.bytes
+            .saturating_add(slack)
+            .saturating_add(spare)
+            .saturating_add(touch_scratch)
     }
 
     #[inline]
@@ -435,7 +458,7 @@ impl GlyphCache {
     /// Immediately retires cached glyph entries for a superseded paragraph layout into the spare
     /// pool so the replacement paragraph flattens into existing buffers with zero allocs.
     /// Shared layouts (`Rc::strong_count > 1`) are skipped so surviving siblings keep their quads.
-    pub(crate) fn retire_superseded(&mut self, layout: &Rc<Layout<Ink>>) {
+    pub(crate) fn retire_superseded(&mut self, layout: &Rc<BrokenParagraph>) {
         if Rc::strong_count(layout) > 1 {
             return;
         }
@@ -445,7 +468,7 @@ impl GlyphCache {
     /// Drops `layout`'s entries in O(1) for the active `(inks, apple)` key (falling back to a
     /// scan only when additional weak handles remain), retiring their buffers into `spare_ring`
     /// and deferring `sync_gauge()` for batch eviction callers.
-    pub(crate) fn forget_deferred(&mut self, layout: &Rc<Layout<Ink>>) -> bool {
+    pub(crate) fn forget_deferred(&mut self, layout: &Rc<BrokenParagraph>) -> bool {
         if Rc::weak_count(layout) == 0 || self.entries.is_empty() {
             return false;
         }
@@ -476,7 +499,7 @@ impl GlyphCache {
 
     /// Drops `layout`'s entries, so a layout re-broken or recycled in place stays at its address
     /// (`Rc::make_mut` / `Rc::get_mut` require zero lingering weak references and zero ABA hits).
-    pub(crate) fn forget(&mut self, layout: &Rc<Layout<Ink>>) {
+    pub(crate) fn forget(&mut self, layout: &Rc<BrokenParagraph>) {
         if self.forget_deferred(layout) {
             self.sync_gauge();
         }
@@ -490,6 +513,12 @@ impl GlyphCache {
         self.spare_ring.clear();
         self.spare_ring.shrink_to_fit();
         self.spare_ring_bytes = 0;
+        self.touch_single.clear();
+        self.touch_para_groups.clear();
+        self.touch_newest.clear();
+        self.touch_single_len = 0;
+        self.touch_para_groups_len = 0;
+        self.touch_newest_len = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -501,6 +530,12 @@ impl GlyphCache {
         self.spare_frame = 0;
         self.spare_ring = VecDeque::new();
         self.spare_ring_bytes = 0;
+        self.touch_single = Default::default();
+        self.touch_para_groups = Default::default();
+        self.touch_newest = Vec::new();
+        self.touch_single_len = 0;
+        self.touch_para_groups_len = 0;
+        self.touch_newest_len = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -592,6 +627,10 @@ mod tests;
 #[cfg(test)]
 #[path = "glyph_cache_trim_tests.rs"]
 mod trim_tests;
+
+#[cfg(test)]
+#[path = "glyph_cache/admission_tests.rs"]
+mod admission_tests;
 #[cfg(test)]
 mod spare_ring_tests {
     use super::*;
@@ -605,7 +644,7 @@ mod spare_ring_tests {
         let mut out = Vec::new();
 
         // Populate 4 distinct painted layouts in GlyphCache.
-        let olds: Vec<Rc<Layout<Ink>>> = (0..4)
+        let olds: Vec<Rc<BrokenParagraph>> = (0..4)
             .map(|i| {
                 let s = format!("Superseded paragraph {i} with enough glyphs to reserve capacity.");
                 let l = Rc::new((*ts.layout_rich(&s, &[], style, 2.0, None)).clone());
@@ -638,7 +677,7 @@ mod spare_ring_tests {
         assert_eq!(ts.glyph_cache.spare_ring.len(), 4, "spares retired before paint must survive begin_frame");
 
         // Paint 4 new shorter layouts: each pops from spare_ring and reuses the existing Vec capacity.
-        let news: Vec<Rc<Layout<Ink>>> = (0..4)
+        let news: Vec<Rc<BrokenParagraph>> = (0..4)
             .map(|i| {
                 let s = format!("New {i}");
                 let l = Rc::new((*ts.layout_rich(&s, &[], style, 2.0, None)).clone());

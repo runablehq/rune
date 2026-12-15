@@ -9,7 +9,7 @@ mod invalidation;
 mod records;
 
 pub(super) use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
-pub(super) use records::unmark_after;
+pub(super) use records::{classify_unfit_node, unmark_after};
 
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
@@ -345,6 +345,33 @@ impl PaintKeep {
     #[inline]
     pub(in crate::runtime) fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
 
+    #[inline]
+    pub(in crate::runtime) fn on_identity_nodes_gen(&mut self, before_gen: u64, after_gen: u64) {
+        if before_gen == after_gen { return; }
+        if self.cur_nodes_gen == Some(before_gen) { self.cur_nodes_gen = Some(after_gen); }
+        if self.end_nodes_gen == Some(before_gen) { self.end_nodes_gen = Some(after_gen); }
+        if let Some((g, _, _)) = &mut self.fits_stamp && *g == before_gen { *g = after_gen; }
+        if self.same_topo.valid {
+            if self.same_topo.base_gen == before_gen { self.same_topo.base_gen = after_gen; }
+            if self.same_topo.to_gen == before_gen { self.same_topo.to_gen = after_gen; }
+            if self.same_topo.clean_from_gen == before_gen { self.same_topo.clean_from_gen = after_gen; }
+        }
+    }
+
+    /// Returns `Some(has_unboxed)` when `PaintKeep` has recorded shift flags for `idx` at
+    /// `nodes_gen`, or `None` on a cold generation before those flags have been recorded.
+    #[inline]
+    pub(in crate::runtime::paint) fn recorded_unboxed_shape(&self, idx: usize, nodes_gen: u64) -> Option<bool> {
+        let rec = if self.cur_nodes_gen == Some(nodes_gen) {
+            self.shift.get(idx)
+        } else if self.prev_nodes_gen == Some(nodes_gen) {
+            self.prev_shift.get(idx)
+        } else {
+            None
+        };
+        rec.map(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn note_same_id_topo(
         &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
@@ -592,7 +619,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
-            && c.matched.is_none()
             && c.retained_layer.is_none()
             && !c.help_open
     });
@@ -600,7 +626,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
-            && vc.effect.is_none()
+            && vc.effect.is_none_or(|e| !e.backdrop_bounded)
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
@@ -616,7 +642,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
         && !n.scale_track()
-        && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok
         && text_cold_ok

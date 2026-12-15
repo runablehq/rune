@@ -105,7 +105,7 @@ fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectio
         None,
         false,
     );
-    sec_actual.pinned_header = Some(0);
+    sec_actual.pinned_headers = crate::el::virtual_list::PinnedHeaders::one(0);
     sec_actual.range = 6..15;
     let mut sec_expected = sec_actual.clone();
     let sec_items: Vec<(Option<String>, f32, bool)> = sec_actual
@@ -320,10 +320,10 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
 
     // 3. Single-list resize updates measured viewport and mounted rows identically to a fresh runtime.
-    ert.set_viewport((800.0, 480.0), 1.0);
+    ert.set_viewport((800.0, 800.0), 1.0);
     ert.frame(2.0 / 60.0);
     ert.frame(3.0 / 60.0);
-    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 480.0), Env::new(true, 1.0));
+    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 800.0), Env::new(true, 1.0));
     fresh_ert.frame(0.0);
     fresh_ert.frame(1.0 / 60.0);
     let resized_rows: Vec<_> = ert
@@ -342,4 +342,95 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         .collect();
     assert!(resized_rows.len() > 10, "resized viewport must mount > 10 rows");
     assert_eq!(resized_rows, fresh_rows, "single-list resize must match freshly mounted rows & rects");
+}
+#[test]
+fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
+    use std::borrow::Cow;
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, row, text};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("vr-{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 280.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+
+    // Resize from 280 -> 420 pt: mounted rows (0..30 = 840 pt) strictly cover the 420 pt viewport
+    // (`viewport_uncovered == false`), while crossing the overscan threshold (`needs_window == true`),
+    // so only `windows_move_excluding` can force the Relayout -> Rebuild fallback when `scrolls` is empty.
+    rt.core_mut().scroll.scrolls.clear();
+    let before_count = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .count();
+    assert!(
+        (before_count as f32) * 28.0 > 420.0,
+        "420 pt resized viewport must remain strictly covered by mounted rows ({before_count} * 28 pt)"
+    );
+    {
+        let mut probe = rt.core().commit.virtuals.values().next().unwrap().clone();
+        probe.viewport = 420.0;
+        assert!(!probe.viewport_uncovered(0.0, false), "resized viewport must stay covered");
+        assert!(probe.needs_window(0.0, false), "resized viewport must cross overscan edge");
+    }
+    rt.set_viewport((400.0, 420.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    let immediate_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    while rt.frame(1.0 / 60.0) {}
+
+    let mut fresh = Runtime::new((), view, (400.0, 420.0), Env::new(true, 1.0));
+    fresh.frame(0.0);
+    while fresh.frame(1.0 / 60.0) {}
+
+    let resized_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    let fresh_rows: Vec<_> = fresh
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    assert_eq!(
+        immediate_rows, fresh_rows,
+        "viewport-resize rebuild must mount full visible + overscan window immediately on the resize frame"
+    );
+    assert!(
+        resized_rows.len() > before_count,
+        "resizing unscrolled virtual viewport must expand mounted rows ({before_count} -> {})",
+        resized_rows.len()
+    );
+    assert_eq!(resized_rows, fresh_rows);
 }
