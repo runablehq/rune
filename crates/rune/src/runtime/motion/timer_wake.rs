@@ -73,6 +73,8 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// `on_visible_rows*` follow-up commits run in the current `frame_step` (capped at `layout_read::PASSES`).
+    pub(in crate::runtime) visible_rows_followups: u8,
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
@@ -99,6 +101,7 @@ impl FrameState {
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
+            visible_rows_followups: 0,
             compositor_redraw: false,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,
@@ -755,7 +758,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || self.host.keyboard_inset_animating() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || (self.time_scale.is_finite() && self.time_scale > 0.0 && self.host.keyboard_inset_animating()) { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }

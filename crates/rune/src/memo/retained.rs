@@ -33,7 +33,7 @@ mod registry;
 #[cfg(test)]
 pub(crate) use hub::MAX_CLEANUPS_PER_MOUNT;
 pub(crate) use hub::RegionHub;
-pub(crate) use registry::{EnvStamp, RetainedRegistry, StagedRegion};
+pub(crate) use registry::{EnvStamp, RetainedNodeFlags, RetainedRegistry, StagedRegion};
 use crate::states::{StatesRef, downcast_ref};
 
 pub(super) static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
@@ -334,7 +334,7 @@ impl fmt::Debug for RetainedRegion {
 impl RetainedRegion {
     /// Creates a new unmounted [`RetainedRegion`] handle with a unique monotonic id.
     pub fn new() -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self { hub: Arc::new(RegionHub::new()) }
     }
 

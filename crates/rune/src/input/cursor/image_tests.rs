@@ -147,14 +147,28 @@ fn decode_reports_missing_png_feature() {
 
 #[cfg(all(target_os = "macos", feature = "png"))]
 #[test]
+#[allow(unsafe_code)]
 fn a_macos_image_cursor_is_sized_in_points() {
+    use rune_objc::app_kit::{NSImage, NSImageRep};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{NSPoint, Retained, msg_send};
+
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();
     let cursor = crate::platform::macos::cursor::ns_cursor(&d).unwrap();
-    let image = cursor.image();
+    // SAFETY: `cursor` is a live `NSCursor`; `image` and `hotSpot` are standard getters.
+    let (image_raw, hot): (*mut NSImage, NSPoint) =
+        unsafe { (msg_send![&*cursor, image], msg_send![&*cursor, hotSpot]) };
+    // SAFETY: retains the `+0` `NSImage *` returned by `-[NSCursor image]`.
+    let image = unsafe { Retained::retain_raw(image_raw) }.expect("NSCursor image");
     let size = image.size();
-    let hot = cursor.hotSpot();
-    let rep = image.representations().firstObject().unwrap();
-    let pixels = (rep.pixelsWide(), rep.pixelsHigh());
+    // SAFETY: `image` is a live `NSImage`; `representations` returns a `+0` `NSArray *`.
+    let reps_raw: *mut NSArray = unsafe { msg_send![&*image, representations] };
+    // SAFETY: retains the `+0` `NSArray *` returned by `-[NSImage representations]`.
+    let reps = unsafe { Retained::retain_raw(reps_raw) }.expect("NSImage representations");
+    let rep_obj = reps.object_at_index(0).unwrap();
+    // SAFETY: `-[NSImage representations]` holds `NSImageRep` instances.
+    let rep = unsafe { rep_obj.cast::<NSImageRep>() };
+    let pixels = (rep.pixels_wide(), rep.pixels_high());
     println!("NSCursor image {}×{} pt, bitmap {}×{} px, hot spot ({}, {}) pt", size.width, size.height, pixels.0, pixels.1, hot.x, hot.y);
     assert_eq!((size.width, size.height), (32.0, 20.0), "points, not pixels");
     assert_eq!(pixels, (64, 40), "the 2x pixels stay");
@@ -170,8 +184,10 @@ fn macos_resize_cursors_resolve_distinct_nscursors() {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_resize_cursors_resolve_distinct_nscursors_on_main(mtm: objc2::MainThreadMarker) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+#[allow(unsafe_code)]
+fn macos_resize_cursors_resolve_distinct_nscursors_on_main(_mtm: crate::testing::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -186,7 +202,7 @@ fn macos_resize_cursors_resolve_distinct_nscursors_on_main(mtm: objc2::MainThrea
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -226,10 +242,12 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
 /// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
 /// initialized on the main thread; `on_main` runs this body there.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
-    mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
     let resolved: Vec<_> = kinds
         .iter()
@@ -240,7 +258,7 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -252,8 +270,10 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(mtm: objc2::MainThreadMarker) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+#[allow(unsafe_code)]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(_mtm: crate::testing::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
             crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),

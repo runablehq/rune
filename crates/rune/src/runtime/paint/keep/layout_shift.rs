@@ -6,7 +6,7 @@ use crate::runtime::paint::build::pose;
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 use crate::runtime::rect::intersect;
 
-mod offscreen;
+pub(super) mod offscreen;
 mod outline;
 mod slack_text;
 #[cfg(test)]
@@ -440,6 +440,8 @@ fn plan_layout_shift(
                         out_sp = eval_node_snap_xy_rigid(rt, n, &p, cur_r_x, drawn_to_rx(old_drawn, s), cur_r_y, drawn_to_ry(old_drawn, s), out_sp, ent_sp, steps, k.prev_shift[old_j].flags, ddx_px, ddy_px)?;
                     }
                 }
+            } else if rt.paint.pixel_snap.node_gliding(n.id) || out_sp.is_some() {
+                return None;
             }
             if j + 1 < end && rt.tree.nodes[j + 1].parent() == Some(j) {
                 if depth >= MAX_STACK_DEPTH { return None; }
@@ -567,6 +569,7 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
     let closed = k.recs[child];
     if !closed.keep() { k.recs[parent].set_keep(false); }
     if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
+    if closed.has_marker() { k.recs[parent].set_has_marker(true); }
     shift::fold_into_parent(nodes, &mut k.shift, closed, child, parent);
 }
 

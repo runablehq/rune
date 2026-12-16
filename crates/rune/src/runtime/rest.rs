@@ -6,12 +6,12 @@ mod companion;
 mod overscan;
 mod residency;
 pub(in crate::runtime) use companion::CompanionStore;
-use companion::{run_thread_rest_hooks, run_thread_trim_hooks};
 pub use companion::{
-    is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
-    runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
+    is_live_commit, runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
 };
-pub(crate) use overscan::hash_usable_cap;
+pub(crate) use rune_core::rest_hooks::hash_usable_cap;
+use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
+pub use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -310,7 +310,7 @@ impl RuntimeCore {
     /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
     fn prune_path_ids_if_needed(&mut self) {
         let already_pruned = !self.tree.parked_paths_exact
-            && self.commit.memo.parked.parked_id_count() == 0
+            && self.commit.memo_reuse.parked.parked_id_count() == 0
             && self.tree.retired_paths.is_empty()
             && self.tree.path_ids.len()
                 == self
@@ -328,7 +328,7 @@ impl RuntimeCore {
                 })
             });
         if already_pruned {
-            self.commit.memo.parked.mark_path_ids_pruned();
+            self.commit.memo_reuse.parked.mark_path_ids_pruned();
             self.tree.retired_paths = Vec::new();
             types::NodePath::without_retired_tracking(types::NodePath::clear_retired);
             return;
@@ -360,7 +360,9 @@ impl RuntimeCore {
         self.tree.rest(drop_spare, Some(&self.commit.memo));
         self.evict_offscreen_text(text_fill::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
         self.text.trim_unused();
-        self.images.trim_unused();
+        if rune_core::render_used::image_used() {
+            self.images.trim_unused();
+        }
         self.motion.rest(&self.tree.node_index);
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
@@ -402,7 +404,9 @@ impl RuntimeCore {
             self.paint.fast.invalidate_idle();
             self.invalidate();
         }
-        self.images.trim_unused();
+        if rune_core::render_used::image_used() {
+            self.images.trim_unused();
+        }
         self.motion.rest(&self.tree.node_index);
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
@@ -447,10 +451,12 @@ impl RuntimeCore {
         if critical || unseen {
             self.text.flush_retired_paragraphs();
         }
-        if !unseen { self.classify_settled_image_visibility(); }
-        let pinned = self.element_shader_pinned_rects();
-        let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));
-        self.finish_compacted_image_moves(&moved);
+        if rune_core::render_used::image_used() {
+            if !unseen { self.classify_settled_image_visibility(); }
+            let pinned = self.element_shader_pinned_rects();
+            let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));
+            self.finish_compacted_image_moves(&moved);
+        }
     }
 
     /// Invalidates `UploadPrefixTracker` after a visible-only quiet settlement.
@@ -485,15 +491,17 @@ impl RuntimeCore {
             self.invalidate();
         }
         self.trim_idle_node_paragraphs();
-        if unseen_budgeted {
-            self.images.rest_unseen();
-        } else {
-            self.classify_settled_image_visibility();
-            let pinned = self.element_shader_pinned_rects();
-            let moved = self.images.rest_with_moves_pinned_quiet(|page, rect| {
-                slot_overlaps_pinned(page, rect, &pinned)
-            });
-            self.finish_compacted_image_moves(&moved);
+        if rune_core::render_used::image_used() {
+            if unseen_budgeted {
+                self.images.rest_unseen();
+            } else {
+                self.classify_settled_image_visibility();
+                let pinned = self.element_shader_pinned_rects();
+                let moved = self.images.rest_with_moves_pinned_quiet(|page, rect| {
+                    slot_overlaps_pinned(page, rect, &pinned)
+                });
+                self.finish_compacted_image_moves(&moved);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.rest_rewind();
@@ -521,7 +529,7 @@ impl RuntimeCore {
 
     /// Fast post-`on_rest` image atlas sweep used after unseen `GiveBackAll` (`all == true`).
     pub(crate) fn sweep_images_after_on_rest(&mut self, unseen_budgeted: bool) {
-        if self.images.pages.is_empty() { return; }
+        if !rune_core::render_used::image_used() || self.images.pages.is_empty() { return; }
         if unseen_budgeted { self.images.rest_unseen(); return; }
         self.classify_settled_image_visibility();
         let pinned = self.element_shader_pinned_rects();

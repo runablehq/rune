@@ -116,7 +116,7 @@ impl GridRow {
     }
 
     fn new_inner(content: super::TextStr, spans: Vec<Span>, style: TextStyle) -> GridRow {
-        crate::runtime::hooks::register_grid();
+        crate::el::used::mark_grid();
         let mut line = TextSpec::new(content);
         if !spans.is_empty() {
             let flat = if super::spans_already_flat(&spans) {
@@ -192,7 +192,7 @@ impl GridRow {
     /// Vector strokes and fills over the text, in the row's points (box drawing, curly and
     /// double underlines, strikethrough).
     pub fn shape(mut self, shape: Shape) -> GridRow {
-        crate::runtime::hooks::register_vector();
+        crate::el::used::mark_vector();
         self.over = (!shape.is_empty()).then_some(shape);
         self
     }
@@ -235,7 +235,7 @@ pub(crate) struct Grid {
 }
 
 impl GridRow {
-    fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+    fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.line.retained_bytes(seen).saturating_sub(std::mem::size_of::<TextSpec>()))
             .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<GridCell>()))
@@ -270,7 +270,7 @@ impl Grid {
     /// (excluding the enclosing `Rc` header).
     pub(crate) fn retained_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
-        let mut seen = crate::runtime::HashSet::default();
+        let mut seen = rune_core::HashSet::default();
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.rows.capacity().saturating_mul(std::mem::size_of::<Rc<GridRow>>()));
         for row in &self.rows {
@@ -289,7 +289,7 @@ impl Grid {
 /// height are clipped by it as any content is. Accessibility reads it as a terminal with a
 /// text line per row, each ending in a line break unless it [wraps](GridRow::wraps) on.
 pub fn grid(cols: u16, cell_w: f32, cell_h: f32, rows: Vec<Rc<GridRow>>) -> El {
-    crate::runtime::hooks::register_grid();
+    crate::el::used::mark_grid();
     let mut e = base(FlexDirection::Row);
     e.vis.cold_mut().grid = Some(Rc::new(Grid { cols, cell: [cell_w, cell_h], rows, caret: None }));
     e.set_role_name("terminal");
@@ -301,7 +301,7 @@ impl El {
     /// caret: it reads the character there and moves from it by character, word and line. It
     /// draws nothing; leave it unset while the program hides its cursor.
     pub fn grid_caret(mut self, col: u16, row: u16) -> Self {
-        crate::runtime::hooks::register_grid();
+        crate::el::used::mark_grid();
         if let Some(g) = self.vis.cold_mut().grid.as_mut().and_then(Rc::get_mut) {
             g.caret = Some((col, row));
         }

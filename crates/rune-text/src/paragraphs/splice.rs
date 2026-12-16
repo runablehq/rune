@@ -170,10 +170,15 @@ impl TextSystem {
         } else {
             None
         };
-        let probe_runs = probe_ascii.as_deref().map(|m| Runs {
-            ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None,
-            fixed_wrap: (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten(),
-        });
+        let mut wrap_stage = lazy::WrapStage::for_existing(
+            prev_ref.lazy.as_deref().filter(|_| prev_ref.shaped_epoch.get() == epoch_start).and_then(|lz| lz.wrap_cache.as_ref()),
+            None,
+        );
+        let has_probe_runs = probe_ascii.is_some();
+        let probe_runs = if let Some(m) = probe_ascii.as_deref() {
+            let fixed_wrap = (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+            Some(Runs { ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None, fixed_wrap, wrap_stage: fixed_wrap.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+        } else { None };
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, probe_runs, &mut self.line_scan, &mut dirty_found);
@@ -246,7 +251,7 @@ impl TextSystem {
         } else {
             old_mid.iter().filter(|p| !p.is_shaped()).count()
         };
-        let new_mid_waiting = if probe_runs.is_some() {
+        let new_mid_waiting = if has_probe_runs {
             dirty_found.iter().filter(|f| f.5.is_some()).count()
         } else {
             0
@@ -453,7 +458,7 @@ impl TextSystem {
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
-                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(words, &spans_vec, style) };
+                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
                         let l = self.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
@@ -729,39 +734,16 @@ impl TextSystem {
         let new_id = types::ParagraphLayoutId::next();
         let next_lazy = finish_spliced_lazy(
             SplicedLazyCtx {
-                spec,
-                scale,
-                whole,
-                cache_key,
-                style_key,
-                forced,
-                start_flow,
-                layout_spans,
-                layout_disjoint,
-                last_paragraphs: self.last_paragraphs.as_deref(),
-                prev_id,
-                new_id,
-                prev_para_len,
-                new_para_len: paragraphs.len(),
-                old_len,
-                prev_was_settled,
-                prev_has_shaped,
-                old_mid_all_shaped,
-                prev_cost_units,
-                prev_cost_shaped,
-                old_mid_shaped_bytes,
-                old_mid_shaped_count,
-                new_mid_shaped_bytes,
-                new_mid_shaped_count,
-                mid_has_blank,
-                any_tail_rebroken,
-                still_waiting,
-                next_waiting, new_mid_has_fw,
+                spec, scale, max_width, whole, cache_key, style_key, forced, start_flow,
+                layout_spans, layout_disjoint, last_paragraphs: self.last_paragraphs.as_deref(),
+                prev_id, new_id, prev_para_len, new_para_len: paragraphs.len(), old_len,
+                prev_was_settled, prev_has_shaped, old_mid_all_shaped, prev_cost_units,
+                prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
+                new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,
+                new_mid_has_fw, allow_fw, wrap_edit: (at, t_old, t_new), epoch_start, stamped_epoch,
+                family_features_hash: self.family_features_hash,
             },
-            &keyed,
-            prev_lazy_rc,
-            verified_lazy_content,
-            probe_ascii,
+            &keyed, prev_lazy_rc, verified_lazy_content, probe_ascii, wrap_stage,
         );
         SpliceOutcome::Spliced(ParagraphLayout {
             id: new_id,

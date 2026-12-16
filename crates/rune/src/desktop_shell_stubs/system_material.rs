@@ -4,20 +4,23 @@
 //! `CAMetalLayer` Core Animation transaction synchronization (`PresentFlag`, launch, window move,
 //! live resize with `NSWindowDidEndLiveResizeNotification` teardown, and synchronous resize).
 
-#![allow(dead_code)]
+#![allow(dead_code, unsafe_code)]
 
 use std::cell::Cell;
+use std::ptr;
 use std::rc::Rc;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use rune_objc::{AnyObject, Retained, msg_send, objc_bool};
 
 use crate::system_material::{MaterialDraw, PresentFlag, live};
 
 #[inline]
 fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, objc2::Message::retain)
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
+        unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
+    })
+    .flatten()
 }
 
 pub(crate) struct Materials {
@@ -102,14 +105,13 @@ impl Materials {
             && let (Some(win), Some(metal)) =
                 (crate::platform::macos::ns_window(window), self.metal.as_ref())
         {
-            self.live_end = live::watch_live_end(&win, metal, self.flag.clone());
+            self.live_end = live::watch_live_end(win.as_any_object(), metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) {
             crate::platform::macos::present_with_transaction(surface, on);
         }
     }
 
-    #[allow(unsafe_code)]
     pub(crate) fn set_sync_resize(
         &mut self,
         surface: Option<&rune_gpu::Surface<'_>>,
@@ -124,7 +126,7 @@ impl Materials {
         } else if let Some(metal) = self.metal.as_deref() {
             // SAFETY: a live CAMetalLayer retained on the main thread.
             unsafe {
-                let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)];
+                let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(write)];
             }
         }
     }
@@ -179,7 +181,7 @@ impl Materials {
 
 impl Drop for Materials {
     fn drop(&mut self) {
-        if let Some(token) = &self.live_end {
+        if let Some(token) = self.live_end.as_deref() {
             live::unwatch_live_end(token);
         }
     }

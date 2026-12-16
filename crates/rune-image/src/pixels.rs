@@ -254,13 +254,14 @@ impl FrameInner {
 
 impl Drop for FrameInner {
     fn drop(&mut self) {
-        if crate::residency::gpu_budget_active() {
+        if rune_core::render_used::image_used() && crate::residency::gpu_budget_active() {
             crate::residency::on_source_dropped(self.source_id);
         }
     }
 }
 
 fn next_pixels_id() -> u64 {
+    rune_core::render_used::mark_image();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -651,6 +652,9 @@ impl Pixels {
     /// assert_eq!(pixels.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if !rune_core::render_used::image_used() {
+            return None;
+        }
         let (width, height, data) = {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())

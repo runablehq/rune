@@ -1,11 +1,10 @@
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
-use crate::ot::context::{
-    ContextFilter, ContextMatch, match_chain_context, match_context, nth_non_ignored,
-};
+use crate::ot::context::{ContextFilter, ContextMatch, match_chain_context, match_context};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::MAX_NESTING_DEPTH;
 use crate::ot::layout::{
@@ -56,25 +55,45 @@ impl<'a> Gpos<'a> {
         gdef: Option<&Gdef<'_>>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
+        prev_non_mark: &[u32],
         glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
     ) {
         let Some(header) = self.layout.lookup(lookup_idx) else {
             return;
         };
-        if header.subtable_count == 0 || glyphs.is_empty() {
+        if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
             return;
         }
         let mut pos = 0usize;
-        while pos < glyphs.len() {
+        while pos < glyphs.len() && *budget > 0 {
             if (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
                 || header.should_skip(gdef, glyphs[pos].gid)
             {
                 pos += 1;
                 continue;
             }
-            let filter = ContextFilter { mask: lookup_mask, syllable: glyphs[pos].syllable };
-            if let Some(next) = self.apply_at(&header, filter, pos, glyphs.len(), direction, gdef, ivs, coords, glyphs, budget, 0) {
+            // Per-syllable matching applies only to GSUB (matches HarfBuzz); allow cross-syllable GPOS.
+            let filter = ContextFilter {
+                mask: lookup_mask,
+                syllable: 0,
+            };
+            if let Some(next) = self.apply_at(
+                &header,
+                filter,
+                pos,
+                glyphs.len(),
+                direction,
+                gdef,
+                ivs,
+                coords,
+                prev_non_mark,
+                glyphs,
+                attach_stack,
+                budget,
+                0,
+            ) {
                 pos = next.max(pos + 1);
             } else {
                 pos += 1;
@@ -92,7 +111,9 @@ impl<'a> Gpos<'a> {
         gdef: Option<&Gdef<'_>>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
+        prev_non_mark: &[u32],
         glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
         depth: usize,
     ) -> Option<usize> {
@@ -103,24 +124,76 @@ impl<'a> Gpos<'a> {
             return None;
         }
         for s in 0..header.subtable_count as usize {
+            if *budget == 0 {
+                break;
+            }
+            // Charge every attempted subtable so aliased or non-matching subtable lists stay bounded.
+            *budget = budget.saturating_sub(1);
             let Some((kind, sub)) = header.subtable(s, GPOS_EXTENSION) else {
                 continue;
             };
             let next = match kind {
                 GPOS_SINGLE => apply_single(sub, pos, ivs, coords, glyphs),
                 GPOS_PAIR => apply_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs),
-                GPOS_CURSIVE => apply_cursive(sub, pos, limit, direction, gdef, header, ivs, coords, glyphs),
-                GPOS_MARK_TO_BASE => apply_mark_to_base(sub, pos, gdef, ivs, coords, glyphs),
-                GPOS_MARK_TO_LIG => apply_mark_to_lig(sub, pos, gdef, ivs, coords, glyphs),
-                GPOS_MARK_TO_MARK => apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs),
-                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, filter, gdef, header)
-                    .map(|m| self.apply_context(m, filter, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
-                GPOS_CHAIN_CONTEXT => match_chain_context(sub, glyphs, pos, limit, filter, gdef, header)
-                    .map(|m| self.apply_context(m, filter, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
+                GPOS_CURSIVE => apply_cursive(
+                    sub,
+                    pos,
+                    limit,
+                    direction,
+                    gdef,
+                    header,
+                    ivs,
+                    coords,
+                    glyphs,
+                    attach_stack,
+                    budget,
+                ),
+                GPOS_MARK_TO_BASE => {
+                    apply_mark_to_base(sub, pos, gdef, ivs, coords, prev_non_mark, glyphs)
+                }
+                GPOS_MARK_TO_LIG => {
+                    apply_mark_to_lig(sub, pos, gdef, ivs, coords, prev_non_mark, glyphs)
+                }
+                GPOS_MARK_TO_MARK => {
+                    apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs)
+                }
+                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, filter, gdef, header).map(
+                    |m| {
+                        self.apply_context(
+                            m,
+                            filter,
+                            direction,
+                            gdef,
+                            ivs,
+                            coords,
+                            prev_non_mark,
+                            glyphs,
+                            attach_stack,
+                            budget,
+                            depth,
+                        )
+                    },
+                ),
+                GPOS_CHAIN_CONTEXT => {
+                    match_chain_context(sub, glyphs, pos, limit, filter, gdef, header).map(|m| {
+                        self.apply_context(
+                            m,
+                            filter,
+                            direction,
+                            gdef,
+                            ivs,
+                            coords,
+                            prev_non_mark,
+                            glyphs,
+                            attach_stack,
+                            budget,
+                            depth,
+                        )
+                    })
+                }
                 _ => None,
             };
             if next.is_some() {
-                *budget = budget.saturating_sub(1);
                 return next;
             }
         }
@@ -131,30 +204,37 @@ impl<'a> Gpos<'a> {
         &self,
         matched: ContextMatch<'a>,
         filter: ContextFilter,
-        pos: usize,
         direction: Direction,
-        outer: &LookupHeader<'a>,
         gdef: Option<&Gdef<'_>>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
+        prev_non_mark: &[u32],
         glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
         depth: usize,
     ) -> usize {
         for i in 0..matched.count {
+            if *budget == 0 {
+                break;
+            }
+            // Charge every attempted record before validation so malformed records stay bounded.
+            *budget -= 1;
             let Some(seq_idx) = u16_at(matched.records, i * 4).map(|v| v as usize) else {
                 break;
             };
             let Some(lookup_idx) = u16_at(matched.records, i * 4 + 2) else {
                 break;
             };
-            let Some(target) = nth_non_ignored(glyphs, pos, matched.match_end, seq_idx, gdef, outer) else {
+            if seq_idx >= matched.match_count {
                 continue;
-            };
+            }
+            let target = matched.positions[seq_idx] as usize;
             let Some(inner) = self.layout.lookup(lookup_idx) else {
                 continue;
             };
             if target >= glyphs.len()
+                || target >= matched.match_end
                 || !filter.matches(glyphs[target])
                 || inner.should_skip(gdef, glyphs[target].gid)
             {
@@ -169,7 +249,9 @@ impl<'a> Gpos<'a> {
                 gdef,
                 ivs,
                 coords,
+                prev_non_mark,
                 glyphs,
+                attach_stack,
                 budget,
                 depth + 1,
             );
@@ -267,7 +349,11 @@ fn apply_pair(
                 return None;
             }
             let cell = sz1.checked_add(sz2)?;
-            let off = 16usize.checked_add(c1.checked_mul(c2_count)?.checked_add(c2)?.checked_mul(cell)?)?;
+            let off = 16usize.checked_add(
+                c1.checked_mul(c2_count)?
+                    .checked_add(c2)?
+                    .checked_mul(cell)?,
+            )?;
             if off.checked_add(cell)? > sub.len() {
                 return None;
             }
@@ -279,17 +365,16 @@ fn apply_pair(
     }
 }
 
-fn apply_cursive(
+fn read_cursive_pair(
     sub: &[u8],
     pos: usize,
     limit: usize,
-    direction: Direction,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
     ivs: Option<ItemVariationStore<'_>>,
     coords: &[F2Dot14],
-    glyphs: &mut [GlyphInfo],
-) -> Option<usize> {
+    glyphs: &[GlyphInfo],
+) -> Option<(usize, (f32, f32), (f32, f32))> {
     if u16_at(sub, 0) != Some(1) {
         return None;
     }
@@ -303,6 +388,27 @@ fn apply_cursive(
     }
     let exit = read_anchor(sub, u16_at(sub, 6 + idx1 * 4 + 2)?, ivs, coords)?;
     let entry = read_anchor(sub, u16_at(sub, 6 + idx2 * 4)?, ivs, coords)?;
+    Some((second, exit, entry))
+}
+
+fn apply_cursive(
+    sub: &[u8],
+    pos: usize,
+    limit: usize,
+    direction: Direction,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+    attach_stack: &mut Vec<(u32, u32, i32)>,
+    budget: &mut usize,
+) -> Option<usize> {
+    let Some((second, exit, entry)) =
+        read_cursive_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs)
+    else {
+        return None;
+    };
 
     // Horizontal advance/offset adjustment matches HarfBuzz `CursivePosFormat1::apply`.
     match direction {
@@ -327,33 +433,45 @@ fn apply_cursive(
         core::mem::swap(&mut child, &mut parent);
         y_offset = -y_offset;
     }
-    reverse_cursive_minor_offset(glyphs, child, parent, 0);
-    let chain = parent as i32 - child as i32;
-    glyphs[child].attach_type = ATTACH_CURSIVE;
-    glyphs[child].attach_chain = chain;
-    glyphs[child].y_offset = y_offset;
-    if glyphs[parent].attach_type == ATTACH_CURSIVE && glyphs[parent].attach_chain == -chain {
-        glyphs[parent].attach_type = ATTACH_NONE;
-        glyphs[parent].attach_chain = 0;
-        glyphs[parent].y_offset = 0.0;
+    if reverse_cursive_minor_offset(glyphs, child, parent, attach_stack, budget) {
+        let chain = parent as i32 - child as i32;
+        glyphs[child].attach_type = ATTACH_CURSIVE;
+        glyphs[child].attach_chain = chain;
+        glyphs[child].y_offset = y_offset;
+        if glyphs[parent].attach_type == ATTACH_CURSIVE && glyphs[parent].attach_chain == -chain {
+            glyphs[parent].attach_type = ATTACH_NONE;
+            glyphs[parent].attach_chain = 0;
+            glyphs[parent].y_offset = 0.0;
+        }
     }
     Some(pos + 1)
 }
 
-fn find_preceding_base(glyphs: &[GlyphInfo], pos: usize, gdef: Option<&Gdef<'_>>, want: GlyphClass) -> Option<usize> {
-    let mut i = pos;
-    while i > 0 {
-        i -= 1;
-        let cls = gdef.map_or(GlyphClass::Unclassified, |g| g.glyph_class(glyphs[i].gid));
-        if cls == GlyphClass::Mark {
-            continue;
-        }
-        return (cls == want || cls == GlyphClass::Unclassified).then_some(i);
+#[inline]
+fn find_preceding_base(
+    glyphs: &[GlyphInfo],
+    prev_non_mark: &[u32],
+    pos: usize,
+    gdef: Option<&Gdef<'_>>,
+    want: GlyphClass,
+) -> Option<usize> {
+    let raw = *prev_non_mark.get(pos)?;
+    if raw == u32::MAX {
+        return None;
     }
-    None
+    let i = raw as usize;
+    let gid = glyphs.get(i)?.gid;
+    let cls = gdef.map_or(GlyphClass::Unclassified, |g| g.glyph_class(gid));
+    (cls == want || cls == GlyphClass::Unclassified).then_some(i)
 }
 
-fn attach_mark(glyphs: &mut [GlyphInfo], mark_idx: usize, base_idx: usize, base: (f32, f32), mark: (f32, f32)) {
+fn attach_mark(
+    glyphs: &mut [GlyphInfo],
+    mark_idx: usize,
+    base_idx: usize,
+    base: (f32, f32),
+    mark: (f32, f32),
+) {
     glyphs[mark_idx].x_offset = base.0 - mark.0;
     glyphs[mark_idx].y_offset = base.1 - mark.1;
     glyphs[mark_idx].attach_type = ATTACH_MARK;
@@ -366,14 +484,18 @@ fn apply_mark_to_base(
     gdef: Option<&Gdef<'_>>,
     ivs: Option<ItemVariationStore<'_>>,
     coords: &[F2Dot14],
+    prev_non_mark: &[u32],
     glyphs: &mut [GlyphInfo],
 ) -> Option<usize> {
     if u16_at(sub, 0) != Some(1) {
         return None;
     }
     let mark_idx = coverage_index(tail_at(sub, u16_at(sub, 2)? as usize)?, glyphs[pos].gid)?;
-    let base_pos = find_preceding_base(glyphs, pos, gdef, GlyphClass::Base)?;
-    let base_idx = coverage_index(tail_at(sub, u16_at(sub, 4)? as usize)?, glyphs[base_pos].gid)?;
+    let base_pos = find_preceding_base(glyphs, prev_non_mark, pos, gdef, GlyphClass::Base)?;
+    let base_idx = coverage_index(
+        tail_at(sub, u16_at(sub, 4)? as usize)?,
+        glyphs[base_pos].gid,
+    )?;
     let class_count = u16_at(sub, 6)? as usize;
     let mark_array = tail_at(sub, u16_at(sub, 8)? as usize)?;
     let base_array = tail_at(sub, u16_at(sub, 10)? as usize)?;
@@ -381,7 +503,12 @@ fn apply_mark_to_base(
     if mark_class >= class_count || base_idx >= u16_at(base_array, 0)? as usize {
         return None;
     }
-    let off = 2usize.checked_add(base_idx.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let off = 2usize.checked_add(
+        base_idx
+            .checked_mul(class_count)?
+            .checked_add(mark_class)?
+            .checked_mul(2)?,
+    )?;
     let base_anchor = read_anchor(base_array, u16_at(base_array, off)?, ivs, coords)?;
     attach_mark(glyphs, pos, base_pos, base_anchor, mark_anchor);
     Some(pos + 1)
@@ -393,13 +520,14 @@ fn apply_mark_to_lig(
     gdef: Option<&Gdef<'_>>,
     ivs: Option<ItemVariationStore<'_>>,
     coords: &[F2Dot14],
+    prev_non_mark: &[u32],
     glyphs: &mut [GlyphInfo],
 ) -> Option<usize> {
     if u16_at(sub, 0) != Some(1) {
         return None;
     }
     let mark_idx = coverage_index(tail_at(sub, u16_at(sub, 2)? as usize)?, glyphs[pos].gid)?;
-    let lig_pos = find_preceding_base(glyphs, pos, gdef, GlyphClass::Ligature)?;
+    let lig_pos = find_preceding_base(glyphs, prev_non_mark, pos, gdef, GlyphClass::Ligature)?;
     let lig_idx = coverage_index(tail_at(sub, u16_at(sub, 4)? as usize)?, glyphs[lig_pos].gid)?;
     let class_count = u16_at(sub, 6)? as usize;
     let mark_array = tail_at(sub, u16_at(sub, 8)? as usize)?;
@@ -419,7 +547,11 @@ fn apply_mark_to_lig(
     } else {
         comp_count - 1
     };
-    let off = 2usize.checked_add(comp.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let off = 2usize.checked_add(
+        comp.checked_mul(class_count)?
+            .checked_add(mark_class)?
+            .checked_mul(2)?,
+    )?;
     let lig_anchor = read_anchor(attach, u16_at(attach, off)?, ivs, coords)?;
     attach_mark(glyphs, pos, lig_pos, lig_anchor, mark_anchor);
     Some(pos + 1)
@@ -446,7 +578,9 @@ fn apply_mark_to_mark(
         ..*header
     };
     let prev = prev_glyph(glyphs, pos, gdef, &mm_header)?;
-    if let Some(gdef) = gdef && gdef.glyph_class(glyphs[prev].gid) != GlyphClass::Mark {
+    if let Some(gdef) = gdef
+        && gdef.glyph_class(glyphs[prev].gid) != GlyphClass::Mark
+    {
         return None;
     }
     // Match HarfBuzz MarkMarkPos1::apply: forbid stacking across distinct ligature components.
@@ -468,7 +602,12 @@ fn apply_mark_to_mark(
     if mark_class >= class_count || mark2_idx >= u16_at(mark2_array, 0)? as usize {
         return None;
     }
-    let off = 2usize.checked_add(mark2_idx.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let off = 2usize.checked_add(
+        mark2_idx
+            .checked_mul(class_count)?
+            .checked_add(mark_class)?
+            .checked_mul(2)?,
+    )?;
     let mark2_anchor = read_anchor(mark2_array, u16_at(mark2_array, off)?, ivs, coords)?;
     attach_mark(glyphs, pos, prev, mark2_anchor, mark1_anchor);
     Some(pos + 1)

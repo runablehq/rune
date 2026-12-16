@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::length::{
-    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, RepetitionCount,
-    TrackDef,
+    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, MAX_GRID_TRACKS,
+    RepetitionCount, TrackDef, TrackTag,
 };
 use crate::types::{Display, Style};
 
@@ -48,32 +48,88 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
         };
         if let Some(mode) = mode {
             let t = rep.tracks[0];
-            let min_px = t.min_val.max(0.0);
-            let share = if t.max_raw().is_fr() { t.max_val } else { 0.0 };
-            return Some(TrackDef::AutoRepeat { mode, min_px, share });
+            if t.min_tag == TrackTag::Fixed && t.min_val.is_finite() && t.min_val >= 0.0 {
+                if t.max_tag == TrackTag::Fr && t.max_val.is_finite() && t.max_val > 0.0 {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: t.max_val });
+                }
+                if t.max_tag == TrackTag::Fixed && t.max_val == t.min_val {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: 0.0 });
+                }
+            }
         }
     }
     let mut flat = Vec::new();
     for c in comps {
+        if flat.len() == MAX_GRID_TRACKS {
+            break;
+        }
         match c {
             GridTemplateComponent::Single(t) => flat.push(*t),
-            GridTemplateComponent::Repeat(rep) => match rep.count {
-                RepetitionCount::Count(n) => {
-                    for _ in 0..n {
-                        flat.extend_from_slice(&rep.tracks);
+            GridTemplateComponent::Repeat(rep) => {
+                if rep.tracks.is_empty() {
+                    continue;
+                }
+                let reps = match rep.count {
+                    RepetitionCount::Count(n) => usize::from(n),
+                    RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
+                };
+                for _ in 0..reps {
+                    let rem = MAX_GRID_TRACKS - flat.len();
+                    if rem == 0 {
+                        break;
                     }
+                    let take = rep.tracks.len().min(rem);
+                    flat.extend_from_slice(&rep.tracks[..take]);
                 }
-                RepetitionCount::AutoFit | RepetitionCount::AutoFill => {
-                    flat.extend_from_slice(&rep.tracks);
-                }
-            },
+            }
         }
     }
     if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }
 }
 
+#[inline(always)]
+fn style_has_grid_tracks(s: &Style) -> bool {
+    (s.grid_template_columns.len()
+        | s.grid_template_rows.len()
+        | s.grid_auto_columns.len()
+        | s.grid_auto_rows.len())
+        != 0
+}
+
+#[inline(always)]
+fn mark_style_modes(s: &Style) {
+    crate::solver::mark_display(s.display);
+    if style_has_grid_tracks(s) {
+        crate::solver::mark_css_grid();
+    }
+}
+
+#[inline(always)]
+fn mark_style_mode_delta(prev_disp: Display, prev_has_grid: bool, next: &Style) {
+    if next.display != prev_disp {
+        crate::solver::mark_display(next.display);
+    }
+    if !prev_has_grid && style_has_grid_tracks(next) {
+        crate::solver::mark_css_grid();
+    }
+}
+
 impl LayoutStyle {
-    pub(super) fn from_style_unhooked(s: Style) -> Self {
+    pub(super) fn from_style_unhooked(mut s: Style) -> Self {
+        let auto_cols = core::mem::take(&mut s.grid_auto_columns);
+        let auto_rows = core::mem::take(&mut s.grid_auto_rows);
+        Self::from_style_parts(&s, auto_cols, auto_rows)
+    }
+
+    fn from_style_ref_unhooked(s: &Style) -> Self {
+        let auto_cols =
+            s.grid_auto_columns[..s.grid_auto_columns.len().min(MAX_GRID_TRACKS)].to_vec();
+        let auto_rows =
+            s.grid_auto_rows[..s.grid_auto_rows.len().min(MAX_GRID_TRACKS)].to_vec();
+        Self::from_style_parts(s, auto_cols, auto_rows)
+    }
+
+    fn from_style_parts(s: &Style, auto_cols: Vec<GridTrack>, auto_rows: Vec<GridTrack>) -> Self {
         let mut out = Self {
             box_flags: pack_box_flags(s.flex_direction, s.flex_wrap, s.overflow.x, s.overflow.y),
             align_items_u8: pack_align_items(s.align_items),
@@ -120,15 +176,11 @@ impl LayoutStyle {
         }
         let cols = components_to_track_def(&s.grid_template_columns);
         let rows = components_to_track_def(&s.grid_template_rows);
-        if cols.is_some()
-            || rows.is_some()
-            || !s.grid_auto_columns.is_empty()
-            || !s.grid_auto_rows.is_empty()
-        {
+        if cols.is_some() || rows.is_some() || !auto_cols.is_empty() || !auto_rows.is_empty() {
             out.modify_grid(|g| {
                 g.cols = cols;
                 g.rows = rows;
-                ColdStyle::set_auto_tracks(g, s.grid_auto_columns, s.grid_auto_rows);
+                ColdStyle::set_auto_tracks(g, auto_cols, auto_rows);
             });
         }
         let disp_code = match s.display {
@@ -161,60 +213,53 @@ impl LayoutStyle {
         self.set_pad_side_lp(3, p.bottom);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style(s: Style) -> Self {
-        let out = Self::from_style_unhooked(s);
-        match out.display() {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::None if out.extra.as_deref().is_some_and(ColdStyle::has_grid_fields) => {
-                crate::register_css_grid_layout();
-            }
-            Display::Flex | Display::None => {}
-        }
-        out
+        mark_style_modes(&s);
+        Self::from_style_unhooked(s)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style_ref(s: &Style) -> Self {
-        Self::from_style(s.clone())
+        mark_style_modes(s);
+        Self::from_style_ref_unhooked(s)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style_preserving_display(&self, s: Style) -> Self {
+        mark_style_modes(&s);
         let mut out = Self::from_style_unhooked(s);
-        match out.display() {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::None if out.extra.as_deref().is_some_and(ColdStyle::has_grid_fields) => {
-                crate::register_css_grid_layout();
-            }
-            Display::Flex | Display::None => {}
-        }
         if self.whole_rows() {
             out.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
         out
     }
 
+    #[inline(always)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
         let mut s = self.to_style();
+        let prev_disp = s.display;
+        let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
-        *self = Self::from_style(s);
+        mark_style_mode_delta(prev_disp, prev_has_grid, &s);
+        *self = Self::from_style_unhooked(s);
         if whole {
             self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
     }
 
+    #[inline(always)]
     pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
         let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;
-        let prev_disp = self.display();
         let mut s = self.to_style();
+        let prev_disp = s.display;
+        let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
         let next_disp = s.display;
-        *self = Self::from_style(s);
+        mark_style_mode_delta(prev_disp, prev_has_grid, &s);
+        *self = Self::from_style_unhooked(s);
         if next_disp == prev_disp && prev_disp == Display::None {
             self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | prev_disp_bits;
         }
@@ -299,7 +344,7 @@ impl LayoutStyle {
         !self.whole_rows() && self.to_style() == *other
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn hot_fields_eq_ignoring_disp_hidden(&self, other: &Self) -> bool {
         let mode_mask = !(MODE_DISPLAY_MASK | MODE_BASIS_ZERO);
         self.size_vals == other.size_vals
@@ -336,11 +381,11 @@ impl LayoutStyle {
 }
 
 impl From<Style> for LayoutStyle {
-    #[inline]
+    #[inline(always)]
     fn from(s: Style) -> Self { Self::from_style(s) }
 }
 impl From<&Style> for LayoutStyle {
-    #[inline]
+    #[inline(always)]
     fn from(s: &Style) -> Self { Self::from_style_ref(s) }
 }
 impl From<LayoutStyle> for Style {
@@ -353,7 +398,7 @@ impl From<&LayoutStyle> for Style {
 }
 
 impl PartialEq for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Self) -> bool {
         if self.extra.is_none() && other.extra.is_none() {
             return self.hot_fields_eq_ignoring_disp_hidden(other)
@@ -366,7 +411,7 @@ impl PartialEq for LayoutStyle {
 }
 
 impl PartialEq<Style> for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Style) -> bool {
         self.eq_style(other)
     }

@@ -375,16 +375,16 @@ pub(super) fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
         // through macOS Metal.framework's live runtime compiler.
         #[cfg(feature = "metal-backend")]
         {
-            use objc2_foundation::NSString;
-            use objc2_metal::{MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice as _};
-            if let Some(device) = MTLCreateSystemDefaultDevice() {
+            use rune_objc::NSString;
+            use rune_objc::metal::{MTLCompileOptions, create_system_default_device};
+            if let Some(device) = create_system_default_device() {
                 let opts = MTLCompileOptions::new();
                 device
-                    .newLibraryWithSource_options_error(&NSString::from_str(msl_src), Some(&opts))
+                    .new_library_with_source(&NSString::from_str(msl_src), Some(&opts))
                     .unwrap_or_else(|e| {
                         panic!(
                             "{label}: Metal runtime compiler rejected MSL:\n{}\n--- MSL ---\n{msl_src}",
-                            e.localizedDescription()
+                            crate::metal::error_string(e)
                         )
                     });
             }
@@ -658,10 +658,10 @@ fn rejects_invalid_bodies_immutability_capabilities_depth_and_layout_overflow() 
 }
 
 fn verbatim_element_shader_prelude() -> &'static str {
-    let src = include_str!("../../../rune-render/src/element_shader/abi.rs");
+    let src = include_str!("../../../rune-paint/src/shader_spec.rs");
     let rest = src
         .split_once("pub const ELEMENT_SHADER_PRELUDE_WGSL: &str = r#\"")
-        .expect("ELEMENT_SHADER_PRELUDE_WGSL marker in abi.rs")
+        .expect("ELEMENT_SHADER_PRELUDE_WGSL marker in shader_spec.rs")
         .1;
     rest.split_once("\"#").expect("unterminated ELEMENT_SHADER_PRELUDE_WGSL").0
 }

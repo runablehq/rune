@@ -78,10 +78,9 @@ impl super::MemoCache {
 
     /// Drops proven-cold entries whose stamp is at least `max_age_s` old at `now_s`, then every
     /// proven-cold parent whose `nested` references a dropped entry, to a fixed point. Never
-    /// drops a live entry or one a live entry reaches through `nested`. Prunes orphaned
-    /// `flattened` spans and resyncs the gauges when anything went. Returns how many went.
+    /// drops a live entry or one a live entry reaches through `nested`. Resyncs the gauges when
+    /// anything went. Returns how many went.
     pub(super) fn expire_aged_cold(&mut self, now_s: f64, max_age_s: f64) -> usize {
-        self.parked.trim_unused(now_s, max_age_s);
         let since = self.last_since;
         if !now_s.is_finite()
             || since == 0
@@ -109,8 +108,8 @@ impl super::MemoCache {
             return 0;
         }
         let live = self.live_reachable(since);
-        let mut dropped: crate::runtime::HashSet<super::EntryKey> =
-            crate::runtime::HashSet::default();
+        let mut dropped: rune_core::HashSet<super::EntryKey> =
+            rune_core::HashSet::default();
         for item in scratch.drain(..) {
             if !live.contains(&item.id) && self.remove_entry(&item.id).is_some() {
                 dropped.insert(item.id);
@@ -152,16 +151,15 @@ impl super::MemoCache {
         if dropped.is_empty() {
             return 0;
         }
-        self.prune_flattened();
         self.sync_gauges();
         dropped.len()
     }
 
     /// Every memo id a live entry reaches through `nested`, transitively. Live entries
     /// themselves fail `proven_cold`, so only their nested closure needs recording.
-    fn live_reachable(&self, since: u64) -> crate::runtime::HashSet<super::EntryKey> {
-        let mut reached: crate::runtime::HashSet<super::EntryKey> =
-            crate::runtime::HashSet::default();
+    fn live_reachable(&self, since: u64) -> rune_core::HashSet<super::EntryKey> {
+        let mut reached: rune_core::HashSet<super::EntryKey> =
+            rune_core::HashSet::default();
         let mut stack: Vec<super::EntryKey> = Vec::new();
         for e in self
             .entries
@@ -198,8 +196,8 @@ impl super::MemoCache {
     /// double-counted across `rune.runtime.nodes`, `rune.runtime.memo.live`, and
     /// `rune.runtime.memo.cold`, while `Rc`s shared solely with non-memo owners (such as
     /// `FrozenMap`, `ParkedKey::List`, or sibling clones) remain accurately counted once.
-    pub(crate) fn seed_owned_rc_addrs(&self, seen: &mut crate::runtime::HashSet<usize>) {
-        fn visit_el(el: &crate::El, seen: &mut crate::runtime::HashSet<usize>) {
+    pub(crate) fn seed_owned_rc_addrs(&self, seen: &mut rune_core::HashSet<usize>) {
+        fn visit_el(el: &crate::El, seen: &mut rune_core::HashSet<usize>) {
             if let Some(k) = el.key.shared_str() {
                 seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
             }

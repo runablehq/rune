@@ -135,7 +135,7 @@ fn clone_visual_node(
             r.retired_size_frac = 0;
             (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
             (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
-            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow) = (None, None, None);
+            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow, r.lang_overflow) = (None, None, None, None);
         }
     }
     let mut node_flags = types::NodeFlags::default();
@@ -181,7 +181,7 @@ fn clone_visual_node(
         vis_flags: old.vis_flags, layout_flags: old.layout_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::NONE_MOTION,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        inset_idx: types::NodeTables::ZERO_INSET, lang_idx: types::NodeTables::NO_LANG,
     };
     preview_tables.set_node_inset(&mut node, inset);
     node
@@ -590,6 +590,7 @@ impl RuntimeCore {
             if self.instances.len() < before {
                 self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.paint.effect_backdrops, outer_start);
+                crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.paint.backdrop_filters, &self.instances, outer_start);
             }
         }
 

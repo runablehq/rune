@@ -565,6 +565,19 @@ impl El {
     ) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).line_height_mode(mode))
     }
+    /// Overrides the content language (BCP 47 tag, such as `"ja"`, `"zh-Hant"`, or `"fr"`) over
+    /// UTF-8 byte `range` of a [`text`](crate::text()), [`rich`], or [`text_input`] element.
+    /// Empty or malformed tags are ignored.
+    pub fn span_lang(self, range: std::ops::Range<usize>, tag: impl AsRef<str>) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).lang(tag))
+    }
+    /// Overrides the content language over multiple UTF-8 byte ranges (see [`El::span_lang`]).
+    pub fn span_langs<S: AsRef<str>>(
+        self,
+        langs: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+    ) -> Self {
+        self.span_styles(langs.into_iter().map(|(r, t)| crate::text::SpanStyle::new(r.start, r.end).lang(t)))
+    }
     /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
     /// letter spacing, inline baseline offset, and/or line-height mode) to a
     /// [`text`](crate::text()), [`rich`], or [`text_input`] element.
@@ -648,7 +661,7 @@ impl El {
     /// Set the visual palette for rich inline marks (`code`, `link`) and paragraph blocks
     /// (`quote`, `code block`, list markers) on a [`text_input`].
     pub fn rich_style(mut self, style: crate::edit::RichStyle) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.rich_style = style;
             self.sync_input_rich();

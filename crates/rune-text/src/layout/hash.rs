@@ -16,6 +16,16 @@ use rune_core::tok::{OpticalSize, TextStyle};
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
+impl KeyHasher {
+    /// Resumes hashing from a previously snapshotted [`Hasher::finish`] state.
+    ///
+    /// Safe because [`KeyHasher::finish`] returns `self.0` without a finalizer.
+    #[inline(always)]
+    pub(crate) const fn from_state(state: u64) -> Self {
+        Self(state)
+    }
+}
+
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -450,6 +460,18 @@ pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
     }
     let mut h = KeyHasher::default();
     (key, 0x6c69_6e65_686d_6f64u64, mode as u8).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes an explicit per-element content [`Language`] into a [`shape_key`]. Returns `key`
+/// unchanged when `language` is `None`, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_language(key: u64, language: Option<crate::Language>) -> u64 {
+    let Some(lang) = language else {
+        return key;
+    };
+    let mut h = KeyHasher::default();
+    (key, 0x6c61_6e67_7561_6765u64, lang).hash(&mut h);
     h.finish()
 }
 

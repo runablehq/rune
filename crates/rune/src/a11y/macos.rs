@@ -31,15 +31,14 @@ pub(crate) fn screen_reader_active() -> bool {
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
+    use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use objc2::MainThreadMarker;
-    use objc2::rc::{Retained, Weak};
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::NSView;
-    use objc2_foundation::{NSArray, NSObject, NSPoint};
+    use rune_objc::app_kit::{NSView, NSWorkspace};
+    use rune_objc::foundation::{NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint};
+    use rune_objc::{AnyObject, NSString, RcBlock, Retained, Weak, autoreleasepool, lookup_class};
     use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, WindowExtMacOS};
 
     use super::super::{Actions, Activation, Shared};
@@ -77,10 +76,7 @@ mod native {
     }
 
     impl MacosA11yViewHandler for RuneViewA11yHandler {
-        fn accessibility_children(
-            &self,
-            _view: &NSView,
-        ) -> MacosA11yQuery<Retained<NSArray<NSObject>>> {
+        fn accessibility_children(&self, _view: &NSView) -> MacosA11yQuery<Retained<NSArray>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
@@ -129,9 +125,8 @@ mod native {
             activation: Activation,
             actions: Actions,
         ) -> Option<Self> {
-            let mtm = MainThreadMarker::new()?;
-            let ns_view = window.ns_view(mtm)?;
-            let view_ptr = Retained::as_ptr(&ns_view).cast_mut().cast();
+            let ns_view = window.ns_view()?;
+            let view_ptr = ns_view.as_ptr();
             let view = Weak::from_retained(&ns_view);
             app::install();
             let shared = activation.0.clone();
@@ -147,7 +142,8 @@ mod native {
             };
             // SAFETY: `view_ptr` is a valid `NSView` that outlives the adapter (the window owns it,
             // and hosts drop the adapter before the window).
-            let core_adapter = unsafe { rune_a11y::macos::Adapter::new(view_ptr, false, actions) };
+            let core_adapter =
+                unsafe { rune_a11y::macos::Adapter::new(view_ptr.cast(), false, actions) };
             let state = Rc::new(RefCell::new(AdapterState {
                 adapter: core_adapter,
                 activation: mac_activation,
@@ -307,49 +303,41 @@ mod native {
     /// does (`windows.rs`), rather than at the window's next activation. Also re-evaluates any
     /// deferred `NSApplication` accessibility deactivation once VoiceOver / Switch Control turns off.
     struct DisplayOptions {
-        center: Option<objc2::rc::Retained<AnyObject>>,
-        token: Option<objc2::rc::Retained<AnyObject>>,
+        center: Option<Retained<NSNotificationCenter>>,
+        token: Option<Retained<AnyObject>>,
     }
 
     impl DisplayOptions {
         fn watch(shared: Arc<Shared>, workspace_options_dirty: Arc<AtomicBool>) -> Self {
-            use objc2::{class, msg_send};
-            let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 app::on_workspace_display_options_changed();
                 workspace_options_dirty.store(true, Ordering::Release);
                 shared.push(|i| i.settings = true);
             });
-            // SAFETY: main thread (the adapter is made there); NSWorkspace's notification center
-            // lives for the process; the token is removed in Drop.
-            unsafe {
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                let center: Option<objc2::rc::Retained<AnyObject>> =
-                    msg_send![workspace, notificationCenter];
-                let Some(center) = center else {
+            autoreleasepool(|| {
+                let Some(center) = lookup_class(c"NSWorkspace")
+                    .map(|_| NSWorkspace::shared_workspace().notification_center())
+                else {
                     return DisplayOptions { center: None, token: None };
                 };
-                let name = objc2_foundation::NSString::from_str(
+                let name = NSString::from_str(
                     "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
                 );
-                let token: Option<objc2::rc::Retained<AnyObject>> = msg_send![
-                    &*center,
-                    addObserverForName: &*name,
-                    object: std::ptr::null::<AnyObject>(),
-                    queue: std::ptr::null::<AnyObject>(),
-                    usingBlock: &*block
-                ];
-                DisplayOptions { center: Some(center), token }
-            }
+                // SAFETY: `center` is NSWorkspace's process-lifetime notification center; `block`
+                // captures only `'static + Send + Sync` state (`Arc<AtomicBool>`, `Arc<Shared>`).
+                // `add_observer_for_name` copies `block` and retains the returned `+0` opaque
+                // observer token before the pool drains, and `Drop` removes it via
+                // `remove_observer`.
+                let token = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
+                DisplayOptions { center: Some(center), token: Some(token) }
+            })
         }
     }
 
     impl Drop for DisplayOptions {
         fn drop(&mut self) {
             if let (Some(center), Some(token)) = (&self.center, &self.token) {
-                // SAFETY: the token came from this center's addObserverForName.
-                unsafe {
-                    let _: () = objc2::msg_send![&**center, removeObserver: &**token];
-                }
+                center.remove_observer(token);
             }
         }
     }

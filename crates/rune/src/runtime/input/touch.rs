@@ -16,6 +16,7 @@ use super::touch_machine::{Finger, PanOrigin};
 use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
+mod cancel;
 mod hold;
 mod press_delay;
 mod raw;
@@ -45,7 +46,7 @@ pub(in crate::runtime) struct Touch {
     state: TouchState,
     /// True while inside `touch_down` or `touch_up`, so synthetic pointer position syncs and
     /// leaves emitted by touch handling never start a mouse hover or link hover.
-    in_touch: bool,
+    pub(super) in_touch: bool,
     hold_seq: Seq,
     hold: HoldState,
     policy: TouchHoldPolicy,
@@ -110,7 +111,7 @@ impl Touch {
     pub(super) fn single(&self) -> Option<&Finger> { self.state.single() }
 
     #[inline]
-    pub(super) fn state(&self) -> TouchState { self.state }
+    pub(super) fn state(&self) -> &TouchState { &self.state }
 
     /// Live window-point position of a single active finger still in `Mode::Pending`
     /// (within `TOUCH_SLOP`, before entering a pan, drag, edge swipe, long-press menu, or cancel).
@@ -307,6 +308,16 @@ impl RuntimeCore {
         let _ = self.step_touch_hold(HoldEvent::Cancel);
     }
 
+    /// Cancels all active touchscreen contacts (`TouchState`, raw `on_touch` routes, and any
+    /// active gesture arena) when an OS-level grab (window drag, resize, or system window menu)
+    /// takes over and may swallow subsequent `TouchPhase::Ended` / `Cancelled` events.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) fn cancel_touch(&mut self, _app: &dyn ViewDriver) {
+        self.cancel_touch_contacts(false);
+        self.cancel_raw_touches();
+        self.cancel_gesture_arena();
+    }
+
     fn touch_down(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         self.cancel_pending_keymap();
         self.with_touch_scope(id, time, true, |rt| rt.touch_down_inner(app, id, x, y, time));
@@ -382,7 +393,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
-                    self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.pointer.note_primary_up(true);
                     self.drop_press();
                     self.pointer_leave();
                 }

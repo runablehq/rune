@@ -91,7 +91,7 @@ pub enum ImePurpose {
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
-    crate::runtime::hooks::register_edit();
+    crate::el::used::mark_edit();
     let model_flags = InputModelFlags::of(edit);
     let mut spec = if edit.is_secure() {
         let model_id = edit.model_id();
@@ -170,7 +170,7 @@ pub fn auto_grow(mut field: El, min_lines: usize, max_lines: usize) -> El {
 /// Pins a closure to the signature [`El::on_edit`] needs, so Rust ties the returned borrow to
 /// the state: `.on_edit(edit_access(move |s: &mut App| &mut s.rows[i].name))`.
 pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
-    crate::runtime::hooks::register_edit();
+    crate::el::used::mark_edit();
     f
 }
 
@@ -474,7 +474,7 @@ impl El {
         on: bool,
         f: impl Fn(&mut S, bool, &mut Tx) + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects(); self.handlers.on_spellcheck =
+        rune_core::render_used::mark_layer_effects(); self.handlers.on_spellcheck =
             Some((on, Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))));
         self
     }
@@ -568,7 +568,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects(); if let Some(input) = self
+        rune_core::render_used::mark_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
@@ -589,7 +589,7 @@ impl El {
     /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
     pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); if let Some(input) = self
+        rune_core::render_used::mark_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
@@ -613,7 +613,7 @@ impl El {
     /// into the element without cloning `edit.text` a second time.
     #[doc(hidden)]
     pub fn text_input_owned(mut edit: TextEdit, style: TextStyle) -> El {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         let model_flags = InputModelFlags::of(&edit);
         edit.set_single_line(false);
         edit.sync_invariants();
@@ -654,7 +654,7 @@ impl InputSpec {
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         let model_flags = InputModelFlags::of(edit);
         let mut spec = if edit.is_secure() {
             let model_id = edit.model_id();
@@ -676,7 +676,7 @@ impl InputSpec {
     /// invariants identically without re-cloning or discarding the pooled buffer.
     #[doc(hidden)]
     pub fn into_text_input(mut self: Box<Self>, style: TextStyle) -> El {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         self.edit.set_single_line(false);
         self.edit.sync_invariants();
         let mut e = text(TextStr::EMPTY).font(style);

@@ -6,6 +6,18 @@
 
 use super::*;
 
+fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::RetainedNodeFlags {
+    let mut flags = crate::memo::retained::RetainedNodeFlags::default();
+    for n in present_nodes {
+        flags.has_non_reusable_global |= n.has_aspect_or_above_fit();
+        flags.has_redacted |= n.text().is_some_and(|t| t.redacted);
+        if flags.has_non_reusable_global && flags.has_redacted {
+            break;
+        }
+    }
+    flags
+}
+
 pub(super) struct FinalizeApply {
     pub(super) kind: relayout::CommitKind,
     pub(super) taffy: LayoutEngine,
@@ -80,10 +92,10 @@ impl RuntimeCore {
         scratch.old_finder.reset();
         // Drop any staged parked subtree whose outgoing root was already `Exiting` before
         // `retire_removed_nodes` starts new exit transitions.
-        if !self.commit.memo.park_staging.is_empty() {
+        if !self.commit.memo_reuse.park_staging.is_empty() {
             let scene = &self.scene;
             self.commit
-                .memo
+                .memo_reuse
                 .park_staging
                 .retain(|p| !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. })));
         }
@@ -116,7 +128,7 @@ impl RuntimeCore {
                 &self.text,
             );
         }
-        if self.a11y_active() {
+        if cfg!(any(target_arch = "wasm32", test)) || self.a11y_active() {
             self.commit.a11y_reused.record_commit(
                 prev_nodes_gen,
                 self.tree.nodes_gen(),
@@ -295,7 +307,8 @@ impl RuntimeCore {
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
-        self.commit.memo.commit_flattened_with_frozen(
+        self.commit.memo.present_len = present_len;
+        self.commit.memo_reuse.commit_flattened_with_frozen(
             &self.tree.nodes,
             present_len,
             memo_flattened,
@@ -304,13 +317,15 @@ impl RuntimeCore {
         );
         let park_now_s = self.memo_cold_clock();
         self.commit
-            .memo
+            .memo_reuse
             .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
         if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
             let env_stamp = self.retained_env_stamp();
+            let present_nodes = &self.tree.nodes[..present_len];
+            let node_flags = || retained_node_flags(present_nodes);
             match kind {
                 relayout::CommitKind::Rebuild => self.commit.retained.commit_staged(
-                    &self.tree.nodes[..present_len],
+                    node_flags,
                     self.frame.live.waker(),
                     env_stamp,
                 ),
@@ -324,7 +339,7 @@ impl RuntimeCore {
                         .regions_rebuilt
                         .saturating_add(retained_rebuilt);
                     self.commit.retained.commit_splice(
-                        &self.tree.nodes[..present_len],
+                        node_flags,
                         env_stamp,
                         retained_region_reads,
                         #[cfg(debug_assertions)]
@@ -335,17 +350,19 @@ impl RuntimeCore {
                 relayout::CommitKind::Remount => self
                     .commit
                     .retained
-                    .refresh_global_node_flags(&self.tree.nodes[..present_len]),
+                    .refresh_global_node_flags(node_flags),
             }
         }
         if !matches!(kind, relayout::CommitKind::Relayout) {
             self.sync_effective_view_wall_wake();
         }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        crate::drag_out::ensure_portal_probe();
         if self.clock_generation_read() {
             self.host.clock_generation_cached = true;
         }
         skip_spans.clear();
-        self.commit.memo.skip_scratch = skip_spans;
+        self.commit.memo_reuse.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
         match eager_scroll_culls {
@@ -415,7 +432,7 @@ impl RuntimeCore {
         }
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
-        self.commit.memo.committed_text_epoch = self.commit.text_epoch;
+        self.commit.memo_reuse.committed_text_epoch = self.commit.text_epoch;
         #[cfg(debug_assertions)]
         if viewport_resized {
             self.warn_resize_overflows();
