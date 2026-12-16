@@ -46,6 +46,13 @@ pub(super) fn clean_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+#[inline]
+fn json_f32_1(v: f32) -> f64 {
+    if !v.is_finite() { return 0.0; }
+    let r = (f64::from(clean_zero(v)) * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
 /// HTML tag `bridge.js` creates for `item`.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
@@ -126,7 +133,7 @@ impl SentItem {
         let A11yItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
-            live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir,
+            live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir, lang,
             custom_action, test_id, secure,
         } = &self.0;
         *kind == raw.kind
@@ -158,6 +165,7 @@ impl SentItem {
             && *scroll == expected_scroll
             && *aria == raw.aria
             && *dir == raw.dir
+            && *lang == raw.lang
             && *custom_action == raw.custom_action
             && *test_id == raw.test_id
             && *secure == raw.secure
@@ -175,8 +183,8 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     let aria = &it.aria;
     obj.insert("k".into(), json!(it.kind));
     obj.insert("p".into(), json!(it.path));
-    obj.insert("r".into(), json!(it.rect));
-    if it.font_size != 0.0 { obj.insert("s".into(), json!(it.font_size)); }
+    obj.insert("r".into(), json!(it.rect.map(json_f32_1)));
+    if it.font_size != 0.0 { obj.insert("s".into(), json!(json_f32_1(it.font_size))); }
     if let Some(l) = it.level { obj.insert("l".into(), json!(l)); }
     if let Some(x) = it.expanded { obj.insert("x".into(), json!(x)); }
     if !it.text.is_empty() { obj.insert("t".into(), json!(it.text)); }
@@ -211,7 +219,7 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     }
     if it.selectable { obj.insert("e".into(), json!(true)); }
     if let Some([sx, sy]) = it.scroll {
-        obj.insert("sc".into(), json!([clean_zero(sx), clean_zero(sy)]));
+        obj.insert("sc".into(), json!([json_f32_1(sx), json_f32_1(sy)]));
     }
     if aria.multiselectable() { obj.insert("ms".into(), json!(true)); }
     if aria.required() { obj.insert("rq".into(), json!(true)); }
@@ -238,6 +246,9 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if let Some(dir) = it.dir {
         obj.insert("dir".into(), json!(dir));
     }
+    if let Some(lg) = it.lang {
+        obj.insert("lg".into(), json!(lg.as_ref().map_or("", crate::text::Language::as_str)));
+    }
     if let Some(ca) = it.custom_action.as_deref() {
         obj.insert("ca".into(), json!(ca));
     }
@@ -255,7 +266,8 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
             if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
             if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
             if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
-            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect)); }
+            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect.map(json_f32_1))); }
+            if let Some(lg) = r.lang { ro.insert("lg".into(), json!(lg.as_str())); }
             Value::Object(ro)
         }).collect();
         obj.insert("u".into(), Value::Array(out));

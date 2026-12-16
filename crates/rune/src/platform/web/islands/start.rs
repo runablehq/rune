@@ -602,11 +602,11 @@ impl IslandManager {
             let _dev_state = dev_state_key.map(|key| super::super::dev_state::install(key, Rc::downgrade(&slot.running)));
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
             let _font_watch = super::super::page_fonts::FontWatch::start(move || {
-                super::super::entry::with_running(&font_running, |r| {
+                if let Some(rc) = font_running.upgrade() && let Ok(mut guard) = rc.try_borrow_mut() && let Some(r) = &mut *guard {
                     r.frame_touch.mark_full();
                     r.app.rt_mut().invalidate();
                     r.note_redraw_requested();
-                });
+                }
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());

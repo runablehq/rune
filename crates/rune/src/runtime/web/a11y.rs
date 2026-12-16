@@ -30,7 +30,7 @@ mod tree;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use sync::CopyRevision;
-pub(crate) use helpers::{anchor_id, sanitize_font_family, text_transform_name};
+pub(crate) use helpers::{anchor_id, is_anchor_id, sanitize_font_family, text_transform_name};
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) use helpers::clean_slice;
 #[cfg(test)]
@@ -51,19 +51,31 @@ struct FrameStamp {
 pub(crate) struct A11yMirror {
     commits: u64,
     non_virtual_commits: u64,
+    nodes_gen: u64,
     live_text_gen: u64,
     live_layout_gen: u64,
+    text_fill_gen: u64,
     viewport: (u32, u32),
     zoom: u32,
+    env_scale: u32,
+    page_offset: u32,
+    fit_anchor_offset: u32,
+    is_page: bool,
+    web_automation: bool,
+    web_focus_default: bool,
+    has_portal: bool,
     scroll_digest: u64,
     positioned_digest: u64,
     /// Commit/tree stamp for `positioned_nodes` and `loop_nodes` so per-rAF checks stay O(1) when empty.
     positioned_nodes_stamp: Option<(u64, u64, usize)>,
     positioned_nodes: Vec<usize>,
     loop_nodes: Vec<usize>,
-    /// Last observed `Scene::mutation_gen()` and monotonic counter bumped when a direct spatial
-    /// scene property (e.g. zero-spring `live_offset`, `live_rect`, `live_scale`) is touched.
-    scene_mutation_gen: u64,
+    live_spatial_nodes: Vec<usize>,
+    live_spatial_digest: u64,
+    #[cfg(test)]
+    pub(super) last_refresh_scanned: usize,
+    /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
+    /// `live_offset`, `live_rect`, `live_scale`) is touched.
     spatial_rev: u64,
     built_spatial_rev: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
@@ -76,6 +88,7 @@ pub(crate) struct A11yMirror {
     root_lang: Option<crate::text::Language>,
     labels_epoch: u64,
     focused_path: String,
+    focused_idx: Option<usize>,
     json: String,
     /// `tree_cache` build id last observed by `web_a11y`, kept independent of `patch.synced_build_id`.
     snapshot_build_id: Option<u64>,
@@ -84,10 +97,10 @@ pub(crate) struct A11yMirror {
     tree_cache: tree::MirrorTreeCache,
     patch: patch::PatchState,
     patch_json: String,
-    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label
-    /// epoch, focus path, inline-link index, caret selection digest, and quantized CSS-pixel
-    /// bounds bits it was read at.
-    focus_at: (u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, node
+    /// generation, text-fill generation, label epoch, focus path, inline-link index, caret
+    /// selection digest, and quantized CSS-pixel bounds bits it was read at.
+    focus_at: (u64, u64, u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 
@@ -151,6 +164,9 @@ pub(crate) struct A11yItem {
     /// Explicit HTML `dir` (`"rtl"` or `"ltr"`) when this item's resolved `Flow` flips from its
     /// mirror parent's; `None` when inherited.
     pub dir: Option<&'static str>,
+    /// Explicit HTML `lang` (`Some(Some(l))` -> tag, `Some(None)` -> `""` reset) when this
+    /// item's non-secure language differs from its mirror parent's; `None` when inherited.
+    pub lang: Option<Option<crate::text::Language>>,
     /// Custom accessibility action id (`El::a11y_action`) when this button mirrors a custom action.
     pub custom_action: Option<String>,
     /// Test selector identifier (`El::test_id`).
@@ -303,16 +319,19 @@ pub(crate) struct A11yRun {
     /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
     /// (set for `rune::positioned_text` lines and inline links).
     pub rect: Option<[f32; 4]>,
+    /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
+    /// enclosing item's language.
+    pub lang: Option<crate::text::Language>,
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl A11yRun {
     fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None }
     }
 
     fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none() && self.rect.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
     }
 }
 
@@ -321,7 +340,7 @@ impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
+            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false }
     }
 
     fn to_json(&self) -> Value {
@@ -443,3 +462,6 @@ mod field_labels_tests;
 #[cfg(test)]
 #[path = "a11y/dpr_scroll_tests.rs"]
 mod dpr_scroll_tests;
+#[cfg(test)]
+#[path = "a11y/lang_tests.rs"]
+mod lang_tests;

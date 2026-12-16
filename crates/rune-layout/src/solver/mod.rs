@@ -7,6 +7,7 @@ pub(crate) mod oof;
 pub(crate) mod root;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::flex::{self, FlexResumeState};
 use crate::geom::{AvailableSpace, Size};
@@ -45,10 +46,63 @@ pub(crate) type BlockEnterFn = fn(
 pub(crate) type BlockResumeFn =
     fn(&mut LayoutSolver<'_, '_>, &mut BlockResumeState, Option<LayoutOutput>) -> StepOutcome;
 
+/// Monotonic latches set only by explicit CSS Grid / Block / FlowRoot style builders so the solver
+/// lazily installs [`CSS_GRID_HOOK`] / [`BLOCK_LAYOUT_HOOK`] on demand and LTO folds unused latches
+/// to `false` (dead-stripping the Grid and Block solvers) in Flex-only builds.
+static USED_CSS_GRID: AtomicBool = AtomicBool::new(false);
+static USED_BLOCK_LAYOUT: AtomicBool = AtomicBool::new(false);
+
 static CSS_GRID_HOOK: OnceLock<(GridEnterFn, GridResumeFn)> = OnceLock::new();
 static BLOCK_LAYOUT_HOOK: OnceLock<(BlockEnterFn, BlockResumeFn)> = OnceLock::new();
 
-/// Registers the CSS Grid solver on first Grid style construction so Flex-only builds dead-strip it.
+/// Marks the CSS Grid solver used so [`LayoutSolver`] lazily installs [`CSS_GRID_HOOK`].
+#[inline(always)]
+pub(crate) fn mark_css_grid() {
+    USED_CSS_GRID.store(true, Ordering::Relaxed);
+}
+
+/// Marks the CSS Block / FlowRoot solver used so [`LayoutSolver`] lazily installs
+/// [`BLOCK_LAYOUT_HOOK`].
+#[inline(always)]
+pub(crate) fn mark_block_layout() {
+    USED_BLOCK_LAYOUT.store(true, Ordering::Relaxed);
+}
+
+/// Marks the solver latch corresponding to `display`, if any.
+#[inline(always)]
+pub(crate) fn mark_display(display: Display) {
+    match display {
+        Display::Grid => mark_css_grid(),
+        Display::Block | Display::FlowRoot => mark_block_layout(),
+        Display::Flex | Display::None => {}
+    }
+}
+
+#[inline(always)]
+fn css_grid_hook() -> Option<&'static (GridEnterFn, GridResumeFn)> {
+    if let Some(hook) = CSS_GRID_HOOK.get() {
+        return Some(hook);
+    }
+    if USED_CSS_GRID.load(Ordering::Relaxed) {
+        register_css_grid_layout_cold();
+        return CSS_GRID_HOOK.get();
+    }
+    None
+}
+
+#[inline(always)]
+fn block_layout_hook() -> Option<&'static (BlockEnterFn, BlockResumeFn)> {
+    if let Some(hook) = BLOCK_LAYOUT_HOOK.get() {
+        return Some(hook);
+    }
+    if USED_BLOCK_LAYOUT.load(Ordering::Relaxed) {
+        register_block_layout_cold();
+        return BLOCK_LAYOUT_HOOK.get();
+    }
+    None
+}
+
+/// Eagerly registers the CSS Grid solver hook (Grid style builders otherwise latch lazily).
 #[inline]
 pub fn register_css_grid_layout() {
     if CSS_GRID_HOOK.get().is_some() {
@@ -65,7 +119,7 @@ fn register_css_grid_layout_cold() {
         .ok();
 }
 
-/// Registers the CSS Block / FlowRoot solver on first Block style construction.
+/// Eagerly registers the CSS Block / FlowRoot solver hook (Block style builders otherwise latch lazily).
 #[inline]
 pub fn register_block_layout() {
     if BLOCK_LAYOUT_HOOK.get().is_some() {
@@ -224,7 +278,8 @@ impl LayoutSolver<'_, '_> {
         if self.store.meta[idx].child_len() == 0 {
             self.computed_nodes += 1;
             let ctx = self.store.meta[idx].has_context().then(|| self.store.node_idx[idx] as usize);
-            let out = (self.measure)(input, ctx, &self.store.styles[idx]);
+            let mut out = (self.measure)(input, ctx, &self.store.styles[idx]);
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
             self.cache_store(slot, &input, &out);
             return Some(apply_whole_rows_round(out, &input, round_for_parent));
         }
@@ -234,6 +289,8 @@ impl LayoutSolver<'_, '_> {
     fn finish_frame_output(&mut self, frame: &mut SolveFrame, mut out: LayoutOutput) -> Option<StepOutcome> {
         if frame.suppress_baseline {
             out.baselines = Baselines::NONE;
+        } else {
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
         }
         if frame.cache_result
             && frame.input.run_mode == RunMode::PerformLayout
@@ -294,7 +351,7 @@ impl LayoutSolver<'_, '_> {
                     (st.map(FramePhase::Flex), oc)
                 }
                 Display::Grid => {
-                    if let Some(&(enter_fn, _)) = CSS_GRID_HOOK.get() {
+                    if let Some(&(enter_fn, _)) = css_grid_hook() {
                         let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
                         (st.map(FramePhase::Grid), oc)
                     } else {
@@ -303,7 +360,7 @@ impl LayoutSolver<'_, '_> {
                     }
                 }
                 Display::Block | Display::FlowRoot => {
-                    if let Some(&(enter_fn, _)) = BLOCK_LAYOUT_HOOK.get() {
+                    if let Some(&(enter_fn, _)) = block_layout_hook() {
                         let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
                         (st.map(FramePhase::Block), oc)
                     } else {

@@ -58,12 +58,13 @@ impl Drop for Guard {
 pub(super) fn install(key: String, running: Weak<RefCell<Option<super::Running>>>) -> Guard {
     let closure = Closure::<dyn Fn()>::new(move || {
         if super::panic_hook::is_panicked() { return; }
-        super::entry::with_running(&running, |r| {
-            let _island = r.panic_target.enter();
-            if let Some(bytes) = r.app.save_dev_state() {
-                store_bytes(&key, &bytes);
-            }
-        });
+        let Some(cell) = running.upgrade() else { return };
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+        let Some(r) = guard.as_mut() else { return };
+        let _island = r.panic_target.enter();
+        if let Some(bytes) = r.app.save_dev_state() {
+            store_bytes(&key, &bytes);
+        }
     });
     let dispose = install_dev_state_save(closure.as_ref().unchecked_ref());
     let cleanup_dispose = dispose.clone();

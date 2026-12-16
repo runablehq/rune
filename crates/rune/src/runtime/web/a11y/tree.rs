@@ -8,6 +8,7 @@ use super::{
 };
 use crate::a11y::roles;
 use crate::el::{Align, Flow, ScrollAxes};
+use crate::text::Language;
 use crate::runtime::{RuntimeCore, text_height, text_y};
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -17,6 +18,7 @@ mod pose;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) use cache::MirrorTreeCache;
+pub(super) use mirror::IdKeyCounts;
 
 #[cfg(any(target_arch = "wasm32", test))]
 const OWN_NONE: u8 = 0;
@@ -29,13 +31,24 @@ trait MirrorSink {
     fn len(&self) -> usize;
     fn flow_at(&self, idx: usize) -> Flow;
     fn last_flow(&self) -> Option<Flow>;
+    fn lang_at(&self, idx: usize) -> Option<Language>;
+    fn last_lang(&self) -> Option<Option<Language>>;
     fn last_item(&self) -> Option<&A11yItem>;
     fn last_item_mut(&mut self) -> Option<&mut A11yItem>;
-    fn push(&mut self, item: A11yItem, flow: Flow);
-    fn emit(&mut self, mut item: A11yItem, parent: Option<usize>, dir: Option<&'static str>, flow: Flow) {
+    fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>);
+    fn emit(
+        &mut self,
+        mut item: A11yItem,
+        parent: Option<usize>,
+        dir: Option<&'static str>,
+        flow: Flow,
+        lang: Option<Option<Language>>,
+        eff_lang: Option<Language>,
+    ) {
         item.parent = parent;
         item.dir = dir;
-        self.push(item, flow);
+        item.lang = lang;
+        self.push(item, flow, eff_lang);
     }
     fn note_container(&mut self, _kind: u8) {}
     fn note_merged(&mut self) {}
@@ -47,6 +60,7 @@ trait MirrorSink {
 struct VecSink {
     out: Vec<A11yItem>,
     flows: Vec<Flow>,
+    langs: Vec<Option<Language>>,
 }
 
 impl MirrorSink for VecSink {
@@ -57,13 +71,18 @@ impl MirrorSink for VecSink {
     #[inline]
     fn last_flow(&self) -> Option<Flow> { self.flows.last().copied() }
     #[inline]
+    fn lang_at(&self, idx: usize) -> Option<Language> { self.langs[idx] }
+    #[inline]
+    fn last_lang(&self) -> Option<Option<Language>> { self.langs.last().copied() }
+    #[inline]
     fn last_item(&self) -> Option<&A11yItem> { self.out.last() }
     #[inline]
     fn last_item_mut(&mut self) -> Option<&mut A11yItem> { self.out.last_mut() }
     #[inline]
-    fn push(&mut self, item: A11yItem, flow: Flow) {
+    fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>) {
         self.out.push(item);
         self.flows.push(flow);
+        self.langs.push(lang);
     }
 }
 
@@ -71,12 +90,14 @@ struct WalkState<'a> {
     ends: &'a [usize],
     selects: &'a [bool],
     modal_mask: Option<&'a crate::a11y::node::A11yModalMask>,
+    id_counts: Option<&'a IdKeyCounts>,
     open: &'a mut Vec<(usize, usize)>,
     scrollers: &'a mut Vec<(usize, [f64; 2])>,
     control_end: usize,
     last_flow_parent: Option<usize>,
     inline: Option<Inline>,
     root_flow: Flow,
+    root_lang: Option<Language>,
     zoom: f32,
 }
 
@@ -162,17 +183,7 @@ impl RuntimeCore {
                 end
             };
         }
-        if n.inert() || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-            || n.role() == "list-marker"
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
-        {
-            state.last_flow_parent = None;
-            sink.note_flow_write();
-            return end;
-        }
-        // Non-input secure text and secure containers stay completely out of the DOM mirror.
-        // Secure inputs (password fields) are handled below with an always-empty value.
-        if n.is_secure() && n.input.is_none() {
+        if self.node_prunes_a11y_subtree(i, n) {
             state.last_flow_parent = None;
             sink.note_flow_write();
             return end;
@@ -185,13 +196,19 @@ impl RuntimeCore {
         let node_flow = n.flow();
         let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
         let last_item_flow = sink.last_flow();
+        let node_secure = n.is_secure() || n.in_secure();
+        let parent_lang = parent.map_or(state.root_lang, |p| sink.lang_at(p));
+        let node_lang = (!node_secure).then(|| self.tree.tables.node_lang(n)).flatten();
+        let eff_lang = node_lang.or(state.root_lang);
+        let item_lang = (eff_lang != parent_lang).then_some(eff_lang);
+        let last_item_lang = sink.last_lang();
         if self.host.page.is_some() && n.scroll_axes == ScrollAxes::X {
             let shift = self.node_scroll_shift(i, true);
             let mut item = A11yItem::new("scroll_x", &n.path, rect);
             item.tag = Some("div");
             item.busy = busy;
             item.test_id = test_id;
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             sink.note_container(OWN_SCROLL_X);
             state.open.push((end, sink.len() - 1));
             state.scrollers.push((end, shift));
@@ -216,7 +233,7 @@ impl RuntimeCore {
                     self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                 };
                 if !is_combo || automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
-                    let aria = self.mirror_aria(i);
+                    let aria = self.mirror_aria_with(i, state.id_counts);
                     let mut item = A11yItem::new(if is_combo && !automation { "button" } else { "textbox" }, &n.path, rect);
                     if automation {
                         item.tag = Some(if !is_combo && aria.multiline() { "textarea" } else { "input" });
@@ -228,8 +245,8 @@ impl RuntimeCore {
                         item.expanded = n.a11y.expanded;
                     }
                     item.value = value;
-                    self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria));
-                    sink.emit(item, parent, item_dir, node_flow);
+                    self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria), state.id_counts);
+                    sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 }
             }
             state.last_flow_parent = None;
@@ -260,7 +277,7 @@ impl RuntimeCore {
             && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
         {
             if !in_control && let Some(ti) = test_id {
-                sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow);
+                sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
                 sink.note_container(OWN_PRES_TEST_ID);
                 state.open.push((end, sink.len() - 1));
                 state.inline = None;
@@ -288,24 +305,24 @@ impl RuntimeCore {
             item.live = live;
             item.level = n.a11y.level;
             item.expanded = n.a11y.expanded;
-            item.id = self.mirror_node_id(i);
+            item.id = self.mirror_node_id_with(i, state.id_counts);
             item.set = self.mirror_set_pos(i);
             let pres_text = keep_pres_group
                 .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                 .flatten();
             let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
             let disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
-            self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, disabled, busy, test_id, None);
+            self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, disabled, busy, test_id, None, state.id_counts);
             if app_scroll {
                 let s_shift = self.node_scroll_shift(i, false);
                 item.scroll = Some(app_scroll_value(s_shift, zoom));
                 state.scrollers.push((end, s_shift));
             }
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             sink.note_container(if app_scroll { OWN_APP_SCROLL } else { OWN_CONTAINER });
             let host = sink.len() - 1;
             state.open.push((end, host));
-            self.push_web_custom_actions(i, rect, Some(host), None, |act| sink.push(act, node_flow));
+            self.push_web_custom_actions(i, rect, Some(host), None, None, |act| sink.push(act, node_flow, eff_lang));
             state.last_flow_parent = None;
             sink.note_flow_write();
             return i + 1;
@@ -316,9 +333,9 @@ impl RuntimeCore {
             if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let mut item = A11yItem::new("link", &n.path, rect);
                 item.href = Some(href);
-                item.id = self.mirror_node_id(i);
-                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
-                sink.emit(item, parent, item_dir, node_flow);
+                item.id = self.mirror_node_id_with(i, state.id_counts);
+                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -326,8 +343,8 @@ impl RuntimeCore {
         }
         if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
             let mut item = A11yItem::new("image", &n.path, rect);
-            self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None);
-            sink.emit(item, parent, item_dir, node_flow);
+            self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None, state.id_counts);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
             return end;
@@ -340,8 +357,8 @@ impl RuntimeCore {
                 item.live = live;
                 item.range = finite_range(n);
                 item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
-                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
-                sink.emit(item, parent, item_dir, node_flow);
+                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = None;
                 sink.note_flow_write();
                 return end;
@@ -363,7 +380,7 @@ impl RuntimeCore {
         // multi-block section with independent buttons inside, unless it has an explicit
         // control role (such as a closable tab or treeitem with row actions, whose child
         // controls mirror as siblings).
-        let nested_press = (i + 1..end).any(|j| {
+        let nested_press = !presentational && button_like && (i + 1..end).any(|j| {
             let nj = &self.tree.nodes[j];
             !matches!(nj.role(), "none" | "presentation")
                 && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
@@ -380,7 +397,7 @@ impl RuntimeCore {
                 item.level = n.a11y.level;
                 item.expanded = n.a11y.expanded;
                 if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
-                self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None);
+                self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
                 item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                 if let Some(role) = control_role {
                     item.role = Some(role);
@@ -397,8 +414,8 @@ impl RuntimeCore {
                         None => {}
                     }
                 }
-                sink.emit(item, parent, item_dir, node_flow);
-                self.push_web_custom_actions(i, rect, parent, item_dir, |act| sink.push(act, node_flow));
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
+                self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
                 state.last_flow_parent = None;
                 sink.note_flow_write();
                 return if nested_press { state.control_end = state.control_end.max(end); i + 1 } else { end };
@@ -415,20 +432,21 @@ impl RuntimeCore {
                     Some(_) => pt.scale_for(tr[2], tr[3]),
                     None => [z * zoom, z * zoom],
                 };
-                (tr, positioned_runs(&n.path, spec, pt, scale))
+                (tr, positioned_runs(&n.path, spec, pt, scale, eff_lang))
             } else {
-                (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec))
+                (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec, eff_lang))
             };
             let selectable = spec.selectable || state.selects.get(i).copied().unwrap_or(false);
             if !runs.is_empty() || is_live_text || test_id.is_some() {
                 let is_heading = n.role() == "heading";
                 let text_disabled = self.node_disabled(i);
-                let item_aria = self.mirror_aria(i);
+                let item_aria = self.mirror_aria_with(i, state.id_counts);
                 let plain_text = positioned.is_none() && !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
+                let caret_browsable = self.caret_browsing_host_of(i).is_some();
                 // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                 // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                 // sharing that flow container so screen readers and Find-in-page see whole sentences.
-                let flow_group = n.key.as_deref().is_some_and(|k| k.starts_with("flow-"))
+                let flow_group = (!caret_browsable && n.key.as_deref().is_some_and(|k| k.starts_with("flow-")))
                     .then(|| n.parent().map(|p| {
                         if self.tree.nodes[p].key.is_none() { self.tree.nodes[p].parent().unwrap_or(p) } else { p }
                     }))
@@ -436,6 +454,7 @@ impl RuntimeCore {
                 let text_transform = text_transform_name(spec.case());
                 if plain_text && flow_group.is_some() && flow_group == state.last_flow_parent
                     && last_item_flow == Some(node_flow)
+                    && last_item_lang == Some(eff_lang)
                     && sink.last_item().is_some_and(|it| {
                         is_mergeable_text(it) && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
                     })
@@ -452,11 +471,10 @@ impl RuntimeCore {
                     text_rect[1] = round1(ty);
                     text_rect[3] = round1(th.min(text_rect[3]).max(0.0));
                 }
-                let caret_browsable = self.caret_browsing_host_of(i).is_some();
                 let inline_candidate = plain_text && !caret_browsable && flow_group.is_none();
                 if inline_candidate
                     && let Some(prev) = state.inline.filter(|l| l.item + 1 == sink.len() && l.parent == n.parent())
-                    && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow)
+                    && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow, eff_lang)
                     && sink.last_item().is_some_and(is_mergeable_text)
                 {
                     if let Some(item) = sink.last_item_mut() {
@@ -485,7 +503,7 @@ impl RuntimeCore {
                 item.test_id = test_id;
                 item.text = plain;
                 item.runs = rich_runs;
-                item.id = if is_heading { self.mirror_node_id(i) } else { None };
+                item.id = if is_heading || item.role.is_some() { self.mirror_node_id_with(i, state.id_counts) } else { None };
                 // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                 // page, its selection) lands on the glyphs.
                 let style = spec.style;
@@ -499,13 +517,13 @@ impl RuntimeCore {
                     text_transform,
                 });
                 if self.host.page.is_some() { item.selectable = selectable; }
-                sink.emit(item, parent, item_dir, node_flow);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = if plain_text { flow_group } else { None };
                 sink.note_flow_write();
                 state.inline = inline_candidate.then(|| Inline {
                     parent: n.parent(), item: sink.len() - 1, right: n.target[2],
                     top: n.target[1], bottom: n.target[3], style: spec.style,
-                    case: spec.case(), selectable, flow: node_flow,
+                    case: spec.case(), selectable, flow: node_flow, lang: eff_lang,
                 });
                 sink.note_inline_write();
                 if inline_candidate { sink.note_inline_candidate(); }
@@ -517,11 +535,11 @@ impl RuntimeCore {
             item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
             item.live = live;
             item.busy = busy;
-            item.aria = self.mirror_aria(i);
+            item.aria = self.mirror_aria_with(i, state.id_counts);
             item.test_id = test_id;
             item.text = lbl;
-            item.id = self.mirror_node_id(i);
-            sink.emit(item, parent, item_dir, node_flow);
+            item.id = self.mirror_node_id_with(i, state.id_counts);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
             state.inline = None;
@@ -532,7 +550,8 @@ impl RuntimeCore {
         // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
         // without altering the accessibility tree.
         if !in_control && let Some(ti) = test_id {
-            sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow);
+            sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
+            sink.note_container(OWN_PRES_TEST_ID);
             state.open.push((end, sink.len() - 1));
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -548,6 +567,7 @@ impl RuntimeCore {
         self.fill_subtree_ends(&mut ends, &mut open_tmp);
         let selects = self.page_text_selects();
         let modal_mask = self.a11y_modal_mask();
+        let id_counts = IdKeyCounts::from_core(self);
         let is_page = self.host.page.is_some();
         let root_pose = self.root_mirror_pose(is_page);
         let mut poses = vec![root_pose; self.tree.nodes.len()];
@@ -556,17 +576,19 @@ impl RuntimeCore {
         // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
         // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
         let mut scrollers: Vec<(usize, [f64; 2])> = Vec::new();
-        let mut sink = VecSink { out: Vec::new(), flows: Vec::new() };
+        let mut sink = VecSink { out: Vec::new(), flows: Vec::new(), langs: Vec::new() };
         let mut state = WalkState {
             ends: &ends,
             selects: &selects,
             modal_mask: modal_mask.as_ref(),
+            id_counts: Some(&id_counts),
             open: &mut open,
             scrollers: &mut scrollers,
             control_end: 0,
             last_flow_parent: None,
             inline: None,
             root_flow: self.web_a11y_root_flow(),
+            root_lang: self.web_a11y_root_lang(),
             zoom: self.zoom(),
         };
         let mut i = 0;

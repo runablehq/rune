@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
-use super::resource::{Dx12Buffer, Dx12Texture};
+use super::{Dx12Buffer, Dx12Texture, plan_staged_texture_write, resolve_dx12_texture_copy};
 use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
-use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
+use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
@@ -211,10 +211,11 @@ enum StagedCopy {
         slice: UploadSlice,
         dst: Dx12Texture,
         mip_level: u32,
+        plane: u32,
         origin: types::Origin3d,
         size: types::Extent3d,
         row_pitch: u32,
-        rows_per_slice: u32,
+        slice_bytes: u64,
         format: DXGI_FORMAT,
     },
 }
@@ -433,6 +434,8 @@ impl UploadRing {
         Ok(())
     }
 
+    /// Stages a texture upload for the requested `aspect` and aligns multi-layer array slice
+    /// strides to 512 bytes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_texture_write(
         &self,
@@ -440,6 +443,7 @@ impl UploadRing {
         dst: &Dx12Texture,
         mip_level: u32,
         origin: types::Origin3d,
+        aspect: types::TextureAspect,
         data: &[u8],
         layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
@@ -447,68 +451,27 @@ impl UploadRing {
         if mip_level >= dst.mip_level_count {
             return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
         }
-        let (bw, bh) = dst.format.block_dimensions();
-        let bpb = dst
-            .format
-            .block_copy_size(None)
-            .ok_or_else(|| Dx12Error::InvalidArgument("unsupported texture format for copy".into()))?;
-        let mip_ext = dst.size.mip_level_size(mip_level, dst.dimension);
-        let end_x = origin.x.checked_add(size.width).ok_or_else(|| {
-            Dx12Error::InvalidArgument("write_texture x + width overflow".into())
-        })?;
-        let end_y = origin.y.checked_add(size.height).ok_or_else(|| {
-            Dx12Error::InvalidArgument("write_texture y + height overflow".into())
-        })?;
-        let end_z = origin.z.checked_add(size.depth_or_array_layers).ok_or_else(|| {
-            Dx12Error::InvalidArgument("write_texture z + depth overflow".into())
-        })?;
-        if end_x > mip_ext.width || end_y > mip_ext.height || end_z > mip_ext.depth_or_array_layers {
-            return Err(Dx12Error::InvalidArgument("write_texture region exceeds mip extent".into()));
+        let resolved = resolve_dx12_texture_copy(dst, aspect)?;
+        let plan = plan_staged_texture_write(
+            dst.format, dst.dimension, dst.size, dst.mip_level_count, dst.sample_count,
+            mip_level, origin, layout, size, resolved,
+        )?;
+        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+            return Ok(());
         }
-        if origin.x % bw != 0 || origin.y % bh != 0 || size.width % bw != 0 || size.height % bh != 0
-        {
-            return Err(Dx12Error::InvalidArgument(
-                "write_texture origin/size must align to format block dimensions".into(),
-            ));
-        }
-
-        let width_blocks = size.width / bw;
-        let height_blocks = size.height / bh;
-        let dense_row = width_blocks.checked_mul(bpb).ok_or_else(|| {
-            Dx12Error::InvalidArgument("write_texture row size overflow".into())
-        })?;
-        let src_row_stride = layout.bytes_per_row.unwrap_or(dense_row);
-        if src_row_stride < dense_row {
-            return Err(Dx12Error::InvalidArgument("bytes_per_row smaller than row size".into()));
-        }
-        let align_mask = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
-        let dst_row_pitch = (dense_row.checked_add(align_mask).ok_or_else(|| {
-            Dx12Error::InvalidArgument("write_texture row pitch overflow".into())
-        })?) & !align_mask;
-        let src_rows_per_img = layout.rows_per_image.unwrap_or(height_blocks);
-        if src_rows_per_img < height_blocks {
-            return Err(Dx12Error::InvalidArgument("rows_per_image smaller than height blocks".into()));
-        }
-        let slice_bytes = u64::from(dst_row_pitch)
-            .checked_mul(u64::from(height_blocks))
-            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture slice bytes overflow".into()))?;
-        let total_bytes = slice_bytes
-            .checked_mul(u64::from(size.depth_or_array_layers))
-            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture total bytes overflow".into()))?;
-
         let mut slice = self.alloc_upload_slice(
             device,
-            total_bytes,
+            plan.total_bytes,
             u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
         )?;
         let src_base = usize::try_from(layout.offset)
             .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
-        let copy_len = dense_row as usize;
+        let copy_len = plan.dense_row as usize;
         for z in 0..size.depth_or_array_layers {
-            for y in 0..height_blocks {
+            for y in 0..plan.height_blocks {
                 let s_off = src_base
-                    .checked_add((z as usize).saturating_mul(src_rows_per_img as usize).saturating_mul(src_row_stride as usize))
-                    .and_then(|v| v.checked_add((y as usize).saturating_mul(src_row_stride as usize)))
+                    .checked_add((z as usize).saturating_mul(plan.src_rows_per_img as usize).saturating_mul(plan.src_row_stride as usize))
+                    .and_then(|v| v.checked_add((y as usize).saturating_mul(plan.src_row_stride as usize)))
                     .ok_or_else(|| Dx12Error::InvalidArgument("source copy offset overflow".into()))?;
                 let s_end = s_off
                     .checked_add(copy_len)
@@ -516,7 +479,7 @@ impl UploadRing {
                 if s_end > data.len() {
                     return Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()));
                 }
-                let d_off = ((z * height_blocks + y) as usize) * (dst_row_pitch as usize);
+                let d_off = (u64::from(z) * plan.slice_bytes + u64::from(y) * u64::from(plan.dst_row_pitch)) as usize;
                 slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_end]);
             }
         }
@@ -528,11 +491,12 @@ impl UploadRing {
             slice,
             dst: dst.clone(),
             mip_level,
+            plane: plan.plane,
             origin,
             size,
-            row_pitch: dst_row_pitch,
-            rows_per_slice: height_blocks,
-            format: map_texture_format(dst.format),
+            row_pitch: plan.dst_row_pitch,
+            slice_bytes: plan.slice_bytes,
+            format: plan.footprint_format,
         });
         Ok(())
     }
@@ -583,14 +547,14 @@ impl UploadRing {
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
                     retained.buffers.push(dst.clone());
                 }
-                StagedCopy::Texture { slice, dst, mip_level, origin, size, row_pitch, rows_per_slice, format } => {
-                    let (mip_level, origin, size, row_pitch, rows_per_slice, format) =
-                        (*mip_level, *origin, *size, *row_pitch, *rows_per_slice, *format);
+                StagedCopy::Texture { slice, dst, mip_level, plane, origin, size, row_pitch, slice_bytes, format } => {
+                    let (mip_level, plane, origin, size, row_pitch, slice_bytes, format) =
+                        (*mip_level, *plane, *origin, *size, *row_pitch, *slice_bytes, *format);
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     if dst.dimension == types::TextureDimension::D3 {
                         ensure_subresource_initialized_direct(&list, dst, mip_level, 0, lazy_shadow, &mut retained)?;
                         lazy_shadow.save_tex_state(dst);
-                        let sub = dst.calc_subresource(mip_level, 0);
+                        let sub = dst.calc_subresource_plane(mip_level, 0, plane);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                             // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.
@@ -620,7 +584,6 @@ impl UploadRing {
                             list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None);
                         }
                     } else {
-                        let slice_bytes = u64::from(row_pitch) * u64::from(rows_per_slice);
                         let end_layer = origin
                             .z
                             .saturating_add(size.depth_or_array_layers)
@@ -629,7 +592,7 @@ impl UploadRing {
                             let layer_idx = layer - origin.z;
                             ensure_subresource_initialized_direct(&list, dst, mip_level, layer, lazy_shadow, &mut retained)?;
                             lazy_shadow.save_tex_state(dst);
-                            let sub = dst.calc_subresource(mip_level, layer);
+                            let sub = dst.calc_subresource_plane(mip_level, layer, plane);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                                 // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.

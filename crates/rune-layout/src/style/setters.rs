@@ -3,7 +3,7 @@
 use crate::geom::Size;
 use crate::length::{
     AutoRepeatMode, CompactLength, Dimension, GridTrack, LengthPercentage, LengthPercentageAuto,
-    TrackDef, TrackSizingFunction,
+    MAX_GRID_TRACKS, TrackDef, TrackSizingFunction,
 };
 use crate::types::{
     AlignContent, AlignItems, AlignSelf, BoxSizing, Contain, Direction, Display, FlexDirection,
@@ -22,6 +22,7 @@ fn build_min_share_tracks(tracks: &[(f32, f32)]) -> Option<TrackDef> {
     if tracks.is_empty() {
         return None;
     }
+    let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
     let boxed: Box<[GridTrack]> =
         tracks.iter().map(|&(min, share)| GridTrack::from_min_share(min, share)).collect();
     Some(TrackDef::Explicit(boxed))
@@ -37,7 +38,7 @@ fn build_auto_repeat(mode: AutoRepeatMode, min_size: f32) -> Option<TrackDef> {
 }
 
 impl LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_size_axis(&mut self, idx: usize, d: Dimension) {
         let raw = d.into_raw();
         let ov_bit = if idx == 0 { OV_SIZE_W } else { OV_SIZE_H };
@@ -68,7 +69,7 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_minmax_axis(&mut self, is_max: bool, axis: usize, d: LengthPercentageAuto) {
         let raw = d.into_raw();
         let f16_idx = if is_max { F16_MAX_W + axis } else { F16_MIN_W + axis };
@@ -121,7 +122,7 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_pad_side_lp(&mut self, side_idx: usize, lp: LengthPercentage) {
         let f16_idx = F16_PAD_L + side_idx;
         let bit = 12 + side_idx;
@@ -167,33 +168,33 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_width(&mut self, d: Dimension) { self.set_size_axis(0, d); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_height(&mut self, d: Dimension) { self.set_size_axis(1, d); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_size(&mut self, size: Size<Dimension>) {
         self.set_width(size.width);
         self.set_height(size.height);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_min_width(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(false, 0, d); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_min_height(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(false, 1, d); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_max_width(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(true, 0, d); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_max_height(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(true, 1, d); }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_pad_left(&mut self, p: f32) { self.set_pad_side_lp(0, LengthPercentage::length(p)); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_pad_right(&mut self, p: f32) { self.set_pad_side_lp(1, LengthPercentage::length(p)); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_pad_top(&mut self, p: f32) { self.set_pad_side_lp(2, LengthPercentage::length(p)); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_pad_bottom(&mut self, p: f32) { self.set_pad_side_lp(3, LengthPercentage::length(p)); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_padding_all(&mut self, p: f32) {
         let has_cold = self.bm().is_some_and(BoxModelStyle::has_cold_padding);
         if !has_cold && let Some(h) = pack_f16_exact(p) {
@@ -208,7 +209,7 @@ impl LayoutStyle {
         self.set_pad_side_lp(3, lp);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_gap_size(&mut self, gap: Size<LengthPercentage>) {
         let w_bits = gap.width.value().to_bits();
         let h_bits = gap.height.value().to_bits();
@@ -241,7 +242,7 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_gap(&mut self, column: f32, row: f32) {
         self.set_gap_size(Size {
             width: LengthPercentage::length(column),
@@ -249,7 +250,7 @@ impl LayoutStyle {
         });
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grow(&mut self, g: f32) {
         if self.extra.is_none() && let Some(gb) = pack_f16_exact(g) {
             self.flex_grow_f16 = gb;
@@ -264,7 +265,7 @@ impl LayoutStyle {
         });
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_grow(&mut self, v: f32) {
         if self.extra.is_none() && let Some(h) = pack_f16_exact(v) {
             self.flex_grow_f16 = h;
@@ -273,7 +274,7 @@ impl LayoutStyle {
         self.modify_bm(|bm| bm.flex_grow = v);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_shrink(&mut self, v: f32) {
         if self.extra.is_none() && let Some(h) = pack_f16_exact(v) {
             self.flex_shrink_f16 = h;
@@ -282,7 +283,7 @@ impl LayoutStyle {
         self.modify_bm(|bm| bm.flex_shrink = v);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_basis(&mut self, basis: Dimension) {
         if self.extra.is_none() {
             let raw = basis.into_raw();
@@ -300,11 +301,7 @@ impl LayoutStyle {
 
     #[inline(always)]
     pub fn set_display(&mut self, display: Display) {
-        match display {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::Flex | Display::None => {}
-        }
+        crate::solver::mark_display(display);
         let code = match display {
             Display::None => {
                 if self.extra.as_deref().is_some_and(ColdStyle::has_grid_fields)
@@ -324,76 +321,76 @@ impl LayoutStyle {
         self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | code;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_direction(&mut self, d: FlexDirection) {
         self.box_flags = (self.box_flags & !0b11) | encode_dir(d);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_wrap(&mut self, w: FlexWrap) {
         self.box_flags = (self.box_flags & !(0b11 << 2)) | (encode_wrap(w) << 2);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_overflow(&mut self, x: Overflow, y: Overflow) {
         self.box_flags =
             (self.box_flags & 0x0F) | (encode_overflow(x) << 4) | (encode_overflow(y) << 6);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_align_items(&mut self, v: AlignItems) { self.align_items_u8 = pack_align_items(v); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_align_self(&mut self, v: Option<AlignSelf>) { self.align_self_u8 = pack_align_self(v); }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_justify_content(&mut self, v: JustifyContent) {
         self.justify_content_u8 =
             (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) | pack_align_content(v);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_align_content(&mut self, v: AlignContent) {
         self.align_content_u8 = pack_align_content(v);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_whole_rows(&mut self) { self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS; }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_justify_items(&mut self, j: JustifyItems) {
         if self.extra.is_none() && j == AlignItems::NORMAL { return; }
         self.modify_bm(|bm| bm.justify_items_u8 = pack_align_items(j));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_justify_self(&mut self, j: Option<JustifySelf>) {
         if self.extra.is_none() && j.is_none() { return; }
         self.modify_bm(|bm| bm.justify_self_u8 = pack_align_self(j));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_auto_flow(&mut self, flow: GridAutoFlow) {
         if self.extra.is_none() && flow == GridAutoFlow::Row { return; }
         self.modify_bm(|bm| bm.set_grid_auto_flow(flow));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_aspect_ratio(&mut self, ratio: Option<f32>) {
         if self.extra.is_none() && ratio.is_none() { return; }
         self.modify_bm(|bm| bm.set_aspect_ratio(ratio));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_contain(&mut self, contain: Contain) {
         if self.extra.is_none() && contain == Contain::NONE { return; }
         self.modify_bm(|bm| bm.contain = contain.bits());
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_box_sizing(&mut self, bs: BoxSizing) {
         if self.extra.is_none() && bs == BoxSizing::BorderBox { return; }
         self.modify_bm(|bm| bm.set_box_sizing(bs));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_direction(&mut self, d: Direction) {
         if self.extra.is_none() && d == Direction::Ltr { return; }
         self.modify_bm(|bm| bm.set_direction(d));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_text_align(&mut self, ta: TextAlign) {
         if self.extra.is_none() && ta == TextAlign::Auto { return; }
         self.modify_bm(|bm| bm.set_text_align(ta));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_order(&mut self, order: i32) {
         if self.extra.is_none() && order == 0 { return; }
         self.modify_bm(|bm| {
@@ -410,7 +407,7 @@ impl LayoutStyle {
             }
         });
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_scrollbar_width(&mut self, w: f32) {
         if self.extra.is_none() && w.to_bits() == 0 { return; }
         self.modify_bm(|bm| {
@@ -429,7 +426,7 @@ impl LayoutStyle {
     }
 
     /// Border widths in points, `[top, right, bottom, left]`.
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_border(&mut self, [top, right, bottom, left]: [f32; 4]) {
         if self.extra.is_none() && top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
             return;
@@ -438,40 +435,40 @@ impl LayoutStyle {
         self.modify_bm(|bm| bm.set_border_raw(vals, 0));
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_left(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| bm.set_margin_side(0, m));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_right(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| bm.set_margin_side(1, m));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_top(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| bm.set_margin_side(2, m));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_bottom(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| bm.set_margin_side(3, m));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_x(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| { bm.set_margin_side(0, m); bm.set_margin_side(1, m); });
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_margin_y(&mut self, m: f32) {
         if self.extra.is_none() && m == 0.0 { return; }
         self.modify_bm(|bm| { bm.set_margin_side(2, m); bm.set_margin_side(3, m); });
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn activate_grid_display(&mut self, preserve_hidden: bool) {
-        crate::register_css_grid_layout();
+        crate::solver::mark_css_grid();
         if self.is_hidden() {
             if preserve_hidden {
                 self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | DISP_NONE_WAS_GRID;
@@ -483,62 +480,64 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_equal_columns(&mut self, n: usize) {
         self.activate_grid_display(true);
-        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        let tracks = vec![GridTrack::fr(1.0); n.clamp(1, MAX_GRID_TRACKS)].into_boxed_slice();
         self.modify_grid(|g| g.cols = Some(TrackDef::Explicit(tracks)));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_columns(&mut self, tracks: &[(f32, f32)]) {
         self.activate_grid_display(true);
         let def = build_min_share_tracks(tracks);
         self.modify_grid(|g| g.cols = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_column_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
         self.modify_grid(|g| g.cols = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_auto_fit_columns(&mut self, min_size: f32) {
         self.activate_grid_display(true);
         let def = build_auto_repeat(AutoRepeatMode::AutoFit, min_size);
         self.modify_grid(|g| g.cols = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_auto_fill_columns(&mut self, min_size: f32) {
         self.activate_grid_display(true);
         let def = build_auto_repeat(AutoRepeatMode::AutoFill, min_size);
         self.modify_grid(|g| g.cols = def);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_equal_rows(&mut self, n: usize) {
         self.activate_grid_display(true);
-        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        let tracks = vec![GridTrack::fr(1.0); n.clamp(1, MAX_GRID_TRACKS)].into_boxed_slice();
         self.modify_grid(|g| g.rows = Some(TrackDef::Explicit(tracks)));
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_rows(&mut self, tracks: &[(f32, f32)]) {
         self.activate_grid_display(true);
         let def = build_min_share_tracks(tracks);
         self.modify_grid(|g| g.rows = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_row_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
         self.modify_grid(|g| g.rows = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_auto_fit_rows(&mut self, min_size: f32) {
         self.activate_grid_display(true);
         let def = build_auto_repeat(AutoRepeatMode::AutoFit, min_size);
         self.modify_grid(|g| g.rows = def);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_auto_fill_rows(&mut self, min_size: f32) {
         self.activate_grid_display(true);
         let def = build_auto_repeat(AutoRepeatMode::AutoFill, min_size);
@@ -547,6 +546,10 @@ impl LayoutStyle {
 
     #[inline(always)]
     pub fn set_grid_auto_columns(&mut self, tracks: &[GridTrack]) {
+        if !tracks.is_empty() {
+            crate::solver::mark_css_grid();
+        }
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         self.modify_grid(|g| {
             let rows = g.auto_rows().to_vec();
             ColdStyle::set_auto_tracks(g, tracks.to_vec(), rows);
@@ -554,6 +557,10 @@ impl LayoutStyle {
     }
     #[inline(always)]
     pub fn set_grid_auto_rows(&mut self, tracks: &[GridTrack]) {
+        if !tracks.is_empty() {
+            crate::solver::mark_css_grid();
+        }
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         self.modify_grid(|g| {
             let cols = g.auto_cols().to_vec();
             ColdStyle::set_auto_tracks(g, cols, tracks.to_vec());

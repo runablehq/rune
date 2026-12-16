@@ -8,9 +8,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use rune_objc::{AnyObject, Retained, msg_send};
 
 use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;

@@ -257,7 +257,7 @@ pub(crate) mod linux {
 pub(crate) mod ios {
     use std::rc::Rc;
 
-    use objc2::runtime::AnyObject;
+    use rune_objc::AnyObject;
 
     use crate::native_view::NativeViewDraw;
     use crate::native_view::focus::{PlatformFocusEvent, ResponderCommand};

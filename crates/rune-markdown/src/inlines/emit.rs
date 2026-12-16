@@ -10,66 +10,131 @@ use crate::event::{Event, LinkType, Tag, TagEnd};
 use crate::util::replace_nul;
 
 use super::Tok;
-use super::scan::scan_bare_url;
+use super::scan::{BareUrlCache, scan_bare_url};
 use super::segmap::SegMap;
+
+struct Emitter<'a, 'b> {
+    segs: &'b SegMap<'a>,
+    bare_autolinks: bool,
+    smart_punctuation: bool,
+    open_kept: Vec<bool>,
+    depth: usize,
+    link_depth: usize,
+    url_cache: BareUrlCache,
+    pending: Option<Range<usize>>,
+    out: &'b mut Vec<(Event<'a>, Range<usize>)>,
+}
+
+impl<'a> Emitter<'a, '_> {
+    #[inline]
+    fn autolink_active(&self) -> bool {
+        self.bare_autolinks && self.link_depth == 0 && self.depth < MAX_NESTING_DEPTH
+    }
+
+    fn flush(&mut self) {
+        if let Some(r) = self.pending.take() {
+            let autolink = self.autolink_active();
+            emit_plain(
+                self.segs,
+                r.start,
+                r.end,
+                autolink,
+                self.smart_punctuation,
+                &mut self.url_cache,
+                self.out,
+            );
+        }
+    }
+
+    fn push_lit(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        if self.autolink_active() || self.smart_punctuation {
+            if let Some(cur) = &mut self.pending {
+                if cur.end == start {
+                    cur.end = end;
+                    return;
+                }
+            }
+            self.flush();
+            self.pending = Some(start..end);
+        } else {
+            self.flush();
+            self.segs.emit_text(start, end, self.out);
+        }
+    }
+
+    fn emit_raw(&mut self, ev: Event<'a>, range: Range<usize>) {
+        self.flush();
+        self.out.push((ev, range));
+    }
+}
 
 /// Emits resolved inline tokens into `out`, enforcing [`MAX_NESTING_DEPTH`] by flattening
 /// deeper emphasis, strong, strikethrough, link, and image wrappers back to literal text.
+///
+/// When `bare_autolinks` is enabled (outside links and below `MAX_NESTING_DEPTH`), adjacent
+/// literal buffer slices are coalesced before scanning so unmatched delimiter tokens inside
+/// a URL (such as `_` in `Rust_(lang)`) do not split the URL across separate scans.
 pub(super) fn emit_tokens<'a>(
     toks: Vec<Tok<'a>>,
     segs: &SegMap<'a>,
     bare_autolinks: bool,
+    smart_punctuation: bool,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
-    let mut open_kept: Vec<bool> = Vec::new();
-    let mut depth = 0usize;
-    let mut link_depth = 0usize;
-    let mut last_url_scan_end = 0usize;
+    let mut em = Emitter {
+        segs,
+        bare_autolinks,
+        smart_punctuation,
+        open_kept: Vec::new(),
+        depth: 0,
+        link_depth: 0,
+        url_cache: BareUrlCache::default(),
+        pending: None,
+        out,
+    };
     for tok in toks {
         match tok {
-            Tok::Text(r) => {
-                emit_plain(
-                    segs,
-                    r.start,
-                    r.end,
-                    bare_autolinks && link_depth == 0 && depth < MAX_NESTING_DEPTH,
-                    &mut last_url_scan_end,
-                    out,
-                );
+            Tok::Text(r) => em.push_lit(r.start, r.end),
+            Tok::RawText(r) => {
+                em.flush();
+                em.segs.emit_text(r.start, r.end, em.out);
             }
-            Tok::TextOwned(s, r) => out.push((Event::Text(s), r)),
-            Tok::Code(s, r) => out.push((Event::Code(s), r)),
-            Tok::InlineMath(s, r) => out.push((Event::InlineMath(s), r)),
-            Tok::DisplayMath(s, r) => out.push((Event::DisplayMath(s), r)),
-            Tok::InlineHtml(s, r) => out.push((Event::InlineHtml(s), r)),
-            Tok::FootnoteRef(s, r) => out.push((Event::FootnoteReference(s), r)),
-            Tok::SoftBreak(r) => out.push((Event::SoftBreak, r)),
-            Tok::HardBreak(r) => out.push((Event::HardBreak, r)),
-            Tok::Bracket { buf_start, buf_end } => {
-                segs.emit_text(buf_start, buf_end, out);
-            }
+            Tok::TextOwned(s, r) => em.emit_raw(Event::Text(s), r),
+            Tok::Code(s, r) => em.emit_raw(Event::Code(s), r),
+            Tok::InlineMath(s, r) => em.emit_raw(Event::InlineMath(s), r),
+            Tok::DisplayMath(s, r) => em.emit_raw(Event::DisplayMath(s), r),
+            Tok::InlineHtml(s, r) => em.emit_raw(Event::InlineHtml(s), r),
+            Tok::FootnoteRef(s, r) => em.emit_raw(Event::FootnoteReference(s), r),
+            Tok::SoftBreak(r) => em.emit_raw(Event::SoftBreak, r),
+            Tok::HardBreak(r) => em.emit_raw(Event::HardBreak, r),
+            Tok::Bracket { buf_start, buf_end } => em.push_lit(buf_start, buf_end),
             Tok::Start(tag, range, raw) => {
-                if depth < MAX_NESTING_DEPTH {
+                if em.depth < MAX_NESTING_DEPTH {
+                    em.flush();
                     if matches!(tag, Tag::Link { .. }) {
-                        link_depth += 1;
+                        em.link_depth += 1;
                     }
-                    out.push((Event::Start(tag), range));
-                    depth += 1;
-                    open_kept.push(true);
+                    em.out.push((Event::Start(tag), range));
+                    em.depth += 1;
+                    em.open_kept.push(true);
                 } else {
-                    segs.emit_text(raw.start, raw.end, out);
-                    open_kept.push(false);
+                    em.push_lit(raw.start, raw.end);
+                    em.open_kept.push(false);
                 }
             }
             Tok::End(tag_end, range, raw) => {
-                if open_kept.pop().unwrap_or(false) {
+                if em.open_kept.pop().unwrap_or(false) {
+                    em.flush();
                     if matches!(tag_end, TagEnd::Link) {
-                        link_depth = link_depth.saturating_sub(1);
+                        em.link_depth = em.link_depth.saturating_sub(1);
                     }
-                    depth = depth.saturating_sub(1);
-                    out.push((Event::End(tag_end), range));
+                    em.depth = em.depth.saturating_sub(1);
+                    em.out.push((Event::End(tag_end), range));
                 } else {
-                    segs.emit_text(raw.start, raw.end, out);
+                    em.push_lit(raw.start, raw.end);
                 }
             }
             Tok::Delim {
@@ -79,32 +144,37 @@ pub(super) fn emit_tokens<'a>(
                 before_close,
             } => {
                 for dt in before_close {
-                    if open_kept.pop().unwrap_or(false) {
-                        depth = depth.saturating_sub(1);
-                        out.push((Event::End(dt.end), segs.span(dt.full_start, dt.full_end)));
+                    if em.open_kept.pop().unwrap_or(false) {
+                        em.flush();
+                        em.depth = em.depth.saturating_sub(1);
+                        em.out
+                            .push((Event::End(dt.end), segs.span(dt.full_start, dt.full_end)));
                     } else {
-                        segs.emit_text(dt.delim_start, dt.delim_end, out);
+                        em.push_lit(dt.delim_start, dt.delim_end);
                     }
                 }
-                segs.emit_text(rem_start, rem_end, out);
+                em.push_lit(rem_start, rem_end);
                 for dt in after_open.into_iter().rev() {
-                    if depth < MAX_NESTING_DEPTH {
+                    if em.depth < MAX_NESTING_DEPTH {
+                        em.flush();
                         let tag = match dt.end {
                             TagEnd::Strong => Tag::Strong,
                             TagEnd::Strikethrough => Tag::Strikethrough,
                             _ => Tag::Emphasis,
                         };
-                        out.push((Event::Start(tag), segs.span(dt.full_start, dt.full_end)));
-                        depth += 1;
-                        open_kept.push(true);
+                        em.out
+                            .push((Event::Start(tag), segs.span(dt.full_start, dt.full_end)));
+                        em.depth += 1;
+                        em.open_kept.push(true);
                     } else {
-                        segs.emit_text(dt.delim_start, dt.delim_end, out);
-                        open_kept.push(false);
+                        em.push_lit(dt.delim_start, dt.delim_end);
+                        em.open_kept.push(false);
                     }
                 }
             }
         }
     }
+    em.flush();
 }
 
 fn emit_plain<'a>(
@@ -112,11 +182,12 @@ fn emit_plain<'a>(
     start: usize,
     end: usize,
     autolink: bool,
-    last_url_scan_end: &mut usize,
+    smart_punctuation: bool,
+    url_cache: &mut BareUrlCache,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
     if !autolink || start >= end {
-        segs.emit_text(start, end, out);
+        emit_text_segment(segs, start, end, smart_punctuation, out);
         return;
     }
     let buf = segs.as_str();
@@ -125,8 +196,8 @@ fn emit_plain<'a>(
     let mut i = start;
     while i < end {
         if matches!(bytes[i], b'h' | b'H' | b'w' | b'W') {
-            if let Some((url_end, prepend_http)) = scan_bare_url(buf, i, end, last_url_scan_end) {
-                segs.emit_text(cursor, i, out);
+            if let Some((url_end, prepend_http)) = scan_bare_url(buf, i, end, url_cache) {
+                emit_text_segment(segs, cursor, i, smart_punctuation, out);
                 let range = segs.span(i, url_end);
                 let dest_url = if prepend_http {
                     let mut owned = String::with_capacity(7 + (url_end - i));
@@ -154,5 +225,75 @@ fn emit_plain<'a>(
         }
         i += 1;
     }
+    emit_text_segment(segs, cursor, end, smart_punctuation, out);
+}
+
+fn emit_text_segment<'a>(
+    segs: &SegMap<'a>,
+    start: usize,
+    end: usize,
+    smart_punctuation: bool,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    if !smart_punctuation || start >= end {
+        segs.emit_text(start, end, out);
+        return;
+    }
+    let bytes = segs.as_str().as_bytes();
+    let mut cursor = start;
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'.' if i + 2 < end && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' => {
+                segs.emit_text(cursor, i, out);
+                out.push((Event::Text(Cow::Borrowed("\u{2026}")), segs.span(i, i + 3)));
+                i += 3;
+                cursor = i;
+            }
+            b'-' if i + 1 < end && bytes[i + 1] == b'-' => {
+                segs.emit_text(cursor, i, out);
+                let run_start = i;
+                while i < end && bytes[i] == b'-' {
+                    i += 1;
+                }
+                emit_dash_run(segs, run_start, i, out);
+                cursor = i;
+            }
+            _ => i += 1,
+        }
+    }
     segs.emit_text(cursor, end, out);
+}
+
+fn emit_dash_run<'a>(
+    segs: &SegMap<'a>,
+    start: usize,
+    end: usize,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    let count = end - start;
+    let (em_count, en_count) = if count % 3 == 0 {
+        (count / 3, 0)
+    } else if count % 2 == 0 {
+        (0, count / 2)
+    } else if count % 3 == 2 {
+        ((count - 2) / 3, 1)
+    } else {
+        ((count - 4) / 3, 2)
+    };
+    let mut pos = start;
+    for _ in 0..em_count {
+        out.push((
+            Event::Text(Cow::Borrowed("\u{2014}")),
+            segs.span(pos, pos + 3),
+        ));
+        pos += 3;
+    }
+    for _ in 0..en_count {
+        out.push((
+            Event::Text(Cow::Borrowed("\u{2013}")),
+            segs.span(pos, pos + 2),
+        ));
+        pos += 2;
+    }
 }

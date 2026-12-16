@@ -12,6 +12,7 @@ impl Renderer {
     /// Uploads changed rectangles and adopts off-thread GPU textures for the runtime's image atlas
     /// in O(changed) time (independent of the total number of tracked images, #6505), then
     /// releases any retained CPU `ImagePage::data` shadow buffers.
+    #[inline]
     pub fn upload_images(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, false);
     }
@@ -19,10 +20,12 @@ impl Renderer {
     /// Like [`Self::upload_images`], but keeps CPU `ImagePage::data` buffers while a CPU painter
     /// still shares the atlas (e.g. during Windows CPU-to-GPU handover before commit).
     #[cfg(target_os = "windows")]
+    #[inline]
     pub fn upload_images_retaining_cpu(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, true);
     }
 
+    #[inline]
     fn upload_images_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
         super::hooks::upload_images_dispatch(self, device, queue, images, retain_cpu);
     }
@@ -57,6 +60,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
             self.uploads.block_images.page_rings.clear();
@@ -117,7 +121,7 @@ impl Renderer {
         let mut dropped_or_replaced = false;
         if new_len < old_len {
             for index in new_len..old_len {
-                if self.unbind_image_page(index) {
+                if self.unbind_image_page(index, images) {
                     self.layers.invalidate_caches_for_image_page(index);
                     self.layers.bump_image_structural_gen_only();
                     self.layers.bump_image_page_content(index);
@@ -148,7 +152,8 @@ impl Renderer {
             }
         }
 
-        let mut next_retry: Vec<usize> = Vec::new();
+        let mut next_retry = std::mem::take(&mut self.uploads.block_images.retry_pages);
+        next_retry.clear();
         let mut shelf_budget = rune_image::pixels::SHELF_UPLOAD_BUDGET_BYTES;
         let mut shelf_deferred_any = false;
         let mut deferred_budgeted = false;
@@ -174,7 +179,7 @@ impl Renderer {
             };
             // A page past the device's largest texture draws nothing rather than failing validation.
             if !active || width.max(height) > self.max_texture_dim {
-                if self.unbind_image_page(index) {
+                if self.unbind_image_page(index, images) {
                     self.layers.clear_image_version(index);
                     self.layers.invalidate_caches_for_image_page(index);
                     self.layers.bump_image_page_content(index);
@@ -239,7 +244,7 @@ impl Renderer {
             if self.uploads.block_images.keys[index].is_some()
                 || self.uploads.block_images.page_kinds[index].is_some()
             {
-                dropped_or_replaced |= self.unbind_image_page(index);
+                dropped_or_replaced |= self.unbind_image_page(index, images);
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
                 t.width() != width || t.height() != height || t.format() != rune_gpu::TextureFormat::Rgba8UnormSrgb
@@ -410,11 +415,22 @@ impl Renderer {
     /// its floor. Returns whether any texture was held. The next `upload_images` recreates
     /// textures/bind groups for pages still present in `ImageAtlas`.
     pub fn clear_images(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            let shrunk = self.reset_drawn_frame_buffers_for_give_back();
+            #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+            if shrunk {
+                self.report_pools();
+            }
+            #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
+            let _ = shrunk;
+            return false;
+        }
         let had = self.images.iter().any(Option::is_some);
         let shrunk = self.reset_drawn_frame_buffers_for_give_back();
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()
             || !self.uploads.block_images.standalone_textures.is_empty()
+            || !self.uploads.block_images.owned_head_groups.is_empty()
             || !self.uploads.block_images.page_rings.is_empty();
         if had_slots || had {
             self.images.clear();
@@ -424,6 +440,7 @@ impl Renderer {
             self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
@@ -446,12 +463,18 @@ impl Renderer {
     /// instance buffer (4x hysteresis). Releases layer image bind groups only for dropped slots so
     /// unaffected targets stay bound and no freed texture is held. Returns whether any GPU image
     /// texture was dropped.
+    #[inline]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
-        if self.images.is_empty() && self.uploads.block_images.page_rings.is_empty() {
+        if !rune_core::render_used::image_used()
+            || (self.images.is_empty()
+                && self.uploads.block_images.page_rings.is_empty()
+                && self.uploads.block_images.textures.is_empty()
+                && self.uploads.block_images.standalone_textures.is_empty())
+        {
             #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
             if shrunk { self.report_pools(); }
             #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
@@ -466,7 +489,7 @@ impl Renderer {
         let mut changed = self.images.len() > images.pages.len();
         if changed {
             for index in images.pages.len()..self.images.len() {
-                dropped |= self.unbind_image_page(index);
+                dropped |= self.unbind_image_page(index, images);
             }
             self.images.truncate(images.pages.len());
             self.uploads.block_images.mip_levels.truncate(images.pages.len());
@@ -509,7 +532,7 @@ impl Renderer {
                         .as_ref()
                         .is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
             };
-            if mismatch && self.unbind_image_page(index) {
+            if mismatch && self.unbind_image_page(index, images) {
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
@@ -528,6 +551,15 @@ impl Renderer {
                 }
             }
         }
+        let block_before = self.uploads.block_images.textures.len();
+        self.uploads.block_images.textures.retain(|_, e| e.ref_count > 0);
+        let standalone_before = self.uploads.block_images.standalone_textures.len();
+        self.uploads.block_images.standalone_textures.retain(|_, e| e.ref_count > 0);
+        if self.uploads.block_images.textures.len() != block_before
+            || self.uploads.block_images.standalone_textures.len() != standalone_before
+        {
+            dropped = true;
+        }
         if changed {
             self.uploads.block_images.needs_full_sync = true;
             self.layers.prune_stale_image_bindings();
@@ -537,7 +569,7 @@ impl Renderer {
             }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-        if changed || shrunk {
+        if changed || dropped || shrunk {
             self.report_pools();
         }
         #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]

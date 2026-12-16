@@ -1,5 +1,5 @@
-//! Compact 56-byte inline layout cache with 9-bucket direct-mapped placement (dynamic inline `m0`
-//! plus 8-slot overflow) and parent-size axis masking.
+//! Compact 56-byte inline layout cache with 16-bucket direct-mapped placement (dynamic inline `m0`
+//! plus 15-slot overflow) and parent-size axis masking.
 
 mod key;
 mod pool;
@@ -14,7 +14,7 @@ pub use pool::CacheOverflowPool;
 pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
 
-const CACHE_SIZE: usize = 9;
+pub(super) const CACHE_SIZE: usize = 16;
 const INLINE_MEASURES: usize = 1;
 const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 
@@ -22,14 +22,19 @@ const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 pub const NO_OVERFLOW: u32 = u32::MAX;
 
 const MEASURE_MASK_BITS: u32 = (1 << CACHE_SIZE) - 1;
-const FINAL_VALID_BIT: u32 = 1 << 9;
+const FINAL_VALID_BIT: u32 = 1 << CACHE_SIZE;
 const VALID_BITS_MASK: u32 = MEASURE_MASK_BITS | FINAL_VALID_BIT;
-const M0_BUCKET_SHIFT: u32 = 10;
+const M0_BUCKET_SHIFT: u32 = CACHE_SIZE as u32 + 1;
 const M0_BUCKET_MASK: u32 = 0xF << M0_BUCKET_SHIFT;
+const FINAL_KD_SOME_SHIFT: u32 = M0_BUCKET_SHIFT + 4;
 const MODE_SHIFT: u32 = 23;
 const M0_DEF_SHIFT: u32 = 26;
 const FINAL_OVERFLOW_BR_EQ_SIZE_BIT: u32 = 1 << 28;
 const FINAL_DEF_SHIFT: u32 = 30;
+
+const _: () = assert!(CACHE_SIZE <= 16);
+const _: () = assert!(FINAL_KD_SOME_SHIFT + 2 <= MODE_SHIFT);
+const _: () = assert!(OVERFLOW_MEASURES * 2 <= u32::BITS as usize);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CompactFinalEntry {
@@ -72,43 +77,50 @@ impl CompactCache {
         Self { final_entry: CompactFinalEntry::ZERO, m0: CompactMeasureEntry::ZERO }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn m0_kd_def(&self) -> u8 { ((self.final_entry.meta >> M0_DEF_SHIFT) & 0b11) as u8 }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_m0_kd_def(&mut self, kd_def: u8) {
         self.final_entry.meta =
             (self.final_entry.meta & !(0b11 << M0_DEF_SHIFT)) | (((kd_def & 0b11) as u32) << M0_DEF_SHIFT);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn final_kd_def(&self) -> u8 { ((self.final_entry.meta >> FINAL_DEF_SHIFT) & 0b11) as u8 }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_final_kd_def(&mut self, kd_def: u8) {
         self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_DEF_SHIFT))
             | (((kd_def & 0b11) as u32) << FINAL_DEF_SHIFT);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn final_kd_some(&self) -> u8 { ((self.final_entry.meta >> FINAL_KD_SOME_SHIFT) & 0b11) as u8 }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn set_final_kd_some(&mut self, kd_some: u8) {
+        self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_KD_SOME_SHIFT))
+            | (((kd_some & 0b11) as u32) << FINAL_KD_SOME_SHIFT);
+    }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn m0_bucket(&self) -> usize {
         ((self.final_entry.meta >> M0_BUCKET_SHIFT) & 0xF) as usize
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_m0_bucket(&mut self, bucket: usize) {
         debug_assert!(bucket < CACHE_SIZE);
         self.final_entry.meta = (self.final_entry.meta & !M0_BUCKET_MASK)
             | (((bucket as u32) & 0xF) << M0_BUCKET_SHIFT);
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn overflow_index(bucket: usize, m0_b: usize) -> usize {
         debug_assert!(bucket < CACHE_SIZE && m0_b < CACHE_SIZE && bucket != m0_b);
         if bucket < m0_b { bucket } else { bucket - 1 }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn overflow_measure_bits(&self) -> u32 {
         let m = self.final_entry.meta & MEASURE_MASK_BITS;
         if m == 0 { 0 } else { m & !(1u32 << self.m0_bucket()) }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn mode(&self) -> u8 { ((self.final_entry.meta >> MODE_SHIFT) & 0x7) as u8 }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_mode(&mut self, mode: u8) {
         self.final_entry.meta =
             (self.final_entry.meta & !(0x7 << MODE_SHIFT)) | (((mode & 0x7) as u32) << MODE_SHIFT);
@@ -142,10 +154,11 @@ impl CompactCache {
                 if (meta & FINAL_VALID_BIT) == 0 {
                     return None;
                 }
-                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
+                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h)?;
                 if self.final_entry.kd_available_space != key.kd_available_space
                     || self.final_entry.parent_size != key.parent_size
                     || self.final_kd_def() != key.kd_def
+                    || self.final_kd_some() != key.kd_some
                 {
                     return None;
                 }
@@ -183,7 +196,7 @@ impl CompactCache {
                 if (meta & (1u32 << bucket)) == 0 {
                     return None;
                 }
-                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
+                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h)?;
                 let m0_b = self.m0_bucket();
                 let (e, kd_def) = if bucket == m0_b {
                     (&self.m0, self.m0_kd_def())
@@ -233,16 +246,24 @@ impl CompactCache {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
         }
+        let Some(key) = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h) else {
+            if input.run_mode == RunMode::PerformLayout {
+                // Drop any prior final entry across modes so `positive -> negative -> positive`
+                // layout cannot reuse a stale hit after child boxes were overwritten.
+                self.clear_final(overflow, pool);
+            }
+            return;
+        };
         let mode = cache_mode(input);
         if self.mode() != mode {
             self.clear(overflow, pool);
             self.set_mode(mode);
         }
-        let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.final_entry.meta |= FINAL_VALID_BIT;
                 self.set_final_kd_def(key.kd_def);
+                self.set_final_kd_some(key.kd_some);
                 let r = layout_output.scrollable_overflow_rect;
                 let br_is_zero = r.right.to_bits() == 0 && r.bottom.to_bits() == 0;
                 let br_eq_size = r.right.to_bits() == layout_output.size.width.to_bits()
@@ -256,7 +277,7 @@ impl CompactCache {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
-                    baseline_first: layout_output.baselines.first.unwrap_or(f32::NAN),
+                    baseline_first: layout_output.baselines.first.filter(|b| !b.is_nan()).unwrap_or(f32::NAN),
                     meta,
                 };
                 let needs_cold = r.left.to_bits() != 0
@@ -312,8 +333,8 @@ impl CompactCache {
                     let ov = &mut pool.entries[*overflow as usize];
                     let ov_idx = Self::overflow_index(bucket, self.m0_bucket());
                     let shift = ov_idx * 2;
-                    ov.kd_defs = (ov.kd_defs & !(0b11u16 << shift))
-                        | (((key.kd_def & 0b11) as u16) << shift);
+                    ov.kd_defs = (ov.kd_defs & !(0b11u32 << shift))
+                        | (((key.kd_def & 0b11) as u32) << shift);
                     ov.measures[ov_idx] = new_entry;
                 }
                 self.final_entry.meta |= 1u32 << bucket;
@@ -333,6 +354,17 @@ impl CompactCache {
         }
         self.final_entry.meta &= 0x7 << MODE_SHIFT;
         ClearState::Cleared
+    }
+
+    #[inline]
+    fn clear_final(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
+        self.final_entry.meta &= !FINAL_VALID_BIT;
+        if *overflow != NO_OVERFLOW {
+            pool.entries[*overflow as usize].cold_final = None;
+            if self.overflow_measure_bits() == 0 {
+                pool.release(overflow);
+            }
+        }
     }
 
     #[inline]
@@ -389,20 +421,16 @@ impl CompactCache {
             }
         }
         if !all_valid {
-            self.final_entry.meta &= !FINAL_VALID_BIT;
-            pool.entries[idx as usize].cold_final = None;
-            if self.overflow_measure_bits() == 0 {
-                pool.release(overflow);
-            }
+            self.clear_final(overflow, pool);
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_empty(&self) -> bool {
         (self.final_entry.meta & VALID_BITS_MASK) == 0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn final_first_baseline(&self) -> Option<f32> {
         if (self.final_entry.meta & FINAL_VALID_BIT) == 0 {
             return None;
@@ -411,14 +439,14 @@ impl CompactCache {
         (!b.is_nan()).then_some(b)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_final_first_baseline(&mut self, baseline: Option<f32>) {
         if (self.final_entry.meta & FINAL_VALID_BIT) != 0 {
-            self.final_entry.baseline_first = baseline.unwrap_or(f32::NAN);
+            self.final_entry.baseline_first = baseline.filter(|b| !b.is_nan()).unwrap_or(f32::NAN);
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn final_overflow_rect(&self, overflow: u32, pool: &CacheOverflowPool) -> Rect<f32> {
         if (self.final_entry.meta & FINAL_VALID_BIT) == 0 {
             return Rect::ZERO;

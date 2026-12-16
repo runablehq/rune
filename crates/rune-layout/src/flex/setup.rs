@@ -8,7 +8,7 @@ use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio, reso
 use crate::store::SlotId;
 use crate::style::LayoutStyle;
 use crate::types::{
-    AlignContent, AlignContentKeyword, AlignSelf, BoxGenerationMode, BoxSizing, Direction,
+    AlignContent, AlignContentKeyword, AlignItemsKeyword, BoxGenerationMode, BoxSizing, Direction,
     JustifyContent, OofCandidates, Overflow, Position,
 };
 
@@ -183,7 +183,15 @@ pub(super) fn generate_anonymous_flex_items(
         });
     }
     if any_order {
-        solver.store.scratch.flex_items[base..].sort_by_key(|it| it.css_order);
+        let items = &mut solver.store.scratch.flex_items[base..];
+        if !items.is_sorted_by_key(|it| it.css_order) {
+            let mut keys: Vec<(u64, u32)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
+                .collect();
+            super::sort_flex_items_by_keys(items, &mut keys);
+        }
     }
 }
 
@@ -210,7 +218,9 @@ pub(in crate::flex) fn item_known_dimension_definiteness(c: &AlgoConstants, item
     let main_def = c.has_definite_main_size || item.flex_basis_is_definite;
     let has_auto = item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir);
     let cross_sz = item.size_style.cross_axis(dir);
-    let stretched = !has_auto && (cross_sz.is_stretch() || (item.align_self == AlignSelf::STRETCH && cross_sz.is_auto()));
+    let stretched = !has_auto
+        && (cross_sz.is_stretch()
+            || (item.align_self.keyword == AlignItemsKeyword::Stretch && cross_sz.is_auto()));
     let cross_def = stretched || item.size.cross_axis(dir).is_some() || (!c.is_row && c.cross_axis_available_space_is_definite);
     Size { width: true, height: true }.with_main_axis(dir, main_def).with_cross_axis(dir, cross_def)
 }

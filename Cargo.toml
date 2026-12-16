@@ -78,6 +78,7 @@ members = [
     "examples/android-gallery",
     "examples/android-hello",
     "examples/hello",
+    "examples/hello-400k",
     "examples/hello-floor",
     "examples/ios-hello",
     "examples/launch-floor",
@@ -229,7 +230,7 @@ rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
-rune-text = { path = "crates/rune-text", default-features = false, features = ["text-full"] }
+rune-text = { path = "crates/rune-text", default-features = false }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
@@ -245,18 +246,10 @@ rune-zstd = { path = "crates/rune-zstd" }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
-block2 = "0.6"
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 js-sys = "0.3"
 libc = "0.2.191"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false }
-objc2-core-foundation = { version = "0.3", default-features = false }
-objc2-core-graphics = { version = "0.3", default-features = false }
-objc2-core-video = { version = "0.3", default-features = false }
-objc2-foundation = { version = "0.3", default-features = false }
-objc2-metal = { version = "0.3", default-features = false }
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"

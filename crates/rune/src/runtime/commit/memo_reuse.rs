@@ -3,12 +3,14 @@
 //! changed, rebasing node paths and ids only when its parent path moved.
 use super::*;
 
+mod cache;
 mod cache_commit;
 mod clean_spans;
 mod parked;
 mod same;
 mod siblings;
 mod spans;
+pub(crate) use cache::{CleanScrollport, MemoReuseCache};
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
 pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
@@ -71,6 +73,7 @@ pub(crate) struct InheritedFlatten {
     /// The parent's flow (`El::dir`).
     pub(in crate::runtime) flow: crate::el::Flow,
     pub(in crate::runtime) directed: bool,
+    pub(in crate::runtime) lang: Option<crate::text::Language>,
     pub(in crate::runtime) in_whole_rows: bool,
     pub(in crate::runtime) trace_namespace: Option<(&'static str, &'static str)>,
     pub(in crate::runtime) scale_bits: u32,
@@ -219,6 +222,7 @@ pub(in crate::runtime) fn inherited_for(
             in_secure: parent.is_some_and(|p| nodes[p].in_secure()),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow()),
             directed: parent.is_some_and(|p| nodes[p].directed()),
+            lang: parent.and_then(|p| tables.node_lang(&nodes[p])),
             in_whole_rows: parent.is_some_and(|p| nodes[p].in_whole_rows()),
             trace_namespace,
             scale_bits: scale.to_bits(),

@@ -283,6 +283,7 @@ impl Renderer {
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.set_effect_backdrops(&scaled.effect_backdrops);
+        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -367,6 +368,11 @@ impl Renderer {
                     hook,
                 );
                 self.add_format(device, format);
+                // `add_layer_format` is a no-op while `LAYER_EFFECTS_HOOK` is unregistered; the
+                // padded backdrop-crop composite below emits `Instance::begin_layer` and can run
+                // before any `Kind::Layer` (for example backdrop-blur-only scaled draws or direct
+                // `ScaledPaint` callers with non-zero `backdrop_pad`).
+                crate::layers::register_layer_isolation();
                 self.add_layer_format(device, format);
                 // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
                 // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
@@ -388,6 +394,8 @@ impl Renderer {
                     ],
                 };
                 queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
+                let fallback_offset = crate::upload::globals_fallback_offset(blit_globals.size());
+                queue.write_buffer(&blit_globals, fallback_offset, &crate::upload::ZERO_PROJECTION);
                 let quad_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
                     label: Some("scaled backdrop blit quad"),
                     size: std::mem::size_of::<Instance>() as u64,
@@ -467,6 +475,7 @@ impl Renderer {
                 format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
+        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -627,7 +636,7 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("subtree capture"),
         });
-        self.encode_layers(&mut encoder);
+        let _ = self.encode_layers_timed_inner(&mut encoder, None, &mut |_, _| {});
         self.draw_target_range_with(
             &mut encoder,
             &view,

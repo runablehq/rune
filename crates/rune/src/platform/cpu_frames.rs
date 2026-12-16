@@ -226,7 +226,7 @@ impl Frames {
 
     /// The macOS `CALayer` sublayer displaying CPU frames, kept above native material views.
     #[cfg(target_os = "macos")]
-    pub(crate) fn macos_layer(&self) -> &objc2::rc::Retained<objc2::runtime::AnyObject> {
+    pub(crate) fn macos_layer(&self) -> &rune_objc::Retained<rune_objc::AnyObject> {
         let Frames::MacOs(frames) = self;
         frames.layer()
     }

@@ -10,7 +10,10 @@ use crate::cold::{Cold, Empty};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 mod flags;
+mod native_view;
 pub(crate) use flags::{ElFlags, RoleTag, VirtualFlat};
+#[doc(hidden)]
+pub use native_view::{AsHostedNativeView, HostedNativeView};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
 /// that only set `label`, `help`, `a11y`, `focus`, `input`, `scroll`, `trace_name`,
@@ -99,6 +102,8 @@ pub(crate) struct ElRare {
     pub(crate) animated_changes: bool,
     /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
     pub(crate) unmirrored: bool,
+    /// `El::lang`: `None` = inherit, `Some(None)` = explicit clear (`""`), `Some(Some(lang))` = canonical tag.
+    pub(crate) lang: Option<Option<crate::text::Language>>,
     /// `El::width_leads`: the X axis springs faster when resizing or traveling.
     pub(crate) width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
@@ -193,7 +198,7 @@ pub(crate) struct ElRare {
     /// `El::large_content`: iOS Large Content Viewer title and optional icon.
     pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    pub(crate) native_view: Option<crate::NativeView>,
+    pub(crate) native_view: Option<HostedNativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
@@ -238,7 +243,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, transition: None, motion: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, mount_whole: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, lang: None, width_leads: false, instant_entrances: false, mount_whole: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,

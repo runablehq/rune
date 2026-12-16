@@ -740,7 +740,3 @@ mod startup_tests;
 #[cfg(test)]
 #[path = "web_math/frame_host_tests.rs"]
 mod frame_host_tests;
-
-#[cfg(test)]
-#[path = "web_math/entry_tests.rs"]
-mod entry_tests;

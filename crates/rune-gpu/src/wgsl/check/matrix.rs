@@ -2,58 +2,112 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::body::{Binding, BodyChecker, FnSig, is_abstract_int_expr, types_compatible_with_expr};
-use super::{CheckCtx, Scalar, Type, checked_round_up};
+use super::body::{Binding, BodyChecker, FnSig};
+use super::ops::{
+    is_abstract_float_expr_in, is_abstract_int_expr_in, is_abstract_int_vec_expr_in,
+    types_compatible_with_expr_in,
+};
+use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, checked_round_up};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 
-fn mark_resolved_structs(ty: &Type, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
-    match ty {
-        Type::Struct(name) => {
-            if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
-                for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
-                }
-            }
+pub(super) fn contains_runtime_sized_array(
+    structs: &BTreeMap<String, StructLayout>,
+    ty: &Type,
+) -> bool {
+    let mut cur = ty;
+    loop {
+        match cur {
+            Type::Array { len: None, .. } => return true,
+            Type::Array { elem, .. } => cur = elem,
+            Type::Struct(name) => match structs.get(name).and_then(|s| s.fields.last()) {
+                Some(last) => cur = &last.ty,
+                None => return false,
+            },
+            _ => return false,
         }
-        Type::Array { elem, .. } => mark_resolved_structs(elem, structs, aliases, out),
-        _ => {}
     }
 }
 
-fn mark_type_expr_structs(te: &TypeExpr, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
-    match te {
-        TypeExpr::Named(name) => {
-            if let Some(aliased) = aliases.get(name) {
-                mark_resolved_structs(aliased, structs, aliases, out);
-            } else if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
-                for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
-                }
-            }
+pub(super) fn resolve_field_align_size(
+    base_size: u32,
+    base_align: u32,
+    explicit_align: Option<u32>,
+    explicit_size: Option<u32>,
+    is_runtime_array: bool,
+    span: Span,
+) -> Result<(u32, u32), WgslError> {
+    let align = match explicit_align {
+        Some(a) if a == 0 || !a.is_power_of_two() => {
+            return Err(WgslError::at(span, format!("@align({a}) must be a positive power of two")));
         }
-        TypeExpr::Template { name, args } if name == "array" => {
-            if let Some(TemplateArg::Type(elem)) = args.first() {
-                mark_type_expr_structs(elem, structs, aliases, out);
-            }
+        Some(a) if a < base_align => {
+            return Err(WgslError::at(
+                span,
+                format!("@align({a}) is smaller than required alignment {base_align}"),
+            ));
         }
-        TypeExpr::Template { .. } => {}
-    }
+        Some(a) => a,
+        None => base_align,
+    };
+    let size = match explicit_size {
+        Some(_) if is_runtime_array => {
+            return Err(WgslError::at(span, "@size cannot be applied to a runtime-sized array"));
+        }
+        Some(s) if s < base_size => {
+            return Err(WgslError::at(
+                span,
+                format!("@size({s}) is smaller than required size {base_size}"),
+            ));
+        }
+        Some(s) => s,
+        None => base_size,
+    };
+    Ok((size, align))
 }
 
-pub(super) fn collect_space_structs(
-    ast: &Module,
-    aliases: &HashMap<String, Type>,
-    space: AddressSpace,
-) -> HashSet<String> {
-    let structs: HashMap<&str, &StructDecl> = ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+pub(super) fn collect_space_structs(ast: &Module, space: AddressSpace) -> HashSet<String> {
+    let structs: HashMap<&str, &StructDecl> =
+        ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let aliases: HashMap<&str, &TypeExpr> =
+        ast.aliases.iter().map(|a| (a.name.as_str(), &a.ty)).collect();
+    let mut visited_aliases: HashSet<&str> = HashSet::new();
+    let mut visited_structs: HashSet<&str> = HashSet::new();
     let mut out = HashSet::new();
+    let mut work: Vec<&TypeExpr> = Vec::new();
     for g in &ast.globals {
-        if g.space == space && let Some(te) = &g.ty {
-            mark_type_expr_structs(te, &structs, aliases, &mut out);
+        if g.space == space
+            && let Some(te) = &g.ty
+        {
+            work.push(te);
+        }
+    }
+    while let Some(te) = work.pop() {
+        match te {
+            TypeExpr::Named(name) => {
+                if let Some(&aliased) = aliases.get(name.as_str()) {
+                    if visited_aliases.insert(name.as_str()) {
+                        work.push(aliased);
+                    }
+                } else if let Some(&decl) = structs.get(name.as_str())
+                    && visited_structs.insert(name.as_str())
+                {
+                    out.insert(name.clone());
+                    for f in &decl.fields {
+                        work.push(&f.ty);
+                    }
+                }
+            }
+            TypeExpr::Template { args, .. } => {
+                for arg in args {
+                    if let TemplateArg::Type(inner) = arg {
+                        work.push(inner);
+                    }
+                }
+            }
         }
     }
     out
@@ -63,7 +117,8 @@ pub(super) fn resolve_ptr_type(
     ctx: &CheckCtx,
     args: &[TemplateArg],
     span: Span,
-) -> Result<Type, WgslError> {
+    depth: usize,
+) -> Result<(Type, usize), WgslError> {
     if !matches!(args.len(), 2 | 3) {
         return Err(WgslError::at(span, "ptr expects 2 or 3 template arguments"));
     }
@@ -100,11 +155,12 @@ pub(super) fn resolve_ptr_type(
     let Some(TemplateArg::Type(t)) = args.get(1) else {
         return Err(WgslError::at(span, "ptr requires a pointee type"));
     };
-    let inner = ctx.resolve_type_with_uniform(t, span, space == AddressSpace::Uniform)?;
+    let (inner, inner_depth) =
+        ctx.resolve_type_at_depth(t, span, space == AddressSpace::Uniform, depth + 1)?;
     if matches!(inner, Type::Ptr { .. }) {
         return Err(WgslError::at(span, "pointer-to-pointer types are not allowed"));
     }
-    Ok(Type::Ptr { space, inner: Box::new(inner), access })
+    Ok((Type::Ptr { space, inner: Box::new(inner), access }, inner_depth + 1))
 }
 
 pub(super) fn check_member_ty(
@@ -119,6 +175,17 @@ pub(super) fn check_member_ty(
     }
     match cur {
         Type::Struct(sn) => {
+            if let Some(elem) = match sn.as_str() {
+                "__atomic_compare_exchange_result<u32>" => Some(Scalar::U32),
+                "__atomic_compare_exchange_result<i32>" => Some(Scalar::I32),
+                _ => None,
+            } {
+                return match field {
+                    "old_value" => Ok(Type::Scalar(elem)),
+                    "exchanged" => Ok(Type::Scalar(Scalar::Bool)),
+                    _ => Err(WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))),
+                };
+            }
             let sl = ctx.structs.get(sn).ok_or_else(|| {
                 WgslError::at(span, format!("unknown struct '{sn}'"))
             })?;
@@ -173,15 +240,32 @@ pub(super) fn index_result_ty(bt: Type) -> Type {
     }
 }
 
-pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
-    match ty {
-        Type::Array { elem, len, stride } => Ok(Type::Array {
-            elem: Box::new(apply_uniform_array_stride(*elem)?),
-            len,
-            stride: checked_round_up(stride, 16)?,
-        }),
-        other => Ok(other),
+pub(super) fn apply_uniform_array_stride(
+    ctx: &CheckCtx,
+    ty: Type,
+) -> Result<Type, WgslError> {
+    let mut dims = Vec::new();
+    let mut cur = ty;
+    while let Type::Array { elem, len, .. } = cur {
+        dims.push(len);
+        cur = *elem;
     }
+    if dims.is_empty() {
+        return Ok(cur);
+    }
+    let (mut cur_size, cur_align) = ctx.size_and_align_for(&cur, true)?;
+    for len in dims.into_iter().rev() {
+        let raw_stride = checked_round_up(cur_size, cur_align)?;
+        let stride = checked_round_up(raw_stride, 16)?;
+        cur_size = match len {
+            Some(n) => stride
+                .checked_mul(n)
+                .ok_or_else(|| WgslError::msg("array byte size overflowed u32"))?,
+            None => stride,
+        };
+        cur = Type::Array { elem: Box::new(cur), len, stride };
+    }
+    Ok(cur)
 }
 
 pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
@@ -200,116 +284,242 @@ pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
     }
 }
 
-fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Ident(n) => out.push(n.as_str()),
-        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => collect_expr_idents(expr, out),
-        Expr::Binary { left, right, .. } => {
-            collect_expr_idents(left, out);
-            collect_expr_idents(right, out);
+enum RefItem<'a> {
+    Expr(&'a Expr),
+    Type(&'a TypeExpr),
+    Ident(&'a str),
+}
+
+fn push_template_args<'a>(args: &'a [TemplateArg], stack: &mut Vec<RefItem<'a>>) {
+    for arg in args.iter().rev() {
+        match arg {
+            TemplateArg::Type(te) => stack.push(RefItem::Type(te)),
+            TemplateArg::Expr(e) => stack.push(RefItem::Expr(e)),
         }
-        Expr::Index { base, index } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                collect_expr_idents(a, out);
-            }
-        }
-        Expr::Lit(_) => {}
     }
 }
 
-fn visit_const<'a>(
-    decl: &'a ConstDecl,
-    map: &HashMap<&'a str, &'a ConstDecl>,
-    state: &mut HashMap<&'a str, u8>,
-) -> Result<(), WgslError> {
-    state.insert(decl.name.as_str(), 1);
-    let mut refs = Vec::new();
-    collect_expr_idents(&decl.init, &mut refs);
-    for name in refs {
-        if let Some(&dep) = map.get(name) {
-            match state.get(name).copied().unwrap_or(0) {
-                1 => {
-                    return Err(WgslError::at(
-                        decl.span,
-                        format!("cyclic constant declaration involving '{}'", decl.name),
-                    ));
+fn drain_ref_items<'a>(stack: &mut Vec<RefItem<'a>>, out: &mut Vec<&'a str>) {
+    while let Some(item) = stack.pop() {
+        match item {
+            RefItem::Ident(n) => out.push(n),
+            RefItem::Type(te) => match te {
+                TypeExpr::Named(n) => out.push(n.as_str()),
+                TypeExpr::Template { args, .. } => push_template_args(args, stack),
+            },
+            RefItem::Expr(expr) => match expr {
+                Expr::Ident(n) => out.push(n.as_str()),
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    stack.push(RefItem::Expr(expr));
                 }
-                0 => visit_const(dep, map, state)?,
-                _ => {}
-            }
+                Expr::Binary { left, right, .. } => {
+                    stack.push(RefItem::Expr(right));
+                    stack.push(RefItem::Expr(left));
+                }
+                Expr::Index { base, index } => {
+                    stack.push(RefItem::Expr(index));
+                    stack.push(RefItem::Expr(base));
+                }
+                Expr::Call { callee, template_args, args } => {
+                    for a in args.iter().rev() {
+                        stack.push(RefItem::Expr(a));
+                    }
+                    push_template_args(template_args, stack);
+                    stack.push(RefItem::Ident(callee.as_str()));
+                }
+                Expr::Lit(_) => {}
+            },
         }
     }
-    state.insert(decl.name.as_str(), 2);
-    Ok(())
+}
+
+pub(super) fn collect_type_idents<'a>(te: &'a TypeExpr, out: &mut Vec<&'a str>) {
+    let mut stack = vec![RefItem::Type(te)];
+    drain_ref_items(&mut stack, out);
+}
+
+pub(super) fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    let mut stack = vec![RefItem::Expr(expr)];
+    drain_ref_items(&mut stack, out);
 }
 
 pub(super) fn detect_const_cycles(consts: &[ConstDecl]) -> Result<(), WgslError> {
-    let map: HashMap<&str, &ConstDecl> = consts.iter().map(|c| (c.name.as_str(), c)).collect();
-    let mut state: HashMap<&str, u8> = HashMap::with_capacity(consts.len());
-    for c in consts {
-        if state.get(c.name.as_str()).copied().unwrap_or(0) == 0 {
-            visit_const(c, &map, &mut state)?;
+    let mut map: HashMap<&str, usize> = HashMap::with_capacity(consts.len());
+    for (i, c) in consts.iter().enumerate() {
+        if map.insert(c.name.as_str(), i).is_some() {
+            return Err(WgslError::at(c.span, format!("duplicate const '{}'", c.name)));
+        }
+    }
+    let mut state = vec![0u8; consts.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut refs: Vec<&str> = Vec::new();
+    for start in 0..consts.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((idx, done)) = stack.pop() {
+            if done {
+                state[idx] = 2;
+                continue;
+            }
+            if state[idx] != 0 {
+                continue;
+            }
+            state[idx] = 1;
+            stack.push((idx, true));
+            refs.clear();
+            if let Some(ty) = &consts[idx].ty {
+                collect_type_idents(ty, &mut refs);
+            }
+            collect_expr_idents(&consts[idx].init, &mut refs);
+            for &name in refs.iter().rev() {
+                if let Some(&dep) = map.get(name) {
+                    if state[dep] == 1 {
+                        return Err(WgslError::at(
+                            consts[idx].span,
+                            format!("cyclic constant declaration involving '{}'", consts[idx].name),
+                        ));
+                    }
+                    if state[dep] == 0 {
+                        stack.push((dep, false));
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
-fn visit_fn_calls<'a>(
-    decl: &'a FnDecl,
-    by_name: &HashMap<&'a str, &'a FnDecl>,
-    state: &mut HashMap<&'a str, u8>,
-) -> Result<(), WgslError> {
-    state.insert(decl.name.as_str(), 1);
-    let mut calls = Vec::new();
-    collect_fn_calls(&decl.body, &mut calls);
-    for callee in calls {
-        if let Some(&target) = by_name.get(callee) {
-            if is_entry_point_fn(target) {
-                return Err(WgslError::at(
-                    decl.span,
-                    format!("cannot call entry point '{callee}' from '{}'", decl.name),
-                ));
-            }
-            match state.get(callee).copied().unwrap_or(0) {
-                1 => {
-                    return Err(WgslError::at(
-                        decl.span,
-                        format!("recursive function call involving '{}'", decl.name),
-                    ));
+enum CallItem<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+fn collect_calls_in_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+    let mut stack: Vec<CallItem<'a>> = stmts.iter().rev().map(CallItem::Stmt).collect();
+    while let Some(item) = stack.pop() {
+        match item {
+            CallItem::Stmt(stmt) => match stmt {
+                Stmt::Block(body) => stack.extend(body.iter().rev().map(CallItem::Stmt)),
+                Stmt::Let { init, .. }
+                | Stmt::Const { init, .. }
+                | Stmt::PhonyAssign { rhs: init, .. }
+                | Stmt::Expr(init)
+                | Stmt::IncrDecr { lhs: init, .. } => stack.push(CallItem::Expr(init)),
+                Stmt::Var { init, .. } | Stmt::Return { value: init, .. } => {
+                    if let Some(e) = init { stack.push(CallItem::Expr(e)); }
                 }
-                0 => visit_fn_calls(target, by_name, state)?,
-                _ => {}
-            }
+                Stmt::Assign { lhs, rhs, .. } => {
+                    stack.push(CallItem::Expr(rhs));
+                    stack.push(CallItem::Expr(lhs));
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if let Some(eb) = else_body {
+                        stack.extend(eb.iter().rev().map(CallItem::Stmt));
+                    }
+                    stack.extend(then_body.iter().rev().map(CallItem::Stmt));
+                    stack.push(CallItem::Expr(cond));
+                }
+                Stmt::For { init, cond, update, body, .. } => {
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                    if let Some(u) = update { stack.push(CallItem::Stmt(u)); }
+                    if let Some(c) = cond { stack.push(CallItem::Expr(c)); }
+                    if let Some(i) = init { stack.push(CallItem::Stmt(i)); }
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                    stack.push(CallItem::Expr(cond));
+                }
+                Stmt::Loop { body, continuing, .. } => {
+                    if let Some(cont) = continuing {
+                        stack.extend(cont.iter().rev().map(CallItem::Stmt));
+                    }
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                }
+                Stmt::Switch { selector, cases, .. } => {
+                    for case in cases.iter().rev() {
+                        stack.extend(case.body.iter().rev().map(CallItem::Stmt));
+                        stack.extend(case.selectors.iter().rev().map(CallItem::Expr));
+                    }
+                    stack.push(CallItem::Expr(selector));
+                }
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+            },
+            CallItem::Expr(expr) => match expr {
+                Expr::Lit(_) | Expr::Ident(_) => {}
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    stack.push(CallItem::Expr(expr));
+                }
+                Expr::Binary { left, right, .. } => {
+                    stack.push(CallItem::Expr(right));
+                    stack.push(CallItem::Expr(left));
+                }
+                Expr::Index { base, index } => {
+                    stack.push(CallItem::Expr(index));
+                    stack.push(CallItem::Expr(base));
+                }
+                Expr::Call { callee, args, .. } => {
+                    out.push(callee.as_str());
+                    stack.extend(args.iter().rev().map(CallItem::Expr));
+                }
+            },
         }
     }
-    state.insert(decl.name.as_str(), 2);
-    Ok(())
 }
 
 pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError> {
     let by_name: HashMap<&str, &FnDecl> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut state: HashMap<&str, u8> = HashMap::with_capacity(functions.len());
-    for f in functions {
-        if state.get(f.name.as_str()).copied().unwrap_or(0) == 0 {
-            visit_fn_calls(f, &by_name, &mut state)?;
+    let mut stack: Vec<(&str, Vec<&str>, usize)> = Vec::new();
+    for start in functions {
+        let start_name = start.name.as_str();
+        if state.get(start_name).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        state.insert(start_name, 1);
+        let mut calls = Vec::new();
+        collect_calls_in_stmts(&start.body, &mut calls);
+        stack.push((start_name, calls, 0));
+        while !stack.is_empty() {
+            let top = stack.len() - 1;
+            let next_idx = stack[top].2;
+            let caller = stack[top].0;
+            if next_idx >= stack[top].1.len() {
+                state.insert(caller, 2);
+                stack.pop();
+                continue;
+            }
+            let callee = stack[top].1[next_idx];
+            stack[top].2 = next_idx + 1;
+            let Some(&target) = by_name.get(callee) else {
+                continue;
+            };
+            let caller_decl = by_name[caller];
+            if is_entry_point_fn(target) {
+                return Err(WgslError::at(
+                    caller_decl.span,
+                    format!("cannot call entry point '{callee}' from '{caller}'"),
+                ));
+            }
+            match state.get(callee).copied().unwrap_or(0) {
+                1 => {
+                    return Err(WgslError::at(
+                        caller_decl.span,
+                        format!("recursive function call involving '{caller}'"),
+                    ));
+                }
+                0 => {
+                    state.insert(callee, 1);
+                    let mut target_calls = Vec::new();
+                    collect_calls_in_stmts(&target.body, &mut target_calls);
+                    stack.push((callee, target_calls, 0));
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
-}
-
-fn is_abstract_int_vec_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Call { callee, template_args, args }
-            if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
-                && template_args.is_empty()
-                && !args.is_empty()
-                && args.iter().all(is_abstract_int_expr)
-    )
 }
 
 pub(super) fn validate_mat_ctor_args(
@@ -318,6 +528,7 @@ pub(super) fn validate_mat_ctor_args(
     s: Scalar,
     args: &[Expr],
     arg_tys: &[Type],
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
     span: Span,
 ) -> Result<(), WgslError> {
     if args.is_empty() {
@@ -341,8 +552,8 @@ pub(super) fn validate_mat_ctor_args(
         let col_ty = Type::Vec(r, s);
         for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
             let explicit_int_vec =
-                matches!(got, Type::Vec(_, Scalar::I32)) && !is_abstract_int_vec_expr(arg);
-            if explicit_int_vec || !types_compatible_with_expr(&col_ty, got, arg) {
+                matches!(got, Type::Vec(_, Scalar::I32)) && !is_abstract_int_vec_expr_in(consts, arg);
+            if explicit_int_vec || !types_compatible_with_expr_in(&col_ty, got, arg, consts) {
                 return Err(WgslError::at(
                     span,
                     format!(
@@ -357,7 +568,7 @@ pub(super) fn validate_mat_ctor_args(
     if args.len() == total {
         let scalar_ty = Type::Scalar(s);
         for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
-            if !types_compatible_with_expr(&scalar_ty, got, arg) {
+            if !types_compatible_with_expr_in(&scalar_ty, got, arg, consts) {
                 return Err(WgslError::at(
                     span,
                     format!(
@@ -381,114 +592,117 @@ pub(super) fn validate_mat_ctor_args(
 pub(super) fn resolve_const_types<'a>(
     ast: &'a Module,
     ctx: &'a CheckCtx,
-    fn_sigs: &'a HashMap<&'a str, FnSig>,
-    globals: &'a HashMap<&'a str, Binding>,
 ) -> Result<HashMap<&'a str, Type>, WgslError> {
     detect_const_cycles(&ast.consts)?;
-    let mut const_types: HashMap<&'a str, Type> = HashMap::new();
-    for o in &ast.overrides {
-        if o.ty.is_some() || o.init.is_none() {
-            let ty = ctx.overrides.get(&o.name).map(|(t, _)| t.clone());
-            const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
-        }
-    }
+    let empty_fns: HashMap<&str, FnSig> = HashMap::new();
+    let empty_globals: HashMap<&str, (usize, Binding)> = HashMap::new();
+    let const_lookup = |n: &str| ctx.consts.get(n).copied();
+    let mut const_only: HashMap<&'a str, Type> = HashMap::new();
     for c in &ast.consts {
         if let Some(t) = &c.ty {
-            const_types.insert(&c.name, ctx.resolve_type(t, c.span)?);
+            const_only.insert(&c.name, ctx.resolve_type(t, c.span)?);
         }
     }
-    for _ in 0..=(ast.consts.len() + ast.overrides.len()) {
-        let mut resolved = Vec::new();
-        let probe = BodyChecker::new_probe(ctx, fn_sigs, globals, &const_types);
-        for c in &ast.consts {
-            if !const_types.contains_key(c.name.as_str())
-                && let Ok(ty) = probe.check_expr(&c.init, c.span)
-            {
-                resolved.push((c.name.as_str(), ty));
-            }
-        }
-        for o in &ast.overrides {
-            if !const_types.contains_key(o.name.as_str())
-                && let Some(init) = &o.init
-                && let Ok(ty) = probe.check_expr(init, o.span)
-            {
-                resolved.push((o.name.as_str(), ty));
-            }
-        }
-        if resolved.is_empty() {
-            break;
-        }
-        for (k, v) in resolved {
-            const_types.insert(k, v);
-        }
-    }
-    for o in &ast.overrides {
-        if !const_types.contains_key(o.name.as_str()) {
-            let ty = ctx.overrides.get(&o.name).map(|(t, _)| t.clone());
-            const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
-        }
-    }
-    let probe = BodyChecker::new_probe(ctx, fn_sigs, globals, &const_types);
+    // `ast.consts` is already in topological order from `order::resolve_module_declarations`.
     for c in &ast.consts {
-        let init_ty = probe.check_expr(&c.init, c.span)?;
-        if c.ty.is_some()
-            && let Some(declared) = const_types.get(c.name.as_str())
-            && !types_compatible_with_expr(declared, &init_ty, &c.init)
+        let init_ty = {
+            let mut probe = BodyChecker::new_probe(ctx, &empty_fns, &empty_globals, &const_only);
+            probe.check_expr(&c.init, c.span)?
+        };
+        if let Some(declared) = const_only.get(c.name.as_str()) {
+            if !types_compatible_with_expr_in(declared, &init_ty, &c.init, &const_lookup) {
+                return Err(WgslError::at(
+                    c.span,
+                    format!(
+                        "const '{}' initializer type mismatch: expected {declared:?}, got {init_ty:?}",
+                        c.name
+                    ),
+                ));
+            }
+        } else {
+            const_only.insert(&c.name, init_ty);
+        }
+    }
+    let mut all_types = const_only;
+    for o in &ast.overrides {
+        let declared = match &o.ty {
+            Some(t) => Some(ctx.resolve_type(t, o.span)?),
+            None => None,
+        };
+        let init_ty = match &o.init {
+            Some(init) => {
+                let mut probe = BodyChecker::new_probe(ctx, &empty_fns, &empty_globals, &all_types);
+                Some(probe.check_expr(init, o.span)?)
+            }
+            None => None,
+        };
+        let final_ty = match (declared, init_ty, &o.init) {
+            (Some(d), Some(it), Some(init)) => {
+                if !types_compatible_with_expr_in(&d, &it, init, &const_lookup) {
+                    return Err(WgslError::at(
+                        o.span,
+                        format!(
+                            "override '{}' initializer type mismatch: expected {d:?}, got {it:?}",
+                            o.name
+                        ),
+                    ));
+                }
+                d
+            }
+            (Some(d), _, _) => d,
+            (None, Some(it), _) => it,
+            (None, None, _) => Type::Scalar(Scalar::F32),
+        };
+        all_types.insert(&o.name, final_ty);
+    }
+    // WGSL §7.3: private global initializers must be const-expressions or override-expressions.
+    let mut probe = BodyChecker::new_probe(ctx, &empty_fns, &empty_globals, &all_types);
+    for g in &ast.globals {
+        if g.space == AddressSpace::Private
+            && let Some(init) = &g.init
         {
-            return Err(WgslError::at(
-                c.span,
-                format!(
-                    "const '{}' initializer type mismatch: expected {declared:?}, got {init_ty:?}",
-                    c.name
-                ),
-            ));
+            let init_ty = probe.check_expr(init, g.span)?;
+            if let Some(t) = &g.ty {
+                let declared = ctx.resolve_type(t, g.span)?;
+                if !types_compatible_with_expr_in(&declared, &init_ty, init, &const_lookup) {
+                    return Err(WgslError::at(
+                        g.span,
+                        format!(
+                            "private global '{}' initializer type mismatch: expected {declared:?}, got {init_ty:?}",
+                            g.name
+                        ),
+                    ));
+                }
+            }
         }
     }
-    Ok(const_types)
+    Ok(all_types)
 }
 
-fn is_abstract_float_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Lit(Literal::Float(_, None) | Literal::Int(_, None)) => true,
-        Expr::Unary { expr, .. } => is_abstract_float_expr(expr),
-        Expr::Binary { left, right, .. } => {
-            is_abstract_float_expr(left) && is_abstract_float_expr(right)
-        }
-        _ => false,
-    }
-}
-
-fn scalar_compat_for_mat(mat_s: Scalar, sc_s: Scalar, expr: &Expr) -> bool {
+fn scalar_compat_for_mat(
+    mat_s: Scalar,
+    sc_s: Scalar,
+    expr: &Expr,
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
+) -> bool {
     mat_s == sc_s
-        || (sc_s == Scalar::I32 && is_abstract_int_expr(expr))
-        || (mat_s == Scalar::F16 && sc_s == Scalar::F32 && is_abstract_float_expr(expr))
+        || (sc_s == Scalar::I32 && is_abstract_int_expr_in(consts, expr))
+        || (mat_s == Scalar::F16 && sc_s == Scalar::F32 && is_abstract_float_expr_in(consts, expr))
 }
 
-pub(super) fn check_binary_type(
+pub(super) fn check_matrix_binary(
     op: BinOp,
     lt: &Type,
     rt: &Type,
     left: &Expr,
     right: &Expr,
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
     span: Span,
-) -> Result<Type, WgslError> {
-    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-        return Ok(match (lt, rt) {
-            (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, Scalar::Bool),
-            _ => Type::Scalar(Scalar::Bool),
-        });
-    }
-    if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-        return Ok(Type::Scalar(Scalar::Bool));
-    }
+) -> Option<Result<Type, WgslError>> {
     match (lt, rt) {
-        (Type::Mat(k1, r, s1), Type::Mat(c, k2, s2)) => {
-            if s1 != s2 {
-                return Err(WgslError::at(
-                    span,
-                    format!("matrix scalar type mismatch: {s1:?} and {s2:?}"),
-                ));
-            }
+        (Type::Mat(k1, r, s1), Type::Mat(c, k2, s2)) => Some(if s1 != s2 {
+            Err(WgslError::at(span, format!("matrix scalar type mismatch: {s1:?} and {s2:?}")))
+        } else {
             match op {
                 BinOp::Mul if k1 == k2 => Ok(Type::Mat(*c, *r, *s1)),
                 BinOp::Add | BinOp::Sub if k1 == c && r == k2 => Ok(Type::Mat(*c, *r, *s1)),
@@ -497,66 +711,47 @@ pub(super) fn check_binary_type(
                     format!("matrix {op:?} dimension mismatch: mat{k1}x{r} and mat{c}x{k2}"),
                 )),
             }
-        }
-        (Type::Mat(c, r, s1), Type::Vec(n, s2)) => {
-            if op != BinOp::Mul || c != n {
-                return Err(WgslError::at(
-                    span,
-                    format!("matrix-vector {op:?} mismatch: mat{c}x{r} and vec{n}"),
-                ));
-            }
-            if s1 != s2 {
-                return Err(WgslError::at(
-                    span,
-                    format!("matrix-vector scalar mismatch: mat{c}x{r}<{s1:?}> and vec{n}<{s2:?}>"),
-                ));
-            }
+        }),
+        (Type::Mat(c, r, s1), Type::Vec(n, s2)) => Some(if op != BinOp::Mul || c != n {
+            Err(WgslError::at(span, format!("matrix-vector {op:?} mismatch: mat{c}x{r} and vec{n}")))
+        } else if s1 != s2 {
+            Err(WgslError::at(
+                span,
+                format!("matrix-vector scalar mismatch: mat{c}x{r}<{s1:?}> and vec{n}<{s2:?}>"),
+            ))
+        } else {
             Ok(Type::Vec(*r, *s1))
-        }
-        (Type::Vec(n, s1), Type::Mat(c, r, s2)) => {
-            if op != BinOp::Mul || n != r {
-                return Err(WgslError::at(
-                    span,
-                    format!("vector-matrix {op:?} mismatch: vec{n} and mat{c}x{r}"),
-                ));
-            }
-            if s1 != s2 {
-                return Err(WgslError::at(
-                    span,
-                    format!("vector-matrix scalar mismatch: vec{n}<{s1:?}> and mat{c}x{r}<{s2:?}>"),
-                ));
-            }
+        }),
+        (Type::Vec(n, s1), Type::Mat(c, r, s2)) => Some(if op != BinOp::Mul || n != r {
+            Err(WgslError::at(span, format!("vector-matrix {op:?} mismatch: vec{n} and mat{c}x{r}")))
+        } else if s1 != s2 {
+            Err(WgslError::at(
+                span,
+                format!("vector-matrix scalar mismatch: vec{n}<{s1:?}> and mat{c}x{r}<{s2:?}>"),
+            ))
+        } else {
             Ok(Type::Vec(*c, *s2))
-        }
-        (Type::Mat(c, r, s1), Type::Scalar(s2)) => {
-            if op != BinOp::Mul {
-                return Err(WgslError::at(span, format!("unsupported matrix-scalar operator {op:?}")));
-            }
-            if !scalar_compat_for_mat(*s1, *s2, right) {
-                return Err(WgslError::at(
-                    span,
-                    format!("matrix-scalar type mismatch: mat{c}x{r}<{s1:?}> and {s2:?}"),
-                ));
-            }
+        }),
+        (Type::Mat(c, r, s1), Type::Scalar(s2)) => Some(if op != BinOp::Mul {
+            Err(WgslError::at(span, format!("unsupported matrix-scalar operator {op:?}")))
+        } else if !scalar_compat_for_mat(*s1, *s2, right, consts) {
+            Err(WgslError::at(
+                span,
+                format!("matrix-scalar type mismatch: mat{c}x{r}<{s1:?}> and {s2:?}"),
+            ))
+        } else {
             Ok(Type::Mat(*c, *r, *s1))
-        }
-        (Type::Scalar(s1), Type::Mat(c, r, s2)) => {
-            if op != BinOp::Mul {
-                return Err(WgslError::at(span, format!("unsupported matrix-scalar operator {op:?}")));
-            }
-            if !scalar_compat_for_mat(*s2, *s1, left) {
-                return Err(WgslError::at(
-                    span,
-                    format!("scalar-matrix type mismatch: {s1:?} and mat{c}x{r}<{s2:?}>"),
-                ));
-            }
+        }),
+        (Type::Scalar(s1), Type::Mat(c, r, s2)) => Some(if op != BinOp::Mul {
+            Err(WgslError::at(span, format!("unsupported matrix-scalar operator {op:?}")))
+        } else if !scalar_compat_for_mat(*s2, *s1, left, consts) {
+            Err(WgslError::at(
+                span,
+                format!("scalar-matrix type mismatch: {s1:?} and mat{c}x{r}<{s2:?}>"),
+            ))
+        } else {
             Ok(Type::Mat(*c, *r, *s2))
-        }
-        (Type::Scalar(Scalar::F32), Type::Scalar(Scalar::F16)) if is_abstract_float_expr(left) => {
-            Ok(Type::Scalar(Scalar::F16))
-        }
-        (Type::Vec(..), _) => Ok(lt.clone()),
-        (_, Type::Vec(..)) => Ok(rt.clone()),
-        _ => Ok(lt.clone()),
+        }),
+        _ => None,
     }
 }

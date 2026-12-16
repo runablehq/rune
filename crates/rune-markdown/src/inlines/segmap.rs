@@ -224,7 +224,7 @@ impl<'a> SegMap<'a> {
     }
 
     /// Borrows `buf[buf_start..buf_end]` directly from `src` when it lies within a single
-    /// 1-to-1 identity segment.
+    /// 1-to-1 identity segment, or returns a static `"\n"` for a normalized line ending.
     pub(crate) fn try_borrow(&self, buf_start: usize, buf_end: usize) -> Option<&'a str> {
         if buf_start >= buf_end {
             return Some("");
@@ -234,9 +234,15 @@ impl<'a> SegMap<'a> {
         }
         let idx = self.segments.partition_point(|s| s.buf_end <= buf_start);
         let seg = self.segments.get(idx)?;
-        if seg.identity && buf_start >= seg.buf_start && buf_end <= seg.buf_end {
-            let off = buf_start - seg.buf_start;
-            Some(&self.src[seg.src_start + off..seg.src_start + off + (buf_end - buf_start)])
+        if buf_start >= seg.buf_start && buf_end <= seg.buf_end {
+            if seg.identity {
+                let off = buf_start - seg.buf_start;
+                Some(&self.src[seg.src_start + off..seg.src_start + off + (buf_end - buf_start)])
+            } else if &self.buf[buf_start..buf_end] == "\n" {
+                Some("\n")
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -249,6 +255,54 @@ impl<'a> SegMap<'a> {
             replace_nul(slice)
         } else {
             Cow::Owned(replace_nul(&self.buf[buf_start..buf_end]).into_owned())
+        }
+    }
+
+    /// Returns `src[self.span(buf_start, buf_end)]` verbatim (with `U+0000` replaced) when
+    /// the covered segments tile that source range contiguously without skipped container
+    /// prefixes or stripped escapes (preserving CRLF inside plain multi-line inline HTML to
+    /// match `pulldown-cmark` 0.13); otherwise falls back to [`Self::to_cow`].
+    pub(crate) fn to_raw_cow(&self, buf_start: usize, buf_end: usize) -> Cow<'a, str> {
+        if buf_start >= buf_end {
+            return Cow::Borrowed("");
+        }
+        if let Some(base) = self.fast_base {
+            return replace_nul(&self.src[base + buf_start..base + buf_end]);
+        }
+        let mut idx = self.segments.partition_point(|s| s.buf_end <= buf_start);
+        let mut expected_src: Option<usize> = None;
+        let mut raw_start = 0usize;
+        let mut raw_end = 0usize;
+        while idx < self.segments.len() {
+            let seg = self.segments[idx];
+            if seg.buf_start >= buf_end {
+                break;
+            }
+            let lo = buf_start.max(seg.buf_start);
+            let hi = buf_end.min(seg.buf_end);
+            if lo < hi {
+                let (s, e) = if seg.identity {
+                    let s = seg.src_start + (lo - seg.buf_start);
+                    (s, s + (hi - lo))
+                } else if lo == seg.buf_start && hi == seg.buf_end {
+                    (seg.src_start, seg.src_end)
+                } else {
+                    return self.to_cow(buf_start, buf_end);
+                };
+                match expected_src {
+                    None => raw_start = s,
+                    Some(prev) if prev != s => return self.to_cow(buf_start, buf_end),
+                    Some(_) => {}
+                }
+                expected_src = Some(e);
+                raw_end = e;
+            }
+            idx += 1;
+        }
+        if expected_src.is_some() {
+            replace_nul(&self.src[raw_start..raw_end])
+        } else {
+            Cow::Borrowed("")
         }
     }
 
@@ -293,8 +347,13 @@ impl<'a> SegMap<'a> {
                     let e = s + (hi - lo);
                     out.push((Event::Text(replace_nul(&self.src[s..e])), s..e));
                 } else {
-                    let owned = replace_nul(&self.buf[lo..hi]).into_owned();
-                    out.push((Event::Text(Cow::Owned(owned)), seg.src_start..seg.src_end));
+                    let slice = &self.buf[lo..hi];
+                    let cow = if slice == "\n" {
+                        Cow::Borrowed("\n")
+                    } else {
+                        Cow::Owned(replace_nul(slice).into_owned())
+                    };
+                    out.push((Event::Text(cow), seg.src_start..seg.src_end));
                 }
             }
             idx += 1;

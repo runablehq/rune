@@ -1342,11 +1342,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.compositionJustEnded = false;
                 h.compositionGen += 1;
                 h.appImePending = false;
+                h.appImePreedit = isAppImeField(textField) ? '' : null;
                 h.appImeJustEnded = false;
             }
         });
         listen(textField, 'compositionupdate', event => {
             if (isAppImeField(textField)) {
+                if (!h.composing) h.appImePreedit = '';
                 h.composing = true;
                 h.composition = event.data ?? '';
                 h.appImePending = true;
@@ -1407,6 +1409,46 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     if (h.compositionGen === endGen) h.compositionJustEnded = false;
                 });
             }
+        });
+        listen(textField, 'compositioncancel', () => {
+            if (isAppImeField(textField)) {
+                const was = h.composing || h.appImePreedit !== null;
+                h.composing = false;
+                h.composition = '';
+                h.appImePending = false;
+                h.compositionGen += 1;
+                textField.value = '';
+                if (was) {
+                    h.appImeJustEnded = true;
+                    queueMicrotask(() => { h.appImeJustEnded = false; });
+                    emitAppImePreedit('', 0, 0);
+                }
+                return;
+            }
+            if (!h.key || h.field !== textField) {
+                if (h.field === textField) {
+                    h.composing = false; h.composition = '';
+                    h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
+                }
+                if (!h.key) textField.value = '';
+                return;
+            }
+            const was = h.composing;
+            h.composing = false;
+            h.composition = '';
+            h.compositionPending = false;
+            h.compositionJustEnded = false;
+            h.compositionGen += 1;
+            if (!was) return;
+            if (textField.value !== h.domValue) textField.value = h.domValue;
+            reselect(h);
+            const [rawStart, rawEnd, dir] = h.selection ?? [h.domValue.length, h.domValue.length, 'forward'];
+            const start = domToRaw(rawStart, h.crlfs);
+            const end = domToRaw(rawEnd, h.crlfs);
+            const backward = dir === 'backward';
+            send({ kind: 'preedit', key: h.key, base: h.base, expected: h.value,
+                start, end, text: '', anchor: backward ? end : start, focus: backward ? start : end });
+            send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
             if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
@@ -4383,7 +4425,13 @@ function runs(h, el, item) {
             if (pos) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
+                if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 span.style.cssText = `${posCss}color:transparent;`;
+                el.append(span);
+            } else if (run.lg !== undefined) {
+                const span = document.createElement('span');
+                span.textContent = run.t;
+                span.setAttribute('lang', run.lg);
                 el.append(span);
             } else {
                 el.append(document.createTextNode(run.t));
@@ -4396,6 +4444,7 @@ function runs(h, el, item) {
         if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
+        if (run.lg !== undefined) a.setAttribute('lang', run.lg);
         a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
         if (item.dis) {
             a.setAttribute('role', 'link');
@@ -4765,6 +4814,11 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (el.getAttribute('dir') !== item.dir) el.setAttribute('dir', item.dir);
     } else if (item.k !== 'scroll_x' && el.getAttribute('dir') !== null) {
         el.removeAttribute('dir');
+    }
+    if (item.lg !== undefined) {
+        if (el.getAttribute('lang') !== item.lg) el.setAttribute('lang', item.lg);
+    } else if (el.getAttribute('lang') !== null) {
+        el.removeAttribute('lang');
     }
     if (item.x === true || item.x === false) {
         const v = String(item.x);

@@ -53,7 +53,7 @@ pub(crate) mod hooks {
 
     #[cfg(target_os = "macos")]
     #[inline(always)]
-    pub(crate) fn promote_default_menu(_app: &objc2_app_kit::NSApplication) {}
+    pub(crate) fn promote_default_menu(_app: &rune_objc::app_kit::NSApplication) {}
 
     #[cfg(target_os = "macos")]
     #[inline(always)]
@@ -205,29 +205,29 @@ pub(crate) mod ios {
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn build_menu_with_builder(_builder: *mut objc2::runtime::AnyObject) {}
+    pub(crate) unsafe fn build_menu_with_builder(_builder: *mut rune_objc::AnyObject) {}
 
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn handle_validate_command(_command: *mut objc2::runtime::AnyObject) -> bool {
+    pub(crate) unsafe fn handle_validate_command(_command: *mut rune_objc::AnyObject) -> bool {
         false
     }
 
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn handle_perform_command(_sender: *mut objc2::runtime::AnyObject) {}
+    pub(crate) unsafe fn handle_perform_command(_sender: *mut rune_objc::AnyObject) {}
 
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn can_perform_menu_command(_sender: *mut objc2::runtime::AnyObject) -> bool {
+    pub(crate) unsafe fn can_perform_menu_command(_sender: *mut rune_objc::AnyObject) -> bool {
         false
     }
 
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn register_view_methods(_builder: &mut objc2::runtime::ClassBuilder) {}
+    pub(crate) unsafe fn register_view_methods(_builder: &mut rune_objc::ClassBuilder) {}
 }

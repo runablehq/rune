@@ -9,22 +9,22 @@ use crate::types::{Layout, NodeId};
 pub struct SlotId(pub u32);
 
 impl SlotId {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn to_node(self) -> NodeId {
         NodeId::new(self.0 as u64)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_node(id: NodeId) -> Self {
         Self(u64::from(id) as u32)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn to_taffy(self) -> NodeId {
         self.to_node()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_taffy(id: NodeId) -> Self {
         Self::from_node(id)
     }
@@ -33,14 +33,16 @@ impl SlotId {
 pub(super) const HAS_CTX_BIT: u32 = 1 << 31;
 pub(super) const MUTATED_BIT: u32 = 1 << 30;
 pub(super) const COMMIT_DIRTY_BIT: u32 = 1 << 29;
-pub(super) const CHILD_LEN_MASK: u32 = !(HAS_CTX_BIT | MUTATED_BIT | COMMIT_DIRTY_BIT);
+pub(super) const ANCESTORS_STALE_BIT: u32 = 1 << 28;
+pub(super) const CHILD_LEN_MASK: u32 =
+    !(HAS_CTX_BIT | MUTATED_BIT | COMMIT_DIRTY_BIT | ANCESTORS_STALE_BIT);
 
 /// 8-byte hot topology and dirty metadata (8 nodes per 64-byte cache line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct SlotMeta {
     pub(crate) child_start: u32,
-    /// Bits `0..29`: `child_len`. Bit `29`: `COMMIT_DIRTY`. Bit `30`: `MUTATED`. Bit `31`: `HAS_CTX`.
+    /// Bits `0..28`: `child_len`. Bit `28`: `ANCESTORS_STALE`. Bit `29`: `COMMIT_DIRTY`. Bit `30`: `MUTATED`. Bit `31`: `HAS_CTX`.
     pub(crate) len_and_flags: u32,
 }
 
@@ -49,24 +51,29 @@ const _: () = assert!(core::mem::size_of::<SlotMeta>() == 8);
 impl SlotMeta {
     pub(crate) const EMPTY: Self = Self { child_start: 0, len_and_flags: 0 };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) const fn child_len(self) -> u32 {
         self.len_and_flags & CHILD_LEN_MASK
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) const fn has_context(self) -> bool {
         (self.len_and_flags & HAS_CTX_BIT) != 0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn has_mutated(self) -> bool {
         (self.len_and_flags & MUTATED_BIT) != 0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn is_commit_dirty(self) -> bool {
         (self.len_and_flags & COMMIT_DIRTY_BIT) != 0
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) const fn has_ancestors_stale(self) -> bool {
+        (self.len_and_flags & ANCESTORS_STALE_BIT) != 0
     }
 }
 
@@ -87,10 +94,18 @@ pub struct BoxLayout {
 
 const _: () = assert!(core::mem::size_of::<BoxLayout>() == 32);
 
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn finite_inset_side(padding: f32, border: f32) -> f32 {
+    let p = if padding.is_finite() { padding.max(0.0) } else { 0.0 };
+    let b = if border.is_finite() { border.max(0.0) } else { 0.0 };
+    let sum = p + b;
+    if sum.is_finite() { sum } else { f32::MAX }
+}
+
 impl BoxLayout {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0, inset: [0.0; 4] };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_layout(l: &Layout) -> Self {
         Self {
             x: l.location.x,
@@ -98,20 +113,20 @@ impl BoxLayout {
             w: l.size.width,
             h: l.size.height,
             inset: [
-                l.padding.left + l.border.left,
-                l.padding.top + l.border.top,
-                l.padding.right + l.border.right,
-                l.padding.bottom + l.border.bottom,
+                finite_inset_side(l.padding.left, l.border.left),
+                finite_inset_side(l.padding.top, l.border.top),
+                finite_inset_side(l.padding.right, l.border.right),
+                finite_inset_side(l.padding.bottom, l.border.bottom),
             ],
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn size(&self) -> Size<f32> {
         Size { width: self.w, height: self.h }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn bit_eq(&self, other: &Self) -> bool {
         self.x.to_bits() == other.x.to_bits()
             && self.y.to_bits() == other.y.to_bits()
@@ -128,19 +143,19 @@ pub struct SlotChildIter<'a>(pub(crate) core::slice::Iter<'a, u32>);
 impl Iterator for SlotChildIter<'_> {
     type Item = NodeId;
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|&s| NodeId::new(s as u64))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
     }
 }
 
 impl ExactSizeIterator for SlotChildIter<'_> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -162,7 +177,7 @@ fn ceil_quarter_octave(n: usize) -> usize {
 
 /// Reserves capacity for at least `additional` elements using doubling below `128 KiB` and
 /// 3-bit quarter-octave increments (`1.25x` at power-of-two boundaries, page-aligned) above.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn reserve_quarter_octave<T>(v: &mut Vec<T>, additional: usize) {
     let elem_size = core::mem::size_of::<T>();
     if elem_size == 0 || additional == 0 || v.capacity().saturating_sub(v.len()) >= additional {

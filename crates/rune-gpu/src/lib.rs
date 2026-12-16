@@ -51,6 +51,8 @@ pub mod present_policy;
 pub mod purgeable;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+mod retire;
 pub mod selector;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
@@ -494,7 +496,7 @@ pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2::runtime::AnyObject;
+use rune_objc::AnyObject;
 
 /// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
 /// `instance`.

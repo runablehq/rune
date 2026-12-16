@@ -7,46 +7,74 @@ use crate::ot::gsub::Gsub;
 use crate::ot::layout::GlyphInfo;
 use crate::ot::shape::Direction;
 
-const MYM2: Tag = Tag::new(*b"mym2");
-const MYMR: Tag = Tag::new(*b"mymr");
+use crate::be::tags::{MYM2, MYMR};
 
-/// Returns the legacy OpenType v1 script tag for an Indic or Myanmar v2 tag, if one exists.
+/// Returns the next lower OpenType script-version tag (`v3 -> v2`, `v2 -> v1`), if one exists.
 #[inline]
 pub(crate) const fn legacy_script_tag(script: Tag) -> Option<Tag> {
-    match script {
-        tags::DEV2 => Some(tags::DEVA),
-        tags::BNG2 => Some(tags::BENG),
-        tags::GJR2 => Some(tags::GUJR),
-        tags::GUR2 => Some(tags::GURU),
-        tags::KND2 => Some(tags::KNDA),
-        tags::MLM2 => Some(tags::MLYM),
-        tags::ORY2 => Some(tags::ORYA),
-        tags::TML2 => Some(tags::TAML),
-        tags::TEL2 => Some(tags::TELU),
-        MYM2 => Some(MYMR),
+    match &script.to_bytes() {
+        b"dev3" => Some(tags::DEV2),
+        b"bng3" => Some(tags::BNG2),
+        b"gjr3" => Some(tags::GJR2),
+        b"gur3" => Some(tags::GUR2),
+        b"knd3" => Some(tags::KND2),
+        b"mlm3" => Some(tags::MLM2),
+        b"ory3" => Some(tags::ORY2),
+        b"tml3" => Some(tags::TML2),
+        b"tel3" => Some(tags::TEL2),
+        b"dev2" => Some(tags::DEVA),
+        b"bng2" => Some(tags::BENG),
+        b"gjr2" => Some(tags::GUJR),
+        b"gur2" => Some(tags::GURU),
+        b"knd2" => Some(tags::KNDA),
+        b"mlm2" => Some(tags::MLYM),
+        b"ory2" => Some(tags::ORYA),
+        b"tml2" => Some(tags::TAML),
+        b"tel2" => Some(tags::TELU),
+        b"mym2" => Some(MYMR),
         _ => None,
     }
 }
 
-/// Resolves an Indic/Myanmar v2 script tag to its legacy v1 tag when `GSUB` (or `GPOS`) carries
-/// only the v1 tag, leaving `script` unchanged when neither is present (for `DFLT` fallback).
+#[inline]
+const fn indic_v3_tag(script: Tag) -> Option<Tag> {
+    match script {
+        tags::DEV2 => Some(Tag::new(*b"dev3")),
+        tags::BNG2 => Some(Tag::new(*b"bng3")),
+        tags::GJR2 => Some(Tag::new(*b"gjr3")),
+        tags::GUR2 => Some(Tag::new(*b"gur3")),
+        tags::KND2 => Some(Tag::new(*b"knd3")),
+        tags::MLM2 => Some(Tag::new(*b"mlm3")),
+        tags::ORY2 => Some(Tag::new(*b"ory3")),
+        tags::TML2 => Some(Tag::new(*b"tml3")),
+        tags::TEL2 => Some(Tag::new(*b"tel3")),
+        _ => None,
+    }
+}
+
+/// Resolves an Indic/Myanmar script tag against `GSUB` (then `GPOS`), matching HarfBuzz
+/// `all_tags_from_script` precedence (`v3` > `v2` > `v1`, with no `mym3`). Leaves `script`
+/// unchanged when none of its candidates is present (for `DFLT` fallback).
 pub(crate) fn resolve_script_tag(
     gsub: Option<&Gsub<'_>>,
     gpos: Option<&Gpos<'_>>,
     script: Tag,
 ) -> Tag {
-    let Some(v1) = legacy_script_tag(script) else {
+    let v3 = indic_v3_tag(script);
+    let fb1 = legacy_script_tag(script);
+    let fb2 = fb1.and_then(legacy_script_tag);
+    if v3.is_none() && fb1.is_none() {
         return script;
-    };
+    }
+    let candidates = [v3, Some(script), fb1, fb2];
     for layout in [gsub.map(|t| t.layout), gpos.map(|t| t.layout)]
         .into_iter()
         .flatten()
     {
-        if layout.has_script(script) {
-            return script;
-        }
-        if layout.has_script(v1) {
-            return v1;
+        for cand in candidates.into_iter().flatten() {
+            if layout.has_script(cand) {
+                return cand;
+            }
         }
     }
     script
@@ -97,7 +125,8 @@ pub(crate) fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>
             && let Some(si) = starter
             && (last_ccc == 0 || last_ccc < ccc)
             && (glyphs[si].gid == GlyphId::NOTDEF || g.gid == GlyphId::NOTDEF)
-            && let Some(composed) = rune_unicode::compose_canonical(glyphs[si].codepoint, g.codepoint)
+            && let Some(composed) =
+                rune_unicode::compose_canonical(glyphs[si].codepoint, g.codepoint)
             && let Some(composed_gid) = cmap.map(composed).filter(|&id| id != GlyphId::NOTDEF)
         {
             glyphs[si].codepoint = composed;
@@ -172,7 +201,7 @@ fn script_to_ot_tag(sc: rune_unicode::Script) -> Tag {
         Script::Gurmukhi => tags::GUR2,
         Script::Hiragana | Script::Katakana | Script::KatakanaOrHiragana => Tag::new(*b"kana"),
         Script::Kannada => tags::KND2,
-        Script::Lao => Tag::new(*b"lao "),
+        Script::Lao => tags::LAO,
         Script::Malayalam => tags::MLM2,
         Script::Myanmar => MYM2,
         Script::Nko => Tag::new(*b"nko "),
