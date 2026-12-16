@@ -407,7 +407,9 @@ impl RunnerCore {
 
     fn wake(&self) {
         let cb = self.wake_cb.borrow().clone();
-        if let Some(cb) = cb {
+        if let Some(cb) = cb
+            && !super::hold::defer(&cb)
+        {
             cb();
         }
     }

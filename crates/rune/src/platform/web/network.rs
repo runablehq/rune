@@ -76,22 +76,16 @@ impl Guard {
                 return;
             }
             let status = current_status();
-            let Some(cell) = running.upgrade() else {
-                return;
-            };
-            let Ok(mut guard) = cell.try_borrow_mut() else {
-                return;
-            };
-            let Some(r) = guard.as_mut() else {
-                return;
-            };
-            let _island = r.panic_target.enter();
-            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-            if r.app.set_network_status(status) && r.app.rt().stale() {
-                r.frame_touch.mark_full();
-                drop(_phase);
-                drop(_island);
-                drop(guard);
+            let stale = super::entry::with_running(&running, |r| {
+                let _island = r.panic_target.enter();
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+                let stale = r.app.set_network_status(status) && r.app.rt().stale();
+                if stale {
+                    r.frame_touch.mark_full();
+                }
+                stale
+            });
+            if stale == Some(true) {
                 wake();
             }
         });
