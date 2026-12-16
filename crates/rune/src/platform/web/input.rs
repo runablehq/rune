@@ -194,25 +194,29 @@ impl Bridge {
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
             if super::panic_hook::is_panicked() { return; }
-            let redraw = super::entry::with_running(&fast_running, |r| {
-                super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
+            let Some(running) = fast_running.upgrade() else { return };
+            // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
+            // rather than re-entering.
+            let Ok(mut running) = running.try_borrow_mut() else { return };
+            if let Some(r) = &mut *running
+                && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
                     r.input_fast_event(tag, arg0, x, y, &fast_window)
-                })
-            });
-            if redraw == Some(Some(true)) {
+                }) == Some(true)
+            {
                 fast_window.request_redraw();
             }
         });
         let callback = Closure::new(move |event: String| {
             if super::panic_hook::is_panicked() { return; }
+            let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
-                let redraw = super::entry::with_running(&running, |r| {
-                    super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.apply_fast_viewport(vp, &window)
-                    })
-                });
-                if redraw == Some(Some(true)) {
+                    }) == Some(true)
+                {
                     window.request_redraw();
                 }
                 return;
@@ -220,12 +224,12 @@ impl Bridge {
             if let Ok(mut event) = serde_json::from_str(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
-                let redraw = super::entry::with_running(&running, |r| {
-                    super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.input_event(&mut event, &window)
-                    })
-                });
-                if redraw == Some(Some(true)) {
+                    }) == Some(true)
+                {
                     window.request_redraw();
                 }
             }

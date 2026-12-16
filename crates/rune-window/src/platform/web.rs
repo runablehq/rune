@@ -331,5 +331,3 @@ pub fn detach_all_web_listeners() {
         f();
     }
 }
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
-pub use crate::web::{WakeHold, hold_wakes};

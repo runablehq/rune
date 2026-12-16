@@ -15,7 +15,6 @@ mod cpu_canvas;
 mod dev_state;
 mod draw;
 mod drop;
-mod entry;
 mod file_dialog;
 mod frame;
 mod full_faces;
