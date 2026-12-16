@@ -534,6 +534,16 @@ impl<T: 'static> RunnerInner<T> {
 
     fn wake_turn(self: &Rc<Self>) {
         if self.is_closed() || self.dispatching.get() { return; }
+        let key = Rc::as_ptr(self) as *const () as usize;
+        let held = super::hold::defer(key, || {
+            let runner = Rc::downgrade(self);
+            Rc::new(move || {
+                if let Some(runner) = runner.upgrade() {
+                    runner.wake_turn();
+                }
+            })
+        });
+        if held { return; }
         let cause = {
             let state = self.state.borrow();
             match &*state {

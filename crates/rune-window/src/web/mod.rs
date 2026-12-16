@@ -11,6 +11,7 @@ mod canvas;
 mod cursor;
 mod detach;
 mod event_loop;
+mod hold;
 mod input;
 mod keyboard;
 mod observers;
@@ -27,6 +28,7 @@ use web_sys::{Document, Navigator, VisibilityState, Window};
 pub use crate::platform::web::WebWindowAttributes;
 pub use detach::detach_all_web_listeners;
 pub use event_loop::{WebActiveLoop, WebEventLoop, WebProxy};
+pub use hold::{WakeHold, hold_wakes};
 pub use window::WebWindow;
 
 /// Returns a finite, positive `window.devicePixelRatio` (falling back to `1.0`).
