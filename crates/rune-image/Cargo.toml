@@ -24,29 +24,30 @@ web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # available and returns `PdfPreviewError::Unsupported`.
 pdf-preview = []
 # PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`)
-# directly via `png` (zero `image` crate dependency). On native targets, disabling `png` omits the
-# Rust PNG decoder and returns an `ImageError` naming `png`; off on any target, `encode_png_rgba8`
-# returns an `ImageError` naming `png`. On browser `wasm32`, disabling `png` hands PNG and ICNS
-# bytes to the browser's `createImageBitmap` decoder instead.
-png = ["dep:png"]
-# Native JPEG decoding directly via `zune-jpeg` (single JPEG decoder, zero `image` crate dep).
+# directly via first-party `rune-codecs` (zero external PNG/DEFLATE deps). On native targets,
+# disabling `png` omits the Rust PNG decoder and returns an `ImageError` naming `png`; off on any
+# target, `encode_png_rgba8` returns an `ImageError` naming `png`. On browser `wasm32`, disabling
+# `png` hands PNG and ICNS bytes to the browser's `createImageBitmap` decoder instead.
+png = ["dep:rune-codecs"]
+# Native JPEG decoding directly via first-party `rune-jpeg` (zero external JPEG deps).
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
 # `wasm32`, where the browser decodes JPEG.
-jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+jpeg = ["dep:rune-jpeg"]
 # Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
 # (`encode_jpeg_rgb8`) with zero external codec dependencies across native and `wasm32`. Off by
 # default (and not implied by `jpeg` decode) so decoder-only builds omit the encoder tables and
 # DCT code; when off, `encode_jpeg_rgb8` returns an `ImageError` naming `jpeg-encode`.
 jpeg-encode = []
-# Native GIF (still and animated) decoding directly via `gif` (zero `image` crate dependency).
-# Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No effect on browser
-# `wasm32`, where the browser decodes GIF.
-gif = ["dep:gif"]
-# WebP (still and animated) decoding and lossless encoding (`encode_webp_lossless`) directly via
-# `image-webp` (zero `image` crate dependency). Off on native targets, WebP decoding resolves to
-# an `ImageError` naming `webp`; off on any target, `encode_webp_lossless` returns an `ImageError`
-# naming `webp`. On browser `wasm32`, the browser decodes WebP regardless of this feature.
-webp = ["dep:image-webp"]
+# Native GIF (still and animated) decoding directly via first-party `rune-codecs` (zero external
+# GIF/LZW deps). Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No
+# effect on browser `wasm32`, where the browser decodes GIF.
+gif = ["dep:rune-codecs"]
+# WebP (still and animated) decoding directly via first-party `rune-webp` and pure-Rust lossless
+# VP8L encoding (`encode_webp_lossless`) with zero external WebP deps. Off on native targets, WebP
+# decoding resolves to an `ImageError` naming `webp`; off on any target, `encode_webp_lossless`
+# returns an `ImageError` naming `webp`. On browser `wasm32`, the browser decodes WebP regardless
+# of this feature.
+webp = ["dep:rune-webp"]
 # Native BMP decoding (pure Rust, zero external codec dependencies). Off on native targets, BMP
 # bytes resolve to an `ImageError` naming `bmp`. No effect on browser `wasm32`, where the browser
 # decodes BMP.
@@ -75,25 +76,25 @@ svg-text = ["svg", "rune-svg/text"]
 # Backwards-compatible aliases (default `svg` / `svg-text` already run on `rune-svg`).
 native-svg = ["svg"]
 native-svg-text = ["svg-text"]
-# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d (a pure-Rust port of
-# dav1d) with per-load pixel budgets enforced in rav1d (`frame_size_limit`), in preflight, and
-# before RGBA conversion; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to
-# `Image::error`. On 32-bit `arm` targets (such as `armv7-linux-androideabi`), `rav1d` is omitted
-# and AVIF decodes resolve gracefully to `Image::error` while container probing stays active. No
-# effect on web, where the browser decodes AVIF stills and the first frame of AVIF sequences.
-avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
+# AVIF stills (`ImageCache::load` on AVIF bytes), parsed by first-party `rune-avif-parse` and
+# decoded natively by rav1d (a pure-Rust port of dav1d) with per-load pixel budgets enforced in
+# rav1d (`frame_size_limit`), in preflight, and before RGBA conversion; animated AVIF (`avis`) is
+# rejected natively. Off, AVIF bytes resolve to `Image::error`. On 32-bit `arm` targets (such as
+# `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes resolve gracefully to
+# `Image::error` while container probing stays active. No effect on web, where the browser decodes
+# AVIF stills and the first frame of AVIF sequences.
+avif = ["dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["icc", "dep:jxl-oxide"]
 # OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
-# decoded natively via direct `exr` (pure Rust with `rayon` off so decoding stays on the
-# caller's decode thread and spawns no pool), clamping linear float samples to `[0, 1]` with
-# sRGB encoding and enforcing per-load `ImageLimits` budgets before source allocation. Off,
-# EXR bytes resolve to `Image::error` and no `exr` crate is linked. No effect on web, where
-# browsers do not decode OpenEXR.
-exr = ["dep:exr"]
+# decoded natively via first-party `rune-exr` (pure Rust, single-threaded, zero external deps),
+# clamping linear float samples to `[0, 1]` with sRGB encoding and enforcing per-load `ImageLimits`
+# budgets before source allocation. Off, EXR bytes resolve to `Image::error` and no `rune-exr`
+# crate is linked. No effect on web, where browsers do not decode OpenEXR.
+exr = ["dep:rune-exr"]
 # HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers or static linkage required. Enforces per-load dimension and decoded-buffer byte caps
@@ -105,23 +106,22 @@ test-hooks = []
 
 [dependencies]
 # Direct optional raster codecs; opt-out via default-features = false (zero `image`/`moxcms` deps).
-gif = { version = "0.14", default-features = false, features = ["std"], optional = true }
-image-webp = { version = "0.2", optional = true }
-png = { workspace = true, optional = true }
 procwatch = { workspace = true }
-rune-svg = { workspace = true, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
-zune-core = { version = "0.5", default-features = false, features = ["std"], optional = true }
-zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"], optional = true }
+rune-deflate = { workspace = true, default-features = false }
+rune-jpeg = { workspace = true, default-features = false, optional = true }
+rune-svg = { workspace = true, optional = true }
+rune-webp = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-exr = { version = "1.74", default-features = false, optional = true }
+rune-exr = { workspace = true, default-features = false, optional = true }
 jxl-oxide = { version = "0.12", default-features = false, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
-avif-parse = { version = "2.1", optional = true }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
+rune-avif-parse = { workspace = true, optional = true }
 yuv = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -129,10 +129,10 @@ objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = ["std", "NSGeometry", "NSObject", "NSString", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

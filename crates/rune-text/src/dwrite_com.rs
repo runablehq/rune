@@ -1,6 +1,6 @@
 //! First-party `#[repr(C)]` DirectWrite COM interfaces, structs, constants, and System32 loader.
 //!
-//! Replaces `windows` / `windows-core` across `rune-text` using `rune_core::com` and `windows-sys`.
+//! Replaces `windows` / `windows-core` across `rune-text` using `rune_core::com` and `rune-win32`.
 //! Every IID, slot offset, and calling signature matches the Windows SDK `dwrite*.h` ABI with
 //! compile-time vtable slot-count assertions.
 
@@ -16,12 +16,12 @@ use core::ptr;
 use std::sync::OnceLock;
 
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::RECT;
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::core::{BOOL, PCWSTR, PWSTR};
+use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 pub(crate) type DWRITE_FACTORY_TYPE = i32;
 pub(crate) type DWRITE_FONT_FAMILY_MODEL = i32;
@@ -124,7 +124,10 @@ pub(crate) struct IDWriteFactoryVtbl {
     pub _create_custom_rendering_params: usize,
     pub RegisterFontFileLoader: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
     pub UnregisterFontFileLoader: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
-    pub _slots_15_23: [usize; 9],
+    pub CreateTextFormat: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE, DWRITE_FONT_STRETCH, f32, PCWSTR, *mut *mut c_void) -> HResult,
+    pub _slots_16_17: [usize; 2],
+    pub CreateTextLayout: unsafe extern "system" fn(*mut c_void, PCWSTR, u32, *mut c_void, f32, f32, *mut *mut c_void) -> HResult,
+    pub _slots_19_23: [usize; 5],
 }
 com_iface!(IDWriteFactory, IDWriteFactoryVtbl, 0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 

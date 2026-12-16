@@ -200,13 +200,18 @@ pub(crate) use state::rest;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts};
 pub(crate) use state::{Rest, RestEffect, RestEvent};
-pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use state::{Life, Sight};
+pub(crate) use state::{Minimize, MinimizeEvent};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
 pub use surface::{WideColorBlend, WideColorDepth};
 pub use system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
+#[cfg(any(x11, test))]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use surface::{PendingSurfaceResize, should_defer_surface_configure};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::configure_then;
 #[cfg_attr(
@@ -315,7 +320,7 @@ use surface::{SurfaceRetries, composing};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn frame_presented() {
     if crate::marks::presented() {
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        #[cfg(target_os = "windows")]
         crate::platform::win32::segmenter::first_frame_presented();
     }
 }

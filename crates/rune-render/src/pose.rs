@@ -21,10 +21,15 @@ use std::sync::atomic::Ordering;
 mod binds;
 mod chrome;
 mod encode;
+#[cfg(not(target_arch = "wasm32"))]
+mod lease;
 mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use lease::PoseLeaseEncoder;
+
 use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, StagedPoseOp};
 
@@ -234,7 +239,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         prefix: &[Instance],
         retained: &[Instance],
         suffix: &[Instance],
@@ -406,3 +411,7 @@ impl Renderer {
 #[cfg(test)]
 #[path = "pose_tests.rs"]
 mod pose_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pose/lease_tests.rs"]
+mod lease_tests;

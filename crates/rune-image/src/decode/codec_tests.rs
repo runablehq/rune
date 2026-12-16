@@ -6,14 +6,7 @@
 use crate::{ImageLimits, RasterFormat, decode, probe_raster_with_format};
 
 fn encode_png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("png header");
-    writer.write_image_data(rgba).expect("png data");
-    drop(writer);
-    out
+    rune_codecs::png::encode_rgba8(w, h, rgba).expect("png encode")
 }
 
 fn inject_jpeg_segment(jpeg: &[u8], marker: u8, payload: &[u8]) -> Vec<u8> {
@@ -58,7 +51,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
     assert_eq!((dec.mips[0].width, dec.mips[0].height), (2, 2));
     assert_eq!(crate::png_rgba8(&png_bytes).unwrap().into_raw(), rgba);
 
-    // 2. WebP (direct image-webp encode + decode)
+    // 2. WebP (pure-Rust VP8L encode + direct rune-webp decode)
     let webp_bytes = crate::encode_webp_lossless(2, 2, &rgba).unwrap();
     let (info, fmt) = probe_raster_with_format(&webp_bytes, ImageLimits::new()).unwrap();
     assert_eq!((fmt, info.encoded_size), (RasterFormat::Webp, [2, 2]));
@@ -86,7 +79,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
 
     let (info, fmt) = probe_raster_with_format(&jpg_exif, ImageLimits::new()).unwrap();
     assert_eq!((fmt, info.encoded_size, info.upright_size), (RasterFormat::Jpeg, [16, 8], Some([8, 16])));
-    let dec = decode(&jpg_exif).expect("direct zune-jpeg decode with EXIF");
+    let dec = decode(&jpg_exif).expect("direct rune-jpeg decode with EXIF");
     assert_eq!((dec.mips[0].width, dec.mips[0].height), (8, 16));
 
     #[cfg(feature = "icc")]
@@ -97,7 +90,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
         app2.push(1);
         app2.extend_from_slice(&p3);
         let jpg_p3 = inject_jpeg_segment(&jpg, 0xe2, &app2);
-        let dec_p3 = decode(&jpg_p3).expect("direct zune-jpeg decode with APP2 ICC");
+        let dec_p3 = decode(&jpg_p3).expect("direct rune-jpeg decode with APP2 ICC");
         assert_eq!(dec_p3.gamut, crate::ColorGamut::DisplayP3);
     }
 }
@@ -231,14 +224,13 @@ fn direct_png_16bit_rounds_channels_accurately_instead_of_truncating() {
         .into_iter()
         .flat_map(u16::to_be_bytes)
         .collect();
-    let mut png16 = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png16, 1, 1);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Sixteen);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&samples_be).unwrap();
-    }
+    let png16 = rune_codecs::png::encode_rgba16_with_options(
+        1,
+        1,
+        &samples_be,
+        &rune_codecs::png::EncodeOptions::default(),
+    )
+    .unwrap();
     let img = crate::png_rgba8(&png16).expect("decode 16-bit PNG");
     assert_eq!(img.dimensions(), (1, 1));
     assert_eq!(img.into_raw(), vec![1, 128, 255, 255]);

@@ -82,16 +82,37 @@ pub fn surface_alpha<T>(
     )
 }
 
-/// Whether a pass's bytecode came from `wgsl` (its `\r\n` read as `\n`, as build.rs reads the
-/// uber shader's); says so when it didn't.
-fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
+fn parse_b3_sentinel(wgsl: &str) -> Option<&str> {
+    let hex = wgsl.strip_prefix("b3:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then_some(hex)
+}
+
+fn wgsl_matches_recorded(wgsl: &str, recorded: &str) -> bool {
+    if let Some(hex) = parse_b3_sentinel(wgsl) {
+        return hex == recorded;
+    }
     // Copy the source only when it has a `\r` to normalize; LF-only WGSL hashes as it is.
     let lf: std::borrow::Cow<'_, str> =
         if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    let now = rune_core::blake3::hash(lf.as_bytes()).to_hex();
-    if now.as_str() == recorded {
+    rune_core::blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded
+}
+
+/// Whether a pass's bytecode came from `wgsl` (accepting pre-hashed `"b3:<64-hex>"` sentinels
+/// and reading `\r\n` as `\n`, as build.rs reads the uber shader's); says so when it didn't.
+fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
+    if wgsl_matches_recorded(wgsl, recorded) {
         return true;
     }
+    let hashed;
+    let now = if let Some(hex) = parse_b3_sentinel(wgsl) {
+        hex
+    } else {
+        let lf: std::borrow::Cow<'_, str> =
+            if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
+        hashed = rune_core::blake3::hash(lf.as_bytes()).to_hex();
+        hashed.as_str()
+    };
     let msg = format!(
         "the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
     );
@@ -202,9 +223,7 @@ pub fn glyph_compact_fresh_for(
     {
         return false;
     }
-    let lf: std::borrow::Cow<'_, str> =
-        if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    rune_core::blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
+    wgsl_matches_recorded(wgsl, recorded_wgsl)
         && rune_core::blake3::hash(vs).to_hex().as_str() == recorded_vs
         && rune_core::blake3::hash(fs).to_hex().as_str() == recorded_fs
 }
@@ -290,15 +309,24 @@ macro_rules! paired_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
-        #[cfg(rune_require_precompiled_shaders)]
-        const _: () = assert!(
-            $abi_const,
-            concat!(
-                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
-                $what,
-                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
-            )
-        );
+        const _: () = if crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+            assert!(
+                $abi_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+            assert!(
+                $fresh_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader is missing or stale: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+        };
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
@@ -546,15 +574,24 @@ macro_rules! paired_inline_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
-        #[cfg(rune_require_precompiled_shaders)]
-        const _: () = assert!(
-            $abi_const,
-            concat!(
-                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
-                $what,
-                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
-            )
-        );
+        const _: () = if crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+            assert!(
+                $abi_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+            assert!(
+                $fresh_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader is missing or stale: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+        };
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)

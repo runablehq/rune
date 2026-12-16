@@ -513,7 +513,7 @@ impl Host {
         let dib = Dib::new(capacity.0, capacity.1)?;
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         Some((
-            Prefault::start(dib, size.1),
+            Prefault::start(dib, size),
             capacity,
             CpuPainter::new(crate::window::cpu_first::painter_threads()),
         ))
@@ -606,8 +606,11 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            let compositor_pace =
-                super::compositor_pace::CompositorPace::with_wake(self.frame_wake.clone());
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&window);
+            let compositor_pace = super::compositor_pace::CompositorPace::with_wake(
+                self.frame_wake.clone(),
+                monitor,
+            );
             Native {
                 cloak,
                 frame,

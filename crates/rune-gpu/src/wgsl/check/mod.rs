@@ -8,6 +8,11 @@ use super::ast::*;
 use super::lexer::Span;
 mod body;
 mod eval;
+mod io;
+mod matrix;
+
+pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
+pub(crate) use io::is_integer_io_type;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
 /// Scalar element type.
@@ -55,7 +60,11 @@ pub enum Type {
     TextureExternal,
     Sampler,
     SamplerComparison,
-    Ptr(Box<Type>),
+    Ptr {
+        space: AddressSpace,
+        inner: Box<Type>,
+        access: AccessMode,
+    },
 }
 
 /// Evaluated compile-time constant scalar value.
@@ -121,6 +130,9 @@ pub struct FieldLayout {
     pub align: u32,
     pub ty: Type,
     pub binding: Option<FieldBinding>,
+    pub interpolation: Option<InterpolationType>,
+    pub sampling: Option<InterpolationSampling>,
+    pub invariant: bool,
 }
 
 /// Exact WGSL/std140/std430 memory layout for a struct declaration.
@@ -140,6 +152,8 @@ pub struct EntryPointInfo {
     pub workgroup_size: [u32; 3],
     pub input_locations: Vec<u32>,
     pub output_locations: Vec<u32>,
+    pub inputs: Vec<EntryPointIo>,
+    pub output: Option<EntryPointIo>,
 }
 
 /// Reflected `@group/@binding` or `var<immediate>` global variable.
@@ -159,6 +173,7 @@ pub struct GlobalBindingInfo {
 pub struct ValidatedModule {
     pub(crate) ast: Module,
     pub(crate) structs: BTreeMap<String, StructLayout>,
+    pub(crate) uniform_structs: BTreeMap<String, StructLayout>,
     pub(crate) consts: BTreeMap<String, ConstValue>,
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
@@ -179,6 +194,14 @@ impl ValidatedModule {
         self.structs.get(name)
     }
 
+    pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
+        if is_uniform {
+            self.uniform_structs.get(name).or_else(|| self.structs.get(name))
+        } else {
+            self.structs.get(name)
+        }
+    }
+
     pub fn structs(&self) -> &BTreeMap<String, StructLayout> {
         &self.structs
     }
@@ -197,6 +220,10 @@ impl ValidatedModule {
 
     pub fn const_u32(&self, name: &str) -> Option<u32> {
         self.const_value(name)?.as_u32()
+    }
+
+    pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
+        eval::eval_const_in(&self.consts, expr, None).ok()?.as_u32()
     }
 
     pub fn const_i32(&self, name: &str) -> Option<i32> {
@@ -270,6 +297,7 @@ pub fn validate_module(
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
         structs: BTreeMap::new(),
+        uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
@@ -296,12 +324,24 @@ pub fn validate_module(
         ctx.aliases.insert(a.name.clone(), ty);
     }
 
+    let uniform_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Uniform);
+    let storage_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Storage);
     let mut seen_structs = HashSet::new();
     for s in &ast.structs {
         if !seen_structs.insert(s.name.clone()) {
             return Err(WgslError::at(s.span, format!("duplicate struct '{}'", s.name)));
         }
-        let layout = ctx.layout_struct(s)?;
+        let in_u = uniform_names.contains(&s.name);
+        let in_s = storage_names.contains(&s.name);
+        if in_u {
+            let u_layout = ctx.layout_struct(s, true)?;
+            ctx.uniform_structs.insert(s.name.clone(), u_layout.clone());
+            if !in_s {
+                ctx.structs.insert(s.name.clone(), u_layout);
+                continue;
+            }
+        }
+        let layout = ctx.layout_struct(s, false)?;
         ctx.structs.insert(s.name.clone(), layout);
     }
 
@@ -309,7 +349,10 @@ pub fn validate_module(
     for o in &ast.overrides {
         let ty = match &o.ty {
             Some(t) => ctx.resolve_type(t, o.span)?,
-            None => Type::Scalar(Scalar::F32),
+            None => o
+                .init
+                .as_ref()
+                .map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         };
         let default = match &o.init {
             Some(expr) => Some(ctx.eval_const(expr, o.ty.as_ref())?),
@@ -326,7 +369,7 @@ pub fn validate_module(
     let mut seen_bindings = HashSet::new();
     for g in &ast.globals {
         let ty = match &g.ty {
-            Some(t) => ctx.resolve_type(t, g.span)?,
+            Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
             None => {
                 if let Some(init) = &g.init {
                     ctx.infer_const_type(init)
@@ -395,46 +438,16 @@ pub fn validate_module(
                 _ => {}
             }
         }
+        let mut param_tys = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            let _ = ctx.resolve_type(&p.ty, p.span)?;
+            param_tys.push(ctx.resolve_type(&p.ty, p.span)?);
         }
-        if let Some(rt) = &f.return_ty {
-            let _ = ctx.resolve_type(rt, f.span)?;
-        }
+        let return_ty = match &f.return_ty {
+            Some(rt) => Some(ctx.resolve_type(rt, f.span)?),
+            None => None,
+        };
         if let Some(stage) = stage {
-            let mut input_locations = Vec::new();
-            for p in &f.params {
-                if let Some(loc) = ctx.attr_u32(&p.attrs, "location")? {
-                    input_locations.push(loc);
-                } else if let TypeExpr::Named(sn) = &p.ty
-                    && let Some(sl) = ctx.structs.get(sn)
-                {
-                    for field in &sl.fields {
-                        if let Some(FieldBinding::Location { location, .. }) = field.binding {
-                            input_locations.push(location);
-                        }
-                    }
-                }
-            }
-            let mut output_locations = Vec::new();
-            if let Some(loc) = ctx.attr_u32(&f.return_attrs, "location")? {
-                output_locations.push(loc);
-            } else if let Some(TypeExpr::Named(sn)) = &f.return_ty
-                && let Some(sl) = ctx.structs.get(sn)
-            {
-                for field in &sl.fields {
-                    if let Some(FieldBinding::Location { location, .. }) = field.binding {
-                        output_locations.push(location);
-                    }
-                }
-            }
-            entry_points.push(EntryPointInfo {
-                name: f.name.clone(),
-                stage,
-                workgroup_size: wg_size,
-                input_locations,
-                output_locations,
-            });
+            entry_points.push(io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?);
         }
     }
 
@@ -444,6 +457,7 @@ pub fn validate_module(
     Ok(ValidatedModule {
         ast,
         structs: ctx.structs,
+        uniform_structs: ctx.uniform_structs,
         consts: ctx.consts,
         overrides: ctx.overrides,
         entry_points,
@@ -453,15 +467,16 @@ pub fn validate_module(
 }
 
 pub(super) struct CheckCtx {
-    aliases: HashMap<String, Type>,
+    pub(super) aliases: HashMap<String, Type>,
     pub(super) structs: BTreeMap<String, StructLayout>,
+    uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
-    overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
-    dual_enabled: bool,
+    pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
+    pub(super) dual_enabled: bool,
 }
 
 impl CheckCtx {
-    fn attr_u32(&self, attrs: &[Attribute], name: &str) -> Result<Option<u32>, WgslError> {
+    pub(super) fn attr_u32(&self, attrs: &[Attribute], name: &str) -> Result<Option<u32>, WgslError> {
         for a in attrs {
             if a.name == name {
                 if let Some(AttrArg::Expr(e)) = a.args.first() {
@@ -475,7 +490,7 @@ impl CheckCtx {
         Ok(None)
     }
 
-    fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
+    pub(super) fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
         for a in attrs {
             if a.name == name {
                 match a.args.first() {
@@ -488,14 +503,17 @@ impl CheckCtx {
         None
     }
 
-    fn layout_struct(&self, decl: &StructDecl) -> Result<StructLayout, WgslError> {
+    fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
         let mut fields = Vec::with_capacity(decl.fields.len());
         let mut offset = 0u32;
         let mut max_align = 1u32;
 
         for f in &decl.fields {
-            let ty = self.resolve_type(&f.ty, f.span)?;
-            let (base_size, base_align) = self.size_and_align(&ty)?;
+            let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
+            let (base_size, mut base_align) = self.size_and_align_for(&ty, in_uniform)?;
+            if in_uniform && matches!(ty, Type::Array { .. }) {
+                base_align = checked_round_up(base_align, 16)?;
+            }
             let explicit_align = self.attr_u32(&f.attrs, "align")?;
             let explicit_size = self.attr_u32(&f.attrs, "size")?;
             let align = explicit_align.unwrap_or(base_align).max(base_align);
@@ -503,15 +521,7 @@ impl CheckCtx {
             offset = checked_round_up(offset, align)?;
             max_align = max_align.max(align);
 
-            let blend_src = self.attr_u32(&f.attrs, "blend_src")?;
-            if blend_src.is_some() && !self.dual_enabled {
-                return Err(WgslError::at(f.span, "@blend_src requires `enable dual_source_blending;`"));
-            }
-            let binding = if let Some(location) = self.attr_u32(&f.attrs, "location")? {
-                Some(FieldBinding::Location { location, blend_src })
-            } else {
-                self.attr_ident(&f.attrs, "builtin").map(FieldBinding::Builtin)
-            };
+            let (binding, io) = io::resolve_io_item(self, &f.attrs, &ty, f.span)?;
 
             fields.push(FieldLayout {
                 name: f.name.clone(),
@@ -520,6 +530,9 @@ impl CheckCtx {
                 align,
                 ty,
                 binding,
+                interpolation: io.interpolation,
+                sampling: io.sampling,
+                invariant: io.invariant,
             });
             offset = offset
                 .checked_add(size)
@@ -534,7 +547,7 @@ impl CheckCtx {
         })
     }
 
-    pub(crate) fn size_and_align(&self, ty: &Type) -> Result<(u32, u32), WgslError> {
+    pub(crate) fn size_and_align_for(&self, ty: &Type, in_uniform: bool) -> Result<(u32, u32), WgslError> {
         Ok(match ty {
             Type::Scalar(s) | Type::Atomic(s) => (s.size(), s.size()),
             Type::Vec(n, s) => {
@@ -543,7 +556,7 @@ impl CheckCtx {
                 (ss * u32::from(*n), align)
             }
             Type::Mat(cols, rows, s) => {
-                let (_, col_align) = self.size_and_align(&Type::Vec(*rows, *s))?;
+                let (_, col_align) = self.size_and_align_for(&Type::Vec(*rows, *s), in_uniform)?;
                 let col_stride = checked_round_up(s.size() * u32::from(*rows), col_align)?;
                 let total = col_stride
                     .checked_mul(u32::from(*cols))
@@ -551,7 +564,7 @@ impl CheckCtx {
                 (total, col_align)
             }
             Type::Array { elem, len, stride } => {
-                let (_, align) = self.size_and_align(elem)?;
+                let (_, align) = self.size_and_align_for(elem, in_uniform)?;
                 let size = match len {
                     Some(n) => stride
                         .checked_mul(*n)
@@ -560,19 +573,32 @@ impl CheckCtx {
                 };
                 (size, align)
             }
-            Type::Struct(name) => self
-                .structs
-                .get(name)
-                .map_or((0, 1), |s| (s.size, s.align)),
+            Type::Struct(name) => {
+                let map = if in_uniform { &self.uniform_structs } else { &self.structs };
+                map.get(name).or_else(|| self.structs.get(name)).map_or((0, 1), |s| (s.size, s.align))
+            }
             _ => (0, 1),
         })
     }
 
     pub(crate) fn resolve_type(&self, expr: &TypeExpr, span: Span) -> Result<Type, WgslError> {
+        self.resolve_type_with_uniform(expr, span, false)
+    }
+
+    pub(super) fn resolve_type_with_uniform(
+        &self,
+        expr: &TypeExpr,
+        span: Span,
+        in_uniform: bool,
+    ) -> Result<Type, WgslError> {
         match expr {
             TypeExpr::Named(name) => {
                 if let Some(aliased) = self.aliases.get(name) {
-                    return Ok(aliased.clone());
+                    return if in_uniform {
+                        matrix::apply_uniform_array_stride(aliased.clone())
+                    } else {
+                        Ok(aliased.clone())
+                    };
                 }
                 if self.structs.contains_key(name) {
                     return Ok(Type::Struct(name.clone()));
@@ -595,22 +621,19 @@ impl CheckCtx {
                     "vec2h" => Ok(Type::Vec(2, Scalar::F16)),
                     "vec3h" => Ok(Type::Vec(3, Scalar::F16)),
                     "vec4h" => Ok(Type::Vec(4, Scalar::F16)),
-                    "mat2x2f" => Ok(Type::Mat(2, 2, Scalar::F32)),
-                    "mat2x3f" => Ok(Type::Mat(2, 3, Scalar::F32)),
-                    "mat2x4f" => Ok(Type::Mat(2, 4, Scalar::F32)),
-                    "mat3x2f" => Ok(Type::Mat(3, 2, Scalar::F32)),
-                    "mat3x3f" => Ok(Type::Mat(3, 3, Scalar::F32)),
-                    "mat3x4f" => Ok(Type::Mat(3, 4, Scalar::F32)),
-                    "mat4x2f" => Ok(Type::Mat(4, 2, Scalar::F32)),
-                    "mat4x3f" => Ok(Type::Mat(4, 3, Scalar::F32)),
-                    "mat4x4f" => Ok(Type::Mat(4, 4, Scalar::F32)),
                     "sampler" => Ok(Type::Sampler),
                     "sampler_comparison" => Ok(Type::SamplerComparison),
                     "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_cube" => {
                         Ok(Type::TextureDepth2d)
                     }
                     "texture_external" => Ok(Type::TextureExternal),
-                    _ => Err(WgslError::at(span, format!("unknown WGSL type '{name}'"))),
+                    other => {
+                        if let Some((c, r, s)) = parse_mat_alias(other) {
+                            Ok(Type::Mat(c, r, s))
+                        } else {
+                            Err(WgslError::at(span, format!("unknown WGSL type '{other}'")))
+                        }
+                    }
                 }
             }
             TypeExpr::Template { name, args } => match name.as_str() {
@@ -619,20 +642,26 @@ impl CheckCtx {
                     let s = self.resolve_scalar_arg(args.first(), span)?;
                     Ok(Type::Vec(n, s))
                 }
-                "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2"
-                | "mat4x3" | "mat4x4" => {
-                    let b = name.as_bytes();
+                _ if parse_mat_dims(name).is_some() => {
+                    let (c, r) = parse_mat_dims(name).unwrap();
                     let s = self.resolve_scalar_arg(args.first(), span)?;
-                    Ok(Type::Mat(b[3] - b'0', b[5] - b'0', s))
+                    if !matches!(s, Scalar::F32 | Scalar::F16) {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {s:?}"),
+                        ));
+                    }
+                    Ok(Type::Mat(c, r, s))
                 }
                 "atomic" => Ok(Type::Atomic(self.resolve_scalar_arg(args.first(), span)?)),
                 "array" => {
                     let Some(TemplateArg::Type(elem_expr)) = args.first() else {
                         return Err(WgslError::at(span, "array<> requires element type"));
                     };
-                    let elem = self.resolve_type(elem_expr, span)?;
-                    let (esize, ealign) = self.size_and_align(&elem)?;
-                    let stride = checked_round_up(esize, ealign)?;
+                    let elem = self.resolve_type_with_uniform(elem_expr, span, in_uniform)?;
+                    let (esize, ealign) = self.size_and_align_for(&elem, in_uniform)?;
+                    let raw_stride = checked_round_up(esize, ealign)?;
+                    let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
                     let len = match args.get(1) {
                         Some(TemplateArg::Expr(e)) => Some(
                             self.eval_const(e, None)?.as_u32().ok_or_else(|| {
@@ -679,13 +708,7 @@ impl CheckCtx {
                     };
                     Ok(Type::TextureStorage2d { format, access })
                 }
-                "ptr" => {
-                    let inner = match args.get(1) {
-                        Some(TemplateArg::Type(t)) => self.resolve_type(t, span)?,
-                        _ => Type::Scalar(Scalar::F32),
-                    };
-                    Ok(Type::Ptr(Box::new(inner)))
-                }
+                "ptr" => matrix::resolve_ptr_type(self, args, span),
                 _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
             },
         }
@@ -700,5 +723,30 @@ impl CheckCtx {
             other => Err(WgslError::at(span, format!("expected scalar type, found {other:?}"))),
         }
     }
+}
 
+pub(crate) fn parse_mat_dims(name: &str) -> Option<(u8, u8)> {
+    let b = name.as_bytes();
+    if b.len() == 6
+        && &b[..3] == b"mat"
+        && b[4] == b'x'
+        && matches!(b[3], b'2'..=b'4')
+        && matches!(b[5], b'2'..=b'4')
+    {
+        Some((b[3] - b'0', b[5] - b'0'))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_mat_alias(name: &str) -> Option<(u8, u8, Scalar)> {
+    let (base, scalar) = if let Some(s) = name.strip_suffix('f') {
+        (s, Scalar::F32)
+    } else if let Some(s) = name.strip_suffix('h') {
+        (s, Scalar::F16)
+    } else {
+        return None;
+    };
+    let (c, r) = parse_mat_dims(base)?;
+    Some((c, r, scalar))
 }

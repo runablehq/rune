@@ -6,11 +6,12 @@ use std::sync::atomic::AtomicBool;
 
 use rune_core::{Blend, BlendMode};
 pub(crate) use rune_image::pixels::ImageAtlas;
-pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
+pub(crate) use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
 
 #[doc(hidden)]
 pub mod backdrop_blur;
 mod blend;
+mod pod;
 #[doc(hidden)]
 pub mod breaker;
 #[doc(hidden)]
@@ -24,6 +25,9 @@ pub mod damaged;
 pub mod draw;
 #[doc(hidden)]
 pub mod dxbc;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod dxbc_freshness;
 #[doc(hidden)]
 pub mod effect_backdrop;
 #[doc(hidden)]
@@ -80,6 +84,9 @@ pub mod shader_check;
 pub mod surface_alpha;
 #[doc(hidden)]
 pub mod uber_wgsl;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod uber_wgsl_gen_tests;
 #[doc(hidden)]
 pub mod upload;
 #[doc(hidden)]
@@ -91,6 +98,12 @@ mod wgsl_minify;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod windfoil_metallib;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+use uber_wgsl_gen_tests::{
+    check_dxbc_keys, extract_escaped_const, gi_section, glass_section, parse_spv_table_keys,
+    read_lf_rel,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod owned_residency_tests;
@@ -269,7 +282,7 @@ pub const CLIP_WGSL: &str = uber_wgsl::CLIP;
 pub fn uber_shader_identity() -> (&'static str, &'static str, u64) {
     (
         variant::windfoil_wgsl(),
-        uber_wgsl::WINDFOIL_BLAKE3,
+        uber_wgsl::windfoil_blake3(),
         variant::windfoil_abi_hash(),
     )
 }

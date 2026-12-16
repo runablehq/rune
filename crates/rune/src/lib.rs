@@ -34,6 +34,10 @@ mod input;
 mod labels_tests;
 mod look_up;
 mod native_menu;
+#[cfg(feature = "desktop-shell")]
+mod open_path;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/open_path.rs"]
 mod open_path;
 mod open_url;
 mod overlay;
@@ -49,25 +53,50 @@ mod testing;
 mod web_image;
 mod window;
 
+#[cfg(any(feature = "a11y-tree", test))]
+pub mod a11y;
+#[cfg(not(any(feature = "a11y-tree", test)))]
+#[path = "a11y_stub.rs"]
 pub mod a11y;
 pub mod app_drag;
 pub mod clipboard;
 pub mod clock;
 pub mod compose;
+#[cfg(feature = "desktop-shell")]
 pub mod credentials;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/credentials.rs"]
+pub(crate) mod credentials;
+#[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/desktop_pointer.rs"]
+pub(crate) mod desktop_pointer;
 pub mod drag_out;
+#[cfg(not(feature = "text-edit"))]
+#[doc(hidden)]
+pub mod edit_stub;
 pub mod el;
 pub mod file_dialog;
+#[cfg(feature = "desktop-shell")]
 pub mod handoff;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/handoff.rs"]
+pub(crate) mod handoff;
 #[cfg(feature = "hot")]
 pub mod hot;
+#[cfg(feature = "desktop-shell")]
 pub mod jump_list;
 pub mod labels;
 pub mod lazy;
+#[cfg(feature = "desktop-shell")]
 pub mod login_item;
 pub mod memo;
+#[cfg(feature = "desktop-shell")]
 pub mod message_dialog;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/message_dialog.rs"]
+pub(crate) mod message_dialog;
 #[cfg(any(feature = "devtools", test))]
 pub mod motion_gate;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
@@ -83,10 +112,19 @@ pub mod playground;
 pub(crate) use devtools::playground;
 #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
 pub(crate) use devtools_json_stubs::playground;
+#[cfg(feature = "desktop-shell")]
 pub mod popup;
+#[cfg(feature = "desktop-shell")]
 pub mod power;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/power.rs"]
+pub(crate) mod power;
 pub mod present;
+#[cfg(feature = "desktop-shell")]
 pub mod print;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/print.rs"]
+pub(crate) mod print;
 pub mod render;
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
@@ -94,12 +132,27 @@ pub mod rewind;
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
+#[cfg(not(feature = "spellcheck"))]
+#[doc(hidden)]
+pub mod spell_stub;
 pub mod split;
+#[cfg(feature = "desktop-shell")]
 pub mod spotlight;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/spotlight.rs"]
+pub(crate) mod spotlight;
+#[cfg(feature = "desktop-shell")]
 pub mod taskbar;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/taskbar.rs"]
+pub(crate) mod taskbar;
 pub mod text;
 pub mod tooling;
+#[cfg(feature = "desktop-shell")]
 pub mod tray;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "desktop_shell_stubs/tray.rs"]
+pub(crate) mod tray;
 pub mod user_presence;
 
 pub(crate) use input::cursor;
@@ -165,7 +218,7 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackGestureHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BoolHandler,
     ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
@@ -315,6 +368,7 @@ pub use input::time::last_input;
 pub use input::window_event::{
     KeyLocation, LogicalKey, NativeKeyCode, PhysicalKey, RawKeyEvent, WindowEvent,
 };
+#[cfg(feature = "desktop-shell")]
 pub use jump_list::{JumpItem, JumpList, set_jump_list};
 pub use labels::{Label, set_labels};
 pub use latest::Latest;
@@ -323,6 +377,7 @@ pub use lazy::{
     lazy_el, lazy_state_el,
 };
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+#[cfg(feature = "desktop-shell")]
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
@@ -331,9 +386,12 @@ pub use memo::{
     IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
     RetainedRegion, RetainedStats, memo, region, region_with,
 };
+#[cfg(feature = "desktop-shell")]
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
+#[cfg(not(feature = "desktop-shell"))]
+pub use message_dialog::{MessageDialog, MessageResult};
 pub use native_menu::{
     AboutPanel, ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler, MenuError,
     MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
@@ -404,6 +462,7 @@ pub(crate) use devtools::playground::Playground;
 #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
 #[doc(hidden)]
 pub use devtools_json_stubs::playground::Playground;
+#[cfg(feature = "desktop-shell")]
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
@@ -428,11 +487,14 @@ pub use present::{
     RetainedTargetBinding, SceneGeneration, ScenePatch, SceneSnapshot, ScrollCommitCorrection,
     StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
 };
+#[cfg(feature = "desktop-shell")]
 pub use print::{
     PageOrientation, PaperSize, PrintError, PrintJob, PrintMargins, PrintOptions, PrintOutcome,
     PrintPage, PrintResult, PrintSource, encode_pages_to_pdf, print_pages, print_pdf, print_pixels,
     print_supported,
 };
+#[cfg(not(feature = "desktop-shell"))]
+pub use print::{PrintError, PrintJob, PrintOutcome, PrintResult, print_supported};
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::{
@@ -449,6 +511,7 @@ pub use render::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
     warm_gpu_cache, warm_gpu_with,
 };
+#[cfg(any(feature = "a11y-tree", test))]
 pub use rune_a11y;
 pub use rune_core::{
     Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder,
@@ -465,7 +528,11 @@ pub use rune_core::{
     hour_cycle, is_dotlottie_bytes, latest, live, locale, machine, marks, network, on_diagnostic,
     prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
 };
+#[cfg(feature = "text-edit")]
 pub use rune_edit as edit;
+#[cfg(not(feature = "text-edit"))]
+#[doc(hidden)]
+pub use edit_stub as edit;
 pub use rune_image as image;
 #[cfg(feature = "media")]
 pub use rune_media as media;
@@ -519,7 +586,11 @@ pub use rune_speech::{
     FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
+#[cfg(feature = "spellcheck")]
 pub use rune_spell as spell;
+#[cfg(not(feature = "spellcheck"))]
+#[doc(hidden)]
+pub use spell_stub as spell;
 #[cfg(feature = "split")]
 pub use rune_split_macro::split;
 pub use runtime::elements::inspect::{
@@ -566,6 +637,7 @@ pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
     ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
 };
+#[cfg(feature = "desktop-shell")]
 pub use spotlight::{
     SpotlightError, SpotlightItem, spotlight_available, spotlight_delete, spotlight_delete_all,
     spotlight_delete_domain, spotlight_index, spotlight_replace_domain,
@@ -597,6 +669,7 @@ pub use tooling::{
     try_run_windows_with_report, without_relaunch_drops,
 };
 pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
+#[cfg(feature = "desktop-shell")]
 pub use tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
 pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
 pub use web_image::{WebImageClip, WebImageDraw};

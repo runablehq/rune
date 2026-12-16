@@ -4,6 +4,9 @@
 //! (`El::on_spellcheck`) and, where there are dictionaries to choose, its Spellcheck Languages
 //! (`El::on_spellcheck_languages`). A field with its own `on_secondary_press` shows that instead.
 //! The items read the app's names for them (`rune::set_labels`) each time the menu opens.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
@@ -87,7 +90,7 @@ impl RuntimeCore {
         let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
         l.range_boxes(da, db, true)
             .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+            .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not

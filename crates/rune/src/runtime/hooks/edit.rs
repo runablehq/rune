@@ -11,7 +11,11 @@
 //! `field_menu.rs` (including its `PopupMenu` root), `paint/content/text/field.rs`, host IME
 //! dispatch, and `a11y` edit/spelling paths automatically with zero feature-flag friction.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
+#[cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 mod a11y;
+#[cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 mod runtime;
 
 pub(in crate::runtime) use a11y::{
@@ -242,12 +246,12 @@ pub(crate) struct EditHooks {
     ),
     pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_field_selection:
-        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<rune_a11y::TextSelection>,
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<crate::a11y::TextSelection>,
     pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
     pub(crate) a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
     pub(crate) a11y_input_drawn_len:
         fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
-    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut rune_a11y::Node),
+    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut crate::a11y::Node),
     pub(crate) a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
     pub(crate) a11y_long_field_lines_box_print:
         fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
@@ -256,7 +260,7 @@ pub(crate) struct EditHooks {
             SemanticView<'_>,
             usize,
             &crate::a11y::tree::Walk,
-        ) -> Vec<(rune_a11y::NodeId, rune_a11y::Node)>,
+        ) -> Vec<(crate::a11y::NodeId, crate::a11y::Node)>,
     pub(crate) a11y_hash_input_line_cache:
         fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
@@ -267,16 +271,17 @@ pub(crate) struct EditHooks {
     pub(in crate::runtime) placeholder_measure_key: fn(&InputSpec, &crate::el::TextSpec, f32) -> u64,
 }
 
+#[cfg(feature = "text-edit")]
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(feature = "text-edit", not(any(target_os = "ios", target_os = "android"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ime_blur_cleanup_impl(window: &winit::window::Window) {
     crate::platform::ime::cancel(window);
     crate::platform::ime::sync_cursor_area(window, None);
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(feature = "text-edit", not(any(target_os = "ios", target_os = "android"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::KeyCommands {
     crate::edit::KeyCommands::from_macos_selectors(selectors)
@@ -286,12 +291,16 @@ fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::
 /// hooks) on first text-input or IME construction.
 #[inline]
 pub(crate) fn register_edit() {
-    if EDIT_HOOK.get().is_some() {
-        return;
+    #[cfg(feature = "text-edit")]
+    {
+        if EDIT_HOOK.get().is_some() {
+            return;
+        }
+        register_edit_cold();
     }
-    register_edit_cold();
 }
 
+#[cfg(feature = "text-edit")]
 fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> {
     rune_edit::TextEdit::from_html(html)
         .pills()
@@ -299,6 +308,7 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
         .collect()
 }
 
+#[cfg(feature = "text-edit")]
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
@@ -397,7 +407,14 @@ fn register_edit_cold() {
 /// in this process.
 #[inline(always)]
 pub(crate) fn edit() -> Option<&'static EditHooks> {
-    EDIT_HOOK.get()
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_HOOK.get()
+    }
+    #[cfg(not(feature = "text-edit"))]
+    {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

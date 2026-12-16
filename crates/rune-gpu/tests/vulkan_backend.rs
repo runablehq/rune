@@ -20,7 +20,7 @@ use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::select_present_mode;
+use rune_gpu::vulkan::swapchain::{select_pre_transform, select_present_mode};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -228,6 +228,46 @@ fn retained_resources_fifo_serial_retirement_and_present_modes() {
     assert_eq!(select_present_mode(PresentMode::Mailbox, &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]), vk::PresentModeKHR::MAILBOX);
     assert_eq!(select_present_mode(PresentMode::Immediate, &[vk::PresentModeKHR::FIFO]), vk::PresentModeKHR::FIFO);
     with_direct_drivers(vec![PathBuf::from("/nonexistent/icd.so")], || {});
+}
+
+#[test]
+fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
+    type T = vk::SurfaceTransformFlagsKHR;
+
+    // Android rotated surface: request IDENTITY so the compositor rotates on present.
+    let android_all = T::IDENTITY | T::ROTATE_90 | T::ROTATE_180 | T::ROTATE_270 | T::INHERIT;
+    for current in [T::IDENTITY, T::ROTATE_90, T::ROTATE_180, T::ROTATE_270] {
+        assert_eq!(select_pre_transform(android_all, current), T::IDENTITY);
+    }
+
+    // Surface without IDENTITY support: keep a valid single-bit current transform.
+    let rotated_only = T::ROTATE_90 | T::ROTATE_270;
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_270), T::ROTATE_270);
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_90), T::ROTATE_90);
+
+    // Malformed multi-bit or empty current without IDENTITY: isolate lowest supported bit.
+    let picked_multi = select_pre_transform(rotated_only, T::ROTATE_90 | T::ROTATE_270);
+    assert_eq!(picked_multi, T::ROTATE_90);
+    assert_eq!(picked_multi.as_raw().count_ones(), 1);
+    assert!(rotated_only.contains(picked_multi));
+
+    let picked_empty_cur = select_pre_transform(T::ROTATE_180 | T::HORIZONTAL_MIRROR, T::empty());
+    assert_eq!(picked_empty_cur, T::ROTATE_180);
+    assert_eq!(picked_empty_cur.as_raw().count_ones(), 1);
+
+    // Unsupported single-bit current without IDENTITY: isolate lowest supported bit.
+    let supported_hi = T::ROTATE_180 | T::INHERIT;
+    let picked_unsup = select_pre_transform(supported_hi, T::ROTATE_90);
+    assert_eq!(picked_unsup, T::ROTATE_180);
+    assert_eq!(picked_unsup.as_raw().count_ones(), 1);
+    assert!(supported_hi.contains(picked_unsup));
+
+    // Degenerate empty or high-bit-only supported mask: never panic, always single bit.
+    let picked_empty = select_pre_transform(T::empty(), T::ROTATE_90);
+    assert_eq!(picked_empty, T::IDENTITY);
+    assert_eq!(picked_empty.as_raw().count_ones(), 1);
+    let high_bit = T::from_raw(0x8000_0000);
+    assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
 }
 
 #[test]
@@ -442,13 +482,13 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     }).expect("rt");
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     {
         let mut abandoned = device.create_command_encoder().expect("abandoned");
         abandoned.transition_texture(&tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("trans");
         drop(abandoned);
     }
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
     // P2-2: mismatched render-pass attachment extents must be rejected.
     let small_tex = device.create_texture(&TextureDescriptor {
@@ -560,14 +600,24 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
 fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
     let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&TextureDescriptor {
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
         label: Some("reordered_undef"),
         size: extent,
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         view_formats: &[],
-    }).expect("tex");
+    };
+    let backing = device.create_texture(&desc).expect("backing");
+    queue.submit(vec![]).expect("flush init");
+    device.poll(PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) }).expect("poll init");
+    // SAFETY: `backing` stays alive for this test and is idle after the poll above.
+    #[allow(unsafe_code)]
+    let tex = unsafe {
+        device.texture_from_raw_with_layout(
+            backing.raw(), &desc, None, vk::ComponentMapping::default(), vk::ImageLayout::UNDEFINED,
+        )
+    };
     let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
     let readback = device.create_buffer(&BufferDescriptor {
         label: Some("reordered_rb"), size: 16 * 16 * 4,

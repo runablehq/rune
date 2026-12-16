@@ -1,7 +1,7 @@
 //! Regression checks ensuring browser-only WebAssembly dependencies and `cfg` gates in the
 //! foundation and companion crates target `all(target_arch = "wasm32", target_os = "unknown")`
 //! rather than bare `target_arch = "wasm32"`, keeping non-browser `wasm32` targets (such as
-//! `wasm32-wasip2`) free of `wasm-bindgen`, `js-sys`, `web-sys`, `web-time`, and `wgpu/webgpu`.
+//! `wasm32-wasip2`) free of `wasm-bindgen`, `js-sys`, `web-sys`, `rune-time`, and `wgpu/webgpu`.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -54,7 +54,6 @@ fn assert_no_bare_wasm32_cfgs(crate_name: &str, files: &[&str]) {
 fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
     let crates = [
         "rune-core",
-        "rune-staging",
         "rune-gpu",
         "rune-fx",
         "rune-light",
@@ -98,7 +97,6 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 #[test]
 fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
     for name in [
-        "rune-staging",
         "rune-gpu",
         "rune-fx",
         "rune-light",

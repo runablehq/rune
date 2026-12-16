@@ -21,7 +21,7 @@ use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
     Spring, Transition, prop, snap::grid,
 };
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use crate::color::{Color, over, srgb_encode};
 use crate::edit::{EditOutcome, Ime, KeyEvent};
@@ -93,8 +93,10 @@ pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use input::InputWarmupScratch;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
-pub(crate) use input::{InputWarmupScratch, WarmupStage};
+pub(crate) use input::WarmupStage;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -127,7 +129,9 @@ mod scroll;
 pub(crate) mod selection;
 pub(crate) mod semantic;
 pub(crate) mod shared_state;
-pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) use shared_state::{HeadlessLifecycle, SharedState, SharedWindowDefaults};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use shared_state::{HostRuntime, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
@@ -233,6 +237,7 @@ use scroll::mode::ScrollMode;
 
 #[cfg(test)]
 pub(crate) use selection::links::count_span_box_queries;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use selection::links::origin as text_origin;
 pub(crate) use selection::selectable;
 pub use selection::selectable::{

@@ -6,7 +6,7 @@
 //! `FrameState` (`LastDamage`), so apps that never query these readers pay zero per-frame
 //! allocation overhead.
 
-use taffy::style::{
+use rune_layout::prelude::{
     AlignContentKeyword, AlignItemsKeyword, CompactLength, CoreStyle, Display,
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
@@ -319,7 +319,7 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
 /// Resolves `margin: [left, top, right, bottom]` and optional `FlexInfo` lazily from Taffy's
 /// retained `CompactStyle`. Mirrors horizontal margin edges when laid out inside an RTL parent.
 pub(super) fn margin_and_flex(
-    style: &rune_taffy::CompactStyle,
+    style: &rune_layout::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
     tables: &types::NodeTables,
@@ -447,6 +447,7 @@ impl RuntimeCore {
 
 impl types::TreeState {
     /// Authored geometry goals, before scroll and spring sampling, in parent space.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
         self.nodes.iter().map(|n| {
             (
@@ -467,6 +468,7 @@ impl types::TreeState {
     /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
     /// no focus, no children. Hit and hover zones, spacers. A trace flags them: nobody can see
     /// them come, go or move.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
         let mut parents = vec![false; self.nodes.len()];
         for n in &self.nodes {

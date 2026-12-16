@@ -49,16 +49,21 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
         if !p.shaped {
-            let Some(ascii) = waiting else { break };
-            let (mut at, mut ok) = (p.start, true);
-            for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
-                let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
-                let (ls, le, py) = (at, at + words.len(), y_acc.round() as f32);
-                at += raw.len() + 1;
+            let (TextFlow::Paragraphs(pl), Some(ascii)) = (layout, waiting) else { break };
+            let mut ok = true;
+            let handled = pl.for_each_waiting_a11y_line(&p, |ls, le, pos, sw, col, tc, ms, ts| {
                 y_acc += f64::from(ascii.height);
-                if !push_waiting_ascii_line(words, (ls, le), py, ascii, content, s, origin, &mut out) {
-                    ok = false;
-                    break;
+                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, content, s, origin, &mut out);
+                ok
+            });
+            if !handled {
+                let mut at = p.start;
+                for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
+                    let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
+                    let (ls, le, pos) = (at, at + words.len(), [pl.waiting_line_x_offset(&p, words), y_acc.round() as f32]);
+                    at += raw.len() + 1;
+                    y_acc += f64::from(ascii.height);
+                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, content, s, origin, &mut out) { ok = false; break; }
                 }
             }
             if !ok { break; }
@@ -98,16 +103,25 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
 
 #[allow(clippy::too_many_arguments)]
 fn push_waiting_ascii_line(
-    words: &str, (line_start, line_end): (usize, usize), py: f32, ascii: &crate::text::AsciiLine,
-    content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
+    words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
+    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
 ) -> bool {
     let n = words.len();
     let (mut lengths, mut positions, mut widths) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    let (mut cx, mut max_x) = (0.0f32, 0.0f32);
-    for b in words.bytes() {
-        if !(0x20..0x7f).contains(&b) { return false; }
-        let adv = ascii.advance[(b - 0x20) as usize];
-        let (vis_left, vis_w) = (cx / s, adv / s);
+    let (mut cx, mut max_x, wb) = (px, 0.0f32, words.as_bytes());
+    let after = soft_wrap.then(|| content.as_bytes().get(line_end).copied()).flatten();
+    for (i, &b) in wb.iter().enumerate() {
+        let adv = if b == b'\t' {
+            let Some((col, tc, ms, ts)) = tab.as_mut() else { return false };
+            let fill = if *ms && *tc > 1 { let st = u32::from(*tc); st - (*col % st) } else { 1 };
+            *col = col.saturating_add(fill);
+            let cell = ascii.advance[0];
+            if fill <= 1 || cell <= 0.0 || !ts.is_finite() || *ts <= 0.0 { cell } else { cell + ((fill - 1) as f32 * (cell / *ts)) * *ts }
+        } else if (0x20..0x7f).contains(&b) {
+            if let Some((col, ..)) = tab.as_mut() { *col = col.saturating_add(1); }
+            ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after))
+        } else { return false };
+        let (vis_left, vis_w) = ((cx - px) / s, adv / s);
         max_x = max_x.max(vis_left + vis_w.max(0.0));
         lengths.push(1);
         positions.push(vis_left.max(0.0));
@@ -118,11 +132,7 @@ fn push_waiting_ascii_line(
     if !out.is_empty() && words.bytes().next().is_some_and(|b| !b.is_ascii_whitespace()) && word_starts.first() != Some(&0) {
         word_starts.insert(0, 0);
     }
-    let br = if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") {
-        2
-    } else {
-        usize::from(content.as_bytes().get(line_end) == Some(&b'\n'))
-    };
+    let br = if soft_wrap { 0 } else if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") { 2 } else { usize::from(content.as_bytes().get(line_end) == Some(&b'\n')) };
     if br > 0 {
         lengths.push(br as u8);
         positions.push(max_x);
@@ -130,7 +140,7 @@ fn push_waiting_ascii_line(
     }
     out.push(Line {
         range: line_start..(line_end + br), text: None, raw_offsets: None,
-        rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
+        rect: [origin[0] + px / s, origin[1] + py / s, max_x, ascii.height / s],
         lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
     });
     true

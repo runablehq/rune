@@ -10,9 +10,9 @@ use std::os::windows::{
 use std::path::Path;
 use std::{fs, io};
 
+use rune_sha::Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,

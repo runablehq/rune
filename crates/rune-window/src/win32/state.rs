@@ -6,10 +6,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bitflags::bitflags;
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_alloc::bitflags;
+use rune_win32::Win32::Foundation::{HWND, RECT};
+use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
     GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
@@ -63,7 +63,7 @@ pub(crate) enum ImeState {
 }
 
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct CursorFlags: u8 {
         const GRABBED   = 1 << 0;
         const HIDDEN    = 1 << 1;
@@ -77,6 +77,7 @@ bitflags! {
 pub(crate) struct MouseProperties {
     pub(crate) selected_cursor: SelectedCursor,
     pub(crate) capture_count: u32,
+    pub(crate) pressed_buttons: u8,
     cursor_flags: CursorFlags,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
 }
@@ -84,6 +85,13 @@ pub(crate) struct MouseProperties {
 impl MouseProperties {
     pub(crate) fn cursor_flags(&self) -> CursorFlags {
         self.cursor_flags
+    }
+
+    /// Clears tracked mouse-capture refcount and held-button bits.
+    #[inline]
+    pub(crate) fn clear_capture_tracking(&mut self) {
+        self.capture_count = 0;
+        self.pressed_buttons = 0;
     }
 
     pub(crate) fn set_cursor_flags_unlocked<F>(
@@ -113,7 +121,7 @@ impl MouseProperties {
 
 bitflags! {
     /// Mirrors Win32 window style and lifecycle state for minimal style-diff updates.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct WindowFlags: u32 {
         const RESIZABLE                    = 1 << 0;
         const MINIMIZABLE                  = 1 << 1;
@@ -144,6 +152,8 @@ bitflags! {
         const EXCLUSIVE_FULLSCREEN_OR_MASK = Self::ALWAYS_ON_TOP.bits();
     }
 }
+
+crate::impl_flags_debug!(CursorFlags, WindowFlags);
 
 /// Lock-free atomic snapshot of hot-path Win32 window queries (`scale_factor`, `has_focus`,
 /// `is_visible`), updated alongside every `WindowState` write so `WM_MOUSEMOVE` never acquires
@@ -206,6 +216,19 @@ pub(crate) struct WindowState {
 }
 
 impl WindowState {
+    /// Marks an OS move/size drag as active and clears mouse capture/button tracking before
+    /// `ReleaseCapture()` so the synchronous `WM_CAPTURECHANGED` does not emit `CaptureLost`
+    /// ahead of the balancing `WM_LBUTTONUP` posted by `WM_EXITSIZEMOVE`.
+    #[inline]
+    pub(crate) fn begin_os_drag_tracking(&mut self) -> bool {
+        if self.dragging {
+            return false;
+        }
+        self.dragging = true;
+        self.mouse.clear_capture_tracking();
+        true
+    }
+
     pub(crate) fn new(
         attributes: &WindowAttributes,
         scale_factor: f64,
@@ -217,6 +240,7 @@ impl WindowState {
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
+                pressed_buttons: 0,
                 cursor_flags: CursorFlags::empty(),
                 last_position: None,
             },
@@ -340,7 +364,17 @@ impl WindowFlags {
         if self.contains(Self::ON_TASKBAR) { style_ex |= WS_EX_APPWINDOW; }
         if self.contains(Self::ALWAYS_ON_TOP) { style_ex |= WS_EX_TOPMOST; }
         if self.contains(Self::NO_BACK_BUFFER) { style_ex |= WS_EX_NOREDIRECTIONBITMAP; }
-        if self.contains(Self::CHILD) { style |= WS_CHILD; }
+        if self.contains(Self::CHILD) {
+            style |= WS_CHILD;
+            // Strip frame style bits only for undecorated child windows; top-level borderless
+            // windows keep `WS_CAPTION | WS_BORDER | WS_EX_WINDOWEDGE` for taskbar
+            // click-to-minimize, Aero Snap, DWM animations, and `adjust_rect` parity while
+            // `WM_NCCALCSIZE` removes the visual chrome.
+            if !self.contains(Self::MARKER_DECORATIONS) {
+                style &= !(WS_CAPTION | WS_BORDER);
+                style_ex &= !WS_EX_WINDOWEDGE;
+            }
+        }
         if self.contains(Self::POPUP) { style |= WS_POPUP; }
         if self.contains(Self::MAXIMIZED) { style |= WS_MAXIMIZE; }
         if self.contains(Self::MINIMIZED) { style |= WS_MINIMIZE; }
@@ -350,10 +384,6 @@ impl WindowFlags {
         if self.contains(Self::TOOL_WINDOW) {
             style_ex |= WS_EX_TOOLWINDOW;
             style_ex &= !WS_EX_APPWINDOW;
-        }
-        if !self.contains(Self::MARKER_DECORATIONS) {
-            style &= !(WS_CAPTION | WS_BORDER);
-            style_ex &= !WS_EX_WINDOWEDGE;
         }
         if self.intersects(Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN) {
             style &= !WS_OVERLAPPEDWINDOW;
