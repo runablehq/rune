@@ -7,6 +7,9 @@
 
 mod copy;
 pub(crate) mod pass;
+pub(crate) mod pass_state;
+#[cfg(test)]
+mod pass_state_tests;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -125,7 +128,6 @@ impl Dx12QuerySet {
         let heap_ty = match desc.ty {
             types::QueryType::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
         };
         let qdesc = D3D12_QUERY_HEAP_DESC { Type: heap_ty, Count: desc.count, NodeMask: 0 };
         let mut raw: Option<ID3D12QueryHeap> = None;
@@ -181,6 +183,8 @@ pub struct Dx12CommandEncoder {
     local_tex_states: HashMap<usize, RecordedTextureStates>,
     local_buf_states: HashMap<usize, RecordedBufferState>,
     pub(super) retained: RetainedResources,
+    pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
+    pub(crate) compute_state: pass_state::Dx12ComputePassState,
     pending_maps: Vec<EncoderPendingMap>,
     pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
 }
@@ -203,6 +207,8 @@ impl Dx12CommandEncoder {
             local_tex_states: HashMap::new(),
             local_buf_states: HashMap::new(),
             retained: RetainedResources::default(),
+            graphics_state: pass_state::Dx12GraphicsPassState::new(),
+            compute_state: pass_state::Dx12ComputePassState::new(),
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
         })
@@ -469,7 +475,6 @@ impl Dx12CommandEncoder {
         let qtype = match query_set.ty {
             types::QueryType::Timestamp => D3D12_QUERY_TYPE_TIMESTAMP,
             types::QueryType::Occlusion => D3D12_QUERY_TYPE_OCCLUSION,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
         };
         // SAFETY: resolving queries into live `destination` buffer in `COPY_DEST`.
         unsafe {
@@ -711,6 +716,7 @@ impl Dx12CommandEncoder {
         }
         self.stats.commands += 1;
 
+        self.graphics_state.reset();
         Ok(Dx12RenderPass::new(self, resolves))
     }
 
@@ -719,6 +725,7 @@ impl Dx12CommandEncoder {
         _desc: &Dx12ComputePassDescriptor<'_>,
     ) -> Result<Dx12ComputePass<'a>, Dx12Error> {
         let _ = self.ensure_list()?;
+        self.compute_state.reset();
         Ok(Dx12ComputePass::new(self))
     }
 
