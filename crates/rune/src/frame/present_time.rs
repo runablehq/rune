@@ -8,6 +8,8 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
@@ -503,9 +505,15 @@ pub(crate) mod metal {
             self.record_presented_with(seq, at, media_clock)
         }
 
-        /// Drains callback completions into `out` and updates `watch`.
-        pub(crate) fn poll_callbacks(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
-            self.poll_and_watch_with(out, watch, media_clock);
+        /// Drains callback completions with `drawable_seq <= max_drawable_seq` into `out` and
+        /// updates `watch`, keeping newer completions buffered until their frame is registered.
+        pub(crate) fn poll_callbacks_up_to(
+            &self,
+            out: &mut Vec<(u64, Option<Instant>)>,
+            watch: bool,
+            max_drawable_seq: u64,
+        ) {
+            self.poll_and_watch_up_to_with(out, watch, max_drawable_seq, media_clock);
         }
 
         /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue draining.
@@ -524,6 +532,15 @@ pub(crate) mod metal {
     impl crate::frame::presented::PresentSource for Log {
         fn poll_and_watch(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
             self.poll_and_watch_with(out, watch, media_clock);
+        }
+
+        fn poll_and_watch_up_to(
+            &self,
+            out: &mut Vec<(u64, Option<Instant>)>,
+            watch: bool,
+            max_drawable_seq: u64,
+        ) {
+            self.poll_and_watch_up_to_with(out, watch, max_drawable_seq, media_clock);
         }
 
         fn set_watch(&self, watch: bool) {

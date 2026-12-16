@@ -5,21 +5,21 @@ use std::mem;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW;
+use rune_win32::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use rune_win32::Win32::UI::Controls::SetWindowTheme;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SPI_GETHIGHCONTRAST, SystemParametersInfoW,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::window::Theme;
 
 use super::dll::{self, WCA_USEDARKMODECOLORS, WindowCompositionAttribData};
 use super::encode_wide;
 
-fn win10_build_version() -> Option<u32> {
+pub(crate) fn win10_build_version() -> Option<u32> {
     static BUILD: OnceLock<Option<u32>> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let rtl_get_version = dll::rtl_get_version()?;

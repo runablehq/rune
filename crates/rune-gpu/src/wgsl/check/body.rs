@@ -3,21 +3,25 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use super::{CheckCtx, Scalar, Type};
+use super::matrix::{
+    assign_to_bin, check_binary_type, check_member_ty, index_result_ty, resolve_const_types,
+    validate_call_graph, validate_mat_ctor_args,
+};
+use super::{CheckCtx, Scalar, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 use crate::wgsl::{WgslError, WgslStage};
 
 #[derive(Clone, Debug)]
-struct Binding {
+pub(super) struct Binding {
     ty: Type,
-    mutable: bool,
+    view: Option<(AddressSpace, AccessMode)>,
 }
 
 #[derive(Clone)]
-struct FnSig {
+pub(super) struct FnSig {
     param_tys: Vec<Type>,
     ret_ty: Type,
 }
@@ -42,16 +46,18 @@ pub(super) fn validate_all_bodies(
 
     let mut global_bindings: HashMap<&str, Binding> = HashMap::new();
     for g in globals {
-        let mutable = matches!(g.space, AddressSpace::Private | AddressSpace::Workgroup)
-            || (g.space == AddressSpace::Storage && g.access == Some(AccessMode::ReadWrite));
-        global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), mutable });
+        let view = match g.space {
+            AddressSpace::Private | AddressSpace::Workgroup => {
+                Some((g.space, AccessMode::ReadWrite))
+            }
+            AddressSpace::Storage => Some((g.space, g.access.unwrap_or(AccessMode::Read))),
+            AddressSpace::Uniform => Some((g.space, AccessMode::Read)),
+            AddressSpace::Function | AddressSpace::Immediate | AddressSpace::Handle => None,
+        };
+        global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), view });
     }
-    let const_names: HashSet<&str> = ast
-        .consts
-        .iter()
-        .map(|c| c.name.as_str())
-        .chain(ast.overrides.iter().map(|o| o.name.as_str()))
-        .collect();
+    let const_types = resolve_const_types(ast, ctx, &fn_sigs, &global_bindings)?;
+    validate_call_graph(&ast.functions)?;
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -64,13 +70,13 @@ pub(super) fn validate_all_bodies(
         let mut scope = HashMap::new();
         for p in &f.params {
             let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scope.insert(p.name.clone(), Binding { ty: pt, mutable: false });
+            scope.insert(p.name.clone(), Binding { ty: pt, view: None });
         }
         let mut bc = BodyChecker {
             ctx,
             fn_sigs: &fn_sigs,
             globals: &global_bindings,
-            const_names: &const_names,
+            const_types: &const_types,
             scopes: vec![scope],
             ret_ty,
             stage,
@@ -82,11 +88,11 @@ pub(super) fn validate_all_bodies(
     Ok(())
 }
 
-struct BodyChecker<'a> {
+pub(super) struct BodyChecker<'a> {
     ctx: &'a CheckCtx,
     fn_sigs: &'a HashMap<&'a str, FnSig>,
     globals: &'a HashMap<&'a str, Binding>,
-    const_names: &'a HashSet<&'a str>,
+    const_types: &'a HashMap<&'a str, Type>,
     scopes: Vec<HashMap<String, Binding>>,
     ret_ty: Type,
     stage: Option<WgslStage>,
@@ -95,6 +101,24 @@ struct BodyChecker<'a> {
 }
 
 impl<'a> BodyChecker<'a> {
+    pub(super) fn new_probe(
+        ctx: &'a CheckCtx,
+        fn_sigs: &'a HashMap<&'a str, FnSig>,
+        globals: &'a HashMap<&'a str, Binding>,
+        const_types: &'a HashMap<&'a str, Type>,
+    ) -> Self {
+        Self {
+            ctx,
+            fn_sigs,
+            globals,
+            const_types,
+            scopes: Vec::new(),
+            ret_ty: Type::Void,
+            stage: None,
+            loop_depth: 0,
+            switch_depth: 0,
+        }
+    }
     fn lookup(&self, name: &str) -> Option<Binding> {
         for s in self.scopes.iter().rev() {
             if let Some(b) = s.get(name) {
@@ -104,23 +128,8 @@ impl<'a> BodyChecker<'a> {
         if let Some(g) = self.globals.get(name) {
             return Some(g.clone());
         }
-        if self.const_names.contains(name) {
-            let ty = self
-                .ctx
-                .consts
-                .get(name)
-                .map(|cv| match cv {
-                    super::ConstValue::Bool(_) => Type::Scalar(Scalar::Bool),
-                    super::ConstValue::U32(_) => Type::Scalar(Scalar::U32),
-                    super::ConstValue::I32(_) | super::ConstValue::AbstractInt(_) => {
-                        Type::Scalar(Scalar::I32)
-                    }
-                    super::ConstValue::F32(_) | super::ConstValue::AbstractFloat(_) => {
-                        Type::Scalar(Scalar::F32)
-                    }
-                })
-                .unwrap_or(Type::Scalar(Scalar::F32));
-            return Some(Binding { ty, mutable: false });
+        if let Some(ty) = self.const_types.get(name) {
+            return Some(Binding { ty: ty.clone(), view: None });
         }
         None
     }
@@ -158,7 +167,7 @@ impl<'a> BodyChecker<'a> {
                     }
                     None => init_ty,
                 };
-                self.insert_local(name.clone(), Binding { ty: final_ty, mutable: false });
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None });
                 Ok(())
             }
             Stmt::Var { name, ty, init, span } => {
@@ -186,18 +195,33 @@ impl<'a> BodyChecker<'a> {
                         ));
                     }
                 };
-                self.insert_local(name.clone(), Binding { ty: final_ty, mutable: true });
+                self.insert_local(
+                    name.clone(),
+                    Binding {
+                        ty: final_ty,
+                        view: Some((AddressSpace::Function, AccessMode::ReadWrite)),
+                    },
+                );
                 Ok(())
             }
-            Stmt::Assign { lhs, rhs, span, .. } => {
-                self.check_lvalue_mutable(lhs, *span)?;
-                let lhs_ty = self.check_expr(lhs, *span)?;
+            Stmt::Assign { lhs, op, rhs, span } => {
+                let lhs_ty = self.check_lvalue_mutable(lhs, *span)?;
                 let rhs_ty = self.check_expr(rhs, *span)?;
-                if !types_compatible_with_expr(&lhs_ty, &rhs_ty, rhs) {
-                    return Err(WgslError::at(
-                        *span,
-                        format!("assignment type mismatch: expected {lhs_ty:?}, got {rhs_ty:?}"),
-                    ));
+                if *op == AssignOp::Assign {
+                    if !types_compatible_with_expr(&lhs_ty, &rhs_ty, rhs) {
+                        return Err(WgslError::at(
+                            *span,
+                            format!("assignment type mismatch: expected {lhs_ty:?}, got {rhs_ty:?}"),
+                        ));
+                    }
+                } else {
+                    let res_ty = check_binary_type(assign_to_bin(*op), &lhs_ty, &rhs_ty, lhs, rhs, *span)?;
+                    if !types_compatible_with_expr(&lhs_ty, &res_ty, rhs) {
+                        return Err(WgslError::at(
+                            *span,
+                            format!("compound assignment type mismatch: expected {lhs_ty:?}, got {res_ty:?}"),
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -205,7 +229,16 @@ impl<'a> BodyChecker<'a> {
                 let _ = self.check_expr(rhs, *span)?;
                 Ok(())
             }
-            Stmt::IncrDecr { lhs, span, .. } => self.check_lvalue_mutable(lhs, *span),
+            Stmt::IncrDecr { lhs, span, .. } => {
+                let lhs_ty = self.check_lvalue_mutable(lhs, *span)?;
+                if !matches!(lhs_ty, Type::Scalar(Scalar::I32 | Scalar::U32)) {
+                    return Err(WgslError::at(
+                        *span,
+                        format!("increment/decrement target must be writable i32 or u32, got {lhs_ty:?}"),
+                    ));
+                }
+                Ok(())
+            }
             Stmt::Return { value, span } => match (&self.ret_ty, value) {
                 (Type::Void, Some(_)) => {
                     Err(WgslError::at(*span, "void function cannot return a value"))
@@ -326,39 +359,68 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_lvalue_mutable(&self, expr: &Expr, span: Span) -> Result<(), WgslError> {
-        match expr {
-            Expr::Ident(name) => {
-                let Some(b) = self.lookup(name) else {
-                    return Err(WgslError::at(span, format!("undefined identifier '{name}'")));
-                };
-                if !b.mutable {
-                    return Err(WgslError::at(
-                        span,
-                        format!("cannot assign to immutable binding '{name}'"),
-                    ));
-                }
-                Ok(())
-            }
-            Expr::Member { base, .. } => self.check_lvalue_mutable(base, span),
-            Expr::Index { base, index } => {
-                self.check_lvalue_mutable(base, span)?;
-                let _ = self.check_expr(index, span)?;
-                Ok(())
-            }
-            Expr::Unary { op: UnOp::Deref, expr } => {
-                let _ = self.check_expr(expr, span)?;
-                Ok(())
-            }
-            _ => Err(WgslError::at(span, "invalid assignment target")),
+    fn check_lvalue_mutable(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
+        let (ty, view) = self.eval_place(expr, span, true)?;
+        match view {
+            Some((_, AccessMode::ReadWrite)) => Ok(ty),
+            Some(_) => Err(WgslError::at(span, "cannot assign to read-only reference")),
+            None => Err(WgslError::at(span, "cannot assign to immutable or non-reference target")),
         }
     }
 
-    fn check_expr(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
+    fn eval_place(
+        &self,
+        expr: &Expr,
+        span: Span,
+        allow_vec_elem: bool,
+    ) -> Result<(Type, Option<(AddressSpace, AccessMode)>), WgslError> {
+        match expr {
+            Expr::Ident(name) => self
+                .lookup(name)
+                .map(|b| (b.ty, b.view))
+                .ok_or_else(|| WgslError::at(span, format!("undefined identifier '{name}'"))),
+            Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
+                Type::Ptr { space, inner, access } => Ok((*inner, Some((space, access)))),
+                other => Ok((other, None)),
+            },
+            Expr::Member { base, field } => {
+                let (bt, bv) = self.eval_place(base, span, allow_vec_elem)?;
+                let (deref, view) = match bt {
+                    Type::Ptr { space, inner, access } => (*inner, Some((space, access))),
+                    other => (other, bv),
+                };
+                let ty = check_member_ty(self.ctx, &deref, field, span)?;
+                let out = match deref {
+                    Type::Struct(_) => view,
+                    Type::Vec(_, _) if allow_vec_elem && field.len() == 1 => view,
+                    _ => None,
+                };
+                Ok((ty, out))
+            }
+            Expr::Index { base, index } => {
+                let (bt, bv) = self.eval_place(base, span, allow_vec_elem)?;
+                let _ = self.check_expr(index, span)?;
+                let (deref, view) = match bt {
+                    Type::Ptr { space, inner, access } => (*inner, Some((space, access))),
+                    other => (other, bv),
+                };
+                let out = match &deref {
+                    Type::Array { .. } | Type::Mat(..) => view,
+                    Type::Vec(_, _) if allow_vec_elem => view,
+                    _ => None,
+                };
+                Ok((index_result_ty(deref), out))
+            }
+            _ => Ok((self.check_expr(expr, span)?, None)),
+        }
+    }
+
+    pub(super) fn check_expr(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
         match expr {
             Expr::Lit(Literal::Bool(_)) => Ok(Type::Scalar(Scalar::Bool)),
             Expr::Lit(Literal::Int(_, Some('u'))) => Ok(Type::Scalar(Scalar::U32)),
             Expr::Lit(Literal::Int(_, _)) => Ok(Type::Scalar(Scalar::I32)),
+            Expr::Lit(Literal::Float(_, Some('h'))) => Ok(Type::Scalar(Scalar::F16)),
             Expr::Lit(Literal::Float(_, _)) => Ok(Type::Scalar(Scalar::F32)),
             Expr::Ident(name) => {
                 if let Some(b) = self.lookup(name) {
@@ -366,76 +428,34 @@ impl<'a> BodyChecker<'a> {
                 }
                 Err(WgslError::at(span, format!("undefined identifier '{name}'")))
             }
-            Expr::Unary { op, expr } => {
-                let t = self.check_expr(expr, span)?;
-                match op {
-                    UnOp::AddrOf => Ok(Type::Ptr(Box::new(t))),
-                    UnOp::Deref => match t {
-                        Type::Ptr(inner) => Ok(*inner),
-                        other => Ok(other),
-                    },
-                    _ => Ok(t),
+            Expr::Unary { op: UnOp::AddrOf, expr } => {
+                let (t, view) = self.eval_place(expr, span, false)?;
+                let Some((space, access)) = view else {
+                    return Err(WgslError::at(span, "cannot take address of non-reference expression"));
+                };
+                if matches!(t, Type::Ptr { .. }) {
+                    return Err(WgslError::at(span, "cannot take address of pointer"));
                 }
+                Ok(Type::Ptr { space, inner: Box::new(t), access })
             }
+            Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
+                Type::Ptr { inner, .. } => Ok(*inner),
+                other => Ok(other),
+            },
+            Expr::Unary { expr, .. } => self.check_expr(expr, span),
             Expr::Binary { op, left, right } => {
                 let lt = self.check_expr(left, span)?;
                 let rt = self.check_expr(right, span)?;
-                if matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                ) {
-                    return Ok(match (&lt, &rt) {
-                        (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, Scalar::Bool),
-                        _ => Type::Scalar(Scalar::Bool),
-                    });
-                }
-                if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-                    return Ok(Type::Scalar(Scalar::Bool));
-                }
-                Ok(match (&lt, &rt) {
-                    (Type::Mat(_, r, s), Type::Vec(..)) => Type::Vec(*r, *s),
-                    (Type::Vec(..), Type::Mat(c, _, s)) => Type::Vec(*c, *s),
-                    (Type::Vec(..), _) => lt,
-                    (_, Type::Vec(..)) => rt,
-                    _ => lt,
-                })
+                check_binary_type(*op, &lt, &rt, left, right, span)
             }
             Expr::Member { base, field } => {
                 let bt = self.check_expr(base, span)?;
-                match &bt {
-                    Type::Struct(sn) => {
-                        let sl = self.ctx.structs.get(sn).ok_or_else(|| {
-                            WgslError::at(span, format!("unknown struct '{sn}'"))
-                        })?;
-                        sl.fields
-                            .iter()
-                            .find(|f| f.name == *field)
-                            .map(|f| f.ty.clone())
-                            .ok_or_else(|| {
-                                WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))
-                            })
-                    }
-                    Type::Vec(_, s) => {
-                        let n = field.len();
-                        let valid_xyzw = field.bytes().all(|c| matches!(c, b'x' | b'y' | b'z' | b'w'));
-                        let valid_rgba = field.bytes().all(|c| matches!(c, b'r' | b'g' | b'b' | b'a'));
-                        if n == 0 || n > 4 || (!valid_xyzw && !valid_rgba) {
-                            return Err(WgslError::at(span, format!("invalid vector swizzle '.{field}'")));
-                        }
-                        Ok(if n == 1 { Type::Scalar(*s) } else { Type::Vec(n as u8, *s) })
-                    }
-                    _ => Ok(Type::Scalar(Scalar::F32)),
-                }
+                check_member_ty(self.ctx, &bt, field, span)
             }
             Expr::Index { base, index } => {
                 let bt = self.check_expr(base, span)?;
                 let _ = self.check_expr(index, span)?;
-                Ok(match bt {
-                    Type::Array { elem, .. } => *elem,
-                    Type::Vec(_, s) => Type::Scalar(s),
-                    Type::Mat(_, r, s) => Type::Vec(r, s),
-                    _ => Type::Scalar(Scalar::F32),
-                })
+                Ok(index_result_ty(bt))
             }
             Expr::Call { callee, template_args, args } => {
                 let mut arg_tys = Vec::with_capacity(args.len());
@@ -481,7 +501,7 @@ impl<'a> BodyChecker<'a> {
                     }
                     return Ok(Type::Struct(callee.clone()));
                 }
-                if let Some(ty) = self.resolve_builtin_or_ctor(callee, template_args, &arg_tys, span)? {
+                if let Some(ty) = self.resolve_builtin_or_ctor(callee, template_args, args, &arg_tys, span)? {
                     return Ok(ty);
                 }
                 Err(WgslError::at(span, format!("unknown function or type '{callee}'")))
@@ -493,6 +513,7 @@ impl<'a> BodyChecker<'a> {
         &self,
         callee: &str,
         template_args: &[TemplateArg],
+        args: &[Expr],
         arg_tys: &[Type],
         span: Span,
     ) -> Result<Option<Type>, WgslError> {
@@ -520,13 +541,11 @@ impl<'a> BodyChecker<'a> {
             "vec2h" => Some(Type::Vec(2, Scalar::F16)),
             "vec3h" => Some(Type::Vec(3, Scalar::F16)),
             "vec4h" => Some(Type::Vec(4, Scalar::F16)),
-            "mat2x2f" => Some(Type::Mat(2, 2, Scalar::F32)),
-            "mat3x3f" => Some(Type::Mat(3, 3, Scalar::F32)),
-            "mat4x4f" => Some(Type::Mat(4, 4, Scalar::F32)),
-            "mat3x2f" => Some(Type::Mat(3, 2, Scalar::F32)),
-            "mat4x3f" => Some(Type::Mat(4, 3, Scalar::F32)),
-            _ => None,
+            other => parse_mat_alias(other).map(|(c, r, s)| Type::Mat(c, r, s)),
         } {
+            if let Type::Mat(c, r, s) = ty {
+                validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
+            }
             return Ok(Some(ty));
         }
         if matches!(callee, "vec2" | "vec3" | "vec4") {
@@ -540,26 +559,75 @@ impl<'a> BodyChecker<'a> {
             };
             return Ok(Some(Type::Vec(n, s)));
         }
-        if matches!(
-            callee,
-            "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2" | "mat4x3" | "mat4x4"
-        ) {
-            let b = callee.as_bytes();
+        if let Some((c, r)) = parse_mat_dims(callee) {
             let s = match template_args.first() {
                 Some(TemplateArg::Type(t)) => match self.ctx.resolve_type(t, span)? {
                     Type::Scalar(s) => s,
-                    _ => Scalar::F32,
+                    other => {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {other:?}"),
+                        ));
+                    }
                 },
-                _ => Scalar::F32,
+                _ => match arg_tys.first().map(scalar_of_ty) {
+                    Some(Scalar::F16) => Scalar::F16,
+                    Some(Scalar::F32) | None => Scalar::F32,
+                    Some(_) if args.first().is_some_and(is_abstract_int_expr) => Scalar::F32,
+                    Some(other) => {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {other:?}"),
+                        ));
+                    }
+                },
             };
-            return Ok(Some(Type::Mat(b[3] - b'0', b[5] - b'0', s)));
+            if !matches!(s, Scalar::F32 | Scalar::F16) {
+                return Err(WgslError::at(
+                    span,
+                    format!("matrix element type must be floating-point, got {s:?}"),
+                ));
+            }
+            validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
+            return Ok(Some(Type::Mat(c, r, s)));
+        }
+        if let Some(ty) = self.ctx.aliases.get(callee) {
+            if let Type::Mat(c, r, s) = *ty {
+                validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
+            }
+            return Ok(Some(ty.clone()));
         }
         if callee == "array" {
-            let elem = match template_args.first() {
-                Some(TemplateArg::Type(t)) => self.ctx.resolve_type(t, span)?,
-                _ => arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32)),
-            };
-            return Ok(Some(Type::Array { elem: Box::new(elem), len: Some(arg_tys.len() as u32), stride: 0 }));
+            if !template_args.is_empty() {
+                let Type::Array { elem, len: tpl_len, .. } = self.ctx.resolve_type(
+                    &TypeExpr::Template { name: callee.to_owned(), args: template_args.to_vec() },
+                    span,
+                )? else {
+                    unreachable!();
+                };
+                if tpl_len == Some(0) {
+                    return Err(WgslError::at(span, "array length must be a positive integer"));
+                }
+                let len = if arg_tys.is_empty() {
+                    tpl_len.ok_or_else(|| {
+                        WgslError::at(span, "zero-value array constructor requires an explicit length")
+                    })?
+                } else {
+                    if let Some(n) = tpl_len && arg_tys.len() != n as usize {
+                        return Err(WgslError::at(
+                            span,
+                            format!("array constructor expects {n} elements, got {}", arg_tys.len()),
+                        ));
+                    }
+                    arg_tys.len() as u32
+                };
+                return Ok(Some(Type::Array { elem, len: Some(len), stride: 0 }));
+            }
+            if arg_tys.is_empty() {
+                return Err(WgslError::at(span, "array() requires at least one element"));
+            }
+            let elem = Box::new(arg_tys[0].clone());
+            return Ok(Some(Type::Array { elem, len: Some(arg_tys.len() as u32), stride: 0 }));
         }
         if callee == "bitcast" {
             let target = match template_args.first() {
@@ -571,11 +639,32 @@ impl<'a> BodyChecker<'a> {
 
         // Standard WGSL builtins
         let first_ty = || arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32));
+        let vec_or_first = || {
+            arg_tys.iter().find(|t| matches!(t, Type::Vec(..))).cloned().unwrap_or_else(first_ty)
+        };
         let ty = match callee {
             "select" if arg_tys.len() == 3 => first_ty(),
             "any" | "all" if arg_tys.len() == 1 => Type::Scalar(Scalar::Bool),
             "dot" | "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
-            "length" | "determinant" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
+            "length" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
+            "determinant" if arg_tys.len() == 1 => match first_ty() {
+                Type::Mat(c, r, s) if c == r => Type::Scalar(s),
+                other => {
+                    return Err(WgslError::at(
+                        span,
+                        format!("determinant() requires a square matrix, got {other:?}"),
+                    ));
+                }
+            },
+            "transpose" if arg_tys.len() == 1 => match first_ty() {
+                Type::Mat(c, r, s) => Type::Mat(r, c, s),
+                other => {
+                    return Err(WgslError::at(
+                        span,
+                        format!("transpose() requires a matrix, got {other:?}"),
+                    ));
+                }
+            },
             "sign" if arg_tys.len() == 1 => match first_ty() {
                 ty @ (Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)
                 | Type::Vec(_, Scalar::F32 | Scalar::F16 | Scalar::I32)) => ty,
@@ -592,7 +681,7 @@ impl<'a> BodyChecker<'a> {
             | "sqrt" | "tan" | "tanh" | "trunc" | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy"
             | "dpdyCoarse" | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine"
             | "countLeadingZeros" | "countOneBits" | "countTrailingZeros" | "firstLeadingBit"
-            | "firstTrailingBit" | "reverseBits" | "transpose"
+            | "firstTrailingBit" | "reverseBits" | "quantizeToF16"
                 if arg_tys.len() == 1 =>
             {
                 first_ty()
@@ -607,16 +696,10 @@ impl<'a> BodyChecker<'a> {
                 }
                 _ => Type::Scalar(Scalar::F32),
             },
-            "cross" | "ldexp" | "max" | "min" | "pow" | "reflect" | "step"
-                if arg_tys.len() == 2 =>
-            {
-                first_ty()
-            }
-            "clamp" | "faceForward" | "fma" | "mix" | "refract" | "smoothstep" | "extractBits"
-                if arg_tys.len() == 3 =>
-            {
-                first_ty()
-            }
+            "min" | "max" | "pow" | "step" if arg_tys.len() == 2 => vec_or_first(),
+            "cross" | "ldexp" | "reflect" if arg_tys.len() == 2 => first_ty(),
+            "clamp" | "fma" | "mix" | "smoothstep" if arg_tys.len() == 3 => vec_or_first(),
+            "faceForward" | "refract" | "extractBits" if arg_tys.len() == 3 => first_ty(),
             "insertBits" if arg_tys.len() == 4 => first_ty(),
             "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
             | "pack4x8unorm" | "arrayLength" | "textureNumLevels" | "textureNumLayers"
@@ -659,20 +742,27 @@ fn types_return_compatible(expected: &Type, got: &Type) -> bool {
         (Type::Scalar(Scalar::F32 | Scalar::F16), Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)) => true,
         (Type::Scalar(Scalar::U32), Type::Scalar(Scalar::I32)) => true,
         (Type::Vec(n, Scalar::F32 | Scalar::F16), Type::Vec(m, Scalar::F32 | Scalar::F16)) if n == m => true,
+        (Type::Array { elem: e1, len: l1, stride: s1 }, Type::Array { elem: e2, len: l2, stride: s2 })
+            if e1 == e2 && l1 == l2 && (*s1 == 0 || *s2 == 0) => true,
         _ => false,
     }
 }
 
-fn is_abstract_int_expr(expr: &Expr) -> bool {
+pub(super) fn is_abstract_int_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(Literal::Int(_, None)) => true,
-        Expr::Unary { expr, .. } => is_abstract_int_expr(expr),
-        Expr::Binary { left, right, .. } => is_abstract_int_expr(left) && is_abstract_int_expr(right),
+        Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => is_abstract_int_expr(expr),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            left,
+            right,
+        } => is_abstract_int_expr(left) && is_abstract_int_expr(right),
         _ => false,
     }
 }
 
-fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool {
+pub(super) fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool {
     if expected == got {
         return true;
     }
@@ -690,7 +780,8 @@ fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool 
         {
             true
         }
-        (Type::Ptr(a), Type::Ptr(b)) => a == b,
+        (Type::Array { elem: e1, len: l1, stride: s1 }, Type::Array { elem: e2, len: l2, stride: s2 })
+            if e1 == e2 && l1 == l2 && (*s1 == 0 || *s2 == 0) => true,
         _ => false,
     }
 }

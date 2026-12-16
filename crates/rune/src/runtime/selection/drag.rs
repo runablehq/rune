@@ -3,6 +3,8 @@
 //! text field, handing off to OS `drag_out` (`DragItem::text`) when leaving the window, and
 //! inserting external text drags at the hovered caret offset.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 mod apply;
 
 use super::click::{hit, unit_at};
@@ -224,7 +226,7 @@ impl RuntimeCore {
         }
         let (px, py) = (tx * s, ty * s);
         let inside = flow.range_boxes(da, db, true).into_iter().any(|(bb, _)| {
-            px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32
+            px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1
         });
         inside.then_some((a, b))
     }

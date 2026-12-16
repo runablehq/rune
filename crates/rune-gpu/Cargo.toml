@@ -6,7 +6,7 @@ license.workspace = true
 description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and zero-dependency WGSL compiler for Rune."
 
 [features]
-default = ["metal-backend", "metal-wgsl-compiler"]
+default = ["metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
 # macOS and iOS: Rune's direct native Metal backend.
 metal-backend = [
     "dep:libc",
@@ -18,7 +18,11 @@ metal-backend = [
 ]
 # macOS and iOS: enable runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders solely from precompiled `.metallib` archives.
-metal-wgsl-compiler = []
+metal-wgsl-compiler = ["wgsl-compiler"]
+# Runtime WGSL compiler (`rune_gpu::wgsl`) for custom or unarchived shaders across DX12, Metal,
+# and Vulkan. Disable (`default-features = false`) on lean builds backed strictly by precompiled
+# `.dxbc`/`.metallib`/`.spv` shader archives.
+wgsl-compiler = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload and leak tests.
 test-gpu-counters = []
 # GPU-free pure-Rust noop backend for headless surface-failure and device-loss tests.
@@ -35,10 +39,10 @@ wgpu-metal-fallback = []
 wgpu-webgpu = []
 
 [dependencies]
-bitflags = "2"
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
+rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -68,11 +72,10 @@ objc2-metal = { workspace = true, optional = true, features = ["std", "MTLArgume
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+rune-core = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }

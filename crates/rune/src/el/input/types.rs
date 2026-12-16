@@ -144,6 +144,31 @@ html_token_enum! {
         /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
         Send => "send",
     }
+
+    /// Virtual keyboard auto-capitalization mode for a text field ([`El::autocapitalize`]),
+    /// following HTML's `autocapitalize` attribute.
+    ///
+    /// Defaults to unset on the element, preserving each platform's [`InputMode`] default.
+    /// Ignored on [`El::secure`] password and PIN fields.
+    ///
+    /// ```
+    /// # use rune::{Autocapitalize, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let username = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .single_line()
+    ///     .autocapitalize(Autocapitalize::None);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Autocapitalize ("The corresponding HTML `autocapitalize` attribute value.") {
+        /// Disables automatic capitalization (`autocapitalize="none"`).
+        None => "none",
+        /// Capitalizes the first letter of each word (`autocapitalize="words"`).
+        Words => "words",
+        /// Capitalizes the first letter of each sentence (`autocapitalize="sentences"`).
+        Sentences => "sentences",
+        /// Capitalizes every character (`autocapitalize="characters"`).
+        Characters => "characters",
+    }
 }
 
 /// Snapshot of the app-owned [`TextEdit`] flags that focus sync inspects or writes,
@@ -324,6 +349,8 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
+    /// [`El::viewport_text_fill`]: override for viewport-bounded background shaping and off-screen eviction (`None` auto-enables at `>= 64 KiB`).
+    pub(crate) viewport_text_fill: Option<bool>,
     pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
@@ -400,6 +427,10 @@ pub struct InputSpec {
     pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::autocapitalize`]: virtual keyboard auto-capitalization override (HTML `autocapitalize`).
+    pub(crate) autocapitalize: Option<Autocapitalize>,
+    /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
+    pub(crate) autocorrect: Option<bool>,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
     /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
     /// own `TextEdit::substitutions` untouched, off by default).
@@ -557,6 +588,7 @@ impl InputSpec {
             concealed_override: None,
             replacements_override: None,
             byte_order_override: None,
+            viewport_text_fill: None,
             decorations: SharedSpans::EMPTY,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
@@ -603,6 +635,8 @@ impl InputSpec {
             input_mode: InputMode::Text,
             enter_key_hint: None,
             autofill: None,
+            autocapitalize: None,
+            autocorrect: None,
             substitutions_override: None,
             text_replacements: None,
             geometry: None,
@@ -638,6 +672,7 @@ impl InputSpec {
         self.concealed_override = None;
         self.replacements_override = None;
         self.byte_order_override = None;
+        self.viewport_text_fill = None;
         self.decorations = SharedSpans::EMPTY;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
@@ -684,6 +719,8 @@ impl InputSpec {
         self.input_mode = InputMode::Text;
         self.enter_key_hint = None;
         self.autofill = None;
+        self.autocapitalize = None;
+        self.autocorrect = None;
         self.substitutions_override = None;
         self.text_replacements = None;
         self.geometry = None;

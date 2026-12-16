@@ -11,9 +11,10 @@ use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-use windows::core::HRESULT;
+use rune_win32::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
+};
+use rune_win32::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 const REPARSE: u32 = 0x0400;
 /// Mirrors `tx::windows::inplace::STAGE_DRAINING_MARKER` so `win-install` builds without `local-tx`.
@@ -145,6 +146,7 @@ pub(crate) fn lock_stage_receipt(root: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+#[cfg_attr(not(all(test, feature = "in-app")), allow(dead_code))]
 pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version: &str) {
     write_stage_receipt_with_channel_unlocked(root, dir_name, version, None);
 }
@@ -295,15 +297,16 @@ pub fn process_gone(pid: u32) -> bool {
         return false;
     }
     // SAFETY: queries synchronization state only and closes any returned handle once.
-    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-        Ok(h) => {
-            // SAFETY: `h` is a valid owned `PROCESS_SYNCHRONIZE` handle closed immediately after.
-            let done = unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 };
-            // SAFETY: `h` is owned by this function and closed once.
-            unsafe { CloseHandle(h) }.ok();
-            done
-        }
-        Err(e) => e.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !h.is_null() {
+        // SAFETY: `h` is a valid owned `PROCESS_SYNCHRONIZE` handle closed immediately after.
+        let done = unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 };
+        // SAFETY: `h` is owned by this function and closed once.
+        unsafe { CloseHandle(h) };
+        done
+    } else {
+        // SAFETY: reads this thread's last Win32 error set by the failed `OpenProcess` call above.
+        unsafe { GetLastError() == ERROR_INVALID_PARAMETER }
     }
 }
 

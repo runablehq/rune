@@ -74,6 +74,7 @@ impl Shortcut {
 
     /// Whether `ev` is this chord, for a window that handles it without a menu: letter and
     /// digit keys only.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn matches_key(&self, ev: &crate::KeyEvent) -> bool {
         let (want, m) = (self.modifiers(), ev.mods);
         let logo = cfg!(any(target_os = "macos", target_os = "ios")) || want.logo == m.logo;
@@ -155,7 +156,7 @@ impl Shortcut {
     fn key_label(&self) -> String {
         let name = self.key_name();
         if let Some(label) = crate::input::key_table::shortcut_named_label(name) { return label; }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         if let Some(label) = super::macos::keycode(name)
             .and_then(|key| super::layout_macos::label(key, super::macos::carbon_mods(self))) {
             return crate::input::key_table::capital_keycap(&label);

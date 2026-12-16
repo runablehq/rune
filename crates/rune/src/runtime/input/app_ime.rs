@@ -1,6 +1,9 @@
 //! Input method events for an editor the app draws itself (`App::on_ime` while an
 //! `El::ime_cursor` caret has the input method and no text field has focus), and
 //! per-target soft-keyboard session routing (`KeyboardTarget`, `KeyboardEdit`).
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 
 /// One logical soft-keyboard editing target for one uninterrupted input session.
@@ -126,6 +129,24 @@ impl RuntimeCore {
     pub(crate) fn focused_editable_autofill(&self) -> Option<crate::Autofill> {
         self.focused_editable_input()?;
         self.focused_input()?.autofill
+    }
+
+    /// Explicit auto-capitalization override of the currently focused editable text field.
+    /// Returns `None` when no editable field is focused, when it is read-only / disabled / hidden /
+    /// exiting, or when [`El::autocapitalize`](crate::El::autocapitalize) was not set.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_autocapitalize(&self) -> Option<crate::Autocapitalize> {
+        self.focused_editable_input()?;
+        self.focused_input()?.autocapitalize
+    }
+
+    /// Explicit autocorrection override of the currently focused editable text field.
+    /// Returns `None` when no editable field is focused, when it is read-only / disabled / hidden /
+    /// exiting, or when [`El::autocorrect`](crate::El::autocorrect) was not set.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_autocorrect(&self) -> Option<bool> {
+        self.focused_editable_input()?;
+        self.focused_input()?.autocorrect
     }
 
     /// Whether a plain Return key inserts a newline in the currently focused editable field.

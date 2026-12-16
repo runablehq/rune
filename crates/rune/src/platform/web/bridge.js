@@ -15,7 +15,9 @@ const GESTURE_PHASE_BEGAN = 0;
 const GESTURE_PHASE_CHANGED = 1;
 const GESTURE_PHASE_ENDED = 2;
 const GESTURE_INACTIVITY_MS = 1500;
-// Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
+// Zero-extends signed 32-bit DOM PointerEvent.pointerId (matching Rust `raw as u32 as u64`).
+const normalizePointerId = (rawId) => (typeof rawId === 'number' && Number.isFinite(rawId) ? (rawId >>> 0) : Number.NaN);
+// Matches `KeyPlatform::from_browser_platform` (`crates/rune-core/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
 export function isMac(nav = globalThis.navigator) {
@@ -359,13 +361,16 @@ function clipboardFiles(data) {
 // Note: active single-line email/numeric inputs stay `type="text"` (with `inputMode="email|numeric|decimal"`
 // and `autocomplete`) because WHATWG HTML disallows `selectionStart`/`setSelectionRange` on
 // `type="email"` and `type="number"`, while `search`, `url`, `tel`, and `password` support them.
+// HTML `<input type="url">` disables autocapitalization and autocorrection regardless of explicit
+// attributes, so non-secure URL inputs that explicitly enable either use `type="text"` with
+// `inputMode="url"` to preserve the URL keyboard.
 function applyEnterKeyHint(field, mode, secure, hint) {
     const effectiveHint = hint || (!secure && mode === 'search' ? 'search' : '');
     if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
     else field.removeAttribute('enterkeyhint');
 }
 
-function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '') {
+function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '', autocapitalize = '', autocorrect = '') {
     const mode = inputMode || 'text';
     const af = autofill || '';
     const hint = enterKeyHint || '';
@@ -381,21 +386,27 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         return;
     }
     if (field.tagName === 'INPUT') {
+        const enableUrlAssist = (!!autocapitalize && autocapitalize !== 'none' && autocapitalize !== 'off')
+            || autocorrect === 'on';
+        const isUrl = mode !== 'search' && (mode === 'url' || af === 'url');
         const nextType = mode === 'search' ? 'search'
-            : (mode === 'url' || af === 'url') ? 'url'
+            : isUrl ? (enableUrlAssist ? 'text' : 'url')
             : (mode === 'tel' || af === 'tel') ? 'tel'
             : 'text';
+        if (isUrl && enableUrlAssist) field.inputMode = 'url';
         if (field.type !== nextType) field.type = nextType;
         const name = af && af !== 'off' ? af : (mode !== 'text' && mode !== 'none' ? mode : '');
         if (name) { field.name = name; field.setAttribute('name', name); }
         else { field.name = ''; field.removeAttribute('name'); }
     }
-    const noCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
-    const autoCap = noCorrect || mode === 'search'
+    const heuristicNoCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
+    const heuristicAutoCap = heuristicNoCorrect || mode === 'search'
         ? 'none'
         : WORDS_AUTOCAP_AUTOFILL.has(af)
         ? 'words'
         : 'sentences';
+    const autoCap = autocapitalize || heuristicAutoCap;
+    const noCorrect = autocorrect === 'off' ? true : autocorrect === 'on' ? false : heuristicNoCorrect;
     field.setAttribute('autocapitalize', autoCap);
     field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
     field.spellcheck = !noCorrect;
@@ -543,7 +554,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         document.body.append(a11y);
     }
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
-        inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
+        inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
@@ -669,8 +680,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const writePointerTelemetry = (buf, off, item, fallback) => {
         const pt = item.pointerType || fallback.pointerType || 'mouse';
         const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
-        const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
-        const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
+        const hasItemId = typeof item.pointerId === 'number' && Number.isFinite(item.pointerId);
+        const hasFallbackId = typeof fallback.pointerId === 'number' && Number.isFinite(fallback.pointerId);
+        const rawId = hasItemId && !(item !== fallback && item.pointerId === 0 && hasFallbackId) ? item.pointerId : fallback.pointerId;
+        const normId = normalizePointerId(rawId);
+        const id = Number.isFinite(normId) ? normId : 0;
         if (kind === 0) {
             buf[off] = 0;
             buf[off + 1] = id;
@@ -723,8 +737,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const base = slot * TOUCH_SAMPLE_STRIDE;
         const ring = h.touchRing;
         writePointerTelemetry(ring, base, item, fallback);
-        ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
-        ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
+        ring[base + 10] = normalizePointerId(fallback.pointerId);
+        const rawTs = item !== fallback && !(item.timeStamp > 0) ? fallback.timeStamp : item.timeStamp;
+        ring[base + 11] = typeof rawTs === 'number' ? rawTs : Number.NaN;
         ring[base + 12] = phase;
     };
     const recordTouchTimestamp = (phase, event) => {
@@ -935,12 +950,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (ownsTarget(event.target) && event.button === 1 && h.autoscroll) {
             h.middleDownInAutoscroll = true;
         }
-        if (event.pointerType === 'touch' && typeof event.pointerId === 'number') {
-            h.activeTouchIds.add(event.pointerId);
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(event.pointerId) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.add(touchPid);
             stepGesture({ kind: 'touch_down' });
         }
-        if (event.target === canvas && event.pointerType === 'touch' && h.activeTouchId === null) {
-            h.activeTouchId = event.pointerId;
+        if (event.target === canvas && Number.isFinite(touchPid) && h.activeTouchId === null) {
+            h.activeTouchId = touchPid;
         }
         recordTouchTimestamp(TOUCH_PHASE_DOWN, event);
     }, { capture: true, passive: true });
@@ -1084,9 +1100,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
         }
         const hadActivePointer = typeof pid === 'number' && h.activePointerIds.delete(pid);
-        if (event.pointerType === 'touch' && typeof pid === 'number') {
-            h.activeTouchIds.delete(pid);
-            if (pid === h.activeTouchId) h.activeTouchId = null;
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(pid) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.delete(touchPid);
+            if (touchPid === h.activeTouchId) h.activeTouchId = null;
         }
         // Fallback if a page listener stops propagation before window bubble phase runs;
         // tagged with this press's generation and cancelled on bubblePointerEnd or a new press.
@@ -2324,7 +2341,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             && (event.pointerType === 'touch' || event.pointerType === undefined || event.pointerType === '');
         if (touchOrigin) {
             event.preventDefault();
-            const id = typeof event.pointerId === 'number' && event.pointerId > 0 ? event.pointerId : h.activeTouchId;
+            const rawId = event.pointerId;
+            const evId = normalizePointerId(rawId);
+            const useEventId = Number.isFinite(evId) && ((rawId !== 0 && rawId !== -1) || h.activeTouchIds.has(evId));
+            const id = useEventId ? evId : normalizePointerId(h.activeTouchId);
             send({ kind: 'touch_hold', id });
             return;
         }
@@ -2611,7 +2631,7 @@ export function sync(
     h, key, text, base, anchor, focus, secure,
     singleLine = false, inputMode = 'text', autofill = '',
     peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
-    appIme = false, enterKeyHint = '',
+    appIme = false, enterKeyHint = '', autocapitalize = '', autocorrect = '',
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
@@ -2630,9 +2650,11 @@ export function sync(
     const mode = wantAppIme ? 'text' : (inputMode || 'text');
     const af = wantAppIme ? '' : (autofill || '');
     const hint = wantAppIme ? '' : (enterKeyHint || '');
+    const autoCap = wantAppIme ? '' : (autocapitalize || '');
+    const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
-    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af;
+    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
     h.password.value = '';
@@ -2696,7 +2718,7 @@ export function sync(
         h.setAppImeEnabled?.(false);
         const mirrorField = activeAutoTextbox(h, key);
         parkHiddenFields(h);
-        applyEnterKeyHint(mirrorField, mode, secure, hint);
+        applyInputSemantics(mirrorField, mode, af, secure, hint, autoCap, autoCorr);
         h.selection = null;
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
@@ -2711,7 +2733,8 @@ export function sync(
         } else if (h.field.getAttribute(h.testIdAttr) !== null) {
             h.field.removeAttribute(h.testIdAttr);
         }
-        applyInputSemantics(h.field, mode, af, secure, hint);
+        applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
+        h.inputMode = h.field.inputMode;
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
             h.input.value = '';
@@ -2733,7 +2756,7 @@ export function sync(
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
-            h.field.inputMode = mode;
+            h.field.inputMode = h.inputMode;
             if (active === h.field) h.domFocused = true;
             reselect(h);
         }
@@ -4100,6 +4123,9 @@ function forwardPointerToCanvas(h, type, src) {
     const forwarded = typeof PointerEvent === 'function'
         ? new PointerEvent(type, init)
         : Object.assign({ type, timeStamp: src.timeStamp ?? performance.now(), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    if (typeof src.timeStamp === 'number' && Number.isFinite(src.timeStamp) && forwarded.timeStamp !== src.timeStamp) {
+        Object.defineProperty(forwarded, 'timeStamp', { value: src.timeStamp });
+    }
     const ox = init.clientX - r.left;
     const oy = init.clientY - r.top;
     if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
@@ -4937,6 +4963,15 @@ function syncAutoTextboxHandoff(h) {
     const active = document.activeElement;
     const onHidden = active === h.textarea || active === h.input || active === h.password;
     parkHiddenFields(h);
+    applyInputSemantics(
+        mirrorField,
+        h.inputMode,
+        h.autofill,
+        h.field === h.password || !!mirrorField._secure,
+        h.enterKeyHint,
+        h.autocapitalize,
+        h.autocorrect,
+    );
     if (onHidden) {
         const prev = h.syncing;
         h.syncing = true;
@@ -5417,6 +5452,7 @@ export function takeTouchTimestamp(h, id, phase = TOUCH_PHASE_ANY) {
 // steal a subsequent contact's samples when `pointerId` is reused), draining only stale `move`
 // samples belonging to the same contact.
 export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
+    const wantId = normalizePointerId(id);
     const len = h.touchLen;
     const ring = h.touchRing;
     const head = h.touchHead;
@@ -5425,7 +5461,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
     let match = -1;
     for (let k = 0; k < len; k++) {
         const base = ((head + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-        if (ring[base + 10] !== id) continue;
+        if (ring[base + 10] !== wantId) continue;
         const entryPhase = ring[base + 12];
         if (wantPhase === TOUCH_PHASE_ANY || entryPhase === wantPhase) {
             match = k;
@@ -5447,7 +5483,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
             let stopDrain = false;
             for (let read = 0; read < len; read++) {
                 const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-                const sameId = ring[src + 10] === id;
+                const sameId = ring[src + 10] === wantId;
                 const entryPhase = ring[src + 12];
                 if (sameId && !stopDrain) {
                     if (entryPhase === TOUCH_PHASE_MOVE) continue;
@@ -5477,7 +5513,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
         for (let read = 0; read < len; read++) {
             const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
             const drop = read === match
-                || (read < match && ring[src + 10] === id && ring[src + 12] === TOUCH_PHASE_MOVE);
+                || (read < match && ring[src + 10] === wantId && ring[src + 12] === TOUCH_PHASE_MOVE);
             if (drop) continue;
             if (write !== read) {
                 const dst = ((head + write) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
@@ -7047,7 +7083,7 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yByPath.clear();
     h.mirrorSel = false;

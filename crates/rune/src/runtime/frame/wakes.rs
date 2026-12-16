@@ -110,6 +110,7 @@ impl RuntimeCore {
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
         self.paint.fast.invalidate_idle();
+        self.paint.text_rows.clear();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();
         if self.text.has_masks() {
@@ -194,8 +195,11 @@ impl RuntimeCore {
             }
         } else if !focused {
             // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
-            // have left stale held modifiers, keys, or composition: clear them without re-firing
-            // `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            // have left stale held pointers, modifiers, keys, or composition: clear them without
+            // re-firing `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            if self.has_active_pointer_interaction() || self.any_button_down() {
+                self.cancel_pointer();
+            }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
@@ -402,6 +406,7 @@ impl RuntimeCore {
     }
 
     /// Includes wakes queued by handlers that have not yet been scheduled on the clock.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_pending_wakes(&self) -> bool {
         self.frame.pending.has_arming_wakes() || self.wake_deadline().is_some()
     }

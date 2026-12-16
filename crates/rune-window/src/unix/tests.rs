@@ -8,7 +8,7 @@ use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
 fn xkb_maps_meta_keysyms_to_named_meta_with_sided_locations() {
-    use xkbcommon_dl::keysyms;
+    use rune_xkb::keysyms;
     assert_eq!(keysym_to_key(keysyms::Meta_L), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_to_key(keysyms::Meta_R), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_location(keysyms::Meta_L), KeyLocation::Left);
@@ -59,7 +59,7 @@ fn timer_queue_orders_cancels_and_pops_due() {
 
 #[cfg(feature = "wayland")]
 mod wayland_tests {
-    use wayland_client::protocol::wl_pointer::AxisSource;
+    use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
     use crate::event::{MouseScrollDelta, TouchPhase};
@@ -278,8 +278,8 @@ mod wayland_tests {
 mod x11_tests {
     use std::path::PathBuf;
 
-    use x11rb::protocol::sync;
-    use x11rb::protocol::xinput::{NotifyDetail, NotifyMode};
+    use rune_core::linux_x11::sync;
+    use rune_core::linux_x11::xinput::{NotifyDetail, NotifyMode};
 
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
     use crate::unix::x11::dnd::{Dnd, DndDataParseError, DndState};

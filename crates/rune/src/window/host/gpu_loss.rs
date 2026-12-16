@@ -381,7 +381,7 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return false };
         w.surface = Some(surface);
         w.config = config;
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
         w.bump_swap_generation();
@@ -492,6 +492,8 @@ pub(in crate::window) fn recovery_paint_eligible(
 
 impl Drop for Host {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease_for_drop();
         self.shutdown_retained_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);

@@ -18,6 +18,9 @@ mod geometry_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
+#[cfg(test)]
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
 
 /// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.
@@ -120,6 +123,10 @@ impl Host {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. } => self.sighted(),
+            // Preserve the 250 ms occlusion throttle during interactive drags/resizes instead of
+            // walking the desktop z-order on every frame while the modal loop captures the pointer.
+            WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                if self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window)) => {}
             WindowEvent::Focused(true)
             | WindowEvent::Moved(_)
             | WindowEvent::Resized(_)
@@ -141,7 +148,24 @@ impl Host {
                 w.loop_frame.touched();
             }
         }
-        if matches!(
+        #[cfg(target_os = "windows")]
+        let display_changed = if let Some(w) = &mut self.win {
+            match event {
+                WindowEvent::Resized(s) if s.width == 0 || s.height == 0 => false,
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    w.invalidate_display_hz_if_monitor_changed()
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    w.invalidate_display_hz();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let display_changed = if matches!(
             event,
             WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
@@ -149,7 +173,10 @@ impl Host {
         ) && let Some(w) = &mut self.win
         {
             w.invalidate_display_hz();
-        }
+            true
+        } else {
+            false
+        };
         #[cfg(any(
             target_os = "windows",
             all(
@@ -159,10 +186,13 @@ impl Host {
                 not(target_os = "android")
             )
         ))]
-        if matches!(
-            event,
-            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
-        ) && let Some(w) = &mut self.win
+        if display_changed
+            && (cfg!(target_os = "windows")
+                || matches!(
+                    event,
+                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+                ))
+            && let Some(w) = &mut self.win
         {
             w.on_settle_pace_display_changed();
             for _effect in w
@@ -255,6 +285,13 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
+            #[cfg(target_os = "macos")]
+            {
+                self.sync_metal_surface_host_occluded(occluded);
+                if occluded {
+                    self.revoke_metal_pose_lease();
+                }
+            }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }
@@ -363,8 +400,8 @@ impl Host {
             }
         }
         match event {
-            WindowEvent::Moved(_) => self.on_moved(event_loop),
-            WindowEvent::Resized(size) => self.on_resized(event_loop, size),
+            WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
+            WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.on_scale_factor_changed(event_loop, scale_factor)
             }
@@ -396,6 +433,7 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::CaptureLost => self.on_capture_lost(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::MouseInput { state, button, .. }
                 if self.app.rt().diverts_pointer_input() =>

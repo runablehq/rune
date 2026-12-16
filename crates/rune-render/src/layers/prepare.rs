@@ -14,7 +14,7 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         layers_touched: bool,
         same_layer_structure: bool,
         first_changed: Option<usize>,
@@ -55,7 +55,7 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         layers_touched: bool,
         same_layer_structure: bool,
         first_changed: Option<usize>,
@@ -67,6 +67,9 @@ impl Renderer {
             || (has_layers
                 && if !layers_touched {
                     self.can_keep_unchanged_layers(instances.len(), viewport, staging)
+                        || (same_layer_structure
+                            && self.layers.viewport != viewport
+                            && self.try_keep_inline_only_layers(instances, viewport, staging, instances.len()))
                 } else {
                     same_layer_structure
                         && self.try_keep_inline_only_layers(
@@ -96,8 +99,8 @@ impl Renderer {
             }
             self.sync_kept_layer_reuse(staging);
         }
-        self.sync_resident_caches(&mut atlas.resident_caches);
-        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+        self.sync_resident_caches(atlas.resident_caches_mut());
+        self.sync_resident_cache_tiles(atlas.resident_cache_tiles_mut());
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

@@ -151,11 +151,17 @@ const _: () = {
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+pub fn image_fast_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::IMAGE_FAST
+}
 
 /// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+pub fn rect_opaque_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::RECT_OPAQUE
+}
 
 /// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
@@ -310,11 +316,11 @@ impl Uber {
     }
 
     /// What text can expect of outlines from this renderer.
-    pub fn support(&self) -> rune_text::outline::Support {
+    pub fn support(&self) -> rune_paint::atlas::OutlineSupport {
         match self {
-            Uber::Classic => rune_text::outline::Support::Untried,
-            Uber::Windfoil { .. } => rune_text::outline::Support::Drawn,
-            Uber::Unavailable => rune_text::outline::Support::Unavailable,
+            Uber::Classic => rune_paint::atlas::OutlineSupport::Untried,
+            Uber::Windfoil { .. } => rune_paint::atlas::OutlineSupport::Drawn,
+            Uber::Unavailable => rune_paint::atlas::OutlineSupport::Unavailable,
         }
     }
 }
@@ -353,7 +359,7 @@ pub type With<'a> = dyn Fn(&rune_gpu::PipelineLayout, &rune_gpu::BindGroupLayout
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn beside<T>(other: impl FnOnce() + Send, make: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
     static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // A slot the thread empties: when it can't start, `other` is still here to run.
     let other = std::sync::Mutex::new(Some(other));
@@ -411,14 +417,14 @@ impl Renderer {
     /// Tells `atlas` what this renderer does with outlines (`text::outline::Support`) before it
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
-    pub fn attach_text(&self, atlas: &mut Atlas) {
+    pub fn attach_text(&self, atlas: &mut dyn GlyphAtlas) {
         if self.retains_cpu_outlines() {
             atlas.ensure_cpu_outlines();
         }
         atlas
-            .outlines
+            .outlines_mut()
             .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
-        atlas.outlines.limit_rows(self.max_texture_dim);
+        atlas.outlines_mut().limit_rows(self.max_texture_dim);
     }
 
     /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
@@ -600,7 +606,7 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         #[cfg(target_os = "android")]
         if matches!(self.uber, Uber::Classic) {
@@ -609,7 +615,7 @@ impl Renderer {
             }
             return (false, false, false);
         }
-        if !atlas.outlines.has_records() {
+        if !atlas.outlines().has_records() {
             return (false, false, false);
         }
         register_windfoil_render();
@@ -622,7 +628,7 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas_impl(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         windfoil_warm::adopt_windfoil_preserving_atlas(self, device, atlas)
     }

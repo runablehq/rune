@@ -14,10 +14,24 @@ use crate::popup_menu::PopupAnchor;
 use crate::runtime::Waker;
 
 pub(crate) mod incoming;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) mod macos {
+    #[inline(always)]
+    pub(crate) fn forget(_sharing: &super::Sharing) {}
+}
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 pub(crate) mod web;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) mod web {
+    #[inline(always)]
+    pub(crate) fn show(shown: super::Shown) {
+        shown.reply.send(Err(super::ShareError::Unsupported(
+            "share sheet requires the `desktop-shell` feature".into(),
+        )));
+    }
+}
 
 pub use incoming::SharedContent;
 
@@ -75,6 +89,7 @@ impl Share {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let files: Vec<_> = self.files.iter().map(|f| f.display().to_string()).collect();
         serde_json::json!({ "title": self.title, "text": self.text, "url": self.url, "files": files })
@@ -402,6 +417,7 @@ impl Sharing {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> Option<serde_json::Value> {
         match &self.state {
             State::Idle => None,
@@ -464,7 +480,7 @@ pub(crate) fn show_in_window_impl(
     window: Option<&winit::window::Window>,
     wake: Waker,
 ) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     {
         if let Some(window) = window
             && let Some(shown) = rt.take_share(wake)
@@ -473,7 +489,7 @@ pub(crate) fn show_in_window_impl(
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     {
         let _ = (window, wake);
         rt.refuse_share("this platform has no share sheet Rune can show");

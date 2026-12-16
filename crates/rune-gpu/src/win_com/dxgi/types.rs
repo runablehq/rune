@@ -4,9 +4,9 @@
 
 use core::ptr;
 
-use windows_sys::Win32::Foundation::{LUID, POINT, RECT};
-use windows_sys::core::BOOL;
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::Foundation::{LUID, POINT, RECT};
+use rune_win32::core::BOOL;
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
 
 use super::formats::DXGI_FORMAT;
 use crate::win_com::HResult;
@@ -15,6 +15,7 @@ pub const DXGI_ERROR_NOT_FOUND: HResult = HResult(0x887A_0002_u32 as i32);
 pub const DXGI_ERROR_UNSUPPORTED: HResult = HResult(0x887A_0004_u32 as i32);
 pub const DXGI_ERROR_DEVICE_REMOVED: HResult = HResult(0x887A_0005_u32 as i32);
 pub const DXGI_ERROR_FRAME_STATISTICS_DISJOINT: HResult = HResult(0x887A_000B_u32 as i32);
+pub const DXGI_ERROR_SDK_COMPONENT_MISSING: HResult = HResult(0x887A_002D_u32 as i32);
 
 dx_enum!(pub struct DXGI_ALPHA_MODE(pub i32););
 pub const DXGI_ALPHA_MODE_UNSPECIFIED: DXGI_ALPHA_MODE = DXGI_ALPHA_MODE(0);
