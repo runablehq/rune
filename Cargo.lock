@@ -73,15 +73,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
-name = "ash"
-version = "0.38.0+1.3.281"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
-dependencies = [
- "libloading",
-]
-
-[[package]]
 name = "assert_matches"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1264,7 +1255,8 @@ name = "hello-floor"
 version = "0.0.1"
 dependencies = [
  "rune",
- "windows",
+ "rune-gpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1856,7 +1848,6 @@ dependencies = [
  "rune-gpu",
  "rune-light",
  "rune-motion",
- "windows",
 ]
 
 [[package]]
@@ -3178,6 +3169,7 @@ dependencies = [
  "rune-spell",
  "rune-split-macro",
  "rune-staging",
+ "rune-svg",
  "rune-taffy",
  "rune-text",
  "rune-transfer",
@@ -3204,7 +3196,6 @@ dependencies = [
  "x11rb",
  "xkbcommon-dl",
  "zbus",
- "zeno",
  "zeroize",
 ]
 
@@ -3301,12 +3292,10 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
- "ash",
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "libc",
- "libloading",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3322,7 +3311,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
- "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -3365,8 +3353,7 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "web-sys",
- "windows",
- "windows-registry",
+ "windows-sys 0.61.2",
  "writeable",
 ]
 
@@ -3469,7 +3456,6 @@ dependencies = [
 name = "rune-media"
 version = "0.0.1"
 dependencies = [
- "ash",
  "block2",
  "bytemuck",
  "js-sys",
@@ -3653,8 +3639,7 @@ dependencies = [
  "objc2-foundation",
  "rune-core",
  "wasm-bindgen",
- "windows",
- "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3673,7 +3658,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -3700,7 +3684,6 @@ dependencies = [
  "harfrust",
  "rune-core",
  "skrifa",
- "zeno",
 ]
 
 [[package]]
@@ -3740,10 +3723,7 @@ dependencies = [
  "unicode-segmentation",
  "wasm-bindgen",
  "web-sys",
- "windows",
- "windows-core",
  "windows-sys 0.61.2",
- "zeno",
  "zeroize",
 ]
 
@@ -3778,8 +3758,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
- "windows",
- "windows-core",
  "windows-sys 0.61.2",
  "x11rb",
  "zeroize",
@@ -3839,7 +3817,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
- "windows",
+ "windows-sys 0.61.2",
  "x11rb",
  "xkbcommon-dl",
 ]
@@ -5525,12 +5503,6 @@ checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zerocopy"

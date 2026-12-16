@@ -284,6 +284,7 @@ impl TextSystem {
             self.layouts.clear_hints();
             self.layouts.clear_recycled();
             self.paragraphs.clear_ghost();
+            self.incremental_edit.clear();
         }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
@@ -481,6 +482,7 @@ impl TextSystem {
         if idle_rest {
             crate::icon::area::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
+            crate::raster::synthetic_bold::shrink_idle_scratch();
         }
         self.windows.trim(idle_rest);
         self.apple.trim();

@@ -19,6 +19,9 @@ pub mod d3d11_interop;
 pub mod direct;
 #[cfg(target_os = "windows")]
 pub mod dx12;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod win_com;
 pub mod dx12_compiler;
 pub mod error_hub;
 pub mod experimental;
@@ -60,6 +63,9 @@ mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[doc(hidden)]
+pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
 pub mod wgsl;
