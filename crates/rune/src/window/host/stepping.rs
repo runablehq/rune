@@ -81,7 +81,7 @@ pub(in crate::window) fn take_clamped_frame_request(
     app_min: Option<(f32, f32)>,
 ) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
     if let Some(limits) = rt.host.window_size_limits.take() {
-        limits.apply_to_options(options);
+        crate::window::spec::limits::apply_to_options(limits, options);
     }
     if let Some(ratio) = rt.host.window_aspect_ratio.take() {
         *aspect_ratio = ratio;
@@ -161,7 +161,7 @@ impl Host {
         }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
-        crate::tooling::perf_warn::launch::first_frame();
+        super::tooling_hooks::launch_first_frame();
         w.first_frame.notify();
         if w.first_frame.take_ready() { self.ready_owed(); }
         if reveal {
@@ -309,7 +309,7 @@ impl Host {
         if crate::runtime::hooks::selection_registered() {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
         }
-        if crate::clipboard::clipboard_hook_registered() {
+        if crate::overlay::runtime_hooks::shell_presenters::clipboard_hook_registered() {
             crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }
@@ -790,8 +790,8 @@ mod tests {
             "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
         );
         assert!(
-            !body.contains("cfg!(x11)"),
-            "hold_wayland_clipboard must not gate Wayland windows on cfg!(x11)",
+            !body.contains("cfg!(x11)") && !body.contains("feature = \"x11\""),
+            "hold_wayland_clipboard must not gate Wayland windows on x11 cfg or feature",
         );
     }
 }

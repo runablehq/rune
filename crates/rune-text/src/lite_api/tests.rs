@@ -1,5 +1,5 @@
-//! Smoke tests for the non-`text-full` `lite_api` surface (`--no-default-features` and
-//! `--no-default-features --features text-system`).
+//! Smoke tests for the non-`text-full` `lite_api` surface (`--no-default-features --features`
+//! `lite-api`, `lite-api,text-system-core`, and `text-system`).
 
 use rune_core::tok::TextStyle;
 use rune_paint::atlas::{FillDriftSource, GlyphAtlas, OutlineSurface};
@@ -49,14 +49,14 @@ fn lite_text_system_layout_and_value_types_smoke() {
         ts.glyphs_for_layout(piece.layout, 1.0, [0.0, 0.0], false, &mut quads);
     }
 
-    #[cfg(not(feature = "text-system"))]
+    #[cfg(not(feature = "text-system-core"))]
     {
         assert!(quads.is_empty());
         assert!(ts.atlas.data.is_empty());
         assert_eq!(ts.atlas.take_dirty_rect(0), None);
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     if !quads.is_empty() {
         assert!(ts.atlas.page_rows(0) > 0);
         assert!(ts.atlas.page_needs_upload(0));
@@ -91,9 +91,21 @@ fn lite_text_system_layout_and_value_types_smoke() {
     assert_eq!(segmenter::ceil_grapheme_boundary("aé", 2), 3);
     assert!(Block::Heading(2).is_heading());
     assert!(CodeBlockLayout::DEFAULT.is_default());
+    assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Off);
+    assert_eq!(crate::FontSmoothing::classic(), crate::FontSmoothing::Off);
+    assert_eq!(crate::FontSmoothing::Off.support(), crate::SmoothingSupport::Yes);
+    assert_eq!(
+        crate::FontSmoothing::Windfoil.support(),
+        crate::SmoothingSupport::No("requires text-full")
+    );
+    assert_eq!(crate::Script::default(), crate::Script([0; 4]));
+    assert_eq!(
+        crate::fonts::locale::FallbackKey::default(),
+        crate::fonts::locale::FallbackKey::new(crate::Script::default(), None)
+    );
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 #[test]
 fn lite_atlas_defers_overflow_reset_until_unpinned_frame() {
     use super::atlas::SysGlyphKey;

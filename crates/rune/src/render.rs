@@ -110,6 +110,8 @@ mod residency_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
+mod upload_surfaces_tests;
 #[cfg(test)]
 mod vs_clip_tests;
 #[cfg(test)]
@@ -156,7 +158,7 @@ pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
 pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
-#[cfg(any(feature = "cpu-boot", test))]
+#[cfg(test)]
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
@@ -196,6 +198,9 @@ pub(crate) use rune_render::{
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
+#[cfg(feature = "media")]
+pub(crate) type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
+#[cfg(not(feature = "media"))]
 pub(crate) use rune_render::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test)))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -284,13 +289,26 @@ pub(crate) use rune_render::{
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
-    ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark, end_layer,
+    ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark,
     f16_bits_to_f32,
     homography_bounds_f64, homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3,
     mul_homography_3x3, note_pipeline_compiled, pack_u64_f32, perspective_approx_affine,
     perspective_bounds, shader_consts, supports_clear, tiled_cache_resident, unpack_u64_f32,
     unturn_point_2x3, unturn_point_3x3, wgpu_pipeline_cache, word,
 };
+#[cfg(feature = "media")]
+#[inline]
+pub(crate) fn end_layer(
+    instances: &mut Vec<Instance>,
+    surfaces: &mut [PaintSurfaceDraw],
+    marks: &mut Vec<u32>,
+    start: usize,
+    surface_start: usize,
+) {
+    rune_render::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
+}
+#[cfg(not(feature = "media"))]
+pub(crate) use rune_render::end_layer;
 #[cfg(test)]
 pub(crate) use rune_render::{
     LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, blend_mode_state, blend_state,
@@ -320,8 +338,8 @@ pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTie
     RenderTier::for_gpu(software)
 }
 
-/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser
-/// WebGPU JS error scopes) into [`rune_render`] once per process.
+/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, the Windows
+/// accessibility screen-reader probe, or browser WebGPU JS error scopes) once per process.
 pub(crate) fn ensure_host_services() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -341,6 +359,8 @@ pub(crate) fn ensure_host_services() {
                 let _ = crate::frame::host_clock::cycles_per_ns_waiting();
             },
         });
+        #[cfg(all(target_os = "windows", feature = "accessibility"))]
+        crate::a11y_host::register_screen_reader_probe(crate::platform::win32::screen_reader);
         #[cfg(target_arch = "wasm32")]
         rune_render::register_web_host_services(rune_render::WebHostServices {
             push_scopes: crate::platform::web::health::push_owned_scopes,
@@ -371,3 +391,5 @@ impl std::ops::DerefMut for Renderer {
         &mut self.core
     }
 }
+
+pub(crate) mod runtime_hooks;

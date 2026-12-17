@@ -474,7 +474,7 @@ impl TextSystem {
             Cow::Borrowed(spec.line_widgets)
         } else {
             let mut v = spec.line_widgets.to_vec();
-            v.sort_by_key(|w| w.at);
+            rune_core::sort::sort_by_u64_key_stable(&mut v, |w| u64::from(w.at));
             Cow::Owned(v)
         };
         let mut placed_widgets: Vec<PlacedLineWidget> = Vec::with_capacity(sorted_widgets.len());
@@ -749,6 +749,7 @@ impl TextSystem {
                 process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, Some(os));
             }
         }
+        drop(pair_cache);
         debug_assert!(!active_blocks.contains(&Block::Code) || paragraphs.len() == n);
         let (newline, blank_box) = fallback_retain::expected_blank_metrics(self, style, scale);
         let (stamped_epoch, final_primary_face) = fallback_retain::finish_build_epoch(self, epoch_start, primary_face, style);

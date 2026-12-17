@@ -141,17 +141,16 @@ pub(super) fn register_wgsl_compiler_hooks(hooks: WgslCompilerHooks) {
     WGSL_COMPILER_HOOK.set(hooks).ok();
 }
 
-/// Returns the registered WGSL compiler hook table, lazily registering the built-in compiler when
-/// `rune_core::render_used::wgsl_compiler_used` is latched, or `None` when unregistered (or when
-/// the `metal-wgsl-compiler` feature is disabled).
+/// Returns the registered WGSL compiler hook table, lazily bridging an installed
+/// `crate::wgsl_hooks` table when `metal-wgsl-compiler` is enabled, or `None` when unregistered.
 #[inline(always)]
 pub(super) fn wgsl_compiler_hooks() -> Option<&'static WgslCompilerHooks> {
     if let Some(hooks) = WGSL_COMPILER_HOOK.get() {
         return Some(hooks);
     }
     #[cfg(feature = "metal-wgsl-compiler")]
-    if rune_core::render_used::wgsl_compiler_used() {
-        register_builtin_wgsl_compiler_cold();
+    if crate::wgsl_hooks::get().is_some() {
+        register_hook_bridge_cold();
         return WGSL_COMPILER_HOOK.get();
     }
     None
@@ -165,7 +164,7 @@ pub(super) fn missing_wgsl_compiler_error(label: &str) -> String {
     #[cfg(feature = "metal-wgsl-compiler")]
     {
         format!(
-            "{label}: runtime WGSL compilation on Rune's native Metal backend requires registering the WGSL compiler hook (call `rune_gpu::register_metal_wgsl_compiler()` or enable `wgpu-metal-fallback`)"
+            "{label}: runtime WGSL compilation on Rune's native Metal backend requires enabling `wgsl-compiler` and calling `register_wgsl_compiler()`"
         )
     }
     #[cfg(not(feature = "metal-wgsl-compiler"))]
@@ -590,6 +589,19 @@ pub(super) fn register_builtin_wgsl_compiler() {
 #[cold]
 #[inline(never)]
 fn register_builtin_wgsl_compiler_cold() {
+    #[cfg(test)]
+    {
+        let _installed = crate::wgsl_hooks_tests::install_test_wgsl_hooks();
+    }
+    if crate::wgsl_hooks::get().is_some() {
+        register_hook_bridge_cold();
+    }
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+#[cold]
+#[inline(never)]
+fn register_hook_bridge_cold() {
     register_wgsl_compiler_hooks(WgslCompilerHooks {
         parse: parse_wgsl_builtin,
         compile_stage: compile_stage_builtin,
@@ -599,56 +611,10 @@ fn register_builtin_wgsl_compiler_cold() {
 
 #[cfg(feature = "metal-wgsl-compiler")]
 fn parse_wgsl_builtin(label: &str, source: &str) -> Result<ParsedIr, String> {
-    let module = crate::wgsl::parse_and_validate_with_caps(source, crate::wgsl::WgslCapabilities::all())
-        .map_err(|e| format!("{label}: {e}"))?;
-    Ok(Box::new(module))
-}
-
-#[cfg(feature = "metal-wgsl-compiler")]
-fn build_msl_options(
-    point: &Point<'_>,
-    resources: &EntryPointResources,
-    entry_name: Option<String>,
-) -> crate::wgsl::MslOptions {
-    let mut opts = crate::wgsl::MslOptions {
-        immediates_buffer: resources.immediates_buffer,
-        entry_point: entry_name,
-        ..Default::default()
+    let Some(table) = crate::wgsl_hooks::get() else {
+        return Err(missing_wgsl_compiler_error(label));
     };
-    for (&k, v) in &resources.resources {
-        opts.binding_map.insert(
-            (k.group, k.binding),
-            crate::wgsl::MslBindTarget {
-                buffer: v.buffer,
-                texture: v.texture,
-                sampler: v.sampler.map(|BindSamplerTarget::Resource(s)| s),
-                mutable: v.mutable,
-            },
-        );
-    }
-    for &(k, v) in point.constants {
-        opts.overrides.insert(k.to_owned(), v);
-    }
-    opts
-}
-
-#[cfg(feature = "metal-wgsl-compiler")]
-fn resolve_entry_name(module: &crate::wgsl::ValidatedModule, point: &Point<'_>) -> Result<String, String> {
-    let stage = match point.kind {
-        ShaderStage::Vertex => crate::wgsl::WgslStage::Vertex,
-        ShaderStage::Fragment => crate::wgsl::WgslStage::Fragment,
-        ShaderStage::Compute => crate::wgsl::WgslStage::Compute,
-    };
-    match point.entry {
-        Some(name) => Ok(name.to_owned()),
-        None => {
-            let mut eps = module.entry_points().iter().filter(|e| e.stage == stage);
-            match (eps.next(), eps.next()) {
-                (Some(ep), None) => Ok(ep.name.clone()),
-                _ => Err(format!("no single {:?} entry point", point.kind)),
-            }
-        }
-    }
+    (table.parse_msl)(label, source)
 }
 
 #[cfg(feature = "metal-wgsl-compiler")]
@@ -660,23 +626,47 @@ fn translate_raw_builtin(
     _points: bool,
     _lang: (u8, u8),
 ) -> Result<Msl, String> {
-    let module = parsed
-        .downcast_ref::<crate::wgsl::ValidatedModule>()
-        .ok_or_else(|| "unexpected Metal shader IR representation".to_owned())?;
-    let name = resolve_entry_name(module, point)?;
-    let opts = build_msl_options(point, resources, Some(name.clone()));
-    let out = crate::wgsl::msl::emit_msl(module, &opts).map_err(|e| format!("{name}: {e}"))?;
-    let (fn_name, workgroup) = out
-        .entry_points
-        .first()
-        .map(|(n, _, wg)| (n.clone(), *wg))
-        .unwrap_or((name, [0; 3]));
+    let Some(table) = crate::wgsl_hooks::get() else {
+        return Err(missing_wgsl_compiler_error(point.entry.unwrap_or("shader")));
+    };
+    let stage = match point.kind {
+        ShaderStage::Vertex => crate::wgsl_hooks::HookShaderStage::Vertex,
+        ShaderStage::Fragment => crate::wgsl_hooks::HookShaderStage::Fragment,
+        ShaderStage::Compute => crate::wgsl_hooks::HookShaderStage::Compute,
+    };
+    let bindings: Vec<crate::wgsl_hooks::MslBindEntry> = resources
+        .resources
+        .iter()
+        .map(|(&k, v)| crate::wgsl_hooks::MslBindEntry {
+            group: k.group,
+            binding: k.binding,
+            buffer: v.buffer,
+            texture: v.texture,
+            sampler: v.sampler.map(|BindSamplerTarget::Resource(s)| s),
+            external_texture: v.external_texture.map(|e| (e.planes, e.params)),
+            mutable: v.mutable,
+        })
+        .collect();
+    let req = crate::wgsl_hooks::MslEmitRequest {
+        stage,
+        entry_point: point.entry,
+        constants: point.constants,
+        bindings: &bindings,
+        immediates_buffer: resources.immediates_buffer,
+        sizes_buffer: resources.sizes_buffer,
+    };
+    let out = (table.emit_msl)(parsed, &req)?;
+    let sized = out
+        .sized_bindings
+        .into_iter()
+        .map(|(group, binding)| (ResourceBinding { group, binding }, 0))
+        .collect();
     Ok(Msl {
         source: out.source,
-        function: fn_name,
-        sized: Vec::new(),
-        workgroup,
-        workgroup_memory: Vec::new(),
+        function: out.function,
+        sized,
+        workgroup: out.workgroup,
+        workgroup_memory: out.workgroup_memory,
     })
 }
 
@@ -722,7 +712,7 @@ fn compile_stage_builtin(
     })
 }
 
-/// Translates `wgsl` with `entries` layout into `(vertex_msl, fragment_msl)` via `rune_gpu::wgsl`.
+/// Translates `wgsl` with `entries` layout into `(vertex_msl, fragment_msl)` via `wgsl_hooks`.
 #[cfg(feature = "metal-wgsl-compiler")]
 pub fn render_msl(
     wgsl: &str,

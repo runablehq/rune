@@ -1,6 +1,8 @@
 //! Build-time freshness checker verifying ALL 161 source-derived DXBC stage keys across
 //! `rune-gpu` (`builtin_flat_dx12.dxbc` + `uber_dx12.dxbc` + `effects_dx12.dxbc`), `rune-fx` (`fx_dx12.dxbc`),
-//! `rune-light` (`light_dx12.dxbc`), and `rune-media` (`media_dx12.dxbc`).
+//! `rune-light` (`light_dx12.dxbc`), and `rune-media` (`surface_dx12.dxbc` + `grade_dx12.dxbc`),
+//! plus disjoint core-vs-FX partition validation for `src/uber/pass_dxbc_hash.rs` and
+//! `src/uber/fx_pass_dxbc_hash.rs`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -275,21 +277,29 @@ pub(crate) fn check_all_dxbc_keys(
     }
 
     if root.join("../rune-media").is_dir() {
-        let tbl = read_lf_rel(root, "../rune-media/src/dxbc_table.rs", on_path);
-        let keys = parse_spv_table_keys(&tbl, "const ENTRIES:");
+        let surface_tbl = read_lf_rel(root, "../rune-media/src/dxbc_table.rs", on_path);
+        let surface_keys = parse_spv_table_keys(&surface_tbl, "const ENTRIES:");
         let dmabuf_rs = read_lf_rel(root, "../rune-media/src/native_surface/dmabuf_format.rs", on_path);
-        let joined = [
+        let surface_joined = [
             ("video", read_lf_rel(root, "../rune-media/src/native_surface/video.wgsl", on_path)),
             ("dmabuf_alpha", extract_escaped_const(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
             ("dmabuf_swap", extract_escaped_const(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
+        ];
+        let surface_refs: Vec<(&str, &str, &[&str])> =
+            surface_joined.iter().map(|(n, s)| (*n, s.as_str(), &[][..])).collect();
+        checked += check_source_entries("rune-media (surface)", &surface_keys, &surface_refs, report);
+
+        let grade_tbl = read_lf_rel(root, "../rune-media/src/grade/dxbc_table.rs", on_path);
+        let grade_keys = parse_spv_table_keys(&grade_tbl, "const ENTRIES:");
+        let grade_joined = [
             ("grade_single", read_lf_rel(root, "../rune-media/src/grade/pass_single.wgsl", on_path)),
             ("grade_lut", read_lf_rel(root, "../rune-media/src/grade/pass_lut.wgsl", on_path)),
             ("grade_dual", read_lf_rel(root, "../rune-media/src/grade/pass_dual.wgsl", on_path)),
             ("grade_external", read_lf_rel(root, "../rune-media/src/grade/pass_external.wgsl", on_path)),
         ];
-        let refs: Vec<(&str, &str, &[&str])> =
-            joined.iter().map(|(n, s)| (*n, s.as_str(), &[][..])).collect();
-        checked += check_source_entries("rune-media", &keys, &refs, report);
+        let grade_refs: Vec<(&str, &str, &[&str])> =
+            grade_joined.iter().map(|(n, s)| (*n, s.as_str(), &[][..])).collect();
+        checked += check_source_entries("rune-media (grade)", &grade_keys, &grade_refs, report);
     }
 
     if root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file()
@@ -301,5 +311,110 @@ pub(crate) fn check_all_dxbc_keys(
         report.messages.push(format!(
             "DXBC freshness check verified {checked} stage entries, expected all 161"
         ));
+    }
+}
+
+const CORE_STANDALONE_PASS_HASH_PREFIXES: &[&str] = &["ALPHA"];
+const CORE_PAIRED_PASS_HASH_PREFIXES: &[&str] = &[
+    "GLYPH_COMPACT",
+    "RECT_OPAQUE",
+    "RECT_FAST",
+    "GLYPH_COMPACT_LCD",
+    "GLYPH_LCD_ATLAS",
+    "GLYPH_COMPACT_UNFADED",
+    "GLYPH_COMPACT_LCD_UNFADED",
+    "GLYPH_COMPACT_LCD_GRAY",
+    "IMAGE_FAST",
+];
+const FX_STANDALONE_PASS_HASH_PREFIXES: &[&str] = &[
+    "LAYER_BLUR",
+    "BACKDROP_BLUR",
+    "BACKDROP_COMPOSITE",
+];
+const FX_PAIRED_PASS_HASH_PREFIXES: &[&str] = &[
+    "BLUR_ATLAS",
+    "BLUR_ATLAS_COMPOSITE",
+    "BACKDROP_FILTER_COMPOSITE",
+    "AFFINE",
+    "LAYER_MASK",
+    "SCROLL_FADE_BLUR_PASS1",
+    "SCROLL_FADE_BLUR_COMPOSITE",
+    "DROP_SHADOW_ALPHA_BLUR",
+    "DROP_SHADOW_COMPOSITE",
+    "CUTOUT",
+    "MOTION_BLUR",
+];
+
+fn parse_pub_const_names(src: &str, rel: &str, report: &mut StaleReport) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in src.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("pub const ") else {
+            continue;
+        };
+        if let Some((ident, _)) = rest.split_once(':') {
+            let name = ident.trim();
+            if !name.is_empty() && !names.insert(name.to_owned()) {
+                report.messages.push(format!("{rel} declares duplicate constant `{name}`"));
+            }
+        }
+    }
+    names
+}
+
+fn expected_pass_hash_names(standalone: &[&str], paired: &[&str]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for prefix in standalone {
+        out.insert(format!("{prefix}_DXBC_WGSL_BLAKE3"));
+    }
+    for prefix in paired {
+        out.insert(format!("{prefix}_DXBC_WGSL_BLAKE3"));
+        out.insert(format!("{prefix}_DXBC_VS_BLAKE3"));
+        out.insert(format!("{prefix}_DXBC_FS_BLAKE3"));
+        out.insert(format!("{prefix}_DXBC_ABI_FNV64"));
+    }
+    out
+}
+
+/// Verifies that `src/uber/pass_dxbc_hash.rs` (core passes) and `src/uber/fx_pass_dxbc_hash.rs`
+/// (FX passes) form an exact, disjoint partition of the standalone, paired, and inline pass
+/// hashes with no duplicates, missing entries, or misplaced constants.
+pub(crate) fn check_pass_hash_tables_partition(
+    root: &Path,
+    report: &mut StaleReport,
+    on_path: &mut dyn FnMut(&str),
+) {
+    const CORE_REL: &str = "src/uber/pass_dxbc_hash.rs";
+    const FX_REL: &str = "src/uber/fx_pass_dxbc_hash.rs";
+    let core_src = read_lf_rel(root, CORE_REL, on_path);
+    let fx_src = read_lf_rel(root, FX_REL, on_path);
+    let core_actual = parse_pub_const_names(&core_src, CORE_REL, report);
+    let fx_actual = parse_pub_const_names(&fx_src, FX_REL, report);
+
+    for dup in core_actual.intersection(&fx_actual) {
+        report.messages.push(format!(
+            "Pass DXBC hash constant `{dup}` is duplicated in both {CORE_REL} and {FX_REL}"
+        ));
+    }
+
+    let core_expected = expected_pass_hash_names(
+        CORE_STANDALONE_PASS_HASH_PREFIXES,
+        CORE_PAIRED_PASS_HASH_PREFIXES,
+    );
+    let fx_expected = expected_pass_hash_names(
+        FX_STANDALONE_PASS_HASH_PREFIXES,
+        FX_PAIRED_PASS_HASH_PREFIXES,
+    );
+    for (rel, actual, expected) in [
+        (CORE_REL, &core_actual, &core_expected),
+        (FX_REL, &fx_actual, &fx_expected),
+    ] {
+        let missing: Vec<&str> = expected.difference(actual).map(String::as_str).collect();
+        if !missing.is_empty() {
+            report.messages.push(format!("{rel} is missing pass hash constants: {missing:?}"));
+        }
+        let extra: Vec<&str> = actual.difference(expected).map(String::as_str).collect();
+        if !extra.is_empty() {
+            report.messages.push(format!("{rel} has unexpected pass hash constants: {extra:?}"));
+        }
     }
 }

@@ -51,7 +51,7 @@ fn pick_oldest_retained(mono: &[Target], tiled: &[RetainedTile]) -> Option<Retai
 }
 
 #[cfg(feature = "media")]
-pub type TileSurfaceRef<'a> = &'a rune_media::native_surface::SurfaceRenderer;
+pub type TileSurfaceRef<'a> = &'a dyn crate::surface_hooks::SurfaceRendererBackend;
 #[cfg(not(feature = "media"))]
 pub type TileSurfaceRef<'a> = &'a ();
 
@@ -339,7 +339,7 @@ impl Renderer {
                     &self.effects,
                     {
                         #[cfg(feature = "media")]
-                        { self.surfaces.as_ref() }
+                        { self.surfaces.as_deref() }
                         #[cfg(not(feature = "media"))]
                         { None }
                     },
@@ -575,8 +575,9 @@ impl Renderer {
                     target: t,
                 });
             }
-            cur.tiles
-                .sort_unstable_by_key(|t| pack_tile_coord(t.key.col, t.key.row));
+            rune_core::sort::small_sort_unstable_by(&mut cur.tiles, |a, b| {
+                pack_tile_coord(a.key.col, a.key.row) < pack_tile_coord(b.key.col, b.key.row)
+            });
             if !cur.missing.is_empty() {
                 #[cfg(any(test, feature = "test-hooks"))]
                 let skip_cull = self.layers.tiled.disable_spatial_cull;

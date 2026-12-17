@@ -206,8 +206,8 @@ pub(crate) struct Fallbacks {
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
     /// loaded at all (elsewhere: `Some(None)`).
     cjk: Vec<Option<String>>,
-    /// The system UI text family was loaded for an unresolved font slot (Apple).
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    /// The system UI text family was loaded for an unresolved font slot (Apple/Windows).
+    #[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
     slot_fallback: bool,
     /// The symbol families were loaded (elsewhere than Windows, where each comes on its own).
     #[cfg_attr(windows, allow(dead_code))]
@@ -334,10 +334,10 @@ impl TextSystem {
         if slot_resolves(collection, aliases, &self.sans) && slot_resolves(collection, aliases, &self.mono) {
             return;
         }
-        let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+        let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
         #[cfg(windows)]
-        // Windows' fallback for Latin; `asked` is otherwise never given ASCII.
-        if self.fallbacks.asked.insert('A') {
+        if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
+            self.fallbacks.slot_fallback = true;
             let locale = self.language.as_ref().map(|l| l.to_string());
             self.add_symbol_files(direct_write::fallback_files(&['A'], locale.as_deref()));
         }
@@ -430,7 +430,7 @@ impl TextSystem {
     pub(crate) fn load_symbol_fonts(&mut self) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
+        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &rune_text_types::span::map::SpanMap::empty(), &[], &routes, None);
     }
 }
 
@@ -452,7 +452,7 @@ pub(crate) fn register_blob(
     let registered = collection.register_fonts(blob.clone(), None);
     aliases.record_faces(collection, blob.as_ref(), &registered);
     let mut added: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
-    added.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
     added.dedup();
     added
 }

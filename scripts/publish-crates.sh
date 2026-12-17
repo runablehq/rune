@@ -158,9 +158,10 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 48-crate publish closure (core + public companion crates) in topological publish order:
+# 55-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
+  "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
   "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-json|rune-json|rune-ui-json|rune_ui_json|MIT"
@@ -172,6 +173,7 @@ CRATES=(
   "crates/rune-exr|rune-exr|rune-ui-exr|rune_ui_exr|MIT"
   "crates/rune-jpeg|rune-jpeg|rune-ui-jpeg|rune_ui_jpeg|MIT"
   "crates/rune-webp|rune-webp|rune-ui-webp|rune_ui_webp|MIT"
+  "crates/rune-audio|rune-audio|rune-ui-audio|rune_ui_audio|MIT"
   "crates/rune-unicode|rune-unicode|rune-ui-unicode|rune_ui_unicode|MIT AND Unicode-3.0"
   "crates/rune-win32|rune-win32|rune-ui-win32|rune_ui_win32|MIT"
   "crates/rune-objc|rune-objc|rune-ui-objc|rune_ui_objc|MIT"
@@ -179,6 +181,9 @@ CRATES=(
   "crates/rune-time|rune-time|rune-ui-time|rune_ui_time|MIT"
   "crates/rune-markdown|rune-markdown|rune-ui-markdown|rune_ui_markdown|MIT"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
+  "crates/rune-shape|rune-shape|rune-ui-shape|rune_ui_shape|MIT"
+  "crates/rune-vector|rune-vector|rune-ui-vector|rune_ui_vector|MIT"
+  "crates/rune-text-types|rune-text-types|rune-ui-text-types|rune_ui_text_types|MIT"
   "crates/rune-dbus|rune-dbus|rune-ui-dbus|rune_ui_dbus|MIT"
   "crates/rune-font|rune-font|rune-ui-font|rune_ui_font|MIT"
   "crates/rune-svg|rune-svg|rune-ui-svg|rune_ui_svg|MIT AND BSD-3-Clause"
@@ -198,9 +203,11 @@ CRATES=(
   "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT AND BSD-3-Clause AND OFL-1.1"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
+  "crates/rune-el|rune-el|rune-ui-el|rune_ui_el|MIT"
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
   "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
+  "crates/rune-runtime|rune-runtime|rune-ui-runtime|rune_ui_runtime|MIT"
   "crates/rune-split-macro|rune-split-macro|rune-ui-split-macro|rune_split_macro|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
   "crates/rune-register|rune-register|rune-ui-register|rune_register|MIT"

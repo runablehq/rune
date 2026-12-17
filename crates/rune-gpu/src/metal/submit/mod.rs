@@ -484,6 +484,7 @@ pub(super) struct Held {
 struct Clears {
     cb: Obj<MTLCommandBuffer>,
     keep: Keep,
+    pub(super) passes: u32,
 }
 
 /// Writes staged since the last submit, committed ahead of it.
@@ -508,6 +509,9 @@ pub(crate) struct State {
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
+    /// Thread currently owning the single-threaded callback dispatch loop and the serial of the
+    /// callback it is running, guarded by `Shared::state` alongside `callbacks`.
+    dispatch: Option<(std::thread::ThreadId, u64)>,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
     pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
@@ -520,6 +524,7 @@ impl State {
             && self.held.is_none()
             && self.callbacks.is_empty()
             && self.running == 0
+            && self.dispatch.is_none()
     }
 
     /// Reuses a pooled keep list or allocates one with `default_capacity`.
@@ -557,6 +562,18 @@ impl State {
             }
         }
         (count, oldest)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clears_state(&self) -> Option<(usize, u32)> {
+        self.clears
+            .as_ref()
+            .map(|c| (std::ptr::from_ref::<MTLCommandBuffer>(&c.cb).addr(), c.passes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn retire_values(&self) -> Vec<u64> {
+        self.retire.iter().map(|p| p.value).collect()
     }
 }
 

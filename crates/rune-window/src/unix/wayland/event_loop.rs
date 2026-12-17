@@ -36,7 +36,7 @@ use super::seat::keyboard::fire_repeat_timer;
 use super::seat::serial::{register_live_display, unregister_live_display};
 use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
 use super::window::configure::{PendingConfigure, accept_requested_inner_size};
-use super::window::{WaylandWindow, WaylandWindowState};
+use super::window::{FrameCallbackState, WaylandWindow, WaylandWindowState};
 use super::{logical_to_physical_rounded, make_window_id};
 
 struct ProxyShared<T> {
@@ -158,6 +158,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             conn: self.conn.clone(),
             qh: self.qh.clone(),
             compositor,
+            #[cfg(feature = "wayland-full")]
             shm: state.shm.clone(),
             wl_surface: wl_surface.clone(),
             xdg_surface,
@@ -165,14 +166,20 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             decoration,
             fractional_scale,
             viewport,
+            #[cfg(feature = "wayland-full")]
             pointer_constraints: state.pointer_constraints.clone(),
+            #[cfg(feature = "wayland-full")]
             pointer_warp: state.pointer_warp.clone(),
             xdg_activation: state.xdg_activation.clone(),
+            #[cfg(feature = "wayland-full")]
             icon_manager: state.toplevel_icon_manager.clone(),
+            #[cfg(feature = "wayland-full")]
             toplevel_icon: None,
             size: initial_size,
+            floating_size: initial_size,
             min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),
             max_inner_size: attrs.max_inner_size.map(|s| s.to_logical::<u32>(1.0)),
+            sent_size_constraints: None,
             scale_factor: 1.0,
             preferred_buffer_scale: None,
             has_fractional_scale: false,
@@ -185,6 +192,9 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             theme: attrs.preferred_theme,
             content_corner_radius: 0.0,
             initial_configure_done: false,
+            frame_callback_state: FrameCallbackState::None,
+            next_frame_callback_id: 0,
+            pending_frame_callback: None,
             pending_configure: PendingConfigure::default(),
             last_configure: None,
             configured_resize_size: (None, None),
@@ -194,19 +204,29 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             cursor: attrs.cursor,
             cursor_visible: true,
             cursor_dirty: false,
+            #[cfg(feature = "wayland-full")]
             cursor_grab_mode: Default::default(),
+            #[cfg(feature = "wayland-full")]
             locked_pointer: None,
+            #[cfg(feature = "wayland-full")]
             confined_pointer: None,
+            #[cfg(feature = "wayland-full")]
             ime_allowed: false,
+            #[cfg(feature = "wayland-full")]
             ime_purpose: Default::default(),
+            #[cfg(feature = "wayland-full")]
             ime_cursor_area: None,
+            #[cfg(feature = "wayland-full")]
             ime_config_dirty: false,
+            #[cfg(feature = "wayland-full")]
             ime_reset_pending: false,
+            #[cfg(feature = "wayland-full")]
             ime_cursor_dirty: false,
         };
 
         win_state.apply_size_constraints();
         win_state.reload_opaque_region();
+        #[cfg(feature = "wayland-full")]
         if let Some(icon) = attrs.window_icon {
             win_state.set_window_icon(Some(icon));
         }
@@ -251,7 +271,12 @@ impl ActiveLoopBackend for WaylandActiveLoop {
     }
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
-        self.state.borrow_mut().device_events = allowed;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.state.borrow_mut().device_events = allowed;
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
     }
 
     fn system_theme(&self) -> Option<Theme> {
@@ -287,9 +312,9 @@ impl ActiveLoopBackend for WaylandActiveLoop {
 
 /// Direct native Wayland [`PlatformEventLoop`] backed by `libc::poll` and [`WakePipe`].
 pub struct WaylandEventLoop<T: Send + 'static = ()> {
-    conn: Connection,
+    pub(super) conn: Connection,
     event_queue: EventQueue<WaylandState>,
-    state: Rc<RefCell<WaylandState>>,
+    pub(super) state: Rc<RefCell<WaylandState>>,
     wake_pipe: Arc<WakePipe>,
     proxy_shared: Arc<ProxyShared<T>>,
     control_flow: Rc<Cell<ControlFlow>>,
@@ -302,6 +327,10 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
     pub fn new() -> Result<Self, EventLoopError> {
         let conn = Connection::connect_to_env()
             .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland connect failed: {e}"))))?;
+        Self::from_connection(conn)
+    }
+
+    pub(super) fn from_connection(conn: Connection) -> Result<Self, EventLoopError> {
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
         let display = conn.display();
@@ -351,7 +380,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         })
     }
 
-    fn make_active_loop(&self) -> ActiveEventLoop {
+    pub(super) fn make_active_loop(&self) -> ActiveEventLoop {
         ActiveEventLoop::from_inner(UnixActiveLoop::Wayland(WaylandActiveLoop {
             conn: self.conn.clone(),
             owned_display: WaylandOwnedDisplay::new(self.conn.clone()),
@@ -367,7 +396,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         !self.proxy_shared.queue.lock().unwrap().is_empty()
     }
 
-    fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
+    pub(super) fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
         self.conn.flush().ok();
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
@@ -451,7 +480,12 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
     }
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
-        self.state.borrow_mut().device_events = allowed;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.state.borrow_mut().device_events = allowed;
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {
@@ -513,7 +547,8 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                 }
 
                 let now = rune_core::time::now();
-                let dispatched = self.state.borrow().dispatched_events || self.has_user_events();
+                let dispatched =
+                    pending_work || self.state.borrow().dispatched_events || self.has_user_events();
                 if !dispatched && matches!(control_flow, ControlFlow::Wait) {
                     continue;
                 }
@@ -544,6 +579,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                     QueuedEvent::Window { window_id, event } => {
                         app.window_event(&active, window_id, event);
                     }
+                    #[cfg(any(feature = "wayland-full", feature = "x11"))]
                     QueuedEvent::Device { device_id, event } => {
                         app.device_event(&active, device_id, event);
                     }
@@ -564,12 +600,17 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                             if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
                                 let mut st = win.lock().unwrap();
                                 let logical = final_phys.to_logical::<u32>(scale_factor);
-                                if let Some(accepted) = accept_requested_inner_size(
+                                let (floating_target, accepted) = accept_requested_inner_size(
                                     logical,
                                     st.initial_configure_done,
                                     st.last_configure,
                                     st.configured_resize_size,
-                                ) {
+                                    st.resizable,
+                                    st.min_inner_size,
+                                    st.max_inner_size,
+                                );
+                                if let Some(accepted) = accepted {
+                                    st.floating_size = floating_target;
                                     st.size = accepted;
                                     st.apply_window_geometry();
                                     st.apply_viewport();
@@ -589,20 +630,8 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                 app.user_event(&active, ev);
             }
 
-            // Emit RedrawRequested only for configured windows (never before initial xdg_surface::configure).
-            let redraws: Vec<WindowId> = {
-                let st = self.state.borrow();
-                st.redraw_flags
-                    .iter()
-                    .filter_map(|(&wid, flag)| {
-                        let configured = st
-                            .windows
-                            .get(&wid)
-                            .is_some_and(|w| w.lock().unwrap().initial_configure_done);
-                        (configured && flag.swap(false, Ordering::AcqRel)).then_some(wid)
-                    })
-                    .collect()
-            };
+            // Emit RedrawRequested only for configured windows without an in-flight frame callback.
+            let redraws = self.state.borrow().take_ready_redraws();
             for wid in redraws {
                 app.window_event(&active, wid, WindowEvent::RedrawRequested);
             }

@@ -57,7 +57,7 @@ pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 #[cfg(test)]
 pub(crate) use surface::wayland_input_rect;
 pub(crate) use sync::{HideSync, SyncPoll};
-#[cfg_attr(wayland_only, allow(unused_imports))]
+#[cfg_attr(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")), allow(unused_imports))]
 pub(crate) use watch::Watch;
 use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
 pub(crate) use keymap::{modifier_keysym, named_keysym};
@@ -487,6 +487,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
         Cursor::Wait => Shape::Wait,
+        _ => Shape::Default,
     }
 }
 impl Dispatch<WlCallback, u64> for State {

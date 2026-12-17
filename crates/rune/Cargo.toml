@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-she
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json"]
+json = ["full-runtime", "dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-vector/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -23,26 +23,41 @@ json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "run
 # Metal or DX12 builds) to omit the software rasterizer (~0.35 MiB of release code) and open
 # windows directly on the GPU. `CpuFirst` stays intact as a public type and acts as GPU-first
 # when this feature is off.
-cpu-boot = []
+cpu-boot = ["full-runtime"]
 # Cross-frame retained paint reuse (`PaintKeep`, `plan_layout_shift`, `paint::keep_scan`,
 # `paint::shift`, `paint::reclip`, `paint::slide`, `paint::cycle` loop-only `loop_step` /
 # `paint_cycle_tick` / quiet-loop patching, and `upload_prefix` certified GPU instance prefix
 # tracking). On by default (and in unit-test builds); disable with `default-features = false`
 # so lean builds omit those modules and repaint directly each frame while keeping public
 # `Runtime` APIs, `PaintState` scratch trimming, layer closing, and direct `DotCycle` painting.
-retained-paint = []
+retained-paint = ["full-runtime", "rune-runtime/retained-paint"]
 # Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
 # instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
 # mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
-# DX12 preserving copy-ring targeting). On by default (and in unit-test builds); disable with
-# `default-features = false` so lean builds omit those modules and redraw whole swap-chain
-# frames via zero-diff stubs (`window::surface::damage::stub`) while keeping all public APIs
-# intact.
-partial-damage = []
-# Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
+# DX12 preserving copy-ring targeting) plus `rune-render/partial-damage` (renderer retained-damage
+# tracking and `pixel_check`). On by default (and in unit-test builds via
+# `rune-render/test-hooks`); disable with `default-features = false` so lean builds omit those
+# modules and redraw whole swap-chain frames via thin stubs while keeping all public APIs intact.
+partial-damage = ["full-runtime", "rune-render/partial-damage"]
+# Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
-text-full = ["rune-text/text-full"]
+text-full = ["full-runtime", "rune-text/text-full", "rune-runtime/text-full"]
+# Opt-in minimal flat-core single-window runtime (`crates/rune/src/flat_core/`): skips mounting
+# the full runtime modules when `full-runtime` is disabled, while staying inert whenever
+# `full-runtime` is also unified (such as `default` or workspace-wide builds). Implies
+# `text-system-core`.
+flat-core = ["text-system-core"]
+# Full Rune runtime (`app`, `runtime`, `render`, `window`, `overlay`, `input`, `frame`, and
+# companion subsystem modules). Enabled by `default` and by every full-runtime feature so
+# Cargo feature unification never switches a full-runtime consumer onto `flat-core`. Bare
+# `--no-default-features` (without `flat-core`) still compiles the full runtime unchanged, so
+# runtime dependencies remain unconditional until bare lean callers opt into `full-runtime`.
+full-runtime = []
+# Opt-in minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`),
+# forwarded to `rune-text/text-system-core` without `rune-text/lite-api`. Strictly opt-in;
+# default builds keep `text-full`.
+text-system-core = ["rune-text/text-system-core"]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`),
 # forwarded to `rune-text/text-system` (DirectWrite on Windows, CoreText/CoreGraphics on Apple,
 # runtime `dlopen` Fontconfig/FreeType on Unix). Strictly opt-in; default builds keep `text-full`.
@@ -87,9 +102,9 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = []
-devtools = ["dep:rune-preview", "dep:rustc-demangle", "headless", "json"]
-tooling = ["devtools", "headless"]
+headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless"]
+devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -99,7 +114,7 @@ keys-overlay = ["tooling"]
 # browser `Intl.Segmenter` delegation.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "rune-render/frame-profile"]
+frame-profile = ["tooling", "rune-render/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
 # OS peripheral desktop-shell modules and platform backends: printing, login items, native message
@@ -110,10 +125,10 @@ alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-rend
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = []
+desktop-shell = ["full-runtime", "rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
-native-file-dialog = ["desktop-shell", "dbus"]
-hot = ["dep:subsecond", "devtools"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
+hot = ["dep:subsecond", "devtools", "rune-preview/hot", "rune-runtime/hot"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
 # `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
@@ -131,17 +146,17 @@ macos-backdrop = ["desktop-shell"]
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
 # Windows 11 hardware checks confirm unfocused overlay blur and spring tracking; off, no
 # `Windows.UI.Composition` types or WinRT composition features are compiled in.
-windows-system-material = ["desktop-shell"]
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
 # `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
 # disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
 # media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["dep:rune-media", "rune-render/media"]
+media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media", "rune-runtime/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
-# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
+# WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio`. Off by default so minimal windows avoid
+# compiling the audio codec crate; uncompressed WAV and raw PCM stay available.
 audio-decode = ["media", "rune-media?/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
@@ -166,8 +181,8 @@ macos-standard-menus = ["desktop-shell"]
 # off Windows.
 windows-media = ["media", "rune-media?/windows-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
-# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
-# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM. Off by default
+# so minimal builds avoid compiling `rune-audio`; those clips fail at once with
 # a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
@@ -185,7 +200,14 @@ web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
-web-video = ["media", "rune-media?/web-video"]
+web-video = ["media", "rune-media?/web-video", "rune-runtime/web-video"]
+# Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
+# browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG via
+# `rune-image/animated`. On by default and not implied by `png`, `gif`, `webp`, or `web-browser`;
+# `default-features = false` builds enabling those codecs without `animated` skip the animated
+# playback stack and decode frame 0 via the still paths while keeping `AnimationControl` as a
+# lightweight stateful handle stub.
+animated = ["rune-image/animated"]
 # PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`,
 # `png`), plus PNG-backed desktop helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`,
 # `rune-text` bitmap strikes, and desktop `arboard/image-data` / `ClipboardImage::to_rgba`).
@@ -232,10 +254,11 @@ svg-raster = ["svg", "rune-image/svg-raster"]
 # `svg_rgba_with_options`) via `rune-image/svg-text`, isolated from host system fonts. Off by
 # default so vector-only builds avoid linking the SVG text shaping stack.
 svg-text = ["svg", "rune-image/svg-text"]
-# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a pure-Rust port of
-# dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
-# On 32-bit `arm` targets (such as `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes
-# resolve gracefully to `Image::error`. No effect on web, where the browser decodes AVIF.
+# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively via `rune-image/avif`
+# (OS-native `ImageIO` on Apple, runtime-loaded `libdav1d.so.7` or `libheif` on non-Apple Unix,
+# and `dav1d.dll` / `heif.dll` / WIC on Windows); animated AVIF (`avis`) is rejected natively.
+# Off, on 32-bit `arm`, or when no runtime codec is available, AVIF bytes resolve gracefully to
+# `Image::error`. No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
 # JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
 # Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled
@@ -267,17 +290,33 @@ split = ["dep:rune-split-macro"]
 # `rune-hunspell` and the web dictionary loader are not compiled and `El::spellcheck` falls
 # back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
-hunspell = ["spellcheck", "rune-spell?/hunspell"]
+hunspell = ["spellcheck", "rune-spell?/hunspell", "rune-runtime/hunspell"]
 # Platform spellchecking (`rune::spell`, `El::spellcheck`) via `rune-spell`. On by default and
 # implied by `hunspell`. Disable with `default-features = false` so lean builds omit `rune-spell`
 # and fall back to a no-op stub module.
-spellcheck = ["dep:rune-spell"]
+spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck", "rune-runtime/spellcheck"]
 # Rich and single-line text-field editing (`TextEdit`, `SecretInput`, undo history, IME
 # composition, and HTML import/export) via `rune-edit`. On by default; disable with
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["dep:rune-edit"]
+text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit"]
+# Selectable text, caret browsing, inline text links, image/link/selection context menus,
+# touch selection handles, highlight layout queries, `Cx::mark_texts`, `positioned_text`
+# selection/highlight painting, and bounded incremental virtual-selection copy
+# (`runtime::selection`, `runtime::selection_rects_host`, and the 12 `runtime::virtual_list`
+# selection files mounted by `selection::selectable`). On by default, implied by `text-edit`,
+# and enabled in unit-test builds; disable with `default-features = false` so lean builds
+# leave `SELECTION_HOOK` unregistered and compile thin no-op stubs while keeping all public
+# `El`/`Tx`/`Runtime` APIs, clipboard/paste queues, and `App::on_ime` intact.
+text-selection = ["full-runtime", "rune-runtime/text-selection"]
+# Virtualized list, column, grid, and item windowing, overscan fill pacing, and enclosing-growth
+# scroll anchoring (`El::virtualize`, `El::virtual_rows*`, `El::virtual_cols*`,
+# `El::virtual_grid*`, `El::virtual_items`). On by default and enabled in unit-test builds;
+# disable with `default-features = false` so lean builds leave `VIRTUAL_HOOK` unregistered and
+# compile thin no-op stubs while keeping all public `El`/`Tx`/`Runtime` APIs, virtual-row text
+# selection, and non-virtual `El::growth` row-reorder animations intact.
+virtual-list = ["full-runtime", "rune-runtime/virtual-list"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -294,7 +333,7 @@ wayland-csd-title = ["wayland-csd-frame"]
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
 # working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
 # No effect on other platforms.
-dbus = ["dep:rune-dbus"]
+dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (libxcb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
@@ -302,8 +341,13 @@ dbus = ["dep:rune-dbus"]
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]
-# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
+# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency; implies `uber-shaders`
+# until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`). Enabled by `default`;
+# `default-features = false` leaves it off so library crates stay backend-neutral, so Apple GPU
+# apps must enable `metal-backend` (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`,
+# and `naga`; `wgpu-metal-fallback` below is a deprecated no-op compatibility alias). No effect on
+# other platforms.
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render/direct-metal"]
@@ -313,9 +357,28 @@ direct-dx12 = ["rune-gpu/direct-dx12", "rune-render/direct-dx12"]
 # Linux and Android: opt-in direct Vulkan backend forwarder (`rune-gpu/direct-vulkan`,
 # `rune-render/direct-vulkan`).
 direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
-# macOS and iOS: runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
+# Runtime WGSL compiler (`rune-wgsl`) for custom or unarchived shaders across DX12, Metal,
+# and Vulkan. On by default (and implied by `metal-wgsl-compiler`); disable with
+# `default-features = false` on lean builds backed strictly by precompiled shader archives.
+wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media?/wgsl-compiler", "rune-render/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
-metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
+# Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
+# background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
+# and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and
+# `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
+# constants/shaders (`uber-shaders` remains independently toggleable without `layer-effects`). On
+# by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
+# `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
+# shader-backed layer passes while keeping public APIs intact.
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
+# Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
+# `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
+# `rune-render/test-hooks`); disable with `default-features = false` (such as
+# `examples/hello-400k`) so `Renderer` boots in `Uber::FlatCore` (`rect_fast` +
+# `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an outset feathered `Kind::Rect`.
+uber-shaders = ["full-runtime", "rune-gpu/uber-shaders", "rune-render/uber-shaders"]
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
 gles = []
@@ -325,16 +388,16 @@ wgpu-metal-fallback = []
 # (`crates/rune/src/a11y/**` and `rune-a11y`). Enabled by `default`, implied by `accessibility`,
 # and enabled in unit-test builds. Disable with `default-features = false` so lean builds omit
 # `rune-a11y` and compile no-op stubs (`a11y_stub.rs`).
-a11y-tree = ["dep:rune-a11y"]
+a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android"]
+accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility", "rune-runtime/accessibility"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
-test-support = []
+test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-support"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
@@ -350,26 +413,30 @@ procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true, optional = true }
+rune-el = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
 rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
-rune-present = { workspace = true }
+rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true, default-features = false }
+rune-runtime = { workspace = true }
+rune-shape = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
 rune-layout = { workspace = true }
-rune-text = { workspace = true, default-features = false }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
+rune-vector = { workspace = true }
 raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-zeroize = { workspace = true }
 rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -381,9 +448,8 @@ libc = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
-console_error_panic_hook = "0.1"
+rune-json = { workspace = true }
 serde_json = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
@@ -394,8 +460,6 @@ rune-objc = { workspace = true, features = ["core-graphics", "foundation", "meta
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-window = { workspace = true, features = ["macos"] }
 rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video"] }
-# Names for the interaction watchdog's stack samples (`tooling::interaction::stack`), gated behind `devtools`.
-rustc-demangle = { version = "0.1", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
@@ -414,16 +478,20 @@ libc = { workspace = true }
 rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
+rune-json = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render = { workspace = true, features = ["test-hooks"] }
+rune-wgsl = { workspace = true }
 serde_json = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
-# Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
+rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
+rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
+# Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
+rune-font = { workspace = true }
 rune-svg = { workspace = true }
-skrifa = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -444,7 +512,7 @@ required-features = ["metal-backend"]
 
 [[example]]
 name = "tree_swap"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "cache_pan_zoom"
@@ -456,7 +524,7 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "long_note"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "text-edit"]
 
 
 [[example]]
@@ -465,7 +533,7 @@ required-features = ["frame-profile", "media"]
 
 [[example]]
 name = "streaming_commit_bench"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "regen_dxbc"
@@ -483,9 +551,25 @@ required-features = ["devtools"]
 name = "popup_host"
 required-features = ["desktop-shell"]
 
+[[example]]
+name = "growth_reorder"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "keep_stuck"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "virtual_items_bench"
+required-features = ["virtual-list"]
+
 [[test]]
 name = "integration"
-required-features = ["devtools", "desktop-shell"]
+required-features = ["devtools", "desktop-shell", "text-selection", "virtual-list"]
+
+[[test]]
+name = "rising_launch"
+required-features = ["devtools"]
 
 [[test]]
 name = "pixel_stability"
@@ -493,19 +577,21 @@ required-features = ["devtools"]
 
 [[test]]
 name = "nested_fold_stability"
-required-features = ["devtools"]
+required-features = ["devtools", "virtual-list"]
 
 [[test]]
 name = "stationary_fold_paint_stability"
 
 [[test]]
 name = "pinned_fold_upper_stability"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "transcript_wheel_fold_tests"
 
 [[test]]
 name = "transcript_reading_virtual_tests"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "motion_gate_ci"
@@ -513,15 +599,18 @@ required-features = ["devtools"]
 
 [[test]]
 name = "public_api"
+required-features = ["text-selection", "virtual-list"]
 
 [[test]]
 name = "alloc"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "heap_trim_custom_alloc"
 
 [[test]]
 name = "layer_hook_unregistered"
+required-features = ["text-selection", "virtual-list"]
 
 [[test]]
 name = "macos_harness"

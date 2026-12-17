@@ -257,7 +257,7 @@ pub(super) fn emit_one_page_into(
 /// Returns `(best_width, placed_count)` across up to 12 deduplicated candidate widths using exact
 /// `(placed DESC, bucketed_area ASC, first_candidate ASC)` tie-breaking with zero heap allocations.
 fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
-    if rem.is_empty() {
+    if rem.is_empty() || max_dim == 0 {
         return None;
     }
     if rem.len() == 1 {
@@ -288,7 +288,7 @@ fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
     };
     push_cand(sqrt_w);
     for delta in -3i32..=4i32 {
-        let cols = (base_cols as i32 + delta).max(1) as u32;
+        let cols = base_cols.saturating_add_signed(delta).max(1);
         let raw = cols
             .saturating_mul(step_w)
             .saturating_sub(GUTTER)
@@ -319,11 +319,8 @@ fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
 
 #[inline]
 fn sort_pack_inputs(items: &mut [PackInput]) {
-    items.sort_unstable_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| a.layer_index.cmp(&b.layer_index))
+    rune_core::sort::small_sort_unstable_by(items, |a, b| {
+        (b.height, b.width, a.layer_index) < (a.height, a.width, b.layer_index)
     });
 }
 
@@ -370,7 +367,9 @@ pub(super) fn pack_depth_pages_into(
             .tiles
             .iter()
             .fold(0u64, |acc, t| acc.saturating_add(padded_tile_area(t.size)));
-        page.tiles.sort_unstable_by_key(|t| t.layer_index);
+        rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
+            a.layer_index < b.layer_index
+        });
         let done = page.tiles.len() == scratch_rem.len();
         out_pages.push(page);
         if done {
@@ -401,7 +400,10 @@ pub(super) fn pack_reduced_layout_into(
     out: &mut Vec<(usize, [u32; 2], [u32; 2])>,
 ) -> Option<[u32; 2]> {
     out.clear();
-    if items.is_empty() || max_dim == 0 {
+    if items.is_empty()
+        || max_dim == 0
+        || items.iter().any(|i| i.width > max_dim || i.height > max_dim)
+    {
         return None;
     }
     scratch_sort.clear();
@@ -413,7 +415,7 @@ pub(super) fn pack_reduced_layout_into(
     }
     let size = emit_one_page_into(scratch_sort, best_cw, max_dim, scratch_tiles, scratch_keep);
     debug_assert_eq!(scratch_tiles.len(), scratch_sort.len());
-    scratch_tiles.sort_unstable_by_key(|t| t.layer_index);
+    rune_core::sort::small_sort_unstable_by(scratch_tiles, |a, b| a.layer_index < b.layer_index);
     out.reserve(scratch_tiles.len());
     for t in scratch_tiles.iter() {
         out.push((t.layer_index, t.atlas_pos, t.size));
@@ -540,5 +542,32 @@ mod tests {
         assert_eq!(atlas_page_size(Some(have), [768, 768], below, 8192), [768, 768]);
         // Exact-bucket small tile does not thrash.
         assert_eq!(atlas_page_size(Some([64, 64]), [64, 64], 512, 8192), [64, 64]);
+    }
+
+    #[test]
+    fn best_page_width_and_reduced_layout_guard_zero_max_dim_and_oversized() {
+        let one = [PackInput { layer_index: 0, width: 16, height: 16 }];
+        let zero = [PackInput { layer_index: 0, width: 0, height: 0 }];
+        let two = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 16, height: 16 },
+        ];
+        assert_eq!(best_page_width(&one, 0), None);
+        assert_eq!(best_page_width(&zero, 0), None);
+        assert_eq!(best_page_width(&two, 0), None);
+        assert_eq!(pack_reduced_layout(&one, 0), None);
+
+        let mixed_wide = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 129, height: 16 },
+        ];
+        let tall = [PackInput { layer_index: 0, width: 16, height: 129 }];
+        let mut sort = Vec::new();
+        let mut keep = Vec::new();
+        let mut tiles = Vec::new();
+        let mut out = vec![(99, [0, 0], [8, 8])];
+        assert_eq!(pack_reduced_layout_into(&mixed_wide, 128, &mut sort, &mut keep, &mut tiles, &mut out), None);
+        assert!(out.is_empty(), "failed reduced pack must clear stale output");
+        assert_eq!(pack_reduced_layout(&tall, 128), None);
     }
 }

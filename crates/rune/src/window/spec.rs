@@ -1,9 +1,9 @@
 //! Window descriptions shared by the native shell and deterministic headless selection.
-use crate::{App, AppSpec};
+use crate::app::{App, AppSpec};
 
 mod display;
 mod erased;
-mod limits;
+pub(crate) mod limits;
 mod options;
 mod resize_edges;
 mod shared;
@@ -13,11 +13,11 @@ pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
-pub use shared::SharedWindowSpec;
+pub use shared::{SharedWindowSpec, scene_window};
 pub use transient::{TransientOutcome, TransientParent};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use shared::new_shared_window_request;
+pub(crate) use shared::{downcast_scene_windows, new_shared_window_request};
 pub(crate) use shared::take_shared_window_request;
 pub(crate) use transient::TransientSpec;
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
@@ -105,7 +105,7 @@ impl<S: 'static> WindowSpec<S> {
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
-        chrome(chrome: crate::Chrome);
+        chrome(chrome: crate::app::Chrome);
         /// This window draws its own titlebar, like `App::titlebar`.
         titlebar(titlebar: crate::Titlebar);
         /// Composite this window's translucent fills, blurs, shadows, images and video in sRGB
@@ -644,7 +644,7 @@ impl<S: 'static> WindowSpec<S> {
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-        playground(playground: crate::Playground<S>);
+        playground(playground: crate::app::tooling_hooks::Playground<S>);
     }
     #[inline]
     fn flush_pending_options(&mut self) {
@@ -787,3 +787,6 @@ impl<S: 'static> WindowSpec<S> {
 #[cfg(test)]
 #[path = "spec_tests.rs"]
 mod tests;
+
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), any(test, not(any(target_arch = "wasm32", target_os = "macos")))))]
+pub(crate) use display::resize_direction;

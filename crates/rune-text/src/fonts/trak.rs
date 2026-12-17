@@ -5,9 +5,9 @@
 
 use std::rc::Rc;
 
+use rune_font::{FontRef, Tag, tags};
+
 use super::blob::BlobBytes;
-use skrifa::raw::TableProvider;
-use skrifa::{FontRef, Tag};
 
 /// A font's horizontal track-0 tracking, in font units, at each point size its table lists.
 pub(crate) struct Trak {
@@ -18,10 +18,10 @@ pub(crate) struct Trak {
 impl Trak {
     /// The table of a font HarfRust tracks: one with both `trak` and `STAT`.
     pub(crate) fn of(font: &FontRef<'_>) -> Option<Trak> {
-        font.table_data(Tag::new(b"STAT"))?;
-        let trak = font.table_data(Tag::new(b"trak"))?;
-        let upem = font.head().ok()?.units_per_em();
-        Trak::parse(trak.as_bytes(), upem)
+        font.table_data(tags::STAT)?;
+        let trak = font.table_data(Tag::new(*b"trak"))?;
+        let upem = font.head().ok()?.units_per_em;
+        Trak::parse(trak, upem)
     }
 
     /// Track 0 of a `trak` table, or the interpolation between the tracks around it, read the way

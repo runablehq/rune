@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
-use super::{Dx12Buffer, Dx12Texture, plan_staged_texture_write, resolve_dx12_texture_copy};
+use super::{
+    Dx12Buffer, Dx12Texture, StagedTextureWritePlan, align_up, can_skip_non_rtds_init,
+    plan_staged_texture_write, resolve_dx12_texture_copy, zero_buffer_uncovered,
+};
 use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
@@ -20,6 +23,41 @@ use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Validates that a source slice of length `data_len` covers every row read by `plan` across
+/// `depth` slices starting at `offset`, using checked arithmetic before allocating upload memory.
+pub(crate) fn validate_staged_texture_source_len(
+    data_len: usize,
+    offset: u64,
+    depth: u32,
+    plan: &StagedTextureWritePlan,
+) -> Result<(), Dx12Error> {
+    let src_base = usize::try_from(offset)
+        .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
+    if depth == 0 || plan.height_blocks == 0 {
+        return if src_base > data_len {
+            Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()))
+        } else {
+            Ok(())
+        };
+    }
+    let slice_stride = u64::from(plan.src_rows_per_img)
+        .checked_mul(u64::from(plan.src_row_stride))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy slice stride overflow".into()))?;
+    let last_slice = u64::from(plan.src_row_stride)
+        .checked_mul(u64::from(plan.height_blocks - 1))
+        .and_then(|v| v.checked_add(u64::from(plan.dense_row)))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy end overflow".into()))?;
+    let required = slice_stride
+        .checked_mul(u64::from(depth - 1))
+        .and_then(|v| v.checked_add(last_slice))
+        .and_then(|v| offset.checked_add(v))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy end overflow".into()))?;
+    if usize::try_from(required).ok().is_none_or(|end| end > data_len) {
+        return Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()));
+    }
+    Ok(())
+}
 
 /// Shared persistently mapped slab backing one or more [`UploadSlice`]s.
 pub(crate) struct UploadSlabInner {
@@ -177,8 +215,9 @@ impl UploadSlab {
     }
 
     fn try_alloc(&mut self, size: u64, align: u64) -> Option<UploadSlice> {
-        let align = align.max(1);
-        let offset = (self.cursor.checked_add(align - 1)?) & !(align - 1);
+        let len = usize::try_from(size).ok()?;
+        let offset = align_up(self.cursor, align)?;
+        let offset_usize = usize::try_from(offset).ok()?;
         let end = offset.checked_add(size)?;
         if end > self.inner.size {
             return None;
@@ -186,7 +225,7 @@ impl UploadSlab {
         self.cursor = end;
         self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
         // SAFETY: `offset < end <= self.inner.size` inside persistently mapped `self.inner.mapped`.
-        let ptr = unsafe { NonNull::new_unchecked(self.inner.mapped.as_ptr().add(offset as usize)) };
+        let ptr = unsafe { NonNull::new_unchecked(self.inner.mapped.as_ptr().add(offset_usize)) };
         Some(UploadSlice {
             upload_ref: UploadRef {
                 resource: self.inner.resource.clone(),
@@ -195,7 +234,7 @@ impl UploadSlab {
             },
             slab: Arc::clone(&self.inner),
             ptr,
-            len: size as usize,
+            len,
         })
     }
 }
@@ -370,12 +409,13 @@ impl UploadRing {
         if end > dst.size() {
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
+        let sync = dst.upgrade_sync()?;
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
             // Serialize direct host writes against other `write_buffer` calls and queue submits;
             // never hold `submit_lock` across a blocking GPU fence wait.
             let _write_guard = dst.host_write_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
                 if *map_state != BufferMapState::Unmapped {
                     return Err(Dx12Error::InvalidArgument(
@@ -390,7 +430,7 @@ impl UploadRing {
                 }
                 let used = dst.last_used_serial.load(Ordering::Acquire);
                 if used > 0 {
-                    let Some(done) = dst.sync.fence.reached(device) else {
+                    let Some(done) = sync.fence.reached(device) else {
                         return Err(Dx12Error::DeviceLost(
                             "device removed during write_buffer".into(),
                         ));
@@ -399,7 +439,7 @@ impl UploadRing {
                         drop(leases);
                         drop(map_state);
                         drop(submit_guard);
-                        let _ = dst.sync.fence.wait(device, used, None)?;
+                        let _ = sync.fence.wait(device, used, None)?;
                         continue;
                     }
                 }
@@ -420,14 +460,14 @@ impl UploadRing {
             }
         }
         {
-            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            let upcoming = sync.fence.last_submitted().saturating_add(1);
             ensure_buffer_submittable(dst, upcoming)?;
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
         {
-            let _submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let upcoming = sync.fence.last_submitted().saturating_add(1);
             ensure_buffer_submittable(dst, upcoming)?;
             self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
         }
@@ -459,19 +499,26 @@ impl UploadRing {
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Ok(());
         }
+        validate_staged_texture_source_len(
+            data.len(),
+            layout.offset,
+            size.depth_or_array_layers,
+            &plan,
+        )?;
         let mut slice = self.alloc_upload_slice(
             device,
             plan.total_bytes,
             u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
         )?;
-        let src_base = usize::try_from(layout.offset)
-            .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
         let copy_len = plan.dense_row as usize;
+        let src_slice_stride = u64::from(plan.src_rows_per_img) * u64::from(plan.src_row_stride);
         for z in 0..size.depth_or_array_layers {
             for y in 0..plan.height_blocks {
-                let s_off = src_base
-                    .checked_add((z as usize).saturating_mul(plan.src_rows_per_img as usize).saturating_mul(plan.src_row_stride as usize))
-                    .and_then(|v| v.checked_add((y as usize).saturating_mul(plan.src_row_stride as usize)))
+                let s_off = u64::from(z)
+                    .checked_mul(src_slice_stride)
+                    .and_then(|v| layout.offset.checked_add(v))
+                    .and_then(|v| v.checked_add(u64::from(y) * u64::from(plan.src_row_stride)))
+                    .and_then(|v| usize::try_from(v).ok())
                     .ok_or_else(|| Dx12Error::InvalidArgument("source copy offset overflow".into()))?;
                 let s_end = s_off
                     .checked_add(copy_len)
@@ -542,6 +589,10 @@ impl UploadRing {
                     let (dst_offset, size) = (*dst_offset, *size);
                     lazy_shadow.save_buf_state(dst);
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if lazy_shadow.buffer_needs_zero(dst) {
+                        zero_buffer_uncovered(device, self, &list, dst, dst_offset, size, &mut retained)?;
+                        lazy_shadow.mark_buffer_zeroed(dst);
+                    }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
@@ -551,8 +602,11 @@ impl UploadRing {
                     let (mip_level, plane, origin, size, row_pitch, slice_bytes, format) =
                         (*mip_level, *plane, *origin, *size, *row_pitch, *slice_bytes, *format);
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
+                    let skip_clear = can_skip_non_rtds_init(
+                        dst, false, dst.size.mip_level_size(mip_level, dst.dimension), origin, size,
+                    );
                     if dst.dimension == types::TextureDimension::D3 {
-                        ensure_subresource_initialized_direct(&list, dst, mip_level, 0, lazy_shadow, &mut retained)?;
+                        ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, 0, skip_clear, lazy_shadow, &mut retained)?;
                         lazy_shadow.save_tex_state(dst);
                         let sub = dst.calc_subresource_plane(mip_level, 0, plane);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -590,7 +644,7 @@ impl UploadRing {
                             .min(dst.array_layer_count);
                         for layer in origin.z..end_layer {
                             let layer_idx = layer - origin.z;
-                            ensure_subresource_initialized_direct(&list, dst, mip_level, layer, lazy_shadow, &mut retained)?;
+                            ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut retained)?;
                             lazy_shadow.save_tex_state(dst);
                             let sub = dst.calc_subresource_plane(mip_level, layer, plane);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);

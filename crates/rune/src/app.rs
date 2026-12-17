@@ -100,7 +100,7 @@ pub(crate) use spec::{apply_scene, resolve_scene, try_apply_scene, with_scene};
 pub(crate) use start::{RunScope, StartError, die, finish_start, finish_try_start_report, started};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use start::exit_process;
-#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
+#[allow(unused_imports)]
 pub(crate) use start::WITHOUT_TOOLING;
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "tooling"),
@@ -119,7 +119,9 @@ pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLa
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
-pub(crate) use requests::{window_request_order, Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
+#[cfg(test)]
+pub(crate) use requests::window_request_order;
+pub(crate) use requests::{Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use saved_state::SavedStateHooks;
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE, OnGpuFallback};
 #[cfg(test)]
@@ -144,7 +146,7 @@ pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Displa
 /// like `rune::run`.
 pub struct App<S: 'static> {
     pub(crate) spec: AppSpec<S>,
-    pub(crate) chrome: crate::Chrome,
+    pub(crate) chrome: Chrome,
     pub(crate) titlebar: Option<crate::Titlebar>,
     init: run::AppInit<S>,
     argv: Option<Vec<String>>,
@@ -188,12 +190,12 @@ pub struct App<S: 'static> {
     #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
-    pub(crate) on_power: Option<crate::power::OnPower<S>>,
+    pub(crate) on_power: Option<OnPower<S>>,
     pub(crate) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
-    pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(crate) on_spotlight_open: Option<OnSpotlightOpen<S>>,
     pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -308,10 +310,10 @@ pub struct App<S: 'static> {
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
     pub(crate) open_as: crate::windows::OpenAs,
     pub(crate) runtime: RuntimeConfig<S>,
-    pub(crate) playground: Option<crate::Playground<S>>,
+    pub(crate) playground: Option<tooling_hooks::Playground<S>>,
     /// `playground::attach`, set by `App::playground`: a window calls it through this, so an app
     /// without a playground doesn't link it.
-    pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
+    pub(crate) attach_playground: Option<tooling_hooks::AttachPlayground<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
@@ -328,6 +330,7 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
+        crate::ensure_el_hooks();
         if spec.on_key.is_some() {
             rune_core::render_used::mark_layer_isolation();
         }
@@ -335,7 +338,7 @@ impl<S: 'static> App<S> {
         shared.shortcuts.named(spec.title);
         App {
             spec,
-            chrome: crate::Chrome::DEFAULT,
+            chrome: Chrome::DEFAULT,
             titlebar: None,
             init: run::AppInit::Spec,
             argv: None,
@@ -714,6 +717,9 @@ pub use args::Args;
 pub use headless_run::{
     HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run,
 };
+pub(crate) mod shell_hooks;
+pub use shell_hooks::PowerEvent;
+pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen};
 
 #[cfg(test)]
 mod memory_tests;
@@ -721,3 +727,4 @@ mod memory_tests;
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
 mod try_run_tests;
+pub(crate) mod shared_runtime;

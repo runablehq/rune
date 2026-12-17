@@ -35,6 +35,21 @@ pub(crate) fn atlas_needs_replacement(usage: rune_gpu::TextureUsages) -> bool {
     !usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
+/// Rounds `rows` up to the next power of two and clamps to `min_rows.min(ATLAS_SIZE)..=ATLAS_SIZE`
+/// without overflowing `u32::next_power_of_two` for inputs above `1 << 31`.
+#[inline]
+pub(crate) fn checked_atlas_rows_pow2(rows: u32, min_rows: u32) -> u32 {
+    rows.checked_next_power_of_two()
+        .unwrap_or(ATLAS_SIZE)
+        .clamp(min_rows.min(ATLAS_SIZE), ATLAS_SIZE)
+}
+
+#[inline]
+fn windfoil_page_height(page: usize, cur: u32, ext: u32, rows: u32) -> u32 {
+    let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
+    if rows == 0 && ext == 0 { min_rows } else { cur.max(checked_atlas_rows_pow2(rows, min_rows)) }
+}
+
 /// Adopts Windfoil on `renderer`, preserving existing `self.atlas` and `self.atlas_pages`
 /// textures (and avoiding `atlas.invalidate()`) whenever their usage already includes
 /// `TextureUsages::RENDER_ATTACHMENT`.
@@ -56,13 +71,7 @@ pub(crate) fn adopt_windfoil_preserving_atlas(
         atlas_changed = true;
     }
     let page_height = |page: usize, cur: u32, ext: u32| {
-        let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
-        let rows = atlas.page_rows(page);
-        if rows == 0 && ext == 0 {
-            min_rows
-        } else {
-            cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
-        }
+        windfoil_page_height(page, cur, ext, atlas.page_rows(page))
     };
     let need_rt = !renderer.cpu_atlas_fills;
     let allow_t2t = renderer.allow_atlas_t2t_copy;
@@ -154,6 +163,21 @@ pub(crate) fn step_windfoil_warm(
     }
 }
 
+/// Type-erased bundle of chained warmed effect pipelines stored on [`WindfoilWarmCoordinator`].
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) trait ErasedWarmedEffects: std::any::Any + Send {
+    fn is_empty(&self) -> bool;
+    fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool);
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ErasedWarmedEffects for crate::effect_warm::WarmedEffects {
+    fn is_empty(&self) -> bool { Self::is_empty(self) }
+    fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool) { Self::prune(self, built, blur_atlas); }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> { self }
+}
+
 /// Chained `WarmedEffects` retained on [`WindfoilWarmCoordinator`] until a renderer adopts
 /// Windfoil and installs them directly into its [`crate::effect_warm::EffectWarm`] state,
 /// preventing a duplicate `rune-effect-warm` worker from rebuilding secondary pipelines.
@@ -162,7 +186,7 @@ pub(crate) fn step_windfoil_warm(
 pub(crate) struct RetainedWarmedEffects {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) layer_format: rune_gpu::TextureFormat,
-    pub(crate) effects: crate::effect_warm::WarmedEffects,
+    pub(crate) effects: Box<dyn ErasedWarmedEffects>,
 }
 
 /// Outcome returned by a [`WindfoilWarmCoordinator`] background job.
@@ -251,7 +275,7 @@ impl WindfoilWarmCoordinator {
         &self,
         format: rune_gpu::TextureFormat,
         layer_format: rune_gpu::TextureFormat,
-    ) -> Option<crate::effect_warm::WarmedEffects> {
+    ) -> Option<Box<dyn ErasedWarmedEffects>> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let matches = st
             .warmed_effects
@@ -450,9 +474,6 @@ pub(crate) const fn should_defer_effect_warm_for_android(
     }
 }
 
-/// Installs harvested chained `WarmedEffects` directly into `effect_warm` so subsequent
-/// `warm_effects()` calls see `State::Ready` (or `State::Consumed` if empty) and never spawn a
-/// duplicate `rune-effect-warm` worker.
 /// Harvests retained chained `WarmedEffects` matching `(format, layer_format)`, prunes any
 /// pipelines already built on the renderer's active layout, and installs the remainder directly
 /// into `effect_warm` (`State::Ready` or `State::Consumed`) so normal `EffectWarm` never spawns
@@ -477,7 +498,8 @@ pub(crate) fn harvest_retained_effects_into(
     effect_warm.state = if warmed.is_empty() {
         crate::effect_warm::State::Consumed
     } else {
-        crate::effect_warm::State::Ready(warmed)
+        let Ok(warmed) = warmed.into_any().downcast::<crate::effect_warm::WarmedEffects>() else { return false };
+        crate::effect_warm::State::Ready(*warmed)
     };
     true
 }
@@ -539,10 +561,10 @@ fn run_chained_effect_warm(
     }
     drop(receiver);
     cache::flush_pipeline_cache_async(&device);
-    (!cancel.load(Ordering::Acquire)).then_some(RetainedWarmedEffects {
+    (!cancel.load(Ordering::Acquire)).then(|| RetainedWarmedEffects {
         format: plan.format,
         layer_format: plan.layer_format,
-        effects: merged,
+        effects: Box::new(merged),
     })
 }
 

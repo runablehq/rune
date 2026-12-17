@@ -1,10 +1,17 @@
-use super::{plan_staged_texture_write, resolve_texture_copy_plane, StagedTextureWritePlan};
+use super::ring::validate_staged_texture_source_len;
+use super::texture::resolve_texture_view_range;
+use super::{
+    PlacedBlock, StagedTextureWritePlan, align_up, can_zero_via_copy, plan_staged_texture_write,
+    resolve_texture_copy_plane,
+};
 use crate::dx12::Dx12Error;
+use crate::dx12::command::{build_cube_array_srv, build_srv_desc};
 use crate::types::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect as Ta, TextureDimension as Td,
-    TextureFormat as Tf,
+    TextureFormat as Tf, TextureViewDescriptor, TextureViewDimension as Tvd,
 };
 use crate::win_com::DXGI_FORMAT;
+use crate::win_com::d3d12::{D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY};
 use crate::win_com::dxgi::*;
 
 const PACKED: TexelCopyBufferLayout =
@@ -241,4 +248,415 @@ fn staged_write_rejects_multisampled_destinations() {
             );
         }
     }
+}
+
+#[test]
+fn align_up_supports_power_of_two_non_power_of_two_zero_and_u64_max_overflow() {
+    for align in [0, 1] {
+        assert_eq!(align_up(0, align), Some(0));
+        assert_eq!(align_up(17, align), Some(17));
+        assert_eq!(align_up(u64::MAX, align), Some(u64::MAX));
+    }
+    assert_eq!(align_up(0, 16), Some(0));
+    assert_eq!(align_up(1, 16), Some(16));
+    assert_eq!(align_up(16, 16), Some(16));
+    assert_eq!(align_up(17, 16), Some(32));
+    assert_eq!(align_up(u64::MAX - 15, 16), Some(u64::MAX - 15));
+    assert_eq!(align_up(u64::MAX - 14, 16), None);
+    assert_eq!(align_up(u64::MAX, 256), None);
+    assert_eq!(align_up(1, 1u64 << 63), Some(1u64 << 63));
+    assert_eq!(align_up((1u64 << 63) + 1, 1u64 << 63), None);
+    assert_eq!(align_up(0, 3), Some(0));
+    assert_eq!(align_up(1, 3), Some(3));
+    assert_eq!(align_up(3, 3), Some(3));
+    assert_eq!(align_up(4, 3), Some(6));
+    assert_eq!(align_up(10, 6), Some(12));
+    assert_eq!(align_up(u64::MAX - 1, 3), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, 3), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, 6), None);
+    assert_eq!(align_up(u64::MAX, 7), None);
+    assert_eq!(align_up(1, u64::MAX), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, u64::MAX), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, u64::MAX - 1), None);
+}
+
+#[test]
+fn validate_staged_texture_source_len_rejects_short_slices_and_overflow_before_alloc() {
+    let ext = Extent3d { width: 4, height: 2, depth_or_array_layers: 2 };
+    let layout = TexelCopyBufferLayout { offset: 8, bytes_per_row: Some(256), rows_per_image: Some(4) };
+    let plan = stage_plan(
+        Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, ext, 1, 0, Origin3d::ZERO, Ta::All, layout, ext,
+    )
+    .expect("valid plan");
+    // 8 + (4 * 256) + (256 + 16) = 1304
+    assert!(validate_staged_texture_source_len(1304, 8, 2, &plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(1303, 8, 2, &plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    let one_row = Extent3d { width: 4, height: 1, depth_or_array_layers: 1 };
+    let row_plan = stage_plan(
+        Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, ext, 1, 0, Origin3d::ZERO, Ta::All, layout, one_row,
+    )
+    .expect("valid single-row plan");
+    assert!(validate_staged_texture_source_len(24, 8, 1, &row_plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(23, 8, 1, &row_plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_staged_texture_source_len(usize::MAX, u64::MAX, 1, &row_plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    let huge = StagedTextureWritePlan {
+        src_row_stride: u32::MAX,
+        src_rows_per_img: u32::MAX,
+        height_blocks: u32::MAX,
+        dense_row: u32::MAX,
+        ..plan
+    };
+    assert!(matches!(
+        validate_staged_texture_source_len(usize::MAX, 0, u32::MAX, &huge),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    assert!(validate_staged_texture_source_len(8, 8, 0, &plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(7, 8, 0, &plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn cube_view_defaults_square_face_validation_and_srv_base_layer() {
+    let sq12 = Extent3d { width: 16, height: 16, depth_or_array_layers: 12 };
+    let rect12 = Extent3d { width: 16, height: 8, depth_or_array_layers: 12 };
+    let mk = |dimension, base_array_layer, array_layer_count| TextureViewDescriptor {
+        dimension,
+        base_array_layer,
+        array_layer_count,
+        ..Default::default()
+    };
+
+    // Cube defaults to 6 layers on larger 2D arrays; CubeArray/D2Array default to remaining layers;
+    // D2/D1/D3 default to 1 (matching WebGPU, Vulkan, and Metal).
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 0, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 6, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 2, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::CubeArray), 0, None)).unwrap(), (Tvd::CubeArray, 4, 12));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::CubeArray), 6, None)).unwrap(), (Tvd::CubeArray, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::D2Array), 2, None)).unwrap(), (Tvd::D2Array, 4, 10));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(None, 2, None)).unwrap(), (Tvd::D2Array, 4, 10));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::D2), 2, None)).unwrap(), (Tvd::D2, 4, 1));
+    assert_eq!(resolve_texture_view_range(Td::D1, Extent3d { width: 16, height: 1, depth_or_array_layers: 1 }, 2, 1, &mk(None, 0, None)).unwrap(), (Tvd::D1, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D3, Extent3d { width: 8, height: 8, depth_or_array_layers: 8 }, 2, 1, &mk(None, 0, None)).unwrap(), (Tvd::D3, 2, 1));
+
+    // Reject insufficient remaining layers, invalid explicit counts, non-D2, and non-square faces.
+    for (dim, ext, layers, desc) in [
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 7, None)),
+        (Td::D2, Extent3d { width: 16, height: 16, depth_or_array_layers: 4 }, 4, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 0, Some(12))),
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 0, Some(4))),
+        (Td::D2, sq12, 12, mk(Some(Tvd::CubeArray), 2, None)),
+        (Td::D2, rect12, 12, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D2, rect12, 12, mk(Some(Tvd::CubeArray), 0, None)),
+        (Td::D1, sq12, 6, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D3, sq12, 1, mk(Some(Tvd::Cube), 0, Some(6))),
+    ] {
+        assert!(matches!(
+            resolve_texture_view_range(dim, ext, 4, layers, &desc),
+            Err(Dx12Error::InvalidArgument(_))
+        ));
+    }
+
+    // Cube SRV at base_layer 0 stays TextureCube; nonzero base_layer upgrades to TextureCubeArray
+    // with First2DArrayFace = base_layer and NumCubes = 1 instead of aliasing face 0.
+    let cube0 = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::Cube, 1, 2, 0, 6, 0);
+    assert_eq!(cube0.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBE);
+    let cube6 = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::Cube, 1, 2, 6, 6, 0);
+    assert_eq!(cube6.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+    let cube6_arr = build_cube_array_srv(Tvd::Cube, 1, 2, 6, 6);
+    assert_eq!(
+        (cube6_arr.MostDetailedMip, cube6_arr.MipLevels, cube6_arr.First2DArrayFace, cube6_arr.NumCubes),
+        (1, 2, 6, 1)
+    );
+    assert_eq!(cube6_arr.ResourceMinLODClamp.to_bits(), 0);
+    let carr = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::CubeArray, 0, 3, 6, 12, 0);
+    assert_eq!(carr.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+    let carr_payload = build_cube_array_srv(Tvd::CubeArray, 0, 3, 6, 12);
+    assert_eq!(
+        (carr_payload.MostDetailedMip, carr_payload.MipLevels, carr_payload.First2DArrayFace, carr_payload.NumCubes),
+        (0, 3, 6, 2)
+    );
+    assert_eq!(carr_payload.ResourceMinLODClamp.to_bits(), 0);
+}
+
+#[test]
+fn placed_block_virgin_cursor_tracks_virgin_recycled_and_coalesced_ranges() {
+    let mut block = PlacedBlock::with_heap((), 4096);
+    assert_eq!(block.alloc(512, 512), Some((0..512, false)));
+    assert_eq!(block.alloc(512, 512), Some((512..1024, false)));
+    assert_eq!(block.alloc(512, 512), Some((1024..1536, false)));
+    assert_eq!(block.virgin_cursor, 1536);
+
+    // Reusing a freed interior slot marks it recycled without advancing the cursor.
+    block.free(512..1024);
+    assert_eq!(block.alloc(512, 512), Some((512..1024, true)));
+    assert_eq!(block.virgin_cursor, 1536);
+
+    // Coalescing two freed interior slots keeps the entire hole recycled.
+    block.free(0..512);
+    block.free(512..1024);
+    assert_eq!(block.alloc(768, 256), Some((0..768, true)));
+    assert_eq!(block.alloc(256, 256), Some((768..1024, true)));
+
+    // Advancing strictly past the high-water mark yields a virgin tail range.
+    assert_eq!(block.alloc(512, 512), Some((1536..2048, false)));
+    assert_eq!(block.virgin_cursor, 2048);
+
+    // Coalescing a freed range with the virgin tail marks any overlap recycled and advances cursor.
+    block.free(1024..1536);
+    block.free(1536..2048);
+    assert_eq!(block.alloc(1536, 512), Some((1024..2560, true)));
+    assert_eq!(block.virgin_cursor, 2560);
+
+    // Tail beyond the new high-water mark remains virgin.
+    assert_eq!(block.alloc(512, 512), Some((2560..3072, false)));
+    assert_eq!(block.virgin_cursor, 3072);
+
+    // Full-block drain retains the high-water mark while the block remains live.
+    for range in [0..768, 768..1024, 1024..2560, 2560..3072] {
+        block.free(range);
+    }
+    assert_eq!(block.live_bytes, 0);
+    assert_eq!(block.alloc(512, 512), Some((0..512, true)));
+    assert_eq!(block.alloc(4096, 512), None);
+
+    // Alignment-skipped gap below the high-water mark is conservatively treated as recycled.
+    let mut aligned = PlacedBlock::with_heap((), 4096);
+    assert_eq!(aligned.alloc(256, 512), Some((0..256, false)));
+    assert_eq!(aligned.alloc(256, 1024), Some((1024..1280, false)));
+    assert_eq!(aligned.alloc(256, 256), Some((256..512, true)));
+    assert_eq!(aligned.alloc(256, 256), Some((512..768, true)));
+    assert_eq!(aligned.alloc(256, 1024), Some((2048..2304, false)));
+}
+
+#[test]
+fn can_zero_via_copy_rejects_uncopyable_depth_formats_and_accepts_copyable_ones() {
+    let e64 = Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+    let e6 = Extent3d { width: 6, height: 6, depth_or_array_layers: 1 };
+    for (fmt, raw) in [
+        (Tf::Depth24Plus, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth24Plus, DXGI_FORMAT_D32_FLOAT),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_D24_UNORM_S8_UINT),
+        (Tf::Etc2Rgb8Unorm, DXGI_FORMAT_UNKNOWN),
+    ] {
+        assert!(!can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
+    assert!(!can_zero_via_copy(Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, e64, 1, 4));
+    assert!(!can_zero_via_copy(Tf::NV12, DXGI_FORMAT_NV12, Td::D2, e6, 2, 1));
+    for (fmt, raw) in [
+        (Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (Tf::Rgba8UnormSrgb, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+        (Tf::Bc1RgbaUnorm, DXGI_FORMAT_BC1_TYPELESS),
+        (Tf::Bc7RgbaUnorm, DXGI_FORMAT_BC7_UNORM),
+        (Tf::Depth16Unorm, DXGI_FORMAT_R16_TYPELESS),
+        (Tf::Depth32Float, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth32FloatStencil8, DXGI_FORMAT_R32G8X24_TYPELESS),
+        (Tf::Stencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::NV12, DXGI_FORMAT_NV12),
+        (Tf::P010, DXGI_FORMAT_P010),
+    ] {
+        assert!(can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
+}
+
+#[test]
+fn resolve_texture_view_range_enforces_dimension_compatibility_and_single_layer_views() {
+    let ext1 = Extent3d { width: 16, height: 1, depth_or_array_layers: 1 };
+    let ext1_4 = Extent3d { width: 16, height: 1, depth_or_array_layers: 4 };
+    let sq4 = Extent3d { width: 8, height: 8, depth_or_array_layers: 4 };
+    let ext3 = Extent3d { width: 8, height: 8, depth_or_array_layers: 8 };
+    let mk = |dimension, base_array_layer, array_layer_count| TextureViewDescriptor {
+        dimension,
+        base_array_layer,
+        array_layer_count,
+        ..Default::default()
+    };
+
+    assert_eq!(resolve_texture_view_range(Td::D1, ext1, 2, 1, &mk(Some(Tvd::D1), 0, Some(1))).unwrap(), (Tvd::D1, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq4, 2, 4, &mk(Some(Tvd::D2), 2, Some(1))).unwrap(), (Tvd::D2, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D3, ext3, 2, 1, &mk(Some(Tvd::D3), 0, Some(1))).unwrap(), (Tvd::D3, 2, 1));
+
+    for (dim, ext, layers, desc) in [
+        (Td::D1, ext1, 1, mk(Some(Tvd::D2), 0, Some(1))),
+        (Td::D1, ext1, 1, mk(Some(Tvd::D2Array), 0, Some(1))),
+        (Td::D1, ext1, 1, mk(Some(Tvd::D3), 0, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D1), 0, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D3), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D1), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D2), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D2Array), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::CubeArray), 0, Some(6))),
+        (Td::D3, ext3, 1, mk(None, 1, None)),
+        (Td::D3, ext3, 8, mk(Some(Tvd::D3), 1, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D3), 0, Some(0))),
+        (Td::D3, ext3, 8, mk(Some(Tvd::D3), 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(None, 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 1, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D2), 0, Some(2))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D2), 1, Some(2))),
+    ] {
+        assert!(
+            matches!(resolve_texture_view_range(dim, ext, 2, layers, &desc), Err(Dx12Error::InvalidArgument(_))),
+            "expected InvalidArgument for dim={dim:?} desc={desc:?}"
+        );
+    }
+}
+
+#[test]
+fn unpolled_submitted_buffer_copy_drops_sync_state_without_cycle() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::dx12::{BufferMapState, Dx12Instance};
+    use crate::types::{
+        BufferAsyncError, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
+        DeviceDescriptor, InstanceFlags, MapMode, RequestAdapterOptions,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_buffer_sync_weak_cycle"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let sync_weak = Arc::downgrade(&device.sync);
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    let src = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create src buffer");
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create dst buffer");
+    let staged = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+        .expect("create staged default buffer");
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    queue.write_buffer(&src, 0, &[0xABu8; 64]).expect("stage write_buffer");
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 64).expect("record copy_buffer_to_buffer");
+    queue.submit([enc.finish().expect("finish encoder")]).expect("submit without poll");
+    queue.write_buffer(&src, 0, &[0xCDu8; 64]).expect("stage unsubmitted write_buffer");
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    // Drop device, queue, and src without polling while dst/staged remain alive; Dx12SyncState
+    // must drop synchronously despite retained in-flight and staged buffer handles.
+    drop((device, queue, src));
+    assert_eq!(Weak::strong_count(&sync_weak), 0);
+
+    assert!(matches!(dst.upgrade_sync(), Err(Dx12Error::DeviceLost(_))));
+    let map_res = Arc::new(Mutex::new(None));
+    let map_res_cb = Arc::clone(&map_res);
+    dst.map_async(MapMode::Read, 0..64, move |res| {
+        *map_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*map_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(dst.map_state(), BufferMapState::Unmapped);
+    let submit_map_res = Arc::new(Mutex::new(None));
+    let submit_map_res_cb = Arc::clone(&submit_map_res);
+    dst.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *submit_map_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*submit_map_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert!(staged.unmap().is_ok());
+    assert_eq!(staged.map_state(), BufferMapState::Unmapped);
+    dst.destroy();
+    assert_eq!(dst.map_state(), BufferMapState::Destroyed);
+    drop((dst, staged, instance));
+}
+
+#[test]
+fn pending_map_on_submit_fails_cleanly_when_device_drops_without_submit() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::dx12::{BufferMapState, Dx12Instance};
+    use crate::types::{
+        BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, MapMode,
+        RequestAdapterOptions,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_pending_map_teardown"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let sync_weak = Arc::downgrade(&device.sync);
+
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create readback buffer");
+    let pending_res = Arc::new(Mutex::new(None));
+    let pending_res_cb = Arc::clone(&pending_res);
+    buf.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *pending_res_cb.lock().unwrap() = Some(res);
+    });
+    assert!(matches!(buf.map_state(), BufferMapState::PendingMap { .. }));
+    assert!(pending_res.lock().unwrap().is_none());
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    // Drop device and queue with no subsequent submission; teardown must drop Dx12SyncState and
+    // fail the unsubmitted map callback instead of leaving `buf` stuck in `PendingMap`.
+    drop((device, queue));
+    assert_eq!(Weak::strong_count(&sync_weak), 0);
+    assert_eq!(*pending_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(buf.map_state(), BufferMapState::Unmapped);
+
+    let after_res = Arc::new(Mutex::new(None));
+    let after_res_cb = Arc::clone(&after_res);
+    buf.map_async(MapMode::Read, 0..64, move |res| {
+        *after_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*after_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(buf.map_state(), BufferMapState::Unmapped);
+    drop((buf, instance));
 }

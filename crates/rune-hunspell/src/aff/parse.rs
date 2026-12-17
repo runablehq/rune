@@ -11,19 +11,27 @@ use super::AffixRule;
 use super::AffixTable;
 use super::BreakAnchor;
 use super::BreakRule;
+use super::CompoundAtom;
+use super::CompoundQuant;
+use super::CompoundRuleTable;
 use super::ConvRule;
 use super::ConvTable;
 use super::DEFAULT_COMPOUND_MIN;
+use super::DEFAULT_MAX_DIFF;
+use super::DEFAULT_MAX_NGRAM_SUGS;
 use super::RepRule;
 use super::SpecialFlags;
 use super::parse_ignore_chars;
 use super::push_default_breaks;
-use super::strip_affix_adds;
+use super::strip_affix_ignores;
 use crate::condition::ConditionPool;
 use crate::error::HunspellError;
 use crate::error::MAX_AFFIX_RULES;
 use crate::error::MAX_ARENA_BYTES;
 use crate::error::MAX_BREAK_RULES;
+use crate::error::MAX_COMPOUND_ATOMS_PER_RULE;
+use crate::error::MAX_COMPOUND_RULE_ATOMS;
+use crate::error::MAX_COMPOUND_RULES;
 use crate::error::MAX_CONV_RULES;
 use crate::error::MAX_MAP_GROUPS;
 use crate::error::MAX_REP_RULES;
@@ -47,6 +55,7 @@ enum BlockState {
 enum TableKind {
     Af,
     Break,
+    CompoundRule,
     Iconv,
     Oconv,
     Rep,
@@ -58,6 +67,7 @@ impl TableKind {
         match self {
             Self::Af => "AF",
             Self::Break => "BREAK",
+            Self::CompoundRule => "COMPOUNDRULE",
             Self::Iconv => "ICONV",
             Self::Oconv => "OCONV",
             Self::Rep => "REP",
@@ -75,6 +85,12 @@ struct AffBuilder {
     wordchars: Box<str>,
     special: SpecialFlags,
     compound_min: usize,
+    compound_rule_atoms: Vec<CompoundAtom>,
+    compound_rules: Vec<(u32, u16)>,
+    max_ngram_sugs: usize,
+    max_diff: u8,
+    only_max_diff: bool,
+    no_split_sugs: bool,
     fullstrip: bool,
     has_pfx_cont: bool,
     has_sfx_cont: bool,
@@ -102,6 +118,12 @@ impl AffBuilder {
             wordchars: Box::from(""),
             special: SpecialFlags::default(),
             compound_min: DEFAULT_COMPOUND_MIN,
+            compound_rule_atoms: Vec::new(),
+            compound_rules: Vec::new(),
+            max_ngram_sugs: DEFAULT_MAX_NGRAM_SUGS,
+            max_diff: DEFAULT_MAX_DIFF,
+            only_max_diff: false,
+            no_split_sugs: false,
             fullstrip: false,
             has_pfx_cont: false,
             has_sfx_cont: false,
@@ -147,8 +169,10 @@ impl AffBuilder {
             push_default_breaks(&mut self.breaks);
         }
         if !self.ignore_chars.is_empty() {
-            strip_affix_adds(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
-            strip_affix_adds(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
+            strip_affix_ignores(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
+            strip_affix_ignores(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
+            self.conditions.strip_ignores(&mut self.prefixes, &self.ignore_chars);
+            self.conditions.strip_ignores(&mut self.suffixes, &self.ignore_chars);
         }
         self.conditions.shrink_to_fit();
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
@@ -162,6 +186,14 @@ impl AffBuilder {
             wordchars: self.wordchars,
             special: self.special,
             compound_min: self.compound_min,
+            compound_rules: CompoundRuleTable::from_parts(
+                self.compound_rule_atoms,
+                self.compound_rules,
+            ),
+            max_ngram_sugs: self.max_ngram_sugs,
+            max_diff: self.max_diff,
+            only_max_diff: self.only_max_diff,
+            no_split_sugs: self.no_split_sugs,
             fullstrip: self.fullstrip,
             has_pfx_cont: self.has_pfx_cont,
             has_sfx_cont: self.has_sfx_cont,
@@ -261,6 +293,13 @@ fn try_consume_block(
             if entry_flag != flag {
                 return Ok(None);
             }
+            let mut peek = parts.clone();
+            if matches!(peek.next(), Some("Y" | "y" | "N" | "n"))
+                && peek.next().is_some_and(is_ascii_usize)
+                && peek.next().is_none_or(|tok| tok.starts_with('#'))
+            {
+                return Ok(None);
+            }
             parse_affix_entry(is_prefix, flag, cross, &mut parts, line, b, pool, flag_index)?;
             Ok(Some(step_remaining(remaining, |r| BlockState::Affix {
                 is_prefix,
@@ -272,6 +311,12 @@ fn try_consume_block(
         BlockState::Table { kind, remaining } => {
             if kw != kind.keyword() {
                 return Ok(None);
+            }
+            if matches!(kind, TableKind::Iconv | TableKind::Oconv | TableKind::Rep) {
+                let mut peek = parts.clone();
+                if peek.next().is_some_and(is_ascii_usize) && peek.next().is_none() {
+                    return Ok(None);
+                }
             }
             match kind {
                 TableKind::Af => {
@@ -286,6 +331,17 @@ fn try_consume_block(
                         }
                         b.breaks.push(rule);
                     }
+                }
+                TableKind::CompoundRule => {
+                    let raw = parts.next().ok_or(HunspellError::InvalidDirective { line })?;
+                    push_compound_rule(
+                        &mut b.compound_rule_atoms,
+                        &mut b.compound_rules,
+                        b.flag_mode,
+                        raw,
+                        line,
+                        &mut b.flag_buf,
+                    )?;
                 }
                 TableKind::Iconv => push_conv(&mut b.iconv, &mut parts, line)?,
                 TableKind::Oconv => push_conv(&mut b.oconv, &mut parts, line)?,
@@ -401,8 +457,12 @@ fn parse_directive(
         "COMPOUNDMIDDLE" => b.special.compound_middle = Some(b.single_flag(parts.next(), line)?),
         "COMPOUNDEND" => b.special.compound_end = Some(b.single_flag(parts.next(), line)?),
         "COMPOUNDMIN" => b.compound_min = parse_usize(parts.next(), line)?.max(1),
+        "MAXNGRAMSUGS" => b.max_ngram_sugs = parse_usize(parts.next(), line)?,
+        "MAXDIFF" => b.max_diff = parse_usize(parts.next(), line)?.min(10) as u8,
+        "ONLYMAXDIFF" => b.only_max_diff = true,
+        "NOSPLITSUGS" => b.no_split_sugs = true,
         "FULLSTRIP" => b.fullstrip = true,
-        "AF" | "BREAK" | "ICONV" | "OCONV" | "REP" | "MAP" => {
+        "AF" | "BREAK" | "COMPOUNDRULE" | "ICONV" | "OCONV" | "REP" | "MAP" => {
             let kind = match kw {
                 "AF" => TableKind::Af,
                 "BREAK" => {
@@ -410,6 +470,7 @@ fn parse_directive(
                     b.breaks.clear();
                     TableKind::Break
                 }
+                "COMPOUNDRULE" => TableKind::CompoundRule,
                 "ICONV" => TableKind::Iconv,
                 "OCONV" => TableKind::Oconv,
                 "REP" => TableKind::Rep,
@@ -455,6 +516,11 @@ fn step_remaining(remaining: usize, make: impl FnOnce(usize) -> BlockState) -> B
     } else {
         make(remaining - 1)
     }
+}
+
+#[inline]
+fn is_ascii_usize(tok: &str) -> bool {
+    !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) && tok.parse::<usize>().is_ok()
 }
 
 fn parse_usize(token: Option<&str>, line: usize) -> Result<usize, HunspellError> {
@@ -585,4 +651,76 @@ fn parse_map_group(raw: &str, line: usize) -> Result<Box<[Box<str>]>, HunspellEr
         }
     }
     Ok(items.into_boxed_slice())
+}
+
+#[inline]
+fn is_compound_meta(ch: char) -> bool {
+    matches!(ch, '(' | ')' | '*' | '?')
+}
+
+fn push_compound_rule(
+    atoms: &mut Vec<CompoundAtom>,
+    rules: &mut Vec<(u32, u16)>,
+    mode: FlagMode,
+    raw: &str,
+    line: usize,
+    scratch: &mut Vec<Flag>,
+) -> Result<(), HunspellError> {
+    if rules.len() >= MAX_COMPOUND_RULES {
+        return Err(HunspellError::LimitExceeded);
+    }
+    let start = atoms.len();
+    let mut rest = raw;
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        if count >= MAX_COMPOUND_ATOMS_PER_RULE || atoms.len() >= MAX_COMPOUND_RULE_ATOMS {
+            return Err(HunspellError::LimitExceeded);
+        }
+        let (flag, after_flag) = if let Some(inner_and_rest) = rest.strip_prefix('(') {
+            let (inner, after) = inner_and_rest
+                .split_once(')')
+                .ok_or(HunspellError::InvalidDirective { line })?;
+            let flag = decode_single_flag(mode, inner, line, scratch)?;
+            (flag, after)
+        } else {
+            let mut chars = rest.chars();
+            let first = chars.next().ok_or(HunspellError::InvalidDirective { line })?;
+            if is_compound_meta(first) {
+                return Err(HunspellError::InvalidDirective { line });
+            }
+            match mode {
+                FlagMode::Short | FlagMode::Utf8 => {
+                    let (tok, after) = rest.split_at(first.len_utf8());
+                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    (flag, after)
+                }
+                FlagMode::Long => {
+                    let second = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
+                    if is_compound_meta(second) {
+                        return Err(HunspellError::InvalidDirective { line });
+                    }
+                    let (tok, after) = rest.split_at(first.len_utf8() + second.len_utf8());
+                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    (flag, after)
+                }
+                FlagMode::Num => return Err(HunspellError::InvalidFlag { line }),
+            }
+        };
+        let (quant, next_rest) = if let Some(after) = after_flag.strip_prefix('*') {
+            (CompoundQuant::ZeroOrMore, after)
+        } else if let Some(after) = after_flag.strip_prefix('?') {
+            (CompoundQuant::ZeroOrOne, after)
+        } else {
+            (CompoundQuant::One, after_flag)
+        };
+        atoms.push(CompoundAtom { flag, quant });
+        count += 1;
+        rest = next_rest;
+    }
+    if count > 0 {
+        let offset = u32::try_from(start).map_err(|_| HunspellError::LimitExceeded)?;
+        let len = u16::try_from(count).map_err(|_| HunspellError::LimitExceeded)?;
+        rules.push((offset, len));
+    }
+    Ok(())
 }

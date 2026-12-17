@@ -14,6 +14,7 @@ use crate::util::is_ascii_ws;
 #[derive(Default)]
 pub(super) struct FailCache {
     pub(super) no_angle_close: usize,
+    pub(super) no_link_angle_close: usize,
     pub(super) no_comment_close: usize,
     pub(super) no_pi_close: usize,
     pub(super) no_cdata_close: usize,
@@ -286,8 +287,10 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
     ) {
         TagScan::Matched(len) => Some(start + len),
         TagScan::NoMatch => None,
-        TagScan::EofAngle => {
-            cache.no_angle_close = bytes.len();
+        TagScan::EofAngle { saw_gt_in_quote } => {
+            if !saw_gt_in_quote {
+                cache.no_angle_close = bytes.len();
+            }
             None
         }
         TagScan::EofSingleQuote => {

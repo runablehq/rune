@@ -9,10 +9,13 @@ use crate::color::{OutputFormat, UpsampleFilter, convert_row};
 use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed, try_alloc_zeroed_i16};
 use crate::huffman::{BitReader, HuffmanTable, lookup_table};
 use crate::idct::{idct_8x8, idct_dc_only};
-use crate::info::{Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader};
+use crate::info::{
+    ColorSpace, Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader, infer_color_space,
+};
 use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
 use crate::render::{
-    StripBuffers, idct_mcu_row_from_coeffs, render_coeffs_general, run_rolling_strips,
+    StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs, render_coeffs_general,
+    run_rolling_strips,
 };
 use crate::scan::{RestartState, decode_block_sequential, decode_scan_into_coeffs};
 
@@ -165,7 +168,7 @@ fn prepare_decode(
     limits: DecodeLimits,
     format: OutputFormat,
     collect_metadata: bool,
-) -> Result<(DecoderState, JpegInfo, ScanHeader, usize, usize), JpegError> {
+) -> Result<(DecoderState, ColorSpace, ScanHeader, usize, usize), JpegError> {
     let mut pos = consume_soi(bytes)?;
     let mut state = DecoderState::new(limits, collect_metadata);
     let (first_scan, data_start) = match parse_until_scan(bytes, &mut pos, None, &mut state)? {
@@ -180,9 +183,28 @@ fn prepare_decode(
     if limits.max_scans == 0 {
         return Err(JpegError::TooManyScans { max: 0 });
     }
-    let info = state.build_info(bytes)?;
-    let out_len = limits.check_image_bytes(info.width, info.height, format.channels(info.color_space))?;
-    Ok((state, info, first_scan, data_start, out_len))
+    let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
+    let color_space = infer_color_space(&frame, state.jfif.is_some(), state.adobe_transform);
+    let out_len =
+        limits.check_image_bytes(frame.width, frame.height, format.channels(color_space))?;
+    Ok((state, color_space, first_scan, data_start, out_len))
+}
+
+enum PixelDst<'a> {
+    Alloc { out_len: usize, max_bytes: usize, slot: &'a mut Vec<u8> },
+    Borrowed(&'a mut [u8]),
+}
+
+impl<'a> PixelDst<'a> {
+    fn into_slice(self) -> Result<&'a mut [u8], JpegError> {
+        match self {
+            Self::Alloc { out_len, max_bytes, slot } => {
+                *slot = try_alloc_zeroed(out_len, max_bytes)?;
+                Ok(slot.as_mut_slice())
+            }
+            Self::Borrowed(dst) => Ok(dst),
+        }
+    }
 }
 
 fn decode_alloc(
@@ -190,10 +212,15 @@ fn decode_alloc(
     options: DecodeOptions,
     format: OutputFormat,
 ) -> Result<DecodedJpeg, JpegError> {
-    let (mut state, info, first_scan, data_start, out_len) =
+    let (mut state, color_space, first_scan, data_start, out_len) =
         prepare_decode(bytes, options.limits, format, true)?;
-    let mut pixels = try_alloc_zeroed(out_len, options.limits.max_bytes)?;
-    decode_body(bytes, &mut state, first_scan, data_start, &info, format, options, &mut pixels)?;
+    let mut pixels = Vec::new();
+    let target =
+        PixelDst::Alloc { out_len, max_bytes: options.limits.max_bytes, slot: &mut pixels };
+    decode_body(bytes, &mut state, first_scan, data_start, color_space, format, options, target)?;
+    let mut info = state.build_info(bytes)?;
+    // Keep the color space used to convert `pixels` if trailing APP0/APP14 appeared after SOS.
+    info.color_space = color_space;
     Ok(DecodedJpeg { info, pixels })
 }
 
@@ -203,12 +230,25 @@ fn decode_into(
     format: OutputFormat,
     dst: &mut [u8],
 ) -> Result<JpegInfo, JpegError> {
-    let (mut state, info, first_scan, data_start, out_len) =
+    let (mut state, color_space, first_scan, data_start, out_len) =
         prepare_decode(bytes, options.limits, format, false)?;
     if dst.len() != out_len {
         return Err(JpegError::InvalidBufferLength { expected: out_len, actual: dst.len() });
     }
-    decode_body(bytes, &mut state, first_scan, data_start, &info, format, options, dst)?;
+    decode_body(
+        bytes,
+        &mut state,
+        first_scan,
+        data_start,
+        color_space,
+        format,
+        options,
+        PixelDst::Borrowed(dst),
+    )?;
+    // `collect_metadata` is `false` and `state.frame` is already validated, so `build_info`
+    // performs no allocations and cannot fail after `dst` is written.
+    let mut info = state.build_info(bytes)?;
+    info.color_space = color_space;
     Ok(info)
 }
 
@@ -217,10 +257,10 @@ fn decode_body(
     state: &mut DecoderState,
     first_scan: ScanHeader,
     data_start: usize,
-    info: &JpegInfo,
+    color_space: ColorSpace,
     format: OutputFormat,
     options: DecodeOptions,
-    dst: &mut [u8],
+    target: PixelDst<'_>,
 ) -> Result<(), JpegError> {
     let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
     let single_scan_seq = frame.encoding != Encoding::Progressive
@@ -234,6 +274,8 @@ fn decode_body(
     // regardless of the component's sampling factors.
     if single_scan_seq && (frame.num_components == 1 || (frame.max_h == 1 && frame.max_v == 1)) {
         let quants = collect_quants(&frame, &state.quant)?;
+        check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
+        let dst = target.into_slice()?;
         let (next_marker, pos) = decode_sequential_1x1(
             bytes,
             data_start,
@@ -243,7 +285,7 @@ fn decode_body(
             &state.dc_huff,
             &state.ac_huff,
             state.restart_interval,
-            info,
+            color_space,
             format,
             dst,
         )?;
@@ -252,6 +294,9 @@ fn decode_body(
 
     if single_scan_seq && frame.has_uniform_divisors() {
         let quants = collect_quants(&frame, &state.quant)?;
+        check_strip_pool_bytes(&frame, options.upsample, options.limits)?;
+        check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
+        let dst = target.into_slice()?;
         let mut br = BitReader::new(bytes, data_start);
         let mut dc_preds = [0i32; MAX_COMPONENTS];
         let mut eob_run = 0u32;
@@ -260,7 +305,7 @@ fn decode_body(
         let mut seen = 0usize;
         run_rolling_strips(
             &frame,
-            info.color_space,
+            color_space,
             format,
             options.upsample,
             options.limits,
@@ -286,7 +331,77 @@ fn decode_body(
         return expect_eoi(bytes, pos, next_marker, state, options.limits.max_scans);
     }
 
-    decode_buffered(bytes, state, first_scan, data_start, &frame, info, format, options, dst)
+    let (coeffs, quants) =
+        decode_buffered(bytes, state, first_scan, data_start, &frame, options.limits)?;
+    let dst = target.into_slice()?;
+    if frame.has_uniform_divisors() {
+        run_rolling_strips(
+            &frame,
+            color_space,
+            format,
+            options.upsample,
+            options.limits,
+            dst,
+            |my, strip| {
+                idct_mcu_row_from_coeffs(&frame, &coeffs, &quants, my, strip);
+                Ok(())
+            },
+        )
+    } else {
+        render_coeffs_general(
+            &frame,
+            &coeffs,
+            &quants,
+            color_space,
+            format,
+            options.upsample,
+            options.limits,
+            dst,
+        )
+    }
+}
+
+/// Checks that enough bytes remain after `data_start` (excluding the mandatory 2-byte `EOI`
+/// marker) to hold the minimum entropy bit count for `scan`.
+fn check_min_scan_bytes(
+    bytes: &[u8],
+    data_start: usize,
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+) -> Result<(), JpegError> {
+    let rem_bytes = bytes
+        .len()
+        .checked_sub(data_start)
+        .and_then(|n| n.checked_sub(2))
+        .ok_or(JpegError::UnexpectedEof)?;
+
+    let blocks = if scan.num_components == 1 {
+        let (bx, by) = frame.comp_blocks(scan.components[0].comp_idx);
+        (bx as u64) * (by as u64)
+    } else {
+        let mut mcu_blocks = 0u64;
+        for si in 0..scan.num_components {
+            let c = frame.components[scan.components[si].comp_idx];
+            mcu_blocks += u64::from(c.h_samp) * u64::from(c.v_samp);
+        }
+        (frame.mcus_x as u64) * (frame.mcus_y as u64) * mcu_blocks
+    };
+
+    // Each sequential block consumes at least one DC and one AC Huffman code (>= 2 bits); each
+    // progressive DC block consumes at least 1 bit; each progressive AC Huffman symbol can span
+    // at most 32,767 blocks via EOB14.
+    let min_bits = if frame.encoding != Encoding::Progressive {
+        blocks.saturating_mul(2)
+    } else if scan.ss == 0 {
+        blocks
+    } else {
+        blocks.div_ceil(32_767)
+    };
+
+    if (rem_bytes as u64) < min_bits.div_ceil(8) {
+        return Err(JpegError::UnexpectedEof);
+    }
+    Ok(())
 }
 
 fn collect_quants(
@@ -313,13 +428,13 @@ fn decode_sequential_1x1(
     dc_huff: &[Vec<HuffmanTable>; 4],
     ac_huff: &[Vec<HuffmanTable>; 4],
     restart_interval: u16,
-    info: &JpegInfo,
+    color_space: ColorSpace,
     format: OutputFormat,
     dst: &mut [u8],
 ) -> Result<(Option<u8>, usize), JpegError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let bpp = format.channels(info.color_space);
+    let bpp = format.channels(color_space);
     let row_stride = w * bpp;
     let blocks_x = w.div_ceil(8);
     let blocks_y = h.div_ceil(8);
@@ -367,7 +482,7 @@ fn decode_sequential_1x1(
                 ];
                 let dst_off = (y0 + r) * row_stride + x0 * bpp;
                 convert_row(
-                    info.color_space,
+                    color_space,
                     format,
                     &planes,
                     cols,
@@ -432,6 +547,8 @@ fn decode_mcu_row_into_strip(
     Ok(())
 }
 
+type DecodedCoeffs = ([Vec<i16>; MAX_COMPONENTS], [[u16; 64]; MAX_COMPONENTS]);
+
 /// Full coefficient-buffer path for progressive (`SOF2`), non-interleaved multi-scan sequential,
 /// and non-uniform-divisor sampling factors (e.g. `3:2`).
 fn decode_buffered(
@@ -440,12 +557,9 @@ fn decode_buffered(
     first_scan: ScanHeader,
     first_data_start: usize,
     frame: &FrameHeader,
-    info: &JpegInfo,
-    format: OutputFormat,
-    options: DecodeOptions,
-    dst: &mut [u8],
-) -> Result<(), JpegError> {
-    let oom = || JpegError::MemoryLimitExceeded { needed: None, max: options.limits.max_bytes };
+    limits: DecodeLimits,
+) -> Result<DecodedCoeffs, JpegError> {
+    let oom = || JpegError::MemoryLimitExceeded { needed: None, max: limits.max_bytes };
     let mut total_coeff_bytes = 0u64;
     let mut comp_lens = [0usize; MAX_COMPONENTS];
     for i in 0..frame.num_components {
@@ -455,9 +569,9 @@ fn decode_buffered(
             .and_then(|n| n.checked_mul(64 * 2))
             .ok_or_else(oom)?;
         total_coeff_bytes = total_coeff_bytes.checked_add(nbytes).ok_or_else(oom)?;
-        comp_lens[i] = options.limits.check_bytes(nbytes)? / 2;
+        comp_lens[i] = limits.check_bytes(nbytes)? / 2;
     }
-    options.limits.check_bytes(total_coeff_bytes)?;
+    limits.check_bytes(total_coeff_bytes)?;
 
     let mut snapped_quants: [Option<[u16; 64]>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
     let mut coeff_al: [[Option<u8>; 64]; MAX_COMPONENTS] = [[None; 64]; MAX_COMPONENTS];
@@ -465,10 +579,11 @@ fn decode_buffered(
     validate_and_snapshot_scan(
         frame, &first_scan, &state.quant, &mut snapped_quants, &mut coeff_al, &mut scanned_mask,
     )?;
+    check_min_scan_bytes(bytes, first_data_start, frame, &first_scan)?;
 
     let mut coeffs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for i in 0..frame.num_components {
-        coeffs[i] = try_alloc_zeroed_i16(comp_lens[i], options.limits.max_bytes)?;
+        coeffs[i] = try_alloc_zeroed_i16(comp_lens[i], limits.max_bytes)?;
     }
 
     let mut scan = first_scan;
@@ -489,12 +604,13 @@ fn decode_buffered(
         match parse_until_scan(bytes, &mut pos, next_marker, state)? {
             NextSection::Scan { header, data_start: next_start } => {
                 scan_count = scan_count.saturating_add(1);
-                if scan_count > options.limits.max_scans {
-                    return Err(JpegError::TooManyScans { max: options.limits.max_scans });
+                if scan_count > limits.max_scans {
+                    return Err(JpegError::TooManyScans { max: limits.max_scans });
                 }
                 validate_and_snapshot_scan(
                     frame, &header, &state.quant, &mut snapped_quants, &mut coeff_al, &mut scanned_mask,
                 )?;
+                check_min_scan_bytes(bytes, next_start, frame, &header)?;
                 scan = header;
                 data_start = next_start;
             }
@@ -510,31 +626,7 @@ fn decode_buffered(
     for i in 0..frame.num_components {
         quants[i] = snapped_quants[i].ok_or(JpegError::MissingScanData)?;
     }
-    if frame.has_uniform_divisors() {
-        run_rolling_strips(
-            frame,
-            info.color_space,
-            format,
-            options.upsample,
-            options.limits,
-            dst,
-            |my, strip| {
-                idct_mcu_row_from_coeffs(frame, &coeffs, &quants, my, strip);
-                Ok(())
-            },
-        )
-    } else {
-        render_coeffs_general(
-            frame,
-            &coeffs,
-            &quants,
-            info.color_space,
-            format,
-            options.upsample,
-            options.limits,
-            dst,
-        )
-    }
+    Ok((coeffs, quants))
 }
 
 fn expect_eoi(

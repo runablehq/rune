@@ -3,9 +3,6 @@ use std::sync::Arc;
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::FontCollection as Collection;
 use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
-use skrifa::raw::TableProvider as _;
-use skrifa::raw::tables::head::MacStyle;
-
 use super::{
     FaceWeights, ProbedTarget, probe_faces, probe_single_face_override, register_blob_with,
 };
@@ -16,7 +13,7 @@ const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.tt
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 const GEIST: &[u8] = include_bytes!("../../../../www/public/fonts/geist.ttf");
 
-/// Reference oracle matching the pre-skrifa `Collection::register_fonts` probing path.
+/// Reference oracle matching the `Collection::register_fonts` probing path.
 fn probe_via_collection(
     blob: &Blob,
     faces: &[FaceWeights],
@@ -188,7 +185,7 @@ fn probe_faces_handles_multi_face_ttc_without_applying_single_face_override() {
     ];
 
     let expected = probe_via_collection(&blob, &overrides).expect("TTC must probe cleanly");
-    let actual = probe_faces(&blob, &overrides).expect("skrifa probe_faces must parse TTC");
+    let actual = probe_faces(&blob, &overrides).expect("probe_faces must parse TTC");
     assert_eq!(actual.1, None, "multi-face TTC must never apply a single-face override");
     assert_eq!(actual.0.len(), 2, "TTC must report both faces");
     assert_eq!(actual, expected);
@@ -222,13 +219,13 @@ fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
     assert_eq!(targets[0].3, FontWeight::default());
 
     // 2. Missing OS/2 with BOLD | ITALIC in head.macStyle -> weight 700, Italic style.
-    let bold_italic_bits = (MacStyle::BOLD | MacStyle::ITALIC).bits();
+    let bold_italic_bits: u16 = 0x0001 | 0x0002;
     let head_bi = rewrite_sfnt(INTER_REG, Some(b"OS/2"), Some(bold_italic_bits));
-    let parsed_head = skrifa::raw::FontRef::from_index(&head_bi, 0)
+    let parsed_head = rune_font::FontRef::from_index(&head_bi, 0)
         .expect("patched font parses")
         .head()
         .expect("head present");
-    assert_eq!(parsed_head.mac_style(), MacStyle::BOLD | MacStyle::ITALIC);
+    assert_eq!(parsed_head.mac_style, bold_italic_bits);
     let head_bi_blob = Blob::from_vec(head_bi);
     let overrides = [FaceWeights { family: "Inter", weight: 700.0, range: (600.0, 900.0) }];
     assert_eq!(probe_faces(&head_bi_blob, &overrides), probe_via_collection(&head_bi_blob, &overrides));
@@ -257,9 +254,9 @@ fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
 fn warm_fonts_caches_custom_font_slice_for_reuse() {
     static CUSTOM_WARM_SLICE: [&[u8]; 1] = [PLEX];
     super::warm_fonts(&CUSTOM_WARM_SLICE);
-    let first = crate::system::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
+    let first = super::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
         .expect("custom font slice cached after warm_fonts");
-    let second = crate::system::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
+    let second = super::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
         .expect("subsequent lookup hits same cached store");
     assert!(Arc::ptr_eq(&first, &second), "warm_fonts must populate the shared OnceLock store");
 }
@@ -271,7 +268,7 @@ fn warm_fonts_caches_custom_font_slice_for_reuse() {
 #[test]
 fn warm_default_fonts_initializes_regular_only_without_eager_heavy_weights() {
     use crate::fonts::default_fonts::BundledInterMask;
-    let fresh = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let fresh = super::shared_fonts::SharedDefaultFonts::new();
     super::warm_default_fonts_store(&fresh);
     let mask = fresh.bundled_inter_mask();
     assert_eq!(
@@ -311,7 +308,7 @@ fn lazy_bundled_inter_honors_weight_overrides_below_400_on_cold_query() {
         weight: 500.0,
         range: (300.0, 300.0),
     }];
-    let shared = crate::system::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
+    let shared = super::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
         &[],
         &OVERRIDE_MEDIUM_TO_300,
     );

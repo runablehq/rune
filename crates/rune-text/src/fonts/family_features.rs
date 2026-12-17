@@ -10,27 +10,36 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
+use rune_core::tok::Family;
+use rune_font::{FontRef, name_id};
+use rune_text_types::engine_types::Feature as FontFeature;
+use rune_text_types::is_hidden_size;
+use rune_text_types::span::map::SpanMap;
+use rune_text_types::span::{SpanStyle, parse_css_features};
+
 use super::blob::BlobBytes;
 use super::collection::FontCollection as Collection;
-use crate::engine::Feature as FontFeature;
-use rune_core::tok::Family;
-use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
-
+use super::families::measure_scope;
+use crate::TextSystem;
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
-use crate::layout::hash::KeyHasher;
-use crate::layout::span::{LIGATURES_OFF, parse_css_features, push_feature};
-use crate::layout::span_map::SpanMap;
-use crate::{SpanStyle, TextSystem, measure};
 
-/// Canonical per-font-family OpenType feature map: lowercase family name -> deduplicated
-/// `(4-byte tag, value)` list.
-#[doc(hidden)]
-pub type FamilyFeatureMap = BTreeMap<String, Vec<([u8; 4], u16)>>;
+pub use rune_text_types::font_types::{
+    FamilyFeatureMap, build_family_feature_map, normalize_family_feature_key,
+    normalize_feature_list,
+};
+pub(crate) use rune_text_types::font_types::family_features_map_hash;
+
+/// Static OpenType ligature-disable slice for monospace code spans and styles (matches
+/// `crate::layout::span::LIGATURES_OFF` so `fonts/` stays independent of `layout/`).
+const LIGATURES_OFF: [FontFeature; 4] = [
+    FontFeature::new(*b"liga", 0),
+    FontFeature::new(*b"clig", 0),
+    FontFeature::new(*b"calt", 0),
+    FontFeature::new(*b"dlig", 0),
+];
 
 /// Maximum cached `(blob_id, face_index)` -> family defaults entries per `TextSystem`.
 const MAX_BLOB_CACHE: usize = 512;
@@ -41,73 +50,6 @@ pub(crate) struct FamilyFeatureOverride {
     pub(crate) range: Range<usize>,
     pub(crate) features: Vec<FontFeature>,
     pub(crate) is_mono: bool,
-}
-
-/// Normalizes a font family name for per-family feature lookup: trims whitespace, strips matching
-/// single or double CSS quotes, and folds to Unicode lowercase. Returns `None` for empty names.
-#[doc(hidden)]
-pub fn normalize_family_feature_key(family: &str) -> Option<String> {
-    let mut s = family.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s = s[1..s.len() - 1].trim();
-    }
-    if s.is_empty() {
-        return None;
-    }
-    Some(to_lowercase_owned(s))
-}
-
-/// Deduplicates `(tag, value)` pairs with later values winning on identical 4-byte tags.
-#[doc(hidden)]
-pub fn normalize_feature_list(
-    features: impl IntoIterator<Item = ([u8; 4], u16)>,
-) -> Vec<([u8; 4], u16)> {
-    let mut out = Vec::new();
-    for (tag, value) in features {
-        push_feature(&mut out, tag, value);
-    }
-    out
-}
-
-/// Builds a normalized [`FamilyFeatureMap`] from `(family, css_features)` pairs. Entries with an
-/// empty family name or empty parsed CSS feature list remove any earlier entry for that family.
-#[doc(hidden)]
-pub fn build_family_feature_map<F, C>(entries: impl IntoIterator<Item = (F, C)>) -> FamilyFeatureMap
-where
-    F: AsRef<str>,
-    C: AsRef<str>,
-{
-    let mut map = FamilyFeatureMap::new();
-    for (family, css) in entries {
-        let Some(key) = normalize_family_feature_key(family.as_ref()) else {
-            continue;
-        };
-        let feats = parse_css_features(css.as_ref());
-        if feats.is_empty() {
-            map.remove(&key);
-        } else {
-            map.insert(key, feats);
-        }
-    }
-    map
-}
-
-/// Deterministic 64-bit hash of `map`, returning `0` iff `map` is empty so empty maps keep
-/// plain cache keys bit-identical with zero overhead.
-pub(crate) fn family_features_map_hash(map: &FamilyFeatureMap) -> u64 {
-    if map.is_empty() {
-        return 0;
-    }
-    let mut h = KeyHasher::default();
-    0x6661_6d66_6561_7401u64.hash(&mut h);
-    for (family, feats) in map {
-        family.hash(&mut h);
-        feats.hash(&mut h);
-    }
-    let v = h.finish();
-    if v == 0 { 1 } else { v }
 }
 
 #[derive(Default)]
@@ -190,7 +132,7 @@ pub fn choose_family_feature_list(family: &str, features: &[([u8; 4], u16)]) {
         }
     });
     if let Some(map) = updated {
-        measure::note_family_features(&map);
+        measure_scope::note_family_features(&map);
     }
 }
 
@@ -208,7 +150,7 @@ pub fn choose_all_family_features(map: FamilyFeatureMap) {
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
-        measure::note_family_features(&map);
+        measure_scope::note_family_features(&map);
     }
 }
 
@@ -319,9 +261,10 @@ fn resolve_face_family_features(
         return None;
     }
     let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
-    let ids = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::WWS_FAMILY_NAME, StringId::FAMILY_NAME];
+    let names = face.name().ok()?;
+    let ids = [name_id::TYPO_FAMILY, name_id::WWS_FAMILY, name_id::FAMILY];
     for id in ids {
-        if let Some(name) = face.localized_strings(id).english_or_first() {
+        if let Some(name) = names.localized_strings(id).english_or_first() {
             let s = name.to_string();
             let trimmed = s.trim();
             if !trimmed.is_empty()
@@ -332,7 +275,7 @@ fn resolve_face_family_features(
         }
     }
     for id in ids {
-        for name in face.localized_strings(id) {
+        for name in names.localized_strings(id) {
             let s = name.to_string();
             let trimmed = s.trim();
             if !trimmed.is_empty()
@@ -347,7 +290,7 @@ fn resolve_face_family_features(
         if resolved.as_ref() != reg_key.as_str() {
             let canon = to_lowercase_owned(resolved.as_ref().trim());
             for id in ids {
-                if let Some(name) = face.localized_strings(id).english_or_first()
+                if let Some(name) = names.localized_strings(id).english_or_first()
                     && to_lowercase_owned(name.to_string().trim()) == canon
                 {
                     return Some(Rc::from(feats.as_slice()));
@@ -428,7 +371,7 @@ impl TextSystem {
         }
         self.family_features_hash = family_features_map_hash(&self.family_features);
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -450,7 +393,7 @@ impl TextSystem {
         self.family_features.clear();
         self.family_features_hash = 0;
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -470,7 +413,7 @@ impl TextSystem {
         self.family_features = next;
         self.family_features_hash = family_features_map_hash(&self.family_features);
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -492,7 +435,7 @@ impl TextSystem {
     }
 
     /// Updates this text system's per-family feature map without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_family_features(&mut self, map: &FamilyFeatureMap) {
         if self.family_features == *map {
             return;
@@ -631,7 +574,7 @@ impl TextSystem {
         for line in layout.lines() {
             for run in line.runs() {
                 let range = run.text_range();
-                if range.is_empty() || crate::is_hidden_size(run.font_size()) {
+                if range.is_empty() || is_hidden_size(run.font_size()) {
                     continue;
                 }
                 let font = run.font();
@@ -676,7 +619,7 @@ impl TextSystem {
                 }
                 cuts.push(range.end);
                 if cuts.len() > 2 {
-                    cuts.sort_unstable();
+                    rune_core::sort::sort_usize(&mut cuts);
                     cuts.dedup();
                 }
                 for w in cuts.windows(2) {

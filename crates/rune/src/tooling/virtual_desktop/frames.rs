@@ -10,7 +10,7 @@ use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Renderer};
 use crate::tooling::{Args, Ev, Kind, Pos, Shot, StartError, Timeline, Trace};
 
 use super::composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Target, Uniform, pixels};
-use super::{Desk, Files, Focus, Member, Pointer};
+use super::{AnyWindowSpecDesktopExt as _, Desk, Files, Focus, Member, Pointer};
 
 /// Renders `windows` composited over the `--desktop` backdrop. `selected` is the window
 /// `--scene`, `--tree` and `--trace` describe, or `None` while waiting for `--window KEY` to
@@ -62,7 +62,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, clipboard, script_prefs: Default::default(),
     };
     let members = &desk.members;
-    desk.z.sort_by_key(|&i| members[i].z_rank());
+    rune_core::sort::sort_by_u64_key_stable(&mut desk.z, |&i| u64::from(members[i].z_rank()));
     let initial = if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
         desk.front(sel);
         Some(sel)

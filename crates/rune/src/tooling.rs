@@ -203,12 +203,46 @@ fn parse_process_extra_args() {
     any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
 ))]
 fn is_process_headless() -> bool {
-    Args::parse_process().headless()
+    args::parse_process().headless()
 }
 
 #[cfg(debug_assertions)]
 fn time_init(f: &mut dyn FnMut()) {
     perf_warn::launch::init(f);
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+fn connect_hot_session(core: &mut crate::runtime::RuntimeCore, wake: crate::runtime::Waker) {
+    core.frame.set_hot(crate::hot::Session::connect(wake));
+}
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(
+        feature = "tooling",
+        feature = "devtools",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test,
+    ),
+))]
+impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::VirtualDesktop {
+    fn display_count(&self) -> usize {
+        self.displays.len()
+    }
+
+    fn display_at(&self, idx: usize) -> crate::overlay::headless::HeadlessDisplay {
+        let d = &self.displays[idx];
+        crate::overlay::headless::HeadlessDisplay { id: d.id, frame: d.frame, primary: d.primary }
+    }
+
+    fn primary_display_id(&self) -> u32 {
+        self.primary().id
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        self.pointer
+    }
 }
 
 /// Lazily populates [`crate::app::tooling_hooks`] on first use by `crate::app`.
@@ -236,9 +270,9 @@ pub(crate) fn ensure_registered() {
         is_process_headless,
         #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
         help_text: || args::HELP.as_str(),
-        parse_from: Args::parse_from,
-        try_parse_from: Args::try_parse_from,
-        try_parse_process_split: Args::try_parse_process_split,
+        parse_from: args::parse_from,
+        try_parse_from: args::try_parse_from,
+        try_parse_process_split: args::try_parse_process_split,
         #[cfg(all(
             not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
             any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
@@ -251,8 +285,30 @@ pub(crate) fn ensure_registered() {
         run_headless_window_factory,
         #[cfg(debug_assertions)]
         time_init,
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(feature = "tooling", feature = "devtools", test),
+        ))]
+        flush_interaction: interaction::flush,
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        hot_enabled: crate::hot::enabled,
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        connect_hot_session,
+        #[cfg(any(feature = "devtools", test))]
+        playground_offered_by_env: crate::playground::offered_by_env,
     });
 }
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(debug_assertions, feature = "tooling", feature = "hot", feature = "devtools", test),
+))]
+pub(crate) mod window_hooks;
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(debug_assertions, feature = "tooling", feature = "hot", feature = "devtools", test),
+))]
+pub(crate) use window_hooks::ensure_window_hooks;
 
 #[cfg(test)]
 pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> Args) -> Args {
@@ -385,10 +441,36 @@ pub(crate) mod headless_run {
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))] pub(crate) use crate::devtools::inspect_socket;
-#[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) mod interaction;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) mod interaction;
 pub(crate) mod perf_warn;
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "tooling",
+    feature = "devtools",
+    test,
+))]
+mod runtime_hooks;
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "tooling",
+    feature = "devtools",
+    test,
+))]
+pub(crate) use runtime_hooks::ensure_runtime_hooks;
+#[cfg(all(
+    any(target_os = "android", target_os = "ios"),
+    any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test,
+    ),
+))]
+pub(crate) use runtime_hooks::ensure_mobile_inspect_hooks;
 #[cfg(feature = "devtools")] pub mod preview;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code, unused_imports))]
@@ -397,7 +479,6 @@ pub(crate) mod record;
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test)))] pub(crate) use lean_stubs::interaction;
 #[cfg(all(
     not(target_arch = "wasm32"),
     not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),

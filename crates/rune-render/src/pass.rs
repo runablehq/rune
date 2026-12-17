@@ -14,6 +14,7 @@ use super::*;
 pub use copy_rect::{CopyRect, clamp_copy_rect};
 pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
 pub use split::SplitFailure;
+#[cfg(any(feature = "layer-effects", test))]
 pub(crate) use split::report_missing_backdrop_copy_usage;
 
 pub struct Backdrop {
@@ -155,6 +156,7 @@ pub struct BorrowedPass<'a, 'p> {
     /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
     /// Whether this pass's backing `CommandEncoder` is tracked by `Renderer::flush_uploads`.
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     tracked_encoder: bool,
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
     /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
@@ -327,6 +329,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 
     /// Whether this pass's backing `CommandEncoder` is known to be tracked by this renderer.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub(crate) fn has_tracked_encoder(&self) -> bool {
         match self {
@@ -408,6 +411,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 
     /// Notes that this pass bound and drew a cached tiled `El::cache` texture.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub(crate) fn mark_read_tiled(&mut self) {
         match self {
@@ -581,14 +585,20 @@ impl Renderer {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(non_bb);
-        let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+        let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
         for (at, instance) in &self.effects {
             if instance.kind() == Some(Kind::BackdropBlur) {
                 continue;
             }
             let Some((target, inline_clip)) = self.effect_target(*at) else { continue };
             let (origin, size) = self.target_frame(target);
+            if !instance.clip.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let outer = if let Some(ic) = inline_clip {
+                if !ic.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let (ix0, iy0) = (edge(ic[0].floor(), origin[0], size[0]), edge(ic[1].floor(), origin[1], size[1]));
                 let (ix1, iy1) = (edge(ic[2].ceil(), origin[0], size[0]), edge(ic[3].ceil(), origin[1], size[1]));
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }
@@ -725,6 +735,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(feature = "layer-effects", test))]
     pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
         vw > 0
             && vh > 0

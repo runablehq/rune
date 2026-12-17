@@ -10,10 +10,18 @@ mod resource;
 mod ring;
 #[cfg(test)]
 mod ring_tests;
+mod texture;
+mod zero;
 
-pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
+pub use resource::Dx12Buffer;
 pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
+pub use texture::{Dx12Sampler, Dx12Texture, Dx12TextureView};
+pub(crate) use zero::{
+    can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
+    emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
+    zero_buffers_direct, zero_texture_aspects,
+};
 
 use std::ops::Range;
 use std::ptr;
@@ -29,6 +37,22 @@ use super::{Dx12Error, map_texture_format};
 /// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
+
+/// Rounds `offset` up to the next multiple of `align` (treating `align <= 1` as `1`), supporting
+/// both power-of-two and non-power-of-two alignments without overflowing `u64`.
+#[inline]
+pub(crate) const fn align_up(offset: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(offset);
+    }
+    if align.is_power_of_two() {
+        let Some(v) = offset.checked_add(align - 1) else { return None };
+        Some(v & !(align - 1))
+    } else {
+        let rem = offset % align;
+        if rem == 0 { Some(offset) } else { offset.checked_add(align - rem) }
+    }
+}
 
 /// Returns `true` when a `DEFAULT` resource with `size_in_bytes` and `alignment` fits inside a
 /// 64 KiB-aligned 4 MiB placed block; larger or 4 MiB-aligned MSAA resources fall back to
@@ -58,10 +82,11 @@ impl HeapClass {
 }
 
 /// One 4 MiB `ID3D12Heap` managed by a linear first-fit coalescing free-list suballocator.
-struct PlacedBlock {
-    heap: ID3D12Heap,
+struct PlacedBlock<H = ID3D12Heap> {
+    heap: H,
     free: Vec<Range<u64>>,
     live_bytes: u64,
+    virgin_cursor: u64,
 }
 
 impl PlacedBlock {
@@ -77,14 +102,20 @@ impl PlacedBlock {
         unsafe { device.CreateHeap(&desc, &mut heap) }
             .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT 4MiB)", &e))?;
         let heap = heap.ok_or_else(|| Dx12Error::OutOfMemory("CreateHeap returned null".into()))?;
-        Ok(Self { heap, free: vec![0..size], live_bytes: 0 })
+        Ok(Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 })
+    }
+}
+
+impl<H> PlacedBlock<H> {
+    #[cfg(test)]
+    fn with_heap(heap: H, size: u64) -> Self {
+        Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 }
     }
 
-    fn alloc(&mut self, size: u64, align: u64) -> Option<Range<u64>> {
-        let align = align.max(1);
+    fn alloc(&mut self, size: u64, align: u64) -> Option<(Range<u64>, bool)> {
         for i in 0..self.free.len() {
             let r = self.free[i].clone();
-            let aligned = (r.start.checked_add(align - 1)?) & !(align - 1);
+            let aligned = align_up(r.start, align)?;
             let end = aligned.checked_add(size)?;
             if end <= r.end {
                 let prefix = r.start..aligned;
@@ -99,7 +130,9 @@ impl PlacedBlock {
                     self.free.insert(insert_at, suffix);
                 }
                 self.live_bytes += size;
-                return Some(aligned..end);
+                let recycled = aligned < self.virgin_cursor;
+                self.virgin_cursor = self.virgin_cursor.max(end);
+                return Some((aligned..end, recycled));
             }
         }
         None
@@ -125,6 +158,7 @@ pub(crate) struct PlacedAllocation {
     class: HeapClass,
     block_index: usize,
     range: Range<u64>,
+    pub(crate) recycled: bool,
     allocator: Arc<Dx12MemoryAllocator>,
 }
 
@@ -191,8 +225,9 @@ impl Dx12MemoryAllocator {
         desc: &D3D12_RESOURCE_DESC,
         initial_state: D3D12_RESOURCE_STATES,
         clear_value: Option<&D3D12_CLEAR_VALUE>,
+        use_placed: bool,
     ) -> Result<(ID3D12Resource, Option<PlacedAllocation>), Dx12Error> {
-        if self.placed_suballoc_safe {
+        if self.placed_suballoc_safe && use_placed {
             // SAFETY: querying static resource size/alignment for a valid `D3D12_RESOURCE_DESC`.
             let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
             if can_place_in_default_block(info.SizeInBytes, info.Alignment) {
@@ -202,17 +237,17 @@ impl Dx12MemoryAllocator {
                 let mut chosen = None;
                 for (idx, slot) in vec.iter_mut().enumerate() {
                     if let Some(block) = slot.as_mut() {
-                        if let Some(range) = block.alloc(info.SizeInBytes, align) {
-                            chosen = Some((idx, range, block.heap.clone()));
+                        if let Some((range, recycled)) = block.alloc(info.SizeInBytes, align) {
+                            chosen = Some((idx, range, recycled, block.heap.clone()));
                             break;
                         }
                     }
                 }
-                let (block_index, range, heap) = if let Some(found) = chosen {
+                let (block_index, range, recycled, heap) = if let Some(found) = chosen {
                     found
                 } else {
                     let mut fresh = PlacedBlock::new(device, class, DEFAULT_HEAP_BLOCK_SIZE)?;
-                    let range = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
+                    let (range, recycled) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
                         Dx12Error::OutOfMemory("resource exceeds 4 MiB placed block".into())
                     })?;
                     let heap = fresh.heap.clone();
@@ -223,7 +258,7 @@ impl Dx12MemoryAllocator {
                         vec.push(Some(fresh));
                         vec.len() - 1
                     };
-                    (idx, range, heap)
+                    (idx, range, recycled, heap)
                 };
                 drop(pools);
 
@@ -252,6 +287,7 @@ impl Dx12MemoryAllocator {
                                 class,
                                 block_index,
                                 range,
+                                recycled,
                                 allocator: Arc::clone(self),
                             }),
                         ));

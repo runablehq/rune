@@ -94,13 +94,13 @@ pub(crate) use hooks::register_native_menu;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use guard::{bar_state, ensure_default_menu};
 #[cfg(target_os = "macos")]
-pub(crate) use hooks::{adopt_standard_view, promote_default_menu};
+pub(crate) use hooks::promote_default_menu;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use key_equivalent::set_key_equivalent;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use hooks::shutdown;
+// Shutdown routes through `overlay::runtime_hooks::shell_presenters::native_menu_shutdown`.
+// Preserve line count above `impl<S> App<S>` so `docs/api-index.md` line numbers stay unchanged.
 
 /// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub(crate) fn normalize_access_key(key: char) -> Option<char> {
 /// Normalizes an optional app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
 /// trimming surrounding whitespace and treating empty or whitespace-only strings as `None`.
 pub(crate) fn normalize_app_menu_title(title: Option<&str>) -> Option<&str> {
-    title.map(str::trim).filter(|s| !s.is_empty())
+    rune_el::runtime_pods::native_menu::normalize_app_menu_title(title)
 }
 
 #[derive(Clone)]
@@ -261,7 +261,8 @@ impl<S> Clone for MenuItem<S> {
 
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
-        rune_render::layers::register_layer_effects();
+        crate::ensure_el_hooks();
+        rune_render::layers::register_layer_isolation();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
     /// A menu item whose action is a closure capturing per-item data, such as an entry from a
@@ -287,7 +288,8 @@ impl<S> MenuItem<S> {
         title: impl Into<String>,
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        crate::ensure_el_hooks();
+        rune_render::layers::register_layer_isolation();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
@@ -514,7 +516,7 @@ impl<S: 'static> App<S> {
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         register_native_menu();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         self.shared.menus.push(&self.shared, item);
         self
     }
@@ -554,7 +556,7 @@ impl<S: 'static> AppHandle<S> {
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         register_native_menu();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         let items = items.into_iter();
         let mut actions = Vec::with_capacity(items.size_hint().0);
         let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
@@ -600,6 +602,36 @@ impl<S: 'static> AppHandle<S> {
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     register_native_menu();
     macos::set_jump_menu(list);
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGuard {
+    #[inline]
+    fn drain(&mut self) {
+        Self::drain(self);
+    }
+
+    #[inline]
+    fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::sync_app_menu_title(self, runtime_core)
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline]
+    fn has_native_menubar(&self) -> bool {
+        Self::has_native_menubar(self)
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn fire(&self, selector: &str) -> Result<(), MenuError> {
+        Self::fire(self, selector)
+    }
 }
 
 #[cfg(test)]

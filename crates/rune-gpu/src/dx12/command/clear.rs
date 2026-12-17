@@ -4,7 +4,10 @@
 
 use std::ops::Range;
 
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::upload::{
+    Dx12Buffer, Dx12Texture, Dx12TextureView, copy_prepared_zero_subresource,
+    prepare_zero_texture_subresource, zero_texture_aspects,
+};
 use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_srv};
 use crate::types;
 use crate::win_com::d3d12::*;
@@ -295,6 +298,10 @@ fn is_array_view(texture: &Dx12Texture, view_dim: types::TextureViewDimension, b
         )
 }
 
+pub(super) const D3D12_RTV_DIMENSION_TEXTURE1D: D3D12_RTV_DIMENSION = D3D12_RTV_DIMENSION(2i32);
+pub(super) const D3D12_UAV_DIMENSION_TEXTURE1D: D3D12_UAV_DIMENSION = D3D12_UAV_DIMENSION(2i32);
+pub(super) const D3D12_UAV_DIMENSION_TEXTURE3D: D3D12_UAV_DIMENSION = D3D12_UAV_DIMENSION(8i32);
+
 /// Builds a `D3D12_RENDER_TARGET_VIEW_DESC` targeting the exact mip and array/depth slice.
 pub(crate) fn build_rtv_desc(
     texture: &Dx12Texture,
@@ -309,7 +316,10 @@ pub(crate) fn build_rtv_desc(
         ..Default::default()
     };
     let is_array = is_array_view(texture, view_dim, base_layer);
-    if texture.dimension == types::TextureDimension::D3 {
+    if texture.dimension == types::TextureDimension::D1 {
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+        desc.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: base_mip };
+    } else if texture.dimension == types::TextureDimension::D3 {
         desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
         desc.Anonymous.Texture3D = D3D12_TEX3D_RTV {
             MipSlice: base_mip,
@@ -363,11 +373,31 @@ pub(crate) fn infer_view_dimension(
     }
 }
 
+/// Builds the `D3D12_TEXCUBE_ARRAY_SRV` payload for `Cube` (`base_layer > 0`) and `CubeArray` SRVs.
+#[inline]
+pub(crate) const fn build_cube_array_srv(
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> D3D12_TEXCUBE_ARRAY_SRV {
+    D3D12_TEXCUBE_ARRAY_SRV {
+        MostDetailedMip: base_mip,
+        MipLevels: mip_count,
+        First2DArrayFace: base_layer,
+        NumCubes: if matches!(view_dim, types::TextureViewDimension::Cube) { 1 } else { layer_count / 6 },
+        ResourceMinLODClamp: 0.0,
+    }
+}
+
 /// Builds a `D3D12_SHADER_RESOURCE_VIEW_DESC` targeting the exact mip, array slice, and plane.
 ///
-/// D3D12's non-array `Texture2D` / `Texture2DMS` SRVs have no `FirstArraySlice`, so `D2` views
-/// with `base_layer > 0` or `layer_count > 1` use `Texture2DArray` / `Texture2DMSArray`
-/// (matching `build_rtv_desc` and `build_dsv_desc`) instead of silently aliasing layer 0.
+/// D3D12's non-array `Texture2D` / `Texture2DMS` SRVs have no `FirstArraySlice` and `TextureCube`
+/// has no `First2DArrayFace`, so `D2` views with `base_layer > 0` or `layer_count > 1` use
+/// `Texture2DArray` / `Texture2DMSArray` (matching `build_rtv_desc` and `build_dsv_desc`) and
+/// `Cube` views with `base_layer > 0` use `TextureCubeArray` (`NumCubes = 1`) instead of silently
+/// aliasing slice or face 0.
 pub(crate) fn build_srv_desc(
     sample_count: u32,
     format: types::TextureFormat,
@@ -431,7 +461,7 @@ pub(crate) fn build_srv_desc(
                 ResourceMinLODClamp: 0.0,
             };
         }
-        types::TextureViewDimension::Cube => {
+        types::TextureViewDimension::Cube if base_layer == 0 => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
             srv_desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
                 MostDetailedMip: base_mip,
@@ -439,15 +469,10 @@ pub(crate) fn build_srv_desc(
                 ResourceMinLODClamp: 0.0,
             };
         }
-        types::TextureViewDimension::CubeArray => {
+        types::TextureViewDimension::Cube | types::TextureViewDimension::CubeArray => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-            srv_desc.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
-                MostDetailedMip: base_mip,
-                MipLevels: mip_count,
-                First2DArrayFace: base_layer,
-                NumCubes: layer_count / 6,
-                ResourceMinLODClamp: 0.0,
-            };
+            srv_desc.Anonymous.TextureCubeArray =
+                build_cube_array_srv(view_dim, base_mip, mip_count, base_layer, layer_count);
         }
         types::TextureViewDimension::D3 => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
@@ -461,20 +486,53 @@ pub(crate) fn build_srv_desc(
     srv_desc
 }
 
-/// Builds a `D3D12_UNORDERED_ACCESS_VIEW_DESC` for 2D / 2D-array storage texture views, using
-/// `Texture2DArray` whenever `view_dim` is `D2Array` or `base_layer > 0 || layer_count > 1`.
+/// Builds the `D3D12_TEX3D_UAV` payload for `base_mip` on a 3D texture with `depth` slices.
+#[inline]
+pub(super) const fn build_tex3d_uav(base_mip: u32, depth: u32) -> D3D12_TEX3D_UAV {
+    D3D12_TEX3D_UAV {
+        MipSlice: base_mip,
+        FirstWSlice: 0,
+        WSize: match depth.checked_shr(base_mip) {
+            Some(w) if w > 0 => w,
+            _ => 1,
+        },
+    }
+}
+
+/// Builds a `D3D12_UNORDERED_ACCESS_VIEW_DESC` for 1D, 2D / 2D-array, and 3D storage texture views.
+///
+/// Returns `None` for multisampled, sRGB, depth/stencil, compressed, or multi-planar views so
+/// callers skip allocating an invalid D3D12 UAV descriptor.
 pub(crate) fn build_uav_desc(
+    sample_count: u32,
     format: types::TextureFormat,
     view_dim: types::TextureViewDimension,
     base_mip: u32,
     base_layer: u32,
     layer_count: u32,
-) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    depth: u32,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    use types::TextureViewDimension as Tvd;
+    if sample_count != 1
+        || format.is_srgb()
+        || format.has_depth_aspect()
+        || format.has_stencil_aspect()
+        || format.is_compressed()
+        || format.is_multi_planar_format()
+    {
+        return None;
+    }
     let mut uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: map_texture_format(format),
         ..Default::default()
     };
-    if view_dim == types::TextureViewDimension::D2Array || base_layer > 0 || layer_count > 1 {
+    if view_dim == Tvd::D1 {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        uav_desc.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: base_mip };
+    } else if view_dim == Tvd::D3 {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav_desc.Anonymous.Texture3D = build_tex3d_uav(base_mip, depth);
+    } else if view_dim == Tvd::D2Array || base_layer > 0 || layer_count > 1 {
         uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         uav_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
             MipSlice: base_mip,
@@ -486,7 +544,7 @@ pub(crate) fn build_uav_desc(
         uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: base_mip, PlaneSlice: 0 };
     }
-    uav_desc
+    Some(uav_desc)
 }
 
 /// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice with `flags`.
@@ -607,6 +665,35 @@ impl Dx12CommandEncoder {
         for layer in layers {
             for mip in mips.clone() {
                 let Some(view) = texture.create_clear_view(mip, layer)? else {
+                    let (aspects, len) = zero_texture_aspects(texture.format, range.aspect);
+                    let mut prepared = Vec::with_capacity(len);
+                    for &aspect in &aspects[..len] {
+                        prepared.push(prepare_zero_texture_subresource(
+                            &self.device.raw, &self.device.sync.upload_ring, texture, mip, layer, aspect,
+                        )?);
+                    }
+                    for item in &prepared {
+                        self.queue_texture_subresource(texture, item.subresource, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    if !prepared.is_empty() {
+                        let _ = self.ensure_list()?;
+                        let list = self.list.as_deref().expect("list opened before texture zero");
+                        let count = prepared.len() as u32;
+                        for item in prepared {
+                            copy_prepared_zero_subresource(list, texture, item, &mut self.retained);
+                        }
+                        self.stats.commands += count;
+                        if texture.format.has_depth_aspect() || texture.format.has_stencil_aspect() {
+                            let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
+                            self.record_dsv_clear_planes(texture, mip, layer, flags)?;
+                        } else if texture.format.is_multi_planar_format()
+                            && range.aspect != types::TextureAspect::All
+                        {
+                            self.record_subresource_use(texture, mip, layer)?;
+                        } else {
+                            self.record_full_color_clear(texture, mip, layer)?;
+                        }
+                    }
                     continue;
                 };
                 if let Some(rtv) = view.rtv() {

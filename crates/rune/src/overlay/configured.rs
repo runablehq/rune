@@ -27,7 +27,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// non-interactive) and default runtime/platform options.
     pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        crate::runtime::hooks::register_overlay();
+        crate::overlay::runtime_hooks::register_overlay();
         Self {
             name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
             options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
@@ -548,7 +548,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     .options(OverlayOptions::default())
         ///     .max_native_materials(8);
         /// ```
-        max_native_materials(max: usize) => runtime.max_native_materials = crate::system_material::clamp_max_native_materials(max);
+        max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation in
         /// this overlay (`0.0`, default = full display rate; positive finite values clamp to at least
         /// `1.0` Hz, non-positive or non-finite values normalize to `0.0`), like

@@ -3,8 +3,12 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::{Index, IndexMut};
 
+use crate::error::JsonError;
 use crate::tape::Kind;
+
+static NULL: Value = Value::Null;
 
 /// Owned JSON value preserving object member insertion order without `HashMap`
 /// or `BTreeMap` overhead.
@@ -15,9 +19,9 @@ use crate::tape::Kind;
 /// - `Float` holds `-0`, numbers with fractional/exponent syntax, and integers
 ///   outside `i64::MIN..=u64::MAX` that remain finite in `f64`.
 ///
-/// `Drop`, `Clone`, `PartialEq`, and `Debug` are implemented iteratively using
-/// an explicit heap stack so deeply nested values (when `ParseOptions::max_depth`
-/// is raised) never overflow the OS call stack.
+/// `Drop`, `Clone`, `PartialEq`, `Debug`, and `Display` are implemented
+/// iteratively using an explicit heap stack so deeply nested values (when
+/// `ParseOptions::max_depth` is raised) never overflow the OS call stack.
 #[derive(Default)]
 pub enum Value {
     /// JSON `null`.
@@ -70,6 +74,15 @@ impl Value {
         matches!(self, Self::Bool(_))
     }
 
+    /// Returns `true` if this value is `Bool`.
+    ///
+    /// Alias for [`Self::is_bool`].
+    #[inline]
+    #[must_use]
+    pub const fn is_boolean(&self) -> bool {
+        self.is_bool()
+    }
+
     /// Returns `true` if this value is `Int`, `Uint`, or `Float`.
     #[inline]
     #[must_use]
@@ -77,11 +90,41 @@ impl Value {
         matches!(self, Self::Int(_) | Self::Uint(_) | Self::Float(_))
     }
 
+    /// Returns `true` if this value is an integer that fits in `i64`.
+    #[inline]
+    #[must_use]
+    pub fn is_i64(&self) -> bool {
+        self.as_i64().is_some()
+    }
+
+    /// Returns `true` if this value is an integer that fits in `u64`.
+    #[inline]
+    #[must_use]
+    pub fn is_u64(&self) -> bool {
+        self.as_u64().is_some()
+    }
+
+    /// Returns `true` if this value is `Float`.
+    #[inline]
+    #[must_use]
+    pub const fn is_f64(&self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
     /// Returns `true` if this value is `String`.
     #[inline]
     #[must_use]
     pub const fn is_str(&self) -> bool {
         matches!(self, Self::String(_))
+    }
+
+    /// Returns `true` if this value is `String`.
+    ///
+    /// Alias for [`Self::is_str`].
+    #[inline]
+    #[must_use]
+    pub const fn is_string(&self) -> bool {
+        self.is_str()
     }
 
     /// Returns `true` if this value is `Array`.
@@ -172,6 +215,17 @@ impl Value {
         }
     }
 
+    /// Consumes this value and returns its element vector if it is `Array`.
+    #[inline]
+    #[must_use]
+    pub fn into_array(mut self) -> Option<Vec<Value>> {
+        // `Value` implements `Drop`, so swap in an empty `Vec` instead of moving out.
+        match &mut self {
+            Self::Array(items) => Some(core::mem::take(items)),
+            _ => None,
+        }
+    }
+
     /// Returns the member slice if this value is `Object`.
     #[inline]
     #[must_use]
@@ -240,6 +294,119 @@ impl Value {
     pub fn index_mut(&mut self, i: usize) -> Option<&mut Value> {
         self.as_array_mut()?.get_mut(i)
     }
+
+    /// Takes the value out of `self`, leaving [`Value::Null`] in its place.
+    #[inline]
+    pub fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::Null)
+    }
+
+    /// Removes all entries matching `key` from an `Object` in a single pass
+    /// (preserving the relative order of remaining entries) and returns the
+    /// last matching value, or `None` if `key` is absent or `self` is not an
+    /// `Object`.
+    pub fn remove(&mut self, key: &str) -> Option<Self> {
+        let entries = self.as_object_mut()?;
+        let mut removed = None;
+        entries.retain_mut(|entry| {
+            if entry.0 == key {
+                removed = Some(entry.1.take());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Serializes this value to a pretty-printed JSON [`String`] (two-space indent).
+    ///
+    /// Delegates to [`crate::to_string_pretty`], returning
+    /// [`JsonErrorKind::NonFiniteFloat`](crate::JsonErrorKind::NonFiniteFloat)
+    /// when the value contains `NaN`, `+inf`, or `-inf`.
+    #[inline]
+    pub fn to_string_pretty(&self) -> Result<String, JsonError> {
+        crate::writer::to_string_pretty(self)
+    }
+}
+
+impl Index<&str> for Value {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).unwrap_or(&NULL)
+    }
+}
+
+impl Index<usize> for Value {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.as_array()
+            .and_then(|items| items.get(index))
+            .unwrap_or(&NULL)
+    }
+}
+
+impl IndexMut<&str> for Value {
+    #[inline]
+    #[track_caller]
+    fn index_mut(&mut self, key: &str) -> &mut Self::Output {
+        if matches!(self, Self::Null) {
+            *self = Self::Object(Vec::new());
+        }
+        match self {
+            Self::Object(entries) => {
+                let pos = match entries.iter().rposition(|(k, _)| k == key) {
+                    Some(pos) => pos,
+                    None => {
+                        entries.push((String::from(key), Self::Null));
+                        entries.len() - 1
+                    }
+                };
+                &mut entries[pos].1
+            }
+            other => panic_index_str(other.kind(), key),
+        }
+    }
+}
+
+impl IndexMut<usize> for Value {
+    #[inline]
+    #[track_caller]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Array(items) => &mut items[index],
+            other => panic_index_usize(other.kind(), index),
+        }
+    }
+}
+
+const fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Null => "null",
+        Kind::Bool => "bool",
+        Kind::Int | Kind::Uint | Kind::Float => "number",
+        Kind::String => "string",
+        Kind::Array => "array",
+        Kind::Object => "object",
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_index_str(kind: Kind, key: &str) -> ! {
+    panic!("cannot access key {key:?} in JSON {}", kind_name(kind));
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_index_usize(kind: Kind, index: usize) -> ! {
+    panic!("cannot access index {index} in JSON {}", kind_name(kind));
 }
 
 impl From<bool> for Value {
@@ -276,6 +443,12 @@ impl From<u64> for Value {
     }
 }
 
+impl From<usize> for Value {
+    fn from(v: usize) -> Self {
+        Self::from(v as u64)
+    }
+}
+
 impl From<f64> for Value {
     fn from(v: f64) -> Self {
         Self::Float(v)
@@ -294,9 +467,15 @@ impl From<String> for Value {
     }
 }
 
-impl From<Vec<Value>> for Value {
-    fn from(v: Vec<Value>) -> Self {
-        Self::Array(v)
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Self::Null, Into::into)
+    }
+}
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(v: Vec<T>) -> Self {
+        Self::Array(v.into_iter().map(Into::into).collect())
     }
 }
 

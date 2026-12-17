@@ -2,30 +2,43 @@
 
 
 use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
 use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
 use rune_core::linux_wayland::protocol::wl_output::WlOutput;
 use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
 use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::protocol::wl_shm::WlShm;
 use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use rune_core::linux_wayland::{Connection, Proxy, QueueHandle};
 use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
 use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use crate::cursor::Cursor;
-use crate::dpi::{LogicalPosition, LogicalSize};
+#[cfg(feature = "wayland-full")]
+use crate::dpi::LogicalPosition;
+use crate::dpi::LogicalSize;
+#[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
-use crate::window::{CursorGrabMode, ImePurpose, Theme, WindowButtons};
+#[cfg(feature = "wayland-full")]
+use crate::window::{CursorGrabMode, ImePurpose};
+use crate::window::{Theme, WindowButtons, WindowId};
 
+#[cfg(feature = "wayland-full")]
 use super::super::icon::ToplevelIcon;
 use super::super::state::WaylandState;
 
@@ -41,8 +54,85 @@ use super::configure::{
 pub(crate) struct WindowPointerRef {
     pub(crate) pointer: WlPointer,
     pub(crate) seat: WlSeat,
+    #[cfg(feature = "wayland-full")]
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
+}
+
+/// Per-window `wl_surface.frame` pacing state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameCallbackState {
+    /// No frame callback is in flight and the window may redraw immediately when dirty.
+    #[default]
+    None,
+    /// A `wl_surface.frame` callback with monotonic per-window `id` is awaiting `wl_callback.done`.
+    Requested { id: u64 },
+    /// The latest in-flight `wl_surface.frame` callback completed; the next redraw consumes it.
+    Received,
+}
+
+impl FrameCallbackState {
+    /// Returns whether a configured window may emit `RedrawRequested` in this state.
+    #[inline]
+    pub(crate) const fn can_redraw(self, initial_configure_done: bool) -> bool {
+        initial_configure_done && !matches!(self, Self::Requested { .. })
+    }
+
+    /// Transitions to [`Self::Requested`] with the next monotonic non-zero callback ID when
+    /// `initial_configure_done` is set and no callback is currently in flight.
+    #[inline]
+    pub(crate) fn begin_request(
+        &mut self,
+        initial_configure_done: bool,
+        next_id: &mut u64,
+    ) -> Option<u64> {
+        if !initial_configure_done || matches!(self, Self::Requested { .. }) {
+            return None;
+        }
+        let mut id = next_id.wrapping_add(1);
+        if id == 0 {
+            id = 1;
+        }
+        *next_id = id;
+        *self = Self::Requested { id };
+        Some(id)
+    }
+
+    /// Marks the active callback complete when `callback_id` matches the in-flight request.
+    #[inline]
+    pub(crate) fn on_done(&mut self, callback_id: u64) -> bool {
+        if matches!(*self, Self::Requested { id } if id == callback_id) {
+            *self = Self::Received;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consumes a [`Self::Received`] latch and returns `true` when the window may redraw.
+    #[inline]
+    pub(crate) fn take_redraw_ready(&mut self, initial_configure_done: bool) -> bool {
+        if !self.can_redraw(initial_configure_done) {
+            return false;
+        }
+        if matches!(self, Self::Received) {
+            *self = Self::None;
+        }
+        true
+    }
+
+    /// Clears any in-flight or received frame-callback latch.
+    #[inline]
+    pub(crate) fn cancel(&mut self) {
+        *self = Self::None;
+    }
+}
+
+/// User data attached to each per-window `wl_surface.frame` [`WlCallback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameCallbackData {
+    pub(crate) window_id: WindowId,
+    pub(crate) callback_id: u64,
 }
 
 /// Shared mutable Wayland window state accessed by both protocol dispatch and [`WaylandWindow`].
@@ -50,6 +140,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) conn: Connection,
     pub(crate) qh: QueueHandle<WaylandState>,
     pub(crate) compositor: WlCompositor,
+    #[cfg(feature = "wayland-full")]
     pub(crate) shm: Option<WlShm>,
     pub(crate) wl_surface: WlSurface,
     pub(crate) xdg_surface: XdgSurface,
@@ -57,15 +148,22 @@ pub(crate) struct WaylandWindowState {
     pub(crate) decoration: Option<ZxdgToplevelDecorationV1>,
     pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
     pub(crate) viewport: Option<WpViewport>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) pointer_warp: Option<WpPointerWarpV1>,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) icon_manager: Option<XdgToplevelIconManagerV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
 
     pub(crate) size: LogicalSize<u32>,
+    pub(crate) floating_size: LogicalSize<u32>,
     pub(crate) min_inner_size: Option<LogicalSize<u32>>,
     pub(crate) max_inner_size: Option<LogicalSize<u32>>,
+    /// Last normalized `(min, max)` pair marshalled to `xdg_toplevel`.
+    pub(crate) sent_size_constraints: Option<XdgSizeConstraints>,
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
@@ -80,6 +178,9 @@ pub(crate) struct WaylandWindowState {
     pub(crate) content_corner_radius: f32,
 
     pub(crate) initial_configure_done: bool,
+    pub(crate) frame_callback_state: FrameCallbackState,
+    pub(crate) next_frame_callback_id: u64,
+    pub(crate) pending_frame_callback: Option<(u64, WlCallback)>,
     pub(crate) pending_configure: PendingConfigure,
     pub(crate) last_configure: Option<ConfirmedConfigure>,
     pub(crate) configured_resize_size: (Option<u32>, Option<u32>),
@@ -91,19 +192,65 @@ pub(crate) struct WaylandWindowState {
     pub(crate) cursor: Cursor,
     pub(crate) cursor_visible: bool,
     pub(crate) cursor_dirty: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) cursor_grab_mode: CursorGrabMode,
+    #[cfg(feature = "wayland-full")]
     pub(crate) locked_pointer: Option<ZwpLockedPointerV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) confined_pointer: Option<ZwpConfinedPointerV1>,
 
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_allowed: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_purpose: ImePurpose,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_config_dirty: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_reset_pending: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_dirty: bool,
 }
 
 impl WaylandWindowState {
+    pub(crate) fn can_redraw(&self) -> bool {
+        self.frame_callback_state.can_redraw(self.initial_configure_done)
+    }
+
+    pub(crate) fn request_frame_callback(&mut self, window_id: WindowId) {
+        let Some(id) = self
+            .frame_callback_state
+            .begin_request(self.initial_configure_done, &mut self.next_frame_callback_id)
+        else {
+            return;
+        };
+        let cb =
+            self.wl_surface.frame(&self.qh, FrameCallbackData { window_id, callback_id: id });
+        self.pending_frame_callback = Some((id, cb));
+        self.conn.flush().ok();
+    }
+
+    pub(crate) fn frame_callback_received(&mut self, callback_id: u64) -> bool {
+        if self.frame_callback_state.on_done(callback_id) {
+            self.pending_frame_callback = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_redraw_ready(&mut self) -> bool {
+        self.frame_callback_state.take_redraw_ready(self.initial_configure_done)
+    }
+
+    pub(crate) fn cancel_frame_callback(&mut self) {
+        if let Some((_, cb)) = self.pending_frame_callback.take() {
+            self.conn.backend().destroy_object(&cb.id()).ok();
+        }
+        self.frame_callback_state.cancel();
+    }
+
     pub(crate) fn has_focus(&self) -> bool {
         !self.focused_seats.is_empty()
     }
@@ -204,8 +351,15 @@ impl WaylandWindowState {
         )
     }
 
-    pub(crate) fn apply_size_constraints(&self) {
-        self.apply_size_constraints_from(None);
+    pub(crate) fn apply_size_constraints(&mut self) {
+        self.sent_size_constraints = None;
+        self.sync_size_constraints();
+    }
+
+    pub(crate) fn sync_size_constraints(&mut self) -> bool {
+        let (next, changed) = self.apply_size_constraints_from(self.sent_size_constraints);
+        self.sent_size_constraints = Some(next);
+        changed
     }
 
     pub(crate) fn apply_size_constraints_from(
@@ -250,6 +404,7 @@ impl WaylandWindowState {
             self.last_configure,
             self.resizable,
             self.size,
+            self.floating_size,
             self.min_inner_size,
             self.max_inner_size,
         );
@@ -257,12 +412,19 @@ impl WaylandWindowState {
             resolve_resize_bounds(next.states, incoming_size, self.configured_resize_size);
         self.last_configure = Some(next);
         self.size = target_size;
+        if next.is_floating() {
+            self.floating_size = target_size;
+        }
+        if outcome.resync_size_constraints {
+            self.sync_size_constraints();
+        }
         self.apply_window_geometry();
         self.apply_viewport();
         self.reload_opaque_region();
         outcome
     }
 
+    #[cfg(feature = "wayland-full")]
     pub(crate) fn set_window_icon(&mut self, icon: Option<Icon>) {
         let (Some(manager), Some(shm)) = (self.icon_manager.as_ref(), self.shm.as_ref()) else {
             return;
@@ -289,9 +451,12 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn destroy_wayland_objects(&mut self) {
+        self.cancel_frame_callback();
+        #[cfg(feature = "wayland-full")]
         if let Some(locked) = self.locked_pointer.take() {
             locked.destroy();
         }
+        #[cfg(feature = "wayland-full")]
         if let Some(confined) = self.confined_pointer.take() {
             confined.destroy();
         }
@@ -304,7 +469,10 @@ impl WaylandWindowState {
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }
-        self.toplevel_icon = None;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.toplevel_icon = None;
+        }
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
         self.wl_surface.destroy();

@@ -1,5 +1,9 @@
-//! Minimal first-party Wayland client runtime and offline-generated 30-protocol bindings backed
+//! Minimal first-party Wayland client runtime and offline-generated protocol bindings backed
 //! directly by `dlopen("libwayland-client.so.0")`.
+//!
+//! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (38
+//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 22 extended
+//! protocols (55 interfaces, for 30 protocols / 93 interfaces total).
 //!
 //! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
@@ -36,8 +40,8 @@ pub mod protocol {
     };
 }
 
-/// XDG protocol family (`xdg-shell`, `xdg-activation`, `xdg-dialog`, `xdg-toplevel-icon`,
-/// `xdg-decoration`, `xdg-foreign`, `xdg-output`).
+/// XDG protocol family (`xdg-shell`, `xdg-activation`, `xdg-decoration`, and `xdg-output` in
+/// `wayland-core`; `xdg-dialog`, `xdg-toplevel-icon`, and `xdg-foreign` behind `wayland`).
 pub mod xdg {
     pub mod shell {
         pub mod client {
@@ -55,6 +59,7 @@ pub mod xdg {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod dialog {
         pub mod v1 {
             pub mod client {
@@ -62,6 +67,7 @@ pub mod xdg {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod toplevel_icon {
         pub mod v1 {
             pub mod client {
@@ -80,6 +86,7 @@ pub mod xdg {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod foreign {
         pub mod zv2 {
             pub mod client {
@@ -98,18 +105,21 @@ pub mod xdg {
     }
 }
 
-/// `wp` / `zwp` protocol family (14 protocols).
+/// `wp` / `zwp` protocol family (3 protocols in `wayland-core`: `viewporter`, `cursor-shape`,
+/// `fractional-scale`; 11 extended protocols behind `wayland`).
 pub mod wp {
     pub mod viewporter {
         pub mod client {
             pub use crate::linux_wayland::proto::all::{wp_viewport, wp_viewporter};
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod presentation_time {
         pub mod client {
             pub use crate::linux_wayland::proto::all::{wp_presentation, wp_presentation_feedback};
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod linux_dmabuf {
         pub mod zv1 {
             pub mod client {
@@ -137,6 +147,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod pointer_warp {
         pub mod v1 {
             pub mod client {
@@ -144,6 +155,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod single_pixel_buffer {
         pub mod v1 {
             pub mod client {
@@ -151,6 +163,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod idle_inhibit {
         pub mod zv1 {
             pub mod client {
@@ -160,6 +173,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod keyboard_shortcuts_inhibit {
         pub mod zv1 {
             pub mod client {
@@ -169,6 +183,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod pointer_constraints {
         pub mod zv1 {
             pub mod client {
@@ -178,6 +193,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod pointer_gestures {
         pub mod zv1 {
             pub mod client {
@@ -188,6 +204,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod primary_selection {
         pub mod zv1 {
             pub mod client {
@@ -198,6 +215,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod relative_pointer {
         pub mod zv1 {
             pub mod client {
@@ -207,6 +225,7 @@ pub mod wp {
             }
         }
     }
+    #[cfg(feature = "wayland")]
     pub mod text_input {
         pub mod zv3 {
             pub mod client {
@@ -218,7 +237,8 @@ pub mod wp {
     }
 }
 
-/// `ext` staging protocol family (3 protocols).
+/// `ext` staging protocol family (3 protocols; requires `wayland`).
+#[cfg(feature = "wayland")]
 pub mod ext {
     pub mod background_effect {
         pub mod v1 {
@@ -250,7 +270,8 @@ pub mod ext {
     }
 }
 
-/// `wlr` unstable protocol family (3 protocols).
+/// `wlr` unstable protocol family (3 protocols; requires `wayland`).
+#[cfg(feature = "wayland")]
 pub mod wlr {
     pub mod layer_shell {
         pub mod v1 {
@@ -282,7 +303,8 @@ pub mod wlr {
     }
 }
 
-/// KDE Plasma protocol family (2 protocols).
+/// KDE Plasma protocol family (2 protocols; requires `wayland`).
+#[cfg(feature = "wayland")]
 pub mod plasma {
     pub mod appmenu {
         pub mod client {
@@ -296,6 +318,77 @@ pub mod plasma {
             pub use crate::linux_wayland::proto::all::{
                 org_kde_kwin_blur, org_kde_kwin_blur_manager,
             };
+        }
+    }
+}
+
+/// Compact `FxHasher` subset matching `rune_core::fx` so `linux_wayland` has zero `rune-core` deps.
+mod fx {
+    use std::collections::{HashMap, HashSet};
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    #[cfg(target_pointer_width = "64")]
+    const MULTIPLIER: usize = 0xf135_7aea_2e62_a9c5;
+    #[cfg(target_pointer_width = "32")]
+    const MULTIPLIER: usize = 0x93d7_65dd;
+    #[cfg(target_pointer_width = "64")]
+    const ROTATE: u32 = 26;
+    #[cfg(target_pointer_width = "32")]
+    const ROTATE: u32 = 15;
+
+    pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+    pub(super) type FxHashSet<V> = HashSet<V, BuildHasherDefault<FxHasher>>;
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct FxHasher {
+        hash: usize,
+    }
+
+    impl FxHasher {
+        #[inline]
+        fn add_to_hash(&mut self, i: usize) {
+            self.hash = self.hash.wrapping_add(i).wrapping_mul(MULTIPLIER);
+        }
+    }
+
+    impl Hasher for FxHasher {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.add_to_hash(usize::from(b));
+            }
+        }
+
+        #[inline]
+        fn write_u8(&mut self, i: u8) {
+            self.add_to_hash(usize::from(i));
+        }
+
+        #[inline]
+        fn write_u16(&mut self, i: u16) {
+            self.add_to_hash(usize::from(i));
+        }
+
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.add_to_hash(i as usize);
+        }
+
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.add_to_hash(i as usize);
+            #[cfg(target_pointer_width = "32")]
+            self.add_to_hash((i >> 32) as usize);
+        }
+
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.add_to_hash(i);
+        }
+
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.hash.rotate_left(ROTATE) as u64
         }
     }
 }

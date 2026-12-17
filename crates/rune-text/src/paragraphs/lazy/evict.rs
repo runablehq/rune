@@ -103,7 +103,7 @@ impl EvictStats {
 fn normalize_pinned(pinned_bytes: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if pinned_bytes.is_empty() { return Vec::new(); }
     let mut out: Vec<(usize, usize)> = pinned_bytes.iter().map(|&(a, b)| if a <= b { (a, b) } else { (b, a) }).collect();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     let mut w = 0usize;
     for r in 1..out.len() {
         if out[r].0 <= out[w].1 { out[w].1 = out[w].1.max(out[r].1); } else { w += 1; out[w] = out[r]; }
@@ -176,7 +176,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             && let Some(plan) = ctx.group_plan
             && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
             && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
-            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, &mut ews.buf)
+            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, None, &mut ews.buf)
             && let Some(m) = measure_break_groups(plan, &ews.buf, fw.max_width, ctx.ascii.height, &mut ews.mono)
         {
             ews.stage.push_row_with_groups(ps, pe - ps, m, words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'), &ews.buf);

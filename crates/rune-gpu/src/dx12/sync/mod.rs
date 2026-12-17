@@ -262,8 +262,8 @@ impl Dx12SyncState {
                 if cbs[i].submission <= completed { maps.push(cbs.swap_remove(i)); } else { i += 1; }
             }
         }
-        maps.sort_by_key(|c| c.submission);
-        work.sort_by_key(|c| c.submission);
+        rune_core::sort::sort_by_u64_key_stable(&mut maps, |c| c.submission);
+        rune_core::sort::sort_by_u64_key_stable(&mut work, |c| c.submission);
         let min_serial = maps.first().map(|c| c.submission).into_iter().chain(work.first().map(|c| c.submission)).min();
         let guard = min_serial.map(|s| self.callback_retires.begin(s));
         ReapedCallbacks { work, maps, guard }
@@ -482,7 +482,12 @@ impl Drop for Dx12SyncState {
             return;
         }
         match self.wait_for_queue_idle() {
-            Ok(_) => self.reap_and_run_callbacks(self.fence.last_submitted()),
+            Ok(_) => {
+                self.reap_and_run_callbacks(self.fence.last_submitted());
+                // Fail any `map_buffer_on_submit` callbacks queued for `> last_submitted` that
+                // never received a subsequent submission before teardown.
+                self.fail_and_run_pending_maps_on_loss();
+            }
             Err(err) => {
                 // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
                 let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
@@ -667,10 +672,7 @@ impl Dx12Queue {
             while let Some(cb) = user_buffers.front() {
                 if cb.list.is_some()
                     && let Some(init_cb) = build_lazy_init_preamble(
-                        &self.sync.device,
-                        &self.sync.drain,
-                        &cb.lazy_init_ops,
-                        &mut lazy_shadow,
+                        &self.sync.device, &self.sync.drain, &self.sync.upload_ring, cb, &mut lazy_shadow,
                     )?
                 {
                     submitted_buffers.push(init_cb);
@@ -727,6 +729,7 @@ impl Dx12Queue {
 
             let serial = self.sync.fence.next_serial();
             for cb in &submitted_buffers {
+                cb.retained.commit_query_writes();
                 for buf in &cb.retained.buffers {
                     buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
                 }

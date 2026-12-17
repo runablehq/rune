@@ -3,17 +3,7 @@
 
 use super::*;
 
-/// Direction or cause when keyboard focus exits a Rune surface back to the host page under
-/// [`App::preserve_host_focus`] or [`crate::WebIsland::preserve_host_focus`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FocusExit {
-    /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
-    Forward,
-    /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
-    Backward,
-    /// An unhandled `Escape` released Rune focus back to the host page.
-    Escape,
-}
+pub use rune_el::runtime_pods::app::FocusExit;
 
 /// Which stage of a web app's GPU lifecycle permanently fell back off the GPU.
 #[non_exhaustive]
@@ -74,7 +64,7 @@ impl GpuFallback {
 }
 
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
-pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+pub(crate) use rune_core::runtime_pods::app::DEFAULT_TEST_ID_ATTRIBUTE;
 
 /// Default idle delay before a Chromium WebGPU canvas reconfigures its swapchain to release spare
 /// swap-chain buffers back down to a single backing texture ([`App::web_idle_surface_reconfigure`]).

@@ -397,7 +397,7 @@ impl Analyzer {
             }
         }
         if self.line_bounds.len() > before_dict {
-            self.line_bounds.sort_unstable();
+            rune_core::sort::sort_usize(&mut self.line_bounds);
             self.line_bounds.dedup();
         }
 
@@ -462,7 +462,7 @@ impl Analyzer {
         if scratch.is_empty() {
             return;
         }
-        scratch.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(scratch, |a, b| a < b);
         // Merge only strictly overlapping intervals (`s < prev_end`) so touching ranges
         // `(a, b)` and `(b, c)` preserve a wrap opportunity at byte `b`.
         let mut write = 0_usize;
