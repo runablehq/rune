@@ -12,119 +12,13 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use rune_unicode::{Script as UScript, has_script_extension, script, script_extensions};
-use super::locale::Script;
 
-use crate::{TextSystem, fonts::fallback, measure};
+use super::families::measure_scope;
+use crate::{TextSystem, fonts::fallback};
 
-/// Normalized ISO 15924 4-byte script tag (Title Case ASCII, such as `*b"Hebr"`, `*b"Arab"`,
-/// `*b"Hani"`, `*b"Deva"`, `*b"Grek"`, `*b"Syrc"`, `*b"Ethi"`, or `*b"Zmth"`).
-///
-/// Accepts `[u8; 4]`, `&[u8; 4]`, or [`crate::Script`] via `From` / `Into`.
-///
-/// ```
-/// use rune_text::ScriptTag;
-///
-/// assert_eq!(ScriptTag::from(*b"hebr").as_bytes(), *b"Hebr");
-/// assert_eq!(ScriptTag::parse("ARAB"), Some(ScriptTag::new(*b"Arab")));
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScriptTag([u8; 4]);
-
-impl ScriptTag {
-    /// Builds a normalized ISO 15924 tag from 4 ASCII bytes (first uppercase, rest lowercase).
-    pub const fn new(bytes: [u8; 4]) -> Self {
-        Self([
-            bytes[0].to_ascii_uppercase(),
-            bytes[1].to_ascii_lowercase(),
-            bytes[2].to_ascii_lowercase(),
-            bytes[3].to_ascii_lowercase(),
-        ])
-    }
-
-    /// Parses a 4-letter ASCII ISO 15924 script tag (case-insensitive), returning `None` for
-    /// any other length or non-ASCII-alphabetic bytes.
-    pub fn parse(tag: &str) -> Option<Self> {
-        let bytes: [u8; 4] = tag.as_bytes().try_into().ok()?;
-        if !bytes.iter().all(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        Some(Self::new(bytes))
-    }
-
-    /// The canonical 4-byte ISO 15924 tag.
-    pub const fn as_bytes(self) -> [u8; 4] {
-        self.0
-    }
-
-    /// Converts to [`crate::Script`].
-    pub fn to_script(self) -> Script {
-        Script::from_bytes(self.0)
-    }
-}
-
-impl From<[u8; 4]> for ScriptTag {
-    fn from(bytes: [u8; 4]) -> Self {
-        Self::new(bytes)
-    }
-}
-
-impl From<&[u8; 4]> for ScriptTag {
-    fn from(bytes: &[u8; 4]) -> Self {
-        Self::new(*bytes)
-    }
-}
-
-impl From<Script> for ScriptTag {
-    fn from(script: Script) -> Self {
-        Self::new(script.to_bytes())
-    }
-}
-
-
-/// Canonical per-script fallback map: ISO 15924 4-byte tag -> ordered, deduplicated family names.
-#[doc(hidden)]
-pub type ScriptFallbackMap = BTreeMap<[u8; 4], Vec<String>>;
-
-/// Parses a single family name or comma-separated CSS family list into deduplicated non-empty
-/// family names (supporting spaces, digits, or leading dots without requiring CSS quotes).
-#[doc(hidden)]
-pub fn parse_script_families(list: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in super::system_fonts::emoji_family_list(list) {
-        if let crate::fonts::css::FontFamilyName::Named(name) = entry {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() && !out.iter().any(|s: &String| s == trimmed) {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    out
-}
-
-/// Builds a normalized [`ScriptFallbackMap`] from `(script, family_or_css_list)` pairs.
-/// Duplicate script entries append their families in order (deduplicated); empty family strings
-/// are ignored.
-#[doc(hidden)]
-pub fn build_script_map<S, F>(entries: impl IntoIterator<Item = (S, F)>) -> ScriptFallbackMap
-where
-    S: Into<ScriptTag>,
-    F: AsRef<str>,
-{
-    let mut map = ScriptFallbackMap::new();
-    for (script, family) in entries {
-        let names = parse_script_families(family.as_ref());
-        if names.is_empty() {
-            continue;
-        }
-        let slot = map.entry(script.into().as_bytes()).or_default();
-        for name in names {
-            if !slot.contains(&name) {
-                slot.push(name);
-            }
-        }
-    }
-    map
-}
+pub use rune_text_types::font_types::{
+    ScriptFallbackMap, ScriptTag, build_script_map, parse_script_families,
+};
 
 #[derive(Default)]
 struct ChosenScripts {
@@ -191,7 +85,7 @@ pub fn choose_script_fallback(script: ScriptTag, family: Option<&str>) {
         }
     });
     if let Some(map) = updated {
-        measure::note_script_fallbacks(&map);
+        measure_scope::note_script_fallbacks(&map);
     }
 }
 
@@ -208,7 +102,7 @@ pub fn choose_script_fallbacks(map: ScriptFallbackMap) {
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
-        measure::note_script_fallbacks(&map);
+        measure_scope::note_script_fallbacks(&map);
     }
 }
 
@@ -257,7 +151,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -287,7 +181,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -305,7 +199,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -324,7 +218,7 @@ impl TextSystem {
         }
         self.script_fallbacks = next;
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -344,7 +238,7 @@ impl TextSystem {
     }
 
     /// Updates this text system's script fallback map without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_script_fallbacks(&mut self, map: &ScriptFallbackMap) {
         if self.script_fallbacks == *map {
             return;

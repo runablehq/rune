@@ -4,8 +4,6 @@ use super::*;
 
 pub use crate::app::Args;
 
-#[path = "args/options.rs"]
-mod options;
 #[path = "args/values.rs"]
 mod values;
 
@@ -13,6 +11,8 @@ mod values;
 pub(crate) use values::Length;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use values::PreferPrefs;
+#[allow(unused_imports)]
+pub(crate) use values::PreferPrefsExt;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use values::TreeTime;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
@@ -49,40 +49,48 @@ pub(crate) fn decode_argv(args: impl IntoIterator<Item = std::ffi::OsString>) ->
     args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
 }
 
-impl Args {
-    /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.
-    ///
-    /// Alias of [`crate::tooling::flags`].
-    ///
-    /// ```
-    /// use rune::tooling::{Args, flags};
-    ///
-    /// assert_eq!(Args::flags(), flags());
-    /// ```
-    pub const fn flags() -> &'static [super::flags::FlagSpec] {
-        super::flags::flags()
-    }
+pub(super) fn parse_from(argv: Vec<String>) -> Args {
+    <Args as ArgsParseExt>::parse_from_impl(argv)
+}
 
-    pub fn parse() -> Args {
-        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
-        {
-            set_extra_args(Vec::new());
-            Args::defaults()
-        }
-        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
-        {
-            let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
-            set_extra_args(extra);
-            args
-        }
-    }
+pub(super) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
+    <Args as ArgsParseExt>::try_parse_from_impl(argv)
+}
 
-    /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
-    ///
-    /// On `wasm32` builds without the `tooling` feature, no CLI flags are parsed: every argument
-    /// is latched into `extra_args` unchanged and default `Args` are returned without linking the
-    /// CLI flag table or help text.
-    pub fn parse_from(argv: Vec<String>) -> Args {
+pub(super) fn try_parse_process_split() -> Result<(Args, Vec<String>), StartError> {
+    <Args as ArgsParseExt>::try_parse_process_split_impl()
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
+))]
+pub(super) fn parse_process() -> Args {
+    <Args as ArgsParseExt>::parse_process_impl()
+}
+
+/// Extension trait keeping CLI parsing inside `crate::tooling::args` without an inherent
+/// `impl Args` block across the future `rune-devtools` crate boundary.
+pub(super) trait ArgsParseExt {
+    fn parse_from_impl(argv: Vec<String>) -> Args;
+    fn try_parse_from_impl(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError>;
+    fn try_parse_process_split_impl() -> Result<(Args, Vec<String>), StartError>;
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
+    ))]
+    fn parse_process_impl() -> Args;
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
+    fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>);
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError>;
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    fn try_parse_split(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError>;
+}
+
+impl ArgsParseExt for Args {
+    fn parse_from_impl(argv: Vec<String>) -> Args {
         #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
         {
             set_extra_args(argv);
@@ -90,32 +98,30 @@ impl Args {
         }
         #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
         {
-            let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
+            let (args, extra) = unwrap_parsed(Self::try_parse_from_impl(argv));
             set_extra_args(extra);
             args
         }
     }
 
-    /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
-    pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
+    fn try_parse_from_impl(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
         #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
         {
             Ok((Args::defaults(), argv))
         }
         #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
         {
-            Args::try_parse_split(argv)
+            Self::try_parse_split(argv)
         }
     }
 
-    /// Fallibly parses the process command line, leaving `EXTRA` untouched.
-    pub(crate) fn try_parse_process_split() -> Result<(Args, Vec<String>), StartError> {
+    fn try_parse_process_split_impl() -> Result<(Args, Vec<String>), StartError> {
         #[cfg(target_arch = "wasm32")]
         { Ok((Args::defaults(), Vec::new())) }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dev = dev_tooling_enabled();
-            let (mut args, extra) = Args::try_parse_process_argv(process_argv(), dev)?;
+            let (mut args, extra) = Self::try_parse_process_argv(process_argv(), dev)?;
             apply_inspect_env(
                 &mut args,
                 dev,
@@ -126,30 +132,24 @@ impl Args {
         }
     }
 
-    /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
-    /// set it.
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
     ))]
-    pub(super) fn parse_process() -> Args {
-        unwrap_parsed(Args::try_parse_process_split()).0
+    fn parse_process_impl() -> Args {
+        unwrap_parsed(Self::try_parse_process_split_impl()).0
     }
 
-    /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
-    /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
-    /// flags and leaves every argument untouched for the app (`extra_args`).
     #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
-    pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
-        Args::try_parse_process_argv(argv, dev_tooling)
+    fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
+        Self::try_parse_process_argv(argv, dev_tooling)
             .unwrap_or_else(|e| panic!("unexpected tooling args error: {}", e.message()))
     }
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
+    fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
         if dev_tooling {
-            Args::try_parse_split(argv)
+            Self::try_parse_split(argv)
         } else {
             Ok((Args::defaults(), argv))
         }
@@ -201,7 +201,7 @@ impl Args {
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
-                Some(FlagId::Frames) => a.frames = Some(num_val(&val(&mut i)?)? as usize),
+                Some(FlagId::Frames) => a.frames = Some(values::parse_usize_flag("--frames", &val(&mut i)?, 0).map_err(StartError::Headless)?),
                 Some(FlagId::Start) => {
                     let v = val(&mut i)?;
                     a.start_mark = mark_time(&v);
@@ -265,15 +265,15 @@ impl Args {
                         _ => a.crop_key = Some(v),
                     }
                 }
-                Some(FlagId::Cols) => a.cols = (num_val(&val(&mut i)?)? as usize).max(1),
-                Some(FlagId::Every) => a.every = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Cols) => a.cols = values::parse_usize_flag("--cols", &val(&mut i)?, 1).map_err(StartError::Headless)?,
+                Some(FlagId::Every) => a.every = values::parse_usize_flag("--every", &val(&mut i)?, 1).map_err(StartError::Headless)?,
                 Some(FlagId::ListScenes) => a.list_scenes = true,
                 Some(FlagId::FirstPixels) => a.first_pixels = true,
                 Some(FlagId::Window) => a.window = Some(val(&mut i)?),
                 Some(FlagId::ListWindows) => a.list_windows = true,
                 Some(FlagId::Chrome) => a.chrome_overlay = true,
                 Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i)?.into()),
-                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = values::parse_usize_flag("--cpu-boot-threads", &val(&mut i)?, 1).map_err(StartError::Headless)?,
                 Some(FlagId::Help) => return Err(StartError::Help),
                 None => {
                     #[cfg(not(feature = "hot"))]

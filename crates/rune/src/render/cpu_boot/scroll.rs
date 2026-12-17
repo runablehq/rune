@@ -17,8 +17,7 @@ use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
 use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
-use crate::render::instance::shader_consts;
-use crate::render::{INSTANCE_WORDS, Instance, Kind, corner_extent, word};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, corner_extent, shader_consts, word};
 
 /// What the last frame drew, kept for the next frame's comparison.
 pub(super) struct Prev {
@@ -383,7 +382,7 @@ fn vote_axis(old: &[Instance], scene: &Scene<'_>, scratch: &mut ScrollScratch, a
     scratch.by_key.clear();
     scratch.by_key.extend(old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key_for(i, axis), m as u32)));
     scratch.peak_by_key = scratch.peak_by_key.max(scratch.by_key.len());
-    scratch.by_key.sort_unstable();
+    rune_core::sort::sort_u64_u32_pairs(&mut scratch.by_key);
     scratch.votes.clear();
     let (max_dx, max_dy) = ((scene.size.0 as f32).min(i32::MAX as f32), (scene.size.1 as f32).min(i32::MAX as f32));
     for i in scene.instances.iter().filter(|i| voter(i)) {
@@ -495,12 +494,12 @@ fn tile_moved(
     if back[0] < 0 || back[1] < 0 || back[2] > scene.size.0 as i32 || back[3] > scene.size.1 as i32 {
         return false;
     }
-    let ob = &prev.bins;
+    let (back_u, ob) = (back.map(|v| v as u32), &prev.bins);
     // What drew over `back`: up to 2×2 old tiles when `dx`/`dy` are not tile-aligned, merged in
     // strictly ascending painter order, keeping only instances reaching `back`.
-    let (otx, oty) = (back[0] as u32 / TILE_W, back[1] as u32 / TILE_H);
-    let has_x1 = (back[2] as u32).div_ceil(TILE_W) > otx + 1 && otx + 1 < ob.cols;
-    let has_y1 = (back[3] as u32).div_ceil(TILE_H) > oty + 1 && oty + 1 < ob.rows;
+    let (otx, oty) = (back_u[0] / TILE_W, back_u[1] / TILE_H);
+    let has_x1 = back_u[2].div_ceil(TILE_W) > otx + 1 && otx + 1 < ob.cols;
+    let has_y1 = back_u[3].div_ceil(TILE_H) > oty + 1 && oty + 1 < ob.rows;
     let mut slices: [&[u32]; 4] = [&[]; 4];
     let mut n_slices = 1usize;
     slices[0] = ob.tile((oty * ob.cols + otx) as usize);
@@ -512,7 +511,7 @@ fn tile_moved(
     }
     let reaches = |m: u32| {
         let b = ob.bounds[m as usize];
-        b[0] < back[2] && b[2] > back[0] && b[1] < back[3] && b[3] > back[1]
+        b[0] < back[2] && b[2] > back[0] && b[1] < back[3] && b[3] > back[1] && !super::damage::invisible_in(&prev.instances[m as usize], back_u)
     };
     let mut pos = [0usize; 4];
     let mut olds = std::iter::from_fn(|| loop {
@@ -541,7 +540,7 @@ fn tile_moved(
         new_r == [old_r[0] + dx, old_r[1] + dy, old_r[2] + dx, old_r[3] + dy]
             && same(scene, bins, prev, stamps, new_images, n, m, dx, dy, r_f, back_f, both)
     };
-    let mut news = bins.tile(t).iter().copied();
+    let mut news = bins.tile(t).iter().copied().filter(|&n| !super::damage::invisible_in(&scene.instances[n as usize], r));
     // When tile `t` starts with an opaque box covering all of `r`, `Bins` culled everything
     // before it; if `back` straddles an old tile that box didn't cover whole, `olds` still
     // carries those occluded instances ahead of it, so skip to the matching opaque box in `TOP`.

@@ -42,7 +42,7 @@ pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(in crate::window) use frame::macos_live_resize_transaction;
 use quiet::QuietTick;
 use missed::{LostPresent, apply_lost_present_core};
@@ -251,7 +251,7 @@ impl WindowFrame<'_> {
             return Err(Missed::Unconfigured);
         };
         let inner = l.window.inner_size();
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         let mut sync_viewport = false;
         match prepare_window_acquire(
             l.minimized(),
@@ -278,13 +278,13 @@ impl WindowFrame<'_> {
                         ));
                     return Err(Missed::Unconfigured);
                 }
-                #[cfg(any(x11, target_os = "windows"))]
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
                 {
                     sync_viewport = cfg!(target_os = "windows") || !self.host.wayland;
                 }
             }
             AcquirePrep::Ready => {
-                #[cfg(any(x11, target_os = "windows"))]
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
                 if (cfg!(target_os = "windows") || !self.host.wayland)
                     && l.surface_ok
                     && l.take_pending_surface_resize().is_some()
@@ -293,7 +293,7 @@ impl WindowFrame<'_> {
                 }
             }
         }
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if sync_viewport {
             let scale = l.window.scale_factor() as f32;
             let viewport = (
@@ -586,3 +586,6 @@ mod display_hz_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+#[cfg(test)]
+#[path = "draw/live_resize_tick_tests.rs"]
+mod live_resize_tick_tests;

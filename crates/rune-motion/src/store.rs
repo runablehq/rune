@@ -372,7 +372,11 @@ impl AnimationStore {
     }
 
     /// Device pixels per point; sets settle thresholds below the 1/64 px snap quantum.
+    /// Non-finite and non-positive scales are ignored; positive scales below `1.0` clamp to `1.0`.
     pub fn set_pixel_scale(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
         self.pixel_scale = scale.max(1.0);
     }
 
@@ -419,7 +423,7 @@ impl AnimationStore {
             if self.t_next_due[t] <= now {
                 self.apply_due(t, now);
             }
-            self.t_held[t] = mode.holds();
+            self.t_held[t] = self.mode(t).holds();
             let l0 = self.t_lane0[t] as usize;
             let n = self.t_n[t] as usize;
             let range = l0..l0 + n;

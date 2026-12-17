@@ -52,19 +52,18 @@ pub enum SessionLockEvent {
     Unsupported(String),
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use crate::window::shell_hooks::{HandleState, HubCommand, OnSessionLockEvent};
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[derive(Default)]
 pub(crate) struct HandleState {
     locked: AtomicBool,
 }
 
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl HandleState {
-    #[cfg_attr(
-        not(any(
-            test,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::Release);
     }
@@ -131,10 +130,10 @@ pub fn session_lock_supported() -> bool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) type OnSessionLockEvent = Box<dyn FnMut(SessionLockEvent) + Send + 'static>;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) enum HubCommand {
     Lock {
         on_event: OnSessionLockEvent,
@@ -237,6 +236,22 @@ static HUB: OnceLock<Hub> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hub() -> &'static Hub {
     HUB.get_or_init(Hub::new)
+}
+
+/// Lazily populates [`crate::app::shell_hooks`] on first use by `crate::app`.
+#[cfg(any(
+    feature = "desktop-shell",
+    not(any(target_arch = "wasm32", target_os = "android")),
+))]
+pub(crate) fn ensure_app_shell_hooks() {
+    crate::app::shell_hooks::register(crate::app::shell_hooks::AppShellHooks {
+        #[cfg(feature = "desktop-shell")]
+        observe_desktop_pointer: crate::desktop_pointer::observe_desktop_pointer_boxed,
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        session_lock_push_lock: |on_event| hub().push_lock(on_event),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        session_lock_push_unlock: || hub().push_unlock(None),
+    });
 }
 
 #[cfg(test)]

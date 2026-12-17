@@ -142,10 +142,10 @@ impl AnyHost for Host {
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool {
-        crate::runtime::hooks::has_pending_overlays(&self.shared)
+        crate::overlay::runtime_hooks::has_pending_overlays(&self.shared)
     }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
+        crate::overlay::runtime_hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
@@ -240,7 +240,7 @@ impl AnyHost for Host {
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()))
-            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
+            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y_host::Adapter::sync_deadline)))
             .chain(self.window_script_next_at()).chain(self.retained_present_wake_deadline())
             .min()
     }

@@ -14,6 +14,7 @@ members = [
     "crates/rune-dbus",
     "crates/rune-deflate",
     "crates/rune-edit",
+    "crates/rune-el",
     "crates/rune-embed",
     "crates/rune-exr",
     "crates/rune-font",
@@ -34,12 +35,15 @@ members = [
     "crates/rune-preview",
     "crates/rune-rand",
     "crates/rune-render",
+    "crates/rune-runtime",
     "crates/rune-sha",
+    "crates/rune-shape",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
     "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-text-types",
     "crates/rune-time",
     "crates/rune-toml",
     "crates/rune-transfer",
@@ -47,6 +51,7 @@ members = [
     "crates/rune-unix",
     "crates/rune-update",
     "crates/rune-url",
+    "crates/rune-vector",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -70,6 +75,7 @@ members = [
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
     "crates/rune-webp",
+    "crates/rune-wgsl",
     "crates/rune-win32",
     "crates/rune-window",
     "crates/rune-xkb",
@@ -134,6 +140,7 @@ default-members = [
     "crates/rune-core",
     "crates/rune-dbus",
     "crates/rune-edit",
+    "crates/rune-el",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
@@ -141,10 +148,13 @@ default-members = [
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-render",
+    "crates/rune-runtime",
+    "crates/rune-shape",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
+    "crates/rune-vector",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -186,6 +196,7 @@ rune-core = { path = "crates/rune-core", default-features = false }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
 rune-edit = { path = "crates/rune-edit", default-features = false }
+rune-el = { path = "crates/rune-el", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-exr = { path = "crates/rune-exr" }
 rune-font = { path = "crates/rune-font" }
@@ -217,20 +228,23 @@ rune-objc = { path = "crates/rune-objc" }
 rune-paint = { path = "crates/rune-paint" }
 rune-patch = { path = "crates/rune-patch" }
 rune-perf = { path = "crates/rune-perf" }
-rune-present = { path = "crates/rune-present" }
+rune-present = { path = "crates/rune-present", default-features = false }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
 rune-rand = { path = "crates/rune-rand" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
+rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
+rune-shape = { path = "crates/rune-shape" }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-text = { path = "crates/rune-text", default-features = false }
+rune-text-types = { path = "crates/rune-text-types" }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
@@ -238,7 +252,9 @@ rune-unicode = { path = "crates/rune-unicode" }
 rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-url = { path = "crates/rune-url" }
+rune-vector = { path = "crates/rune-vector", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
+rune-wgsl = { path = "crates/rune-wgsl" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-xkb = { path = "crates/rune-xkb" }
@@ -247,24 +263,23 @@ rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
-harfrust = { version = "0.12", default-features = false, features = ["std"] }
 js-sys = "0.3"
 libc = "0.2.191"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
 wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
 wasmi = { version = "1.1", default-features = false }
 web-sys = "0.3"
-zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
 # line tables keep backtraces and file:line in panics at a fraction of that.
+# `split-debuginfo = "unpacked"` avoids macOS `dsymutil` `.dSYM` packing (and emits split `.dwo`
+# files on ELF targets); Cargo ignores it on targets that do not support it (MSVC, wasm32).
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 codegen-units = 32
 
 [profile.dev.package."*"]
@@ -273,6 +288,13 @@ codegen-units = 16
 
 [profile.dev.build-override]
 opt-level = 0
+debug = 0
+
+# Cold clean-build verification profile: inherits `dev` without incremental-cache overhead or
+# debuginfo so clean checks stay fast without changing default `dev` backtraces.
+[profile.dev-cold]
+inherits = "dev"
+incremental = false
 debug = 0
 
 # Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
@@ -298,6 +320,17 @@ debug = 0
 # while dependencies and leaf compute crates (rune-motion, rune-paint, rune-layout, rune-svg,
 # rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
 [profile.test.package.rune]
+opt-level = 0
+
+# Mirror `rune`'s `opt-level` so `rune-preview/build.rs` stamps the same `OPT_LEVEL` into
+# `RUNE_DYLIB_ABI_FINGERPRINT` as `rune` compiles with.
+[profile.test.package.rune-preview]
+opt-level = 0
+
+[profile.test.package.rune-el]
+opt-level = 0
+
+[profile.test.package.rune-runtime]
 opt-level = 0
 
 [profile.test.package.rune-kit-core]
@@ -335,6 +368,15 @@ strip = "debuginfo"
 [profile.test-quick.package.rune]
 opt-level = 0
 
+[profile.test-quick.package.rune-preview]
+opt-level = 0
+
+[profile.test-quick.package.rune-el]
+opt-level = 0
+
+[profile.test-quick.package.rune-runtime]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -345,12 +387,19 @@ strip = "symbols"
 # burns ~44 CPU-s on release builds without improving target binary codegen.
 [profile.release.build-override]
 opt-level = 0
+debug = 0
 
 # Parallelize LLVM backend codegen on critical-path workspace and dependency crates while keeping
 # `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
 # stripping and binary size without serializing the tail onto one core.
 [profile.release.package.rune]
 codegen-units = 16
+
+[profile.release.package.rune-runtime]
+codegen-units = 16
+
+[profile.release.package.rune-el]
+codegen-units = 8
 
 [profile.release.package.rune-text]
 codegen-units = 8
@@ -370,17 +419,10 @@ codegen-units = 8
 [profile.release.package.rune-window]
 codegen-units = 8
 
+[profile.release.package.rune-media]
+codegen-units = 8
 
 [profile.release.package.rune-present]
-codegen-units = 4
-
-[profile.release.package.harfrust]
-codegen-units = 4
-
-[profile.release.package.skrifa]
-codegen-units = 4
-
-[profile.release.package.read-fonts]
 codegen-units = 4
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
@@ -397,13 +439,15 @@ opt-level = "z"
 opt-level = "z"
 
 # Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
-# layout, and glyph/path rasterization stay fast while the workspace builds at -Os
-# (and so `[profile.perf]`, which inherits `release`, keeps all four crates at `opt-level = 3`).
+# layout, glyph/path rasterization, and stroke/triangulation stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-layout]
+opt-level = 3
+[profile.release.package.rune-shape]
 opt-level = 3
 [profile.release.package.rune-svg]
 opt-level = 3
@@ -425,6 +469,10 @@ debug = 0
 
 [profile.release-lean.package.rune]
 codegen-units = 1
+[profile.release-lean.package.rune-runtime]
+codegen-units = 1
+[profile.release-lean.package.rune-el]
+codegen-units = 1
 [profile.release-lean.package.rune-text]
 codegen-units = 1
 [profile.release-lean.package.rune-render]
@@ -437,19 +485,17 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-window]
 codegen-units = 1
+[profile.release-lean.package.rune-media]
+codegen-units = 1
 [profile.release-lean.package.rune-present]
-codegen-units = 1
-[profile.release-lean.package.harfrust]
-codegen-units = 1
-[profile.release-lean.package.skrifa]
-codegen-units = 1
-[profile.release-lean.package.read-fonts]
 codegen-units = 1
 [profile.release-lean.package.rune-motion]
 opt-level = "z"
 [profile.release-lean.package.rune-paint]
 opt-level = "z"
 [profile.release-lean.package.rune-layout]
+opt-level = "z"
+[profile.release-lean.package.rune-shape]
 opt-level = "z"
 [profile.release-lean.package.rune-svg]
 opt-level = "z"
@@ -488,6 +534,7 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 # shared-lints end
 unsafe_code = "deny" # pure-Rust crates use #![forbid(unsafe_code)]; FFI/SIMD leaf modules opt in locally
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rune_wasm_split)'] }
 
 [workspace.lints.clippy]
 # shared-lints begin

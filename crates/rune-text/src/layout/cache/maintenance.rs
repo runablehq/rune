@@ -491,6 +491,7 @@ impl TextSystem {
         self.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
+            crate::measure::ink::clear_cache();
             crate::icon::area::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
             crate::raster::synthetic_bold::shrink_idle_scratch();
@@ -562,7 +563,7 @@ impl TextSystem {
             .collect();
         let mut total: usize = loose.iter().map(|l| l.2).sum();
         // Oldest pass first: the largest age.
-        loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
+        rune_core::sort::small_sort_unstable_by(&mut loose, |a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)).is_lt());
         for (_, k, cost) in loose {
             if total <= budget {
                 break;

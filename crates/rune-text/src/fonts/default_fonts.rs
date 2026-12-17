@@ -125,6 +125,12 @@ pub(crate) const PACKED_NATIVE_INTER: [&[u8]; 3] = [
     include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
 ];
 
+/// Exact uncompressed byte lengths of [`PACKED_NATIVE_INTER`] (Regular, Medium, SemiBold), kept in
+/// sync with `assets/Inter-*.ttf` by
+/// `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+pub(crate) const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [411_640, 417_300, 419_744];
+
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
 /// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never
 /// compiled into non-test binaries.
@@ -170,10 +176,12 @@ static NATIVE_INTER_BYTES: [OnceLock<Arc<[u8]>>; 3] =
 pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
     NATIVE_INTER_BYTES[index].get_or_init(|| {
         let packed = PACKED_NATIVE_INTER[index];
-        let mut raw = Vec::with_capacity(packed.len().saturating_mul(2));
+        let expected_len = UNPACKED_NATIVE_INTER_LENS[index];
+        let mut raw = Vec::with_capacity(expected_len);
         let consumed = rune_deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
             .expect("bundled Inter font deflate payload must be valid");
         debug_assert_eq!(consumed, packed.len());
+        debug_assert_eq!(raw.len(), expected_len);
         Arc::from(raw)
     })
 }
@@ -210,15 +218,21 @@ pub(crate) fn embedded_inter_blob(index: usize) -> &'static Blob {
     &blobs[index]
 }
 
-/// Whether `font` is one of the bundled cut-Inter faces (`0..3`), checked in O(1) by comparing its
-/// `Blob` ID against the cached handles without locking or allocating.
+/// Whether `blob_id` matches one of the bundled cut-Inter faces (`0..3`), checked in O(1) against
+/// the cached handles without locking or allocating.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), test))]
 #[inline]
-pub(crate) fn is_embedded_inter_font(font: &crate::engine::ShapedFace) -> bool {
-    let id = font.blob.id();
+pub(crate) fn is_embedded_inter_blob_id(blob_id: u64) -> bool {
     EMBEDDED_INTER_BLOBS
         .get()
-        .is_some_and(|blobs| blobs.iter().any(|b| b.id() == id))
+        .is_some_and(|blobs| blobs.iter().any(|b| b.id() == blob_id))
+}
+
+/// Thin compatibility wrapper over [`is_embedded_inter_blob_id`] for tests outside `default_fonts`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_embedded_inter_font(font: &crate::engine::ShapedFace) -> bool {
+    is_embedded_inter_blob_id(font.blob.id())
 }
 
 /// Pre-inflates the raw DEFLATE payloads for every native bundled Inter face in `mask` into the
@@ -258,7 +272,7 @@ pub(crate) fn register_bundled_inter_mask(
             weight,
             faces,
         );
-        added.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
         registered.extend(added);
     }
     registered
@@ -284,7 +298,7 @@ pub(crate) fn register_web_boot_fonts_with(
     });
     for data in fonts {
         let mut added = face_weights::register_with(collection, family_aliases, data, faces);
-        added.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
         registered.extend(added);
     }
     // A web app's own fonts first: each embedded family fills in only when the app brought
@@ -304,7 +318,7 @@ pub(crate) fn register_web_boot_fonts_with(
                 faces,
             );
             if fonts.is_empty() {
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         }
@@ -325,7 +339,7 @@ pub(crate) fn register_web_boot_fonts_with(
         let mut added =
             face_weights::register_with(collection, family_aliases, EMBEDDED_MONO_BYTES, faces);
         if fonts.is_empty() {
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
     }
@@ -352,7 +366,7 @@ pub(crate) fn register_bundled_fonts(
                 weight,
                 faces,
             );
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
         registered
@@ -427,13 +441,13 @@ pub(crate) fn register_boot_fonts_with(
                     weight,
                     faces,
                 );
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         } else {
             for data in fonts {
                 let mut added = face_weights::register_with(collection, family_aliases, data, faces);
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         }

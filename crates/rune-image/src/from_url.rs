@@ -8,6 +8,7 @@ mod path;
 
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
 pub(crate) use path::file_path;
+#[cfg(feature = "lottie")]
 pub(crate) use path::is_unc_or_device_path;
 
 use super::{Image, ImageCache, Input, icon_pixels};
@@ -46,6 +47,7 @@ extern "C" {
     fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
     /// Like `fetchBytes`, refusing HTTP redirects so validated Lottie URLs cannot redirect to
     /// unvalidated origins or private hosts.
+    #[cfg(feature = "lottie")]
     #[wasm_bindgen(js_name = fetchBytesStrict)]
     fn fetch_bytes_strict(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
     /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
@@ -141,7 +143,7 @@ impl ImageCache {
     pub fn url_set(&self, sources: &[(&str, u32)], size_pt: f32, scale: f32) -> Image {
         let need = (size_pt * scale).ceil();
         let mut sorted = sources.to_vec();
-        sorted.sort_by_key(|s| s.1);
+        rune_core::sort::sort_by_u64_key_stable(&mut sorted, |s| u64::from(s.1));
         let Some(&(url, width)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return self.url("", size_pt, scale);
         };
@@ -230,7 +232,7 @@ async fn build_mips_in_slices(
         Err(e) => return Some(Err(named(e))),
     };
     while !steps.step(SLICE) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         if !keep_going() {
             return None;
         }
@@ -317,7 +319,7 @@ pub(super) async fn mip_chain_in_slices(
         Err(e) => return Some(Err(e)),
     };
     while !steps.step(SLICE) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         if !keep_going() {
             return None;
         }
@@ -430,11 +432,11 @@ async fn fetch_and_land_in_slices_with_limits(
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
     if crate::ktx2::is_ktx2(&bytes) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         return decode_fetched_ktx2(url, &bytes, max_raster_px, limits, keep_going);
     }
     if is_svg {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
     }
     decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
@@ -614,7 +616,7 @@ async fn decode_animated_in_browser(
     if !keep_going() {
         return AnimatedBrowserOutcome::Cancelled;
     }
-    let opened = match wasm_bindgen_futures::JsFuture::from(open_animated_decoder(bytes, mime)).await {
+    let opened = match rune_core::web_promise::JsFuture::from(open_animated_decoder(bytes, mime)).await {
         Ok(val) if !val.is_null() && !val.is_undefined() => val,
         _ => return AnimatedBrowserOutcome::FallbackToStill,
     };
@@ -695,7 +697,7 @@ async fn decode_one_animated_frame(
     max_side: u32,
 ) -> Result<(u32, u32, f64, Vec<u8>), FrameDecodeError> {
     use wasm_bindgen::JsCast;
-    let value = wasm_bindgen_futures::JsFuture::from(decode_animated_frame(session, frame_index, max_side))
+    let value = rune_core::web_promise::JsFuture::from(decode_animated_frame(session, frame_index, max_side))
         .await
         .map_err(|e| {
             let is_limit = js_sys::Reflect::get(&e, &wasm_bindgen::JsValue::from_str("runeLimit"))
@@ -722,7 +724,7 @@ async fn decode_one_animated_frame(
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
     use wasm_bindgen::JsCast;
-    wasm_bindgen_futures::JsFuture::from(promise).await.map_err(|e| {
+    rune_core::web_promise::JsFuture::from(promise).await.map_err(|e| {
         let why = e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message()));
         ImageError(format!("{url}: {why}"))
     })
@@ -751,7 +753,7 @@ async fn browser_still_reply(url: &str, promise: js_sys::Promise) -> Result<Stil
 
 /// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
 /// invoking `on_start` with the cancellation id before awaiting and `on_finish` after.
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", feature = "lottie"))]
 pub(crate) async fn fetch_raw_bytes(
     url: &str,
     max_bytes: u64,

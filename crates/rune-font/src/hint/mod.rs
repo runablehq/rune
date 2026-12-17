@@ -5,6 +5,8 @@
 //! backward-compatibility semantics (preserving horizontal widths and linear metrics in
 //! [`HintMode::Vertical`] and [`HintMode::SmoothLcd`]).
 
+mod autohint;
+mod blues;
 mod composite;
 mod delta;
 mod exec;
@@ -14,17 +16,19 @@ mod math;
 mod misc;
 mod ops_math;
 mod ops_point;
+mod record;
 mod state;
 mod zone;
 
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at};
+use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at, vec_bytes};
 use crate::error::FontError;
 use crate::gvar::PHANTOM_POINTS;
 use crate::sfnt::FontRef;
 
+pub use autohint::{AutoHintMetrics, BlueZone, MAX_BLUE_ZONES, autohint_points};
 pub use gasp::{Gasp, GaspRange, gasp_behavior, gasp_flags};
 pub use glyph::outline_glyph_hinted;
 pub use math::{
@@ -56,21 +60,44 @@ pub enum HintMode {
     /// TrueType v40 horizontal LCD smooth hinting with symmetrical rendering and linear horizontal
     /// metrics preserved.
     SmoothLcd,
+    /// Light vertical-only blue-zone and stem autohinting (matching FreeType/skrifa
+    /// `Target::Smooth { mode: Light }`), leaving horizontal coordinates and advances untouched.
+    AutoLight,
+    /// Runs TrueType v40 hinting when the face carries `glyf` outlines with hinting tables,
+    /// otherwise falls back to [`Self::AutoLight`].
+    AutoFallback,
+    /// Runs TrueType v40 horizontal LCD hinting ([`Self::SmoothLcd`]) when the face carries `glyf`
+    /// outlines with hinting tables, otherwise falls back to [`Self::AutoLight`] (including on
+    /// `CFF`/`CFF2` faces, as `rune-font` does not implement a native PostScript hinter).
+    AutoFallbackLcd,
 }
 
 impl HintMode {
-    /// Returns `true` for smooth / ClearType hinting modes ([`Self::Vertical`] and
-    /// [`Self::SmoothLcd`]).
+    /// Returns `true` for smooth / ClearType hinting modes and light autohinting.
     #[inline]
     pub const fn is_smooth(self) -> bool {
-        matches!(self, Self::Vertical | Self::SmoothLcd)
+        matches!(
+            self,
+            Self::Vertical
+                | Self::SmoothLcd
+                | Self::AutoLight
+                | Self::AutoFallback
+                | Self::AutoFallbackLcd
+        )
     }
 
     /// Returns `true` when horizontal linear metrics are preserved (locking v40 backward
     /// compatibility on).
     #[inline]
     pub const fn preserves_linear_metrics(self) -> bool {
-        matches!(self, Self::Vertical | Self::SmoothLcd)
+        matches!(
+            self,
+            Self::Vertical
+                | Self::SmoothLcd
+                | Self::AutoLight
+                | Self::AutoFallback
+                | Self::AutoFallbackLcd
+        )
     }
 
     /// Resolves whether v40 backward-compatibility mode is active for a given `instruct_control`
@@ -280,6 +307,8 @@ pub struct HintInstance {
     pub(crate) ppem: f32,
     pub(crate) coords: Vec<F2Dot14>,
     pub(crate) has_glyf: bool,
+    pub(crate) requested_mode: HintMode,
+    pub(crate) autohint: Option<AutoHintMetrics>,
 }
 
 impl HintInstance {
@@ -291,7 +320,11 @@ impl HintInstance {
         mode: HintMode,
     ) -> Result<Self, HintError> {
         let program = HintProgram::parse(font)?;
-        Self::from_program(&program, ppem, coords, mode)
+        let mut inst = Self::from_program(&program, ppem, coords, mode)?;
+        if inst.autohint.is_some() {
+            inst.autohint = Some(AutoHintMetrics::from_font(font, ppem, coords));
+        }
+        Ok(inst)
     }
 
     /// Creates a new hinting instance from a parsed [`HintProgram`].
@@ -306,7 +339,24 @@ impl HintInstance {
         }
         let mut owned_coords = Vec::new();
         copy_into(&mut owned_coords, coords)?;
-        if mode == HintMode::None || !program.has_glyf {
+        let resolved_mode = match mode {
+            HintMode::AutoFallback => {
+                if program.has_hinting() {
+                    HintMode::Vertical
+                } else {
+                    HintMode::AutoLight
+                }
+            }
+            HintMode::AutoFallbackLcd => {
+                if program.has_hinting() {
+                    HintMode::SmoothLcd
+                } else {
+                    HintMode::AutoLight
+                }
+            }
+            other => other,
+        };
+        if resolved_mode == HintMode::AutoLight {
             return Ok(Self {
                 fdefs: Vec::new(),
                 idefs: Vec::new(),
@@ -315,13 +365,38 @@ impl HintInstance {
                 twilight_orig: Vec::new(),
                 twilight_cur: Vec::new(),
                 twilight_tags: Vec::new(),
-                retained: RetainedState::new(mode, 0, 0),
+                retained: RetainedState::new(resolved_mode, 0, 0),
                 max_stack: 0,
                 axis_count: program.axis_count,
                 units_per_em: program.units_per_em,
                 ppem,
                 coords: owned_coords,
                 has_glyf: program.has_glyf,
+                requested_mode: mode,
+                autohint: Some(AutoHintMetrics::from_units_per_em(
+                    program.units_per_em,
+                    ppem,
+                )),
+            });
+        }
+        if resolved_mode == HintMode::None || !program.has_glyf {
+            return Ok(Self {
+                fdefs: Vec::new(),
+                idefs: Vec::new(),
+                cvt: Vec::new(),
+                storage: Vec::new(),
+                twilight_orig: Vec::new(),
+                twilight_cur: Vec::new(),
+                twilight_tags: Vec::new(),
+                retained: RetainedState::new(resolved_mode, 0, 0),
+                max_stack: 0,
+                axis_count: program.axis_count,
+                units_per_em: program.units_per_em,
+                ppem,
+                coords: owned_coords,
+                has_glyf: program.has_glyf,
+                requested_mode: mode,
+                autohint: None,
             });
         }
 
@@ -372,7 +447,7 @@ impl HintInstance {
 
         let retained = {
             let mut vm = Vm::new(
-                RetainedState::new(mode, scale, r_ppem),
+                RetainedState::new(resolved_mode, scale, r_ppem),
                 &mut stack,
                 &mut cvt,
                 &mut storage,
@@ -404,12 +479,35 @@ impl HintInstance {
             ppem,
             coords: owned_coords,
             has_glyf: true,
+            requested_mode: mode,
+            autohint: None,
         })
     }
 
+    /// Returns the requested [`HintMode`] passed when constructing this instance.
     #[inline]
     pub const fn mode(&self) -> HintMode {
+        self.requested_mode
+    }
+
+    /// Returns the resolved [`HintMode`] after evaluating [`HintMode::AutoFallback`] or
+    /// [`HintMode::AutoFallbackLcd`].
+    #[inline]
+    pub const fn effective_mode(&self) -> HintMode {
         self.retained.mode
+    }
+
+    /// Returns `true` when this instance uses light vertical autohinting rather than TrueType
+    /// bytecode.
+    #[inline]
+    pub const fn uses_autohint(&self) -> bool {
+        self.autohint.is_some()
+    }
+
+    /// Returns the cached [`AutoHintMetrics`] when light autohinting is active.
+    #[inline]
+    pub const fn autohint_metrics(&self) -> Option<&AutoHintMetrics> {
+        self.autohint.as_ref()
     }
 
     #[inline]
@@ -441,9 +539,10 @@ impl HintInstance {
     /// nor disabled by `prep` via `INSTCTRL`).
     #[inline]
     pub const fn is_enabled(&self) -> bool {
-        self.has_glyf
-            && !matches!(self.retained.mode, HintMode::None)
-            && (self.retained.instruct_control & 1) == 0
+        self.autohint.is_some()
+            || (self.has_glyf
+                && !matches!(self.retained.mode, HintMode::None)
+                && (self.retained.instruct_control & 1) == 0)
     }
 
     /// Returns `true` when TrueType v40 backward-compatibility mode is active.
@@ -484,6 +583,7 @@ pub(crate) struct HintScratch {
     pub glyph: Zone,
     pub components: Vec<composite::HintComponent>,
     pub comp_deltas: Vec<(i32, i32)>,
+    pub auto: autohint::AutoHintScratch,
 }
 
 impl HintScratch {
@@ -500,6 +600,7 @@ impl HintScratch {
             glyph: Zone::new(),
             components: Vec::new(),
             comp_deltas: Vec::new(),
+            auto: autohint::AutoHintScratch::new(),
         }
     }
 
@@ -509,6 +610,34 @@ impl HintScratch {
         self.out_contours.clear();
         self.components.clear();
         self.comp_deltas.clear();
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            out_scaled,
+            out_tags,
+            out_contours,
+            stack,
+            cvt,
+            storage,
+            twilight,
+            glyph,
+            components,
+            comp_deltas,
+            auto,
+        } = self;
+        vec_bytes(out_scaled)
+            .saturating_add(vec_bytes(out_tags))
+            .saturating_add(vec_bytes(out_contours))
+            .saturating_add(vec_bytes(stack))
+            .saturating_add(vec_bytes(cvt))
+            .saturating_add(vec_bytes(storage))
+            .saturating_add(twilight.allocated_bytes())
+            .saturating_add(glyph.allocated_bytes())
+            .saturating_add(vec_bytes(components))
+            .saturating_add(vec_bytes(comp_deltas))
+            .saturating_add(auto.allocated_bytes())
     }
 }
 

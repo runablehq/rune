@@ -17,7 +17,6 @@ use {
     rune_core::color::Color,
     rune_core::tok::{Family, TextStyle},
     rune_core::{HashMap as FxHashMap, HashSet as FxHashSet},
-    skrifa::FontRef,
     std::collections::HashMap,
     std::hash::Hash,
     std::rc::Rc,
@@ -26,11 +25,14 @@ use {
 #[cfg(feature = "text-full")]
 mod atlas;
 #[cfg(feature = "text-full")]
-mod block;
+pub(crate) use rune_text_types::block;
 #[cfg(feature = "text-full")]
-mod direction;
-#[cfg(all(target_os = "windows", any(feature = "text-full", feature = "text-system")))]
-pub(crate) mod dwrite_com;
+pub(crate) use rune_text_types::direction;
+#[cfg(all(
+    target_os = "windows",
+    any(feature = "text-full", feature = "text-system-core")
+))]
+pub(crate) use rune_core::dwrite_com;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub mod engine;
@@ -44,7 +46,7 @@ pub mod fonts;
 pub mod icon;
 #[cfg(feature = "text-full")]
 mod layout;
-#[cfg(not(feature = "text-full"))]
+#[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 mod lite_api;
 #[cfg(feature = "text-full")]
 mod measure;
@@ -60,7 +62,7 @@ mod paragraphs;
 #[cfg(feature = "text-full")]
 pub(crate) use rune_svg::path_stroke;
 #[cfg(feature = "text-full")]
-mod positioned;
+pub(crate) use rune_text_types::positioned;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub mod profile;
@@ -70,29 +72,29 @@ mod raster;
 pub mod segmenter;
 #[cfg(feature = "text-full")]
 mod system;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub mod system_text;
 #[cfg(feature = "text-full")]
 mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
-#[cfg(not(feature = "text-full"))]
+#[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::GlyphMask;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::GlyphPlacement;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::ShapedLine;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemFontFamily;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemFontStyle;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemTextEngine;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::rasterize_alpha_mask;
 
 #[cfg(feature = "text-full")]
@@ -347,32 +349,19 @@ pub struct TextSystem {
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
 
-
-/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
-///
-/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
-/// (x86_64 SSE2 / aarch64 NEON) for small entries (`size_of::<T>() <= 8`); for `>= 15`,
-/// `buckets = (cap * 8 / 7).next_power_of_two()` with `7/8` load factor. Gating
-/// `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
-/// idempotent with zero reallocations across all entry sizes and architectures.
 #[cfg(feature = "text-full")]
-#[inline]
-pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    if cap <= 14 {
-        return 14;
-    }
-    let Some(scaled) = cap.checked_mul(8) else {
-        return usize::MAX;
-    };
-    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
-        return usize::MAX;
-    };
-    (buckets / 8) * 7
-}
+pub(crate) use rune_core::hash_usable_cap;
 
+/// Installs the runtime callbacks that `rune-text-types` delegates to `rune-text` (dual-source
+/// blending state and OS/browser dictionary word segmentation). Safe and idempotent.
+#[cfg(feature = "text-full")]
+pub(crate) fn install_text_type_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        rune_text_types::raster::register_dual_source_hook(rune_paint::atlas::dual_source_state);
+        rune_text_types::segmenter::register_words_hook(segmenter::words);
+    });
+}
 
 #[cfg(all(test, feature = "text-full", target_os = "macos"))]
 mod core_text_tests;

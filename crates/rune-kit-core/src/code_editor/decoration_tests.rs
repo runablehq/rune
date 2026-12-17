@@ -309,12 +309,18 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     rt.frame(0.0);
     assert_eq!(count_wavy_instances(&rt), 1);
 
+    // Focus the inner input so `RuntimeCore` focus sync keeps IME preedit active on the bound edit.
+    rt.update(|_, tx| tx.focus("input", false));
+    rt.frame(0.0);
+    assert!(rt.state.edit.focused);
+
     // Active IME preedit at byte 0 shifts the trailing decoration rightward.
     rt.update(|s, _| {
         s.edit.set_selection(0, 0);
         s.edit.ime(&Ime::Preedit("PREEDIT".into(), Some((7, 7)), Vec::new()));
     });
     let ime_fills = deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot);
+    assert!(rt.state.edit.is_composing());
     let ime_wavy = find_by_style_and_color(&ime_fills, DecorationStyle::Wavy, RED);
     assert_eq!(ime_wavy.len(), 1);
     assert!(
@@ -341,4 +347,12 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     rt.update(|s, _| s.edit.set_revealed(true));
     rt.frame(1.0 / 60.0);
     assert_eq!(count_wavy_instances(&rt), 1, "revealed secure CodeEditor restores decorations in live paint");
+    assert!(
+        deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot).is_empty(),
+        "revealed secure CodeEditor snapshot must stay redacted",
+    );
+
+    rt.update(|s, _| s.edit.set_revealed(false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_wavy_instances(&rt), 0, "re-masking secure CodeEditor must clear mapped decorations");
 }

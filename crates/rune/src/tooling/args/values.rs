@@ -18,20 +18,14 @@ fn flag_err(args: std::fmt::Arguments<'_>) -> String {
 #[allow(unused_imports)]
 pub(crate) use crate::app::args::{Length, PreferPrefs, TreeTime};
 
-impl PreferPrefs {
-    /// Returns `self` with any unset fields filled from `fallback`.
-    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    pub(crate) fn merge(self, fallback: Self) -> Self {
-        Self {
-            reduce_motion: self.reduce_motion.or(fallback.reduce_motion),
-            reduce_transparency: self.reduce_transparency.or(fallback.reduce_transparency),
-            increase_contrast: self.increase_contrast.or(fallback.increase_contrast),
-        }
-    }
-
+pub(crate) trait PreferPrefsExt {
     /// Applies each `Some` preference onto `rt` through its normal host setters.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
+    fn apply_to(self, rt: &mut RuntimeCore);
+}
+
+impl PreferPrefsExt for PreferPrefs {
+    fn apply_to(self, rt: &mut RuntimeCore) {
         if let Some(v) = self.reduce_motion { rt.set_system_reduced_motion(v); }
         if let Some(v) = self.reduce_transparency { rt.set_system_reduced_transparency(v); }
         if let Some(v) = self.increase_contrast { rt.set_system_increased_contrast(v); }
@@ -80,7 +74,20 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn try_num(s: &str) -> Result<f64, String> {
-    s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))
+    let v: f64 = s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))?;
+    if !v.is_finite() {
+        return Err(flag_err(format_args!("not a finite number: {s}")));
+    }
+    Ok(v)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(super) fn parse_usize_flag(flag: &str, s: &str, min: usize) -> Result<usize, String> {
+    s.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v >= min)
+        .ok_or_else(|| flag_err(format_args!("{flag} must be a whole number >= {min}: {s}")))
 }
 
 #[cfg(any(

@@ -39,6 +39,8 @@ mod hdr_tests;
 mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[doc(hidden)]
+pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
 #[cfg(any(
@@ -75,19 +77,14 @@ mod surface_tests;
 #[cfg(test)]
 mod transfer_tests;
 mod types;
+mod video_source;
 
-/// Lazily registers `rune-media`'s precompiled shader archives (Metal, DXBC, SPIR-V) so
-/// standalone video and color-grading pipelines resolve without `wgsl-compiler`.
+/// Lazily registers `rune-media`'s precompiled native-surface shader archives (Metal, DXBC,
+/// SPIR-V) so standalone video pipelines resolve without `wgsl-compiler`.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub(crate) fn register_builtin_libraries() {
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-        test
-    ))]
-    {
-        metal::register_builtin_library();
-        spv::register_builtin_library();
-    }
+    metal::register_builtin_library();
+    spv::register_builtin_library();
     crate::dxbc_archive::register_builtin_library();
 }
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -124,13 +121,14 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
-pub(crate) use pipeline::ImportedToken;
+#[doc(hidden)]
+pub use pipeline::ImportedToken;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
 };
-#[cfg(any(target_os = "windows", test))]
-pub(crate) use reference::{gamut_to_linear_srgb, matrix_kr_kb};
+#[doc(hidden)]
+pub use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;
 pub use rune_image::ColorGamut;
@@ -147,8 +145,15 @@ pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
 };
 #[cfg(any(target_os = "linux", test))]
-pub(crate) use types::PlaneRecycler;
-pub(crate) use types::{Source, validate_orient};
+#[doc(hidden)]
+pub use types::PlaneRecycler;
+pub(crate) use types::Source;
+#[doc(hidden)]
+pub use types::validate_orient;
+#[doc(hidden)]
+pub use video_source::{
+    Clock, Kind, PlayerState, Pulled, Snapshot, SurfaceVideoSource, WAKE_MIN, fold,
+};
 
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,7 +210,7 @@ struct State {
     error: Option<String>,
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
-    video: Option<Arc<crate::video::Shared>>,
+    video: Option<Arc<dyn SurfaceVideoSource>>,
 }
 
 impl Default for State {
@@ -246,32 +251,24 @@ impl NativeSurface {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        crate::lock::lock(&self.0)
+        lock::lock(&self.0)
     }
 
-    pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
+    #[doc(hidden)]
+    pub fn with_video_source(video: Arc<dyn SurfaceVideoSource>) -> Self {
         let surface = Self::default();
         surface.state().video = Some(video);
         surface
     }
 
     #[doc(hidden)]
-    pub fn video(&self) -> Option<Arc<crate::video::Shared>> {
+    pub fn video_source(&self) -> Option<Arc<dyn SurfaceVideoSource>> {
         self.state().video.clone()
     }
 
-    /// Pull this frame's picture from the surface's video, if it has one.
-    /// `drawn_px` is the surface's drawn pixel size `(width, height)` when known, allowing
-    /// virtual-clock decodes to scale down to the drawn size instead of full natural resolution.
     #[doc(hidden)]
-    pub fn pull_video(
-        &self,
-        clock: crate::video::Clock,
-        wake: &Arc<rune_core::live::Wake>,
-        drawn_px: Option<(u32, u32)>,
-    ) -> Option<crate::video::Pulled> {
-        let video = self.video()?;
-        Some(video.pull(self, clock, wake, drawn_px))
+    pub fn has_video_source(&self) -> bool {
+        self.state().video.is_some()
     }
 
     pub fn set_waker(&self, waker: rune_core::Waker) {
@@ -358,7 +355,8 @@ impl NativeSurface {
     /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
     /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn push_bytes_with_recycler(
+    #[doc(hidden)]
+    pub fn push_bytes_with_recycler(
         &self,
         frame: ByteFrame,
         frame_id: u64,
@@ -577,8 +575,8 @@ impl NativeSurface {
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
-    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
-    pub(crate) fn push_decoded(
+    #[doc(hidden)]
+    pub fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,
         value: u64,
@@ -603,7 +601,8 @@ impl NativeSurface {
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-    pub(crate) fn push_web_video(
+    #[doc(hidden)]
+    pub fn push_web_video(
         &self,
         video: web_sys::HtmlVideoElement,
         size: [u32; 2],
@@ -682,7 +681,8 @@ impl NativeSurface {
             .map(|f| (f, s.mirrored, s.revision, s.latest_byte_delta.clone()))
     }
 
-    pub(crate) fn set_error(&self, error: Option<String>) {
+    #[doc(hidden)]
+    pub fn set_error(&self, error: Option<String>) {
         self.state().error = error;
     }
 
@@ -727,7 +727,7 @@ impl NativeSurface {
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    None::<Arc<crate::video::Shared>>
+                    None::<Arc<dyn SurfaceVideoSource>>
                 }
             };
             if s.timing
@@ -740,7 +740,7 @@ impl NativeSurface {
         };
         #[cfg(target_os = "linux")]
         if let Some(video) = submitted_video {
-            crate::video::note_surface_submitted(&video, timing.frame_id);
+            video.note_surface_submitted(timing.frame_id);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = submitted_video;
@@ -770,6 +770,15 @@ pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     let _ = (device, presented);
 }
 
+#[cfg(target_os = "windows")]
+static REMOVED_DEVICE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn register_removed_device_hook(hook: fn()) {
+    let _ = REMOVED_DEVICE_HOOK.get_or_init(|| hook);
+}
+
 /// Lets go of a removed D3D12 device that video decoding still holds (the last window's, and
 /// the decoders' D3D11 device on it), so a new device can be made on its adapter: D3D12 gives
 /// a process one device per adapter, and the removed one again while anything holds it. Rune
@@ -779,6 +788,8 @@ pub fn release_removed_device() {
     #[cfg(target_os = "windows")]
     {
         windows::release_removed_device();
-        crate::video::release_removed_device();
+        if let Some(&hook) = REMOVED_DEVICE_HOOK.get() {
+            hook();
+        }
     }
 }

@@ -18,6 +18,7 @@ pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "974b1b252772c7c72398eb3559b45e68:vs_glyph_compact_unfaded", byte_offset: 9476, byte_len: 3524 },
 ];
 
+#[cfg(any(feature = "uber-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const UBER_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "0736692a40f86a76244d61f3c6d5f2ad:fs_glyph_compact_lcd", byte_offset: 0, byte_len: 14708 },
@@ -65,6 +66,7 @@ pub(crate) const UBER_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:vs", byte_offset: 248944, byte_len: 1084 },
 ];
 
+#[cfg(any(feature = "effects-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const EFFECTS_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "01cdc66592d6430dbc4ec44d19f07afc:fs", byte_offset: 0, byte_len: 20696 },

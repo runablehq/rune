@@ -1,6 +1,5 @@
-//! Free-standing text measurement helpers (delegating to `SystemTextEngine` under `text-system`).
+//! Free-standing text measurement helpers (delegating to `SystemTextEngine` under `text-system-core`).
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -12,7 +11,7 @@ use super::span::Span;
 use super::styles::{InlineBox, SpanStyle};
 use super::system::TextSystem;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R) -> Option<R> {
     use std::cell::RefCell;
     thread_local! {
@@ -26,7 +25,7 @@ fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R
     })
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub(super) fn sys_style_for<'a>(style: TextStyle, scale: f32, sans: &'a str, mono: &'a str) -> crate::system_text::SystemFontStyle<'a> {
     use crate::system_text::{SystemFontFamily, SystemFontStyle};
     use rune_core::tok::Family;
@@ -71,53 +70,7 @@ impl TextInk {
 
 pub fn ink(_text: &str, _style: TextStyle) -> Option<TextInk> { None }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MiddleTruncate {
-    pub tail_graphemes: Option<usize>,
-    pub ellipsis: Cow<'static, str>,
-}
-
-impl MiddleTruncate {
-    pub const DEFAULT_ELLIPSIS: &str = "…";
-    pub const DEFAULT: Self = Self {
-        tail_graphemes: None,
-        ellipsis: Cow::Borrowed(Self::DEFAULT_ELLIPSIS),
-    };
-    pub const fn new() -> Self { Self::DEFAULT }
-    pub const fn tail(graphemes: usize) -> Self { Self { tail_graphemes: Some(graphemes), ellipsis: Cow::Borrowed(Self::DEFAULT_ELLIPSIS) } }
-    pub const fn tail_graphemes(mut self, graphemes: usize) -> Self { self.tail_graphemes = Some(graphemes); self }
-    pub const fn even(mut self) -> Self { self.tail_graphemes = None; self }
-    pub fn ellipsis(mut self, ellipsis: impl Into<Cow<'static, str>>) -> Self { self.ellipsis = ellipsis.into(); self }
-    pub fn ellipsis_str(&self) -> &str { &self.ellipsis }
-    pub fn is_default(&self) -> bool { self.tail_graphemes.is_none() && self.ellipsis == Self::DEFAULT_ELLIPSIS }
-}
-
-impl Default for MiddleTruncate {
-    fn default() -> Self { Self::DEFAULT }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MiddleFit {
-    pub head: usize,
-    pub tail: usize,
-    pub truncated: bool,
-    pub width: f32,
-}
-
-impl MiddleFit {
-    pub fn prefix<'a>(&self, text: &'a str) -> &'a str { &text[..self.head.min(text.len())] }
-    pub fn suffix<'a>(&self, text: &'a str) -> &'a str { &text[self.tail.min(text.len())..] }
-    pub fn format<'a>(&self, text: &'a str, ellipsis: &str) -> Cow<'a, str> {
-        if !self.truncated {
-            return Cow::Borrowed(text);
-        }
-        let mut out = String::with_capacity(self.head + ellipsis.len() + text.len().saturating_sub(self.tail));
-        out.push_str(self.prefix(text));
-        out.push_str(ellipsis);
-        out.push_str(self.suffix(text));
-        Cow::Owned(out)
-    }
-}
+pub use rune_text_types::spec::{MiddleFit, MiddleTruncate};
 
 pub fn fit_middle(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncate) -> MiddleFit {
     MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }
@@ -133,7 +86,7 @@ pub struct MeasuredLineMetrics {
 }
 
 pub fn advance(text: &str, style: TextStyle) -> f32 {
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     {
         if text.is_empty() {
             return 0.0;
@@ -141,7 +94,7 @@ pub fn advance(text: &str, style: TextStyle) -> f32 {
         let ss = sys_style_for(style, 1.0, "", "");
         with_engine(|eng| eng.shape_line(text, ss).map_or(0.0, |l| l.width)).unwrap_or(0.0)
     }
-    #[cfg(not(feature = "text-system"))]
+    #[cfg(not(feature = "text-system-core"))]
     {
         let _ = (text, style);
         0.0
@@ -149,7 +102,7 @@ pub fn advance(text: &str, style: TextStyle) -> f32 {
 }
 
 pub fn measure(text: &str, _spans: &[Span], style: TextStyle, max_width: Option<f32>) -> (f32, f32) {
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     {
         let lh = style.line_px();
         if text.is_empty() {
@@ -163,7 +116,7 @@ pub fn measure(text: &str, _spans: &[Span], style: TextStyle, max_width: Option<
         }
         (0.0, lh)
     }
-    #[cfg(not(feature = "text-system"))]
+    #[cfg(not(feature = "text-system-core"))]
     {
         let _ = (text, max_width);
         (0.0, style.line_px())

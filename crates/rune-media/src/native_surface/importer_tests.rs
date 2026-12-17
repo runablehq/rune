@@ -19,7 +19,7 @@ fn bgra_frame(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
 fn sample_bgra(gpu: &Gpu, texture: &rune_gpu::Texture, format: rune_gpu::TextureFormat) -> [u8; 4] {
     // Vulkan and DX12 keep runtime WGSL compilation behind a lazy OnceLock hook; nextest runs each
     // test in its own process, so register it before compiling inline test shaders.
-    rune_gpu::register_wgsl_compiler();
+    crate::register_wgsl_compiler();
     let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("sample-bgra-test"),
         source: rune_gpu::ShaderSource::Wgsl(
@@ -380,7 +380,7 @@ pub(super) fn sample_rgba16f(gpu: &Gpu, texture: &rune_gpu::Texture) -> [f32; 4]
 
 /// Device/queue variant of [`sample_rgba16f`] for tests requesting optional `rune_gpu::Features`.
 pub(super) fn sample_rgba16f_on(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> [f32; 4] {
-    rune_gpu::register_wgsl_compiler();
+    crate::register_wgsl_compiler();
     let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("sample-rgba16f-test"),
         source: rune_gpu::ShaderSource::Wgsl(
@@ -710,7 +710,9 @@ fn p010_byte_frame_validation_and_format_helpers() {
 #[test]
 fn p010_byte_frame_import_errors_cleanly_without_16bit_norm_feature() {
     let Some(gpu) = Gpu::headless_wgpu() else { return };
-    if gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+    if rune_gpu::backend::native(&gpu.device)
+        || gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
         return;
     }
     let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };

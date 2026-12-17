@@ -243,7 +243,7 @@ fn prepare_sorted_entries(
         }
         normalized.push((name, entry.data.as_slice(), entry.executable));
     }
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut normalized, |a, b| a.0 < b.0);
     Ok(normalized)
 }
 
@@ -557,6 +557,36 @@ pub fn collect_dir_entries(
     Ok(entries)
 }
 
+/// Returns symlink-free metadata for `path`, rejecting symlinks, Windows reparse points, and
+/// special entries that are neither regular files nor directories.
+pub(crate) fn non_symlink_metadata(path: &Path) -> Result<fs::Metadata, CliError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(error_fmt(format_args!(
+            "refusing symlink at {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(error_fmt(format_args!(
+                "refusing reparse point at {}",
+                path.display()
+            )));
+        }
+    }
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(error_fmt(format_args!(
+            "refusing unsupported special file at {} (expected regular file or directory)",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
 fn collect_dir_recursive(
     root: &Path,
     dir: &Path,
@@ -579,18 +609,13 @@ fn collect_dir_recursive(
         })?;
         children.push(entry.path());
     }
-    children.sort();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
 
     for path in children {
-        let meta = fs::metadata(&path).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to stat {}: {err}",
-                path.display()
-            ))
-        })?;
+        let meta = non_symlink_metadata(&path)?;
         if meta.is_dir() {
             collect_dir_recursive(root, &path, archive_prefix, exec_rel_paths, out)?;
-        } else if meta.is_file() {
+        } else {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -628,12 +653,7 @@ fn is_unix_executable(_meta: &fs::Metadata) -> bool {
 
 /// Copies a file or directory recursively from `src` into `dst`.
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
-    let meta = fs::metadata(src).map_err(|err| {
-        error_fmt(format_args!(
-            "resource not found {}: {err}",
-            src.display()
-        ))
-    })?;
+    let meta = non_symlink_metadata(src)?;
     if meta.is_dir() {
         fs::create_dir_all(dst).map_err(|err| {
             error_fmt(format_args!(
@@ -653,7 +673,7 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
             })?;
             children.push(entry.path());
         }
-        children.sort();
+        rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
         for child in children {
             if let Some(name) = child.file_name() {
                 copy_path_recursive(&child, &dst.join(name))?;

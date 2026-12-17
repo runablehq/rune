@@ -20,7 +20,7 @@ pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_
 use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
-pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds};
+pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]
@@ -421,7 +421,11 @@ impl TextSystem {
         self.follow_script_fonts();
         self.follow_family_features();
         if laid.shaped_epoch.get() != self.shaped_epoch {
-            return None;
+            let mut r = (laid.lazy.is_some() && self.is_system_fallback_epoch(laid.shaped_epoch.get())).then(|| Rc::new(laid.clone()))?;
+            if !self.refresh_waiting_for_fill(&mut r) { return None; }
+            let (b, m) = self.fill_paragraphs(&r, budget, rows, reach)?;
+            let moved = m || b.height != laid.height;
+            return Some((b, moved));
         }
         let mut lazy = laid.lazy.clone()?;
         let cache_key = lazy.cache_key;
@@ -481,9 +485,8 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
-        if laid.shaped_epoch.get() != self.shaped_epoch {
-            return None;
-        }
+        let (stale_h, was_stale) = (laid.height, laid.shaped_epoch.get() != self.shaped_epoch);
+        if was_stale && !self.refresh_waiting_for_fill(laid) { return None; }
         let cache_key = laid.lazy.as_ref()?.cache_key;
         let in_cache = self
             .paragraphs
@@ -497,7 +500,7 @@ impl TextSystem {
         if Rc::strong_count(laid) != expected_refs || Rc::weak_count(laid) != 0 {
             let (built, moved) = self.fill_paragraphs(laid, budget, rows, reach)?;
             *laid = built;
-            return Some(moved);
+            return Some(moved || (was_stale && laid.height != stale_h));
         }
         if in_last {
             self.last_paragraphs = None;
@@ -553,7 +556,7 @@ impl TextSystem {
         if in_last {
             self.last_paragraphs = Some(laid.clone());
         }
-        Some(out.moved)
+        Some(out.moved || (was_stale && out.height != stale_h))
     }
 
     #[allow(clippy::too_many_arguments)]

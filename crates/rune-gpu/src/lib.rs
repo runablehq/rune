@@ -22,6 +22,7 @@ pub mod dx12;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod win_com;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub mod dx12_compiler;
 pub mod error_hub;
 pub mod experimental;
@@ -51,16 +52,41 @@ pub mod present_policy;
 pub mod purgeable;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;
+mod shader_hash;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
+#[cfg(any(
+    test,
+    feature = "test-gpu-noop",
+    all(target_vendor = "apple", not(feature = "metal-backend")),
+    not(any(
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown"),
+    )),
+))]
 pub mod noop;
+#[cfg(any(
+    test,
+    feature = "test-gpu-noop",
+    all(target_vendor = "apple", not(feature = "metal-backend")),
+    not(any(
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown"),
+    )),
+))]
 mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -70,8 +96,9 @@ pub mod vulkan;
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
-#[cfg(feature = "wgsl-compiler")]
-pub mod wgsl;
+pub mod wgsl_hooks;
+#[cfg(all(test, feature = "wgsl-compiler"))]
+mod wgsl_hooks_tests;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
@@ -168,7 +195,7 @@ pub fn register_uber_shader_library() {
 /// [`MipmapGenerator`]. Plain flat-frame binaries that never touch those subsystems never call
 /// this, letting Thin LTO dead-strip `effects_native*.metallib` and its lookup table from
 /// `__TEXT,__const` and skipping `MTLLibrary` mapping at launch. Idempotent; no-op on non-Apple
-/// targets or when `metal-backend` is disabled.
+/// targets or when `effects-shaders` (or `metal-backend` on Apple) is disabled outside tests.
 #[inline]
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -179,31 +206,42 @@ pub fn register_effects_metallib() {
     builtin_spv::register_effects_spv_library();
 }
 
-/// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
-/// `metal-backend` and `metal-wgsl-compiler`.
+/// Bridges an installed [`wgsl_hooks`] table into Rune's native Metal runtime WGSL->MSL compiler
+/// hook when compiled on Apple with `metal-backend` and `metal-wgsl-compiler`.
 ///
-/// Called automatically by custom shader entry points (`ElementShader`, `Compositor` /
-/// `EffectCompositor`, color grading, and dev tooling) and by `metal::instance()` in debug/test
-/// builds or when `wgpu-metal-fallback` is enabled. Apps that only render Rune's 46 precompiled
-/// built-in shaders never call this, letting Thin LTO dead-strip `naga` from release binaries.
-/// No-op on non-Apple targets or when `metal-wgsl-compiler` is disabled.
+/// Callers providing the first-party compiler must install `rune-wgsl` first via
+/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_render::register_wgsl_compiler()` /
+/// `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
+/// automatically, so apps that render only precompiled built-in shaders never reference
+/// `rune-wgsl` and let Thin LTO dead-strip it. No-op on non-Apple targets, when
+/// `metal-wgsl-compiler` is disabled, or when no hook table is installed.
 #[inline]
 pub fn register_metal_wgsl_compiler() {
+    #[cfg(all(test, feature = "wgsl-compiler"))]
+    {
+        let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
+    }
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_wgsl_compiler();
-    #[cfg(all(not(target_vendor = "apple"), feature = "wgsl-compiler"))]
-    let _ = wgsl::register_runtime_hooks();
 }
 
-/// Registers the lazy runtime WGSL compiler hook across all native backends
-/// (Metal on Apple, `rune_gpu::wgsl` on DX12/Vulkan). Lean apps using only precompiled
-/// built-in shaders never call this so Thin LTO strips the runtime translator. No-op when
-/// `wgsl-compiler` is disabled.
+/// Wires registered [`wgsl_hooks`] into the active native backend adapters (Metal on Apple, DX12
+/// on Windows, Vulkan on Linux/Android). Callers providing the first-party compiler install
+/// `rune-wgsl` first via [`wgsl_hooks::install_wgsl_hooks`] (or call
+/// `rune_render::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`).
+/// Lean apps using only precompiled built-in shaders never call this so Thin LTO strips
+/// `rune-wgsl`. No-op when `wgsl-compiler` is disabled or no hook table is installed.
 #[inline]
 pub fn register_wgsl_compiler() {
+    #[cfg(all(test, feature = "wgsl-compiler"))]
+    {
+        let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
+    }
     register_metal_wgsl_compiler();
-    #[cfg(feature = "wgsl-compiler")]
-    let _ = wgsl::register_runtime_hooks();
+    #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
+    if wgsl_hooks::get().is_some() {
+        let _installed = dx12::shader::install_hook_bridge();
+    }
 }
 
 /// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures

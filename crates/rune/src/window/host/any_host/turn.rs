@@ -30,7 +30,7 @@ impl Host {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(super) fn on_material_policy_changed_in_turn(&mut self) {
         let contrast = crate::platform::preferences::contrast();
-        let mut effects = crate::system_material::windows::current_policy();
+        let mut effects = crate::window::shell_hooks::system_material_windows_current_policy();
         effects.high_contrast |= contrast.is_some();
         {
             let rt = self.app.rt_mut();
@@ -456,12 +456,17 @@ impl Host {
         self.cpu_idle();
         #[cfg(not(target_os = "windows"))]
         {
-            if !crate::marks::counting() && self.app.text_idle_owed() {
+            let more = if !crate::marks::counting() && self.app.text_idle_owed() {
                 let _stages = self.observability.scope_stages(None);
                 self.app.text_idle_turn()
             } else {
                 false
+            };
+            #[cfg(target_os = "macos")]
+            if !self.ime_waits && let Some(w) = self.win.as_mut() {
+                w.native.materials.flush_pending_turn_transaction();
             }
+            more
         }
     }
 
@@ -513,7 +518,7 @@ pub(in crate::window) fn queued_input_needs_redraw(
 /// Runs a window's `App::on_quit`, flushes clipboard requests made there, and reports whether
 /// a still-shown window should request a redraw. Runs even when `life` is `Life::Finished`
 /// because the window whose close ended the app has already finished when the quit starts.
-pub(in crate::window) fn quit_hook_core(app: &mut dyn WindowApp, clipboard: &mut crate::clipboard::Client, life: Life) -> bool {
+pub(in crate::window) fn quit_hook_core(app: &mut dyn WindowApp, clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, life: Life) -> bool {
     if !app.run_on_quit() { return false; }
     // Before the loop ends or the session does: a lock or clear must reach the worker.
     clipboard.flush_core(app.rt_mut());

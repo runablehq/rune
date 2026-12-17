@@ -39,6 +39,9 @@ impl<'a> BitReader<'a> {
             let bytes = ((64 - self.bits) >> 3) as usize;
             self.pos += bytes;
             self.bits += (bytes as u32) << 3;
+            if self.bits < 64 {
+                self.buf &= (1u64 << self.bits) - 1;
+            }
         } else {
             while self.bits <= 56 && self.pos < self.data.len() {
                 self.buf |= u64::from(self.data[self.pos]) << self.bits;
@@ -58,6 +61,12 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub(crate) const fn available(&self) -> u32 {
         self.bits
+    }
+
+    /// Returns the total number of unread bits remaining in the buffer and input slice.
+    #[inline]
+    pub(crate) const fn remaining_bits(&self) -> u64 {
+        (self.data.len().saturating_sub(self.pos) as u64) * 8 + (self.bits as u64)
     }
 
     /// Consumes `n` bits after the caller has verified `n <= self.available()`.

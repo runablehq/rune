@@ -15,12 +15,17 @@ use crate::error::MAX_ARENA_BYTES;
 use crate::error::MAX_WORD_BYTES;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
+use crate::flags::contains_flag;
 use crate::flags::has_opt_flag;
 
 pub(crate) use parse::parse_aff;
 
 /// Default minimum compound-part length in Unicode scalar values (per Hunspell spec).
 pub(super) const DEFAULT_COMPOUND_MIN: usize = 3;
+/// Default maximum number of n-gram suggestions emitted per word (per Hunspell spec).
+pub(super) const DEFAULT_MAX_NGRAM_SUGS: usize = 4;
+/// Default `MAXDIFF` similarity threshold factor (`0..=10`; higher allows looser matches).
+pub(super) const DEFAULT_MAX_DIFF: u8 = 5;
 
 /// Position of a word piece during compound validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +38,61 @@ pub(crate) enum CompoundPos {
     Middle,
     /// Trailing part of a compound word.
     End,
+    /// Any word part (including `ONLYINCOMPOUND`), used as a single-probe `COMPOUNDRULE` pre-check.
+    Any,
+    /// Part of a `COMPOUNDRULE` compound matching a specific flag (including `ONLYINCOMPOUND`).
+    Rule(Flag),
+}
+
+/// Repetition quantifier attached to a [`CompoundAtom`] in a `COMPOUNDRULE` pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompoundQuant {
+    /// Exactly once (no trailing quantifier).
+    One,
+    /// Zero or one time (`?`).
+    ZeroOrOne,
+    /// Zero or more times (`*`).
+    ZeroOrMore,
+}
+
+/// Single quantified flag atom inside a compiled `COMPOUNDRULE` pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompoundAtom {
+    pub(crate) flag: Flag,
+    pub(crate) quant: CompoundQuant,
+}
+
+/// Flat storage for compiled `COMPOUNDRULE` patterns (`rules[i] = (atom_offset, atom_len)`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompoundRuleTable {
+    atoms: Box<[CompoundAtom]>,
+    rules: Box<[(u32, u16)]>,
+}
+
+impl CompoundRuleTable {
+    pub(super) fn from_parts(atoms: Vec<CompoundAtom>, rules: Vec<(u32, u16)>) -> Self {
+        Self {
+            atoms: atoms.into_boxed_slice(),
+            rules: rules.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    #[inline]
+    pub(crate) fn rule(&self, idx: usize) -> &[CompoundAtom] {
+        let (offset, len) = self.rules[idx];
+        let start = offset as usize;
+        &self.atoms[start..start + usize::from(len)]
+    }
 }
 
 /// Anchor for a `BREAK` pattern (`pattern`, `^pattern`, or `pattern$`).
@@ -205,6 +265,12 @@ impl AffixTable {
         }
     }
 
+    /// Returns all stored affix rules across all edge-byte buckets.
+    #[inline]
+    pub(crate) fn all_rules(&self) -> &[AffixRule] {
+        &self.rules
+    }
+
     /// Returns `(matching_edge_byte_rules, empty_add_rules)`.
     #[inline]
     pub(crate) fn candidates(&self, edge_byte: Option<u8>) -> (&[AffixRule], &[AffixRule]) {
@@ -277,38 +343,49 @@ pub(super) fn parse_ignore_chars(raw: &str) -> Box<[char]> {
     out.into_boxed_slice()
 }
 
-/// Strips `ignore` characters from every affix rule's `add` string before bucketing, re-appending
-/// only modified strings into `strings`.
-pub(super) fn strip_affix_adds(
+fn clean_span(
+    off: &mut u32,
+    len: &mut u16,
+    strings: &mut String,
+    ignore: &[char],
+) -> Result<(), HunspellError> {
+    let start = *off as usize;
+    let end = start + usize::from(*len);
+    let raw = &strings[start..end];
+    if !raw.chars().any(|ch| ignore.contains(&ch)) {
+        return Ok(());
+    }
+    let cleaned: String = raw.chars().filter(|ch| !ignore.contains(ch)).collect();
+    if cleaned.is_empty() {
+        *off = 0;
+        *len = 0;
+        return Ok(());
+    }
+    let next_len = strings
+        .len()
+        .checked_add(cleaned.len())
+        .ok_or(HunspellError::LimitExceeded)?;
+    if next_len > MAX_ARENA_BYTES {
+        return Err(HunspellError::LimitExceeded);
+    }
+    let new_off = u32::try_from(strings.len()).map_err(|_| HunspellError::LimitExceeded)?;
+    let new_len = u16::try_from(cleaned.len()).map_err(|_| HunspellError::WordTooLong)?;
+    strings.push_str(&cleaned);
+    *off = new_off;
+    *len = new_len;
+    Ok(())
+}
+
+/// Strips `ignore` characters from every affix rule's `add` and `strip` strings before bucketing,
+/// re-appending only modified strings into `strings`.
+pub(super) fn strip_affix_ignores(
     rules: &mut [AffixRule],
     strings: &mut String,
     ignore: &[char],
 ) -> Result<(), HunspellError> {
     for rule in rules.iter_mut() {
-        let start = rule.add_off as usize;
-        let end = start + usize::from(rule.add_len);
-        let add = &strings[start..end];
-        if !add.chars().any(|ch| ignore.contains(&ch)) {
-            continue;
-        }
-        let cleaned: String = add.chars().filter(|ch| !ignore.contains(ch)).collect();
-        if cleaned.is_empty() {
-            rule.add_off = 0;
-            rule.add_len = 0;
-            continue;
-        }
-        let next_len = strings
-            .len()
-            .checked_add(cleaned.len())
-            .ok_or(HunspellError::LimitExceeded)?;
-        if next_len > MAX_ARENA_BYTES {
-            return Err(HunspellError::LimitExceeded);
-        }
-        let off = u32::try_from(strings.len()).map_err(|_| HunspellError::LimitExceeded)?;
-        let len = u16::try_from(cleaned.len()).map_err(|_| HunspellError::WordTooLong)?;
-        strings.push_str(&cleaned);
-        rule.add_off = off;
-        rule.add_len = len;
+        clean_span(&mut rule.add_off, &mut rule.add_len, strings, ignore)?;
+        clean_span(&mut rule.strip_off, &mut rule.strip_len, strings, ignore)?;
     }
     Ok(())
 }
@@ -334,6 +411,11 @@ pub(crate) struct AffixData {
     pub(crate) wordchars: Box<str>,
     pub(crate) special: SpecialFlags,
     pub(crate) compound_min: usize,
+    pub(crate) compound_rules: CompoundRuleTable,
+    pub(crate) max_ngram_sugs: usize,
+    pub(crate) max_diff: u8,
+    pub(crate) only_max_diff: bool,
+    pub(crate) no_split_sugs: bool,
     pub(crate) fullstrip: bool,
     pub(crate) has_pfx_cont: bool,
     pub(crate) has_sfx_cont: bool,
@@ -411,10 +493,10 @@ impl AffixData {
     #[inline]
     fn has_compound_role(&self, flags: &[Flag], pos: CompoundPos) -> bool {
         let role = match pos {
-            CompoundPos::Standalone => return false,
             CompoundPos::Begin => self.special.compound_begin,
             CompoundPos::Middle => self.special.compound_middle,
             CompoundPos::End => self.special.compound_end,
+            CompoundPos::Standalone | CompoundPos::Any | CompoundPos::Rule(_) => return false,
         };
         has_opt_flag(flags, self.special.compound_flag) || has_opt_flag(flags, role)
     }
@@ -437,6 +519,10 @@ impl AffixData {
                 self.has_compound_role(a, pos)
                     || self.has_compound_role(b, pos)
                     || self.has_compound_role(c, pos)
+            }
+            CompoundPos::Any => true,
+            CompoundPos::Rule(flag) => {
+                contains_flag(a, flag) || contains_flag(b, flag) || contains_flag(c, flag)
             }
         }
     }

@@ -144,7 +144,7 @@ pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, Surfac
 /// and `window` (`HWND`).
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
-    pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
+    pub(in crate::window) a11y: Option<crate::a11y_host::Adapter>,
     #[cfg_attr(
         not(any(
             target_os = "macos",
@@ -430,7 +430,7 @@ impl Win {
             (size.width, size.height),
             max_dim,
         );
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
             self.clear_pending_surface_resize();
         }
@@ -734,7 +734,7 @@ impl Win {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.window.drag_resize_window(edge.into()).is_ok()
+            self.window.drag_resize_window(crate::windows::resize_direction(edge)).is_ok()
         }
         #[cfg(target_os = "macos")]
         {

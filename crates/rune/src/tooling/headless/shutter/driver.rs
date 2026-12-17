@@ -5,7 +5,7 @@ use crate::time::Instant;
 
 use super::Shutter;
 use super::super::capture::OutputSink;
-use super::super::frame::{HeadlessLoop, SETTLE_PASSES, SettleReadyOutcome};
+use super::super::frame::HeadlessLoop;
 use super::super::rgba::{LinearRgbaFrame, RgbaFrame};
 use super::super::stepper::HeadlessStepper;
 use super::super::timings::PassTimings;
@@ -13,9 +13,6 @@ use super::super::windows::HostedWindow;
 
 #[path = "driver/capture.rs"]
 mod capture;
-
-/// Maximum sleep interval between `App::settle_ready` polls during a shuttered frame.
-const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl HeadlessLoop<'_> {
     #[inline]
@@ -115,65 +112,6 @@ struct ShutteredFrameCtx {
     fp_events: usize,
 }
 
-fn wait_settle_ready_app(
-    state: &mut HeadlessLoop<'_>,
-    win: &mut HostedWindow,
-    k: usize,
-    real_t: f64,
-    timeout: std::time::Duration,
-    animating: &mut bool,
-) -> SettleReadyOutcome {
-    let start = crate::time::now();
-    if win.app.is_settle_ready() {
-        return SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
-    }
-    let deadline = start.checked_add(timeout);
-    loop {
-        let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
-        match remaining {
-            Some(r) if r.is_zero() => {}
-            Some(r) => { state.wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
-            None => { state.wake.wait_timeout(SETTLE_POLL_STEP); }
-        }
-        win.shortcuts.drain();
-        win.menus.drain();
-        win.app.drain_updates(&mut win.menus);
-        let ready_before = win.app.is_settle_ready();
-        *animating = win.app.frame(0.0);
-        if let (_, Some(settled)) = win.app.settle_layout_passes(SETTLE_PASSES) {
-            *animating = settled;
-        }
-        if ready_before {
-            return SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
-        }
-        if win.app.is_settle_ready() {
-            win.shortcuts.drain();
-            win.menus.drain();
-            win.app.drain_updates(&mut win.menus);
-            *animating = win.app.frame(0.0);
-            if let (_, Some(settled)) = win.app.settle_layout_passes(SETTLE_PASSES) {
-                *animating = settled;
-            }
-            return SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
-        }
-        if deadline.is_some_and(|d| crate::time::now() >= d) {
-            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "rune: --settle timed out on frame {k} (t={real_t:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-            );
-            return SettleReadyOutcome { ready: false, timed_out: true, wait_ms };
-        }
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn merge_shutter_timings(acc: &mut Option<PassTimings>, sub: PassTimings, frame_index: u64, time_s: f64) {
     match acc {
@@ -223,41 +161,41 @@ fn merge_shutter_timings(acc: &mut Option<PassTimings>, sub: PassTimings, frame_
 impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     pub(in crate::tooling::headless) fn active_shutter(&self) -> Option<Shutter> {
-        self.config.shutter.filter(|s| s.is_active())
+        self.inner.config.shutter.filter(|s| s.is_active())
     }
 
     pub(in crate::tooling::headless) fn read_shutter_rgba(&self) -> Option<RgbaFrame> {
-        (self.shutter_accum.sample_count() > 0).then(|| RgbaFrame {
-            width: self.wp,
-            height: self.hp,
-            bytes: self.shutter_accum.resolve_srgb_rgba8(),
+        (self.inner.shutter_accum.sample_count() > 0).then(|| RgbaFrame {
+            width: self.inner.wp,
+            height: self.inner.hp,
+            bytes: self.inner.shutter_accum.resolve_srgb_rgba8(),
         })
     }
 
     pub(in crate::tooling::headless) fn read_shutter_linear(&self) -> Option<LinearRgbaFrame> {
-        (self.shutter_accum.sample_count() > 0).then(|| {
-            let premul = self.alpha.is_none();
+        (self.inner.shutter_accum.sample_count() > 0).then(|| {
+            let premul = self.inner.alpha.is_none();
             LinearRgbaFrame {
-                width: self.wp,
-                height: self.hp,
-                rgba: self.shutter_accum.resolve_linear_f32(premul),
-                raw_bytes: self.shutter_accum.resolve_target_bytes(
-                    self.target_format,
+                width: self.inner.wp,
+                height: self.inner.hp,
+                rgba: self.inner.shutter_accum.resolve_linear_f32(premul),
+                raw_bytes: self.inner.shutter_accum.resolve_target_bytes(
+                    self.inner.target_format,
                     premul,
-                    self.renderer.srgb_blend(),
+                    self.inner.renderer.srgb_blend(),
                 ),
-                format: self.target_format,
+                format: self.inner.target_format,
             }
         })
     }
 
     pub(in crate::tooling::headless) fn step_frame_shuttered(&mut self, shutter: Shutter) -> Result<PassTimings, String> {
-        let is_first = !self.rendered_any;
+        let is_first = !self.inner.rendered_any;
         let (next_index, next_time) = if is_first {
             (0, 0.0)
         } else {
-            let idx = self.frame_index.saturating_add(1);
-            (idx, idx as f64 / self.config.fps)
+            let idx = self.inner.frame_index.saturating_add(1);
+            (idx, idx as f64 / self.inner.config.fps)
         };
         self.execute_shuttered_frame(shutter, next_index, next_time, is_first)
     }
@@ -267,64 +205,62 @@ impl<S: 'static> HeadlessStepper<S> {
         shutter: Shutter,
         dt: f64,
     ) -> Result<PassTimings, String> {
-        if !self.rendered_any {
+        if !self.inner.rendered_any {
             if dt <= 1e-12 {
                 return self.execute_shuttered_frame(shutter, 0, 0.0, true);
             }
             self.step_intermediate(0.0, 0, 0.0, true)?;
             return self.execute_shuttered_frame(shutter, 1, dt, false);
         }
-        let next_index = self.frame_index.saturating_add(1);
-        let next_time = self.time_s + dt;
+        let next_index = self.inner.frame_index.saturating_add(1);
+        let next_time = self.inner.time_s + dt;
         self.execute_shuttered_frame(shutter, next_index, next_time, false)
     }
 
     pub(in crate::tooling::headless) fn seek_to_frame_shuttered(&mut self, shutter: Shutter, target_frame: u64) -> Result<PassTimings, String> {
-        let dt = 1.0 / self.config.fps;
-        if !self.rendered_any {
+        let dt = 1.0 / self.inner.config.fps;
+        if !self.inner.rendered_any {
             if target_frame == 0 {
                 return self.execute_shuttered_frame(shutter, 0, 0.0, true);
             }
             self.step_intermediate(0.0, 0, 0.0, true)?;
-        } else if target_frame == self.frame_index {
-            return self.execute_shuttered_frame(shutter, self.frame_index, self.time_s, false);
+        } else if target_frame == self.inner.frame_index {
+            return self.execute_shuttered_frame(shutter, self.inner.frame_index, self.inner.time_s, false);
         }
-        while self.frame_index + 1 < target_frame {
-            let next_idx = self.frame_index + 1;
+        while self.inner.frame_index + 1 < target_frame {
+            let next_idx = self.inner.frame_index + 1;
             let next_t = next_idx as f64 * dt;
-            let step_dt = (next_t - self.virtual_clock_s).max(0.0);
+            let step_dt = (next_t - self.inner.virtual_clock_s).max(0.0);
             self.step_intermediate(step_dt, next_idx, next_t, false)?;
         }
         self.execute_shuttered_frame(shutter, target_frame, target_frame as f64 * dt, false)
     }
 
     pub(in crate::tooling::headless) fn seek_to_time_shuttered(&mut self, shutter: Shutter, target_time_s: f64) -> Result<PassTimings, String> {
-        if !self.rendered_any && target_time_s <= 1e-12 {
+        if !self.inner.rendered_any && target_time_s <= 1e-12 {
             return self.execute_shuttered_frame(shutter, 0, 0.0, true);
         }
-        if self.rendered_any && (target_time_s - self.time_s).abs() <= 1e-12 {
-            return self.execute_shuttered_frame(shutter, self.frame_index, self.time_s, false);
+        if self.inner.rendered_any && (target_time_s - self.inner.time_s).abs() <= 1e-12 {
+            return self.execute_shuttered_frame(shutter, self.inner.frame_index, self.inner.time_s, false);
         }
-        if !self.rendered_any {
+        let dt = 1.0 / self.inner.config.fps;
+        let from_s = if self.inner.rendered_any { self.inner.time_s } else { 0.0 };
+        let (_, full_steps, _, has_remainder) = super::super::stepper::checked_seek_steps(from_s, target_time_s, dt)?;
+        if !self.inner.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
         }
-        let dt = 1.0 / self.config.fps;
-        let delta = (target_time_s - self.time_s).max(0.0);
-        let full_steps = ((delta / dt) + 1e-9).floor() as u64;
-        let remainder = target_time_s - (self.time_s + full_steps as f64 * dt);
-        let has_remainder = remainder > 1e-9;
         if full_steps == 0 {
-            let next_idx = self.frame_index.saturating_add(1);
+            let next_idx = self.inner.frame_index.saturating_add(1);
             return self.execute_shuttered_frame(shutter, next_idx, target_time_s, false);
         }
         let intermediate_steps = if has_remainder { full_steps } else { full_steps.saturating_sub(1) };
         for _ in 0..intermediate_steps {
-            let next_idx = self.frame_index.saturating_add(1);
-            let next_t = self.time_s + dt;
-            let step_dt = (next_t - self.virtual_clock_s).max(0.0);
+            let next_idx = self.inner.frame_index.saturating_add(1);
+            let next_t = self.inner.time_s + dt;
+            let step_dt = (next_t - self.inner.virtual_clock_s).max(0.0);
             self.step_intermediate(step_dt, next_idx, next_t, false)?;
         }
-        let final_idx = self.frame_index.saturating_add(1);
+        let final_idx = self.inner.frame_index.saturating_add(1);
         self.execute_shuttered_frame(shutter, final_idx, target_time_s, false)
     }
 
@@ -343,38 +279,57 @@ impl<S: 'static> HeadlessStepper<S> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.ensure_sinks_healthy()?;
-            self.shutter_accum.begin(self.wp, self.hp);
-            let mut combined: Option<PassTimings> = None;
-            for sub in 0..shutter.samples {
-                let sub_t = shutter.sample_time_from(nominal_time_s, sub, self.config.fps);
-                let sub_dt = (sub_t - self.virtual_clock_s).max(0.0);
-                let sub_timings = self.execute_rendered_frame_inner(
-                    sub_dt,
-                    frame_index,
-                    sub_t,
-                    is_first_frame && sub == 0,
-                    false,
-                    false,
-                )?;
-                self.virtual_clock_s += sub_dt;
-                let raw = self.target.read(&self.gpu.device);
-                self.shutter_accum.accumulate_raw(
-                    &raw,
-                    self.target_format,
-                    self.alpha.is_none(),
-                    self.renderer.srgb_blend(),
-                );
-                merge_shutter_timings(&mut combined, sub_timings, frame_index, nominal_time_s);
-            }
-            self.deliver_shuttered_sinks(nominal_time_s)?;
+            self.inner.shutter_accum.begin(self.inner.wp, self.inner.hp);
+            let frame_start = crate::time::now();
+            let mut frame_scope = self.inner.observability.enter_frame(&mut self.inner.reports);
+            let saved_attempt = frame_scope.saved_attempt();
+            let result = (|| -> Result<(Option<PassTimings>, Option<Instant>), String> {
+                let mut combined: Option<PassTimings> = None;
+                let mut encoded_stamp = None;
+                for sub in 0..shutter.samples {
+                    let sub_t = shutter.sample_time_from(nominal_time_s, sub, self.inner.config.fps);
+                    let sub_dt = (sub_t - self.inner.virtual_clock_s).max(0.0);
+                    let sub_timings = self.execute_rendered_frame_inner(
+                        sub_dt,
+                        frame_index,
+                        sub_t,
+                        is_first_frame && sub == 0,
+                        false,
+                        false,
+                    )?;
+                    encoded_stamp = self.inner.reports.stamp();
+                    self.inner.virtual_clock_s += sub_dt;
+                    let raw = self.inner.target.read(&self.inner.gpu.device);
+                    self.inner.shutter_accum.accumulate_raw(
+                        &raw,
+                        self.inner.target_format,
+                        self.inner.alpha.is_none(),
+                        self.inner.renderer.srgb_blend(),
+                    );
+                    merge_shutter_timings(&mut combined, sub_timings, frame_index, nominal_time_s);
+                }
+                self.deliver_shuttered_sinks(nominal_time_s)?;
+                Ok((combined, encoded_stamp))
+            })();
+            frame_scope.end();
+            let (combined, encoded_stamp) = match result {
+                Ok(out) => out,
+                Err(err) => {
+                    self.inner.reports.end_attempt(saved_attempt);
+                    return Err(err);
+                }
+            };
             let timings = combined.unwrap_or(PassTimings { frame_index, time_s: nominal_time_s, ..PassTimings::default() });
-            self.frame_index = frame_index;
-            self.time_s = nominal_time_s;
-            self.rendered_any = true;
-            self.cached_raw_readback = None;
-            self.last_timings = Some(timings.clone());
-            if self.record_history {
-                self.timings_history.push(timings.clone());
+            self.inner.reports.set_cache_counts(timings.cache_counts);
+            let _ = self.inner.reports.drawn(encoded_stamp, None, frame_start, timings.update_ms);
+            self.inner.reports.end_attempt(saved_attempt);
+            self.inner.frame_index = frame_index;
+            self.inner.time_s = nominal_time_s;
+            self.inner.rendered_any = true;
+            self.inner.cached_raw_readback = None;
+            self.inner.last_timings = Some(timings.clone());
+            if self.inner.record_history {
+                self.inner.timings_history.push(timings.clone());
             }
             Ok(timings)
         }

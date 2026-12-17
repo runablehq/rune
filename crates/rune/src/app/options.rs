@@ -157,7 +157,7 @@ impl<S: 'static> App<S> {
         /// })
         /// # ;
         /// ```
-        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_effects;
+        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_core::render_used::mark_layer_isolation;
     }
 
     app_setters! { @opt
@@ -433,7 +433,7 @@ impl<S: 'static> App<S> {
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         let effects = effects.into();
         if !effects.is_empty() {
-            rune_render::effect_warm::register_for_effects(effects);
+            mark_prewarm_effects(effects);
         }
         self.prewarm_effects = effects;
         self.prewarm_effects_explicit = true;
@@ -520,25 +520,28 @@ impl<S: 'static> App<S> {
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
     #[cfg(any(feature = "devtools", test))]
-    pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
-        if playground.is_enabled() && crate::playground::offered_by_env() {
+    pub fn playground(mut self, playground: Playground<S>) -> Self {
+        if playground.is_enabled() && super::tooling_hooks::playground_offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
                 .id("rune.playground")
                 .menu("View");
             let item = match playground.shortcut_key() { Some(shortcut) => item.key_equivalent(shortcut.clone()), None => item };
             self = self.menu_item(item);
         }
+        self.attach_playground = Some(playground.attach_fn());
         self.playground = Some(playground);
-        self.attach_playground = Some(crate::playground::attach::<S>);
         self
     }
 
     #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
     #[doc(hidden)]
-    pub fn playground(self, playground: crate::Playground<S>) -> Self {
+    pub fn playground(self, playground: Playground<S>) -> Self {
         playground.into_never()
     }
 }
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use super::tooling_hooks::Playground;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
@@ -596,6 +599,28 @@ fn apply_family_features_slot(
         map.remove(&key);
     } else {
         map.insert(key, feats);
+    }
+}
+
+/// Sets the `rune_core::render_used` latches matching
+/// `rune_render::effect_warm::register_for_effects` so `effect_warm`, `backdrop_blur`, and
+/// `layers` hooks initialize lazily on first use.
+#[inline]
+fn mark_prewarm_effects(effects: crate::PrewarmEffects) {
+    rune_core::render_used::mark_effect_warm();
+    if effects.contains(crate::PrewarmEffects::BACKDROP_BLUR) {
+        rune_core::render_used::mark_backdrop_blur();
+    }
+    let layer = effects.without(crate::PrewarmEffects::BACKDROP_BLUR);
+    if !layer.is_empty() {
+        let shader_layer = layer
+            .without(crate::PrewarmEffects::ISOLATION)
+            .without(crate::PrewarmEffects::PLUS_LIGHTER);
+        if shader_layer.is_empty() {
+            rune_core::render_used::mark_layer_isolation();
+        } else {
+            rune_core::render_used::mark_layer_effects();
+        }
     }
 }
 

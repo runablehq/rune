@@ -20,7 +20,7 @@ use crate::fonts::css::FontFamilyName;
 
 use super::web_fallback::PLATFORM_FAMILY_NAME;
 use crate::TextSystem;
-use crate::layout::span_map::SpanMap;
+use rune_text_types::span::map::SpanMap;
 
 /// Returns `true` when `ch` is a Unicode Private Use Area codepoint (`U+E000..=U+F8FF` BMP PUA,
 /// `U+F0000..=U+FFFFD` Supplementary PUA-A, or `U+100000..=U+10FFFD` Supplementary PUA-B;
@@ -466,7 +466,7 @@ pub(crate) fn build_pua_stacks<'a>(
             push_sub(range.clone());
             continue;
         }
-        splits.sort_unstable();
+        rune_core::sort::sort_usize(&mut splits);
         splits.dedup();
         let mut pos = range.start;
         for &cut in &splits {

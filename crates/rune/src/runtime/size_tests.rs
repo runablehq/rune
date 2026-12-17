@@ -556,7 +556,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
 
 /// `LayerHost<S>` stores both `LayerHostCore` and `Runtime<S>` behind `Box`, so moving or
 /// returning `LayerHost<S>` across attach frames never puts `S` or `RuntimeCore` on the stack.
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 #[test]
 fn layer_host_stays_compact_and_independent_of_state_size() {
     let unit = std::mem::size_of::<crate::embed::LayerHost<()>>();
@@ -588,7 +588,7 @@ fn debug_runtime_for_configured_keeps_512_kib_boxed_state_off_1_mb_stack() {
                 || unreachable!("runtime_for_configured uses caller-supplied Box<S>"),
                 |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
             );
-            let rt = crate::tooling::runtime_for_configured(
+            let rt = crate::app::runtime_for_configured(
                 &spec,
                 state,
                 spec.size,
@@ -626,7 +626,7 @@ fn debug_app_into_parts_and_runtime_for_configured_fit_on_1_mb_stack() {
                 |_: &LargeState, _: &mut crate::Cx<LargeState>| el(),
             );
             let (spec, state, _shared, runtime_config) = crate::App::new(spec).into_parts(None);
-            let rt = crate::tooling::runtime_for_configured(
+            let rt = crate::app::runtime_for_configured(
                 &spec,
                 state,
                 spec.size,

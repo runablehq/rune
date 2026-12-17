@@ -5,6 +5,7 @@
 pub(crate) mod cursor;
 pub(crate) mod dispatch;
 pub(crate) mod event_loop;
+#[cfg(feature = "wayland-full")]
 pub(crate) mod icon;
 pub(crate) mod output;
 pub(crate) mod seat;
@@ -69,5 +70,7 @@ impl DisplayBackend for WaylandOwnedDisplay {
     }
 }
 
+#[cfg(test)]
+mod frame_callback_tests;
 #[cfg(test)]
 mod tests;

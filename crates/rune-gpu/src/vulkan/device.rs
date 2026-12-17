@@ -11,6 +11,7 @@ use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
+use super::buffer::{UploadRing, VulkanBuffer};
 use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool};
 use super::descriptors::{
     DescriptorArena, VulkanBindGroup, VulkanBindGroupEntry, VulkanBindGroupLayout,
@@ -21,7 +22,6 @@ use super::pipeline::{
     ComputePipelineDesc, RenderPassKey, RenderPipelineDesc, ShaderError, VulkanComputePipeline,
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
-use super::readback::{UploadRing, VulkanBuffer};
 use super::sync::{VulkanQueue, VulkanSync};
 use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 pub use crate::types::DeviceKey;
@@ -493,6 +493,7 @@ impl VulkanDevice {
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
@@ -573,6 +574,7 @@ impl VulkanDevice {
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         }
@@ -610,7 +612,7 @@ impl VulkanDevice {
         VulkanShaderModule::from_spv_bytes(&self.shared, bytes)
     }
 
-    /// Creates a shader module from WGSL via `builtin_spv` or the registered `rune_gpu::wgsl` hook.
+    /// Creates a shader module from WGSL via `builtin_spv` or the registered `wgsl_hooks` table.
     pub fn create_shader_wgsl(&self, wgsl: &str) -> Result<VulkanShaderModule, VulkanError> {
         self.create_shader_wgsl_with_constants(wgsl, &[])
     }
@@ -626,12 +628,15 @@ impl VulkanDevice {
         }
         #[cfg(feature = "wgsl-compiler")]
         {
-            match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
-                Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
-                Some(Err(err)) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
-                None => Err(VulkanError::Unsupported(
-                    "WGSL source not found in precompiled builtin_spv archive",
-                )),
+            let Some(table) = crate::wgsl_hooks::get() else {
+                return Err(VulkanError::Unsupported(
+                    "WGSL source not found in precompiled builtin_spv archive (enable `wgsl-compiler` and call `register_wgsl_compiler()` for runtime compilation)",
+                ));
+            };
+            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
+            match (table.emit_spv)(&req) {
+                Ok(resp) => Ok(VulkanShaderModule::from_spv(&self.shared, &resp.words)?),
+                Err(err) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
             }
         }
         #[cfg(not(feature = "wgsl-compiler"))]

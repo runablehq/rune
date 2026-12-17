@@ -298,9 +298,7 @@ impl Renderer {
         }
         self.uploads.next = None;
         self.uploads.next_prefix = None;
-        crate::damaged::lock(&self.damage)
-            .scratch
-            .clear_pending_verified_prefix();
+        self.clear_damage_verified_prefix();
         self.prepare(device, queue, atlas, &all, viewport);
         self.uploads.invalidate_ui_baseline();
         all.clear();
@@ -446,6 +444,11 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
+        // FlatCore rejects pose arming so wide-only pose passes never bypass compact glyph filtering.
+        if matches!(self.uber, variant::Uber::FlatCore) {
+            self.disarm_pose();
+            return false;
+        }
         self.prepare_inner_impl(
             device,
             queue,
@@ -526,9 +529,7 @@ impl Renderer {
         let staging_lost = staging.lost() != self.uploads.lost.0;
         if staging_lost {
             self.uploads.lost.0 = staging.lost();
-            crate::damaged::lock(&self.damage)
-                .scratch
-                .clear_pending_verified_prefix();
+            self.clear_damage_verified_prefix();
             self.resend_uploads(atlas);
         }
         let atlas_work = rune_present::timing::stage::active()
@@ -615,9 +616,7 @@ impl Renderer {
         if buffer_reallocated {
             if unsubmitted_flush { self.rotate_compact_glyphs(); }
             self.forget_instances();
-            crate::damaged::lock(&self.damage)
-                .scratch
-                .clear_pending_verified_prefix();
+            self.clear_damage_verified_prefix();
         }
         let mode = (
             self.srgb_blend,
@@ -653,7 +652,7 @@ impl Renderer {
             instances,
             is_ui,
             prefix_env.as_ref(),
-            !arming_pose,
+            !arming_pose || matches!(self.uber, variant::Uber::FlatCore),
         );
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
@@ -692,7 +691,7 @@ impl Renderer {
             #[cfg(feature = "media")]
             self.uploads
                 .occlusion
-                .ensure(instances, self.surfaces.as_ref());
+                .ensure(instances, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
             self.uploads.occlusion.ensure(instances);
             if self.uploads.occlusion.heap_bytes() != occ_before {
