@@ -13,6 +13,18 @@ use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
+    /// Runs the zero-dt frame a DOM event commits inside its handler. When that frame starts
+    /// motion while nothing was animating, holds `clock` at now so the next display frame does
+    /// not charge the idle gap before the event to the tracks it started (native hosts do the
+    /// same in `step_immediate_input_core`). Motion already running keeps its real elapsed time.
+    pub(in crate::platform::web) fn frame_in_event(&mut self) {
+        let was_animating = self.app.rt().animating || self.app.compositor_animating();
+        self.app.frame(0.0);
+        if !was_animating && self.app.rt().animating {
+            self.clock.hold(crate::time::now());
+        }
+    }
+
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
         // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
         // synthetic `wheel` event without polluting `wheelMetaQueue`.
@@ -280,7 +292,7 @@ impl Running {
         // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
-            self.app.frame(0.0);
+            self.frame_in_event();
             if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
                 activate = web_math::focus_policy::resolve_web_touch_end_activate(
                     self.app.rt(),
