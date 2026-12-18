@@ -629,6 +629,7 @@ impl IslandManager {
                 draw, app, shared: slot.shared.clone(), proxy: proxy.clone(),
                 resize_redraw: slot.resize_redraw.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
+                event_starts: Vec::new(),
                 frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
                 rest: crate::window::Rest::default(),
                 rest_after,

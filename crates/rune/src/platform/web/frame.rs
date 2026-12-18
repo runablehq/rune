@@ -135,6 +135,7 @@ impl FrameHost for WebFrameHost<'_> {
         self.r.frame_reports.latch_input();
         let now = Instant::now();
         self.now = Some(now);
+        self.r.settle_event_starts(now);
         let (commits, had_input) = {
             let rt = self.r.app.rt();
             (rt.stats.commits, rt.has_pending_input())

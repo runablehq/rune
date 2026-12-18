@@ -13,16 +13,28 @@ use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
-    /// Runs the zero-dt frame a DOM event commits inside its handler. When that frame starts
-    /// motion while nothing was animating, holds `clock` at now so the next display frame does
-    /// not charge the idle gap before the event to the tracks it started (native hosts do the
-    /// same in `step_immediate_input_core`). Motion already running keeps its real elapsed time.
+    /// Runs the zero-dt frame a DOM event commits inside its handler and remembers the tracks
+    /// it started, so [`Self::settle_event_starts`] can keep the gap before the next display
+    /// frame off them.
     pub(in crate::platform::web) fn frame_in_event(&mut self) {
-        let was_animating = self.app.rt().animating || self.app.compositor_animating();
         self.app.frame(0.0);
-        if !was_animating && self.app.rt().animating {
-            self.clock.hold(crate::time::now());
+        self.event_starts.extend_from_slice(self.app.rt().scene.store().started());
+    }
+
+    /// Before the display frame at `now` steps: tracks an in-event frame started hold their
+    /// first pose for the catch-up that frame is about to charge running motion, so they move
+    /// one small step from it, as motion started on the frame does (native hosts hold the clock
+    /// in `step_immediate_input_core`). Motion that was already running keeps real time.
+    pub(in crate::platform::web) fn settle_event_starts(&mut self, now: crate::time::Instant) {
+        if self.event_starts.is_empty() {
+            return;
         }
+        let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
+        let late = crate::frame::clock::split(gap, true).catch_up;
+        let rt = self.app.rt_mut();
+        let scale = f64::from(rt.time_scale);
+        rt.scene.store_mut().delay(&mut self.event_starts, late * scale);
+        self.event_starts.clear();
     }
 
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
