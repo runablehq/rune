@@ -69,7 +69,7 @@ pub struct TabStripItem {
     disabled: bool,
     pinned: bool,
     closable: bool,
-    pitch: Option<f32>,
+    pub(super) pitch: Option<f32>,
     controls: Option<String>,
     close_label: Option<String>,
     trigger: Option<El>,
@@ -103,8 +103,11 @@ impl TabStripItem {
     builder_setters!((set(bool): disabled, pinned, closable) (some_into(String): controls) (some(El): trigger));
 
     /// Explicit span along the strip axis in points used by drag-reorder slot math.
+    ///
+    /// Non-finite values are cleared (falling back to [`TabStrip::default_pitch`]); finite values
+    /// below `1.0` clamp to `1.0`.
     pub fn pitch(mut self, pitch: f32) -> Self {
-        self.pitch = Some(pitch.max(1.0));
+        self.pitch = pitch.is_finite().then(|| pitch.max(1.0));
         self
     }
 
@@ -351,8 +354,8 @@ impl TabStrip {
                     if let Some(slop) = drag_threshold {
                         tab_el = tab_el.click_slop(slop).drag_threshold(slop);
                     }
-                    tab_el =
-                        tab_el.on_drag_handler(DragHandler::from_erased(move |mut s, drag, tx| {
+                    tab_el = tab_el
+                        .chain_on_drag_handler(DragHandler::from_erased(move |mut s, drag, tx| {
                             let commit = {
                                 let state = lens(s.reborrow());
                                 if let Some(slop) = drag_threshold {
@@ -395,11 +398,14 @@ impl TabStrip {
                     {
                         let cb = on_close.clone();
                         let id = item.id.clone();
-                        btn = btn.on_press(TxHandler::from_erased(move |s, tx| {
+                        btn = btn.chain_on_press(TxHandler::from_erased(move |s, tx| {
                             cb(s, i, &id, tx);
                         }));
                     }
                     btn = aria_tab_close(btn, &item.label, self.close_tab_stop && !item.disabled);
+                    if item.disabled {
+                        btn = btn.disabled(true);
+                    }
                     close_btn = Some(btn);
                 }
             }
@@ -455,7 +461,7 @@ impl TabStrip {
             let on_reorder = self.on_reorder.clone();
             let ranges = group_ranges;
 
-            list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
+            list = list.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
                 // Only fall back to `selected` when focus sits on the tablist container itself;
                 // leave keys on non-tab descendants (such as a focusable close button) alone.
                 let focused_idx = match focused_nav_index(&meta, tx) {

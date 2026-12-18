@@ -16,12 +16,12 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
 };
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::{Connection, Proxy};
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
-use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
+use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
@@ -737,5 +737,13 @@ impl WaylandWindow {
         let st = self.state.lock().unwrap();
         let version = st.xdg_toplevel.version();
         st.last_configure.map(|c| c.wm_state(version))
+    }
+
+    pub(crate) fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        let pos = {
+            let st = self.state.lock().unwrap();
+            st.entered_pointers.last().map(|p| p.position)
+        }?;
+        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
     }
 }

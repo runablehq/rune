@@ -222,13 +222,23 @@ pub struct TilePlacement {
     pub bucket: [u32; 2],
 }
 
+/// Whether [`TileGrid`] includes its test-only `cols` and `rows` fields in this build.
+///
+/// Downstream size assertions read this flag rather than their own `cfg(test)` or
+/// `feature = "test-hooks"` predicate so Cargo feature unification on `rune-paint/test-hooks`
+/// does not trip the non-test size bound in crates compiled without `test-hooks`.
+#[doc(hidden)]
+pub const TILE_GRID_HAS_TEST_FIELDS: bool = cfg!(any(test, feature = "test-hooks"));
+
 /// Pure geometric layout of a tiled layer's grid and visible tile window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileGrid {
     pub origin: [f32; 2],
     pub layer_size: [u32; 2],
     pub tile_size: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub cols: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub rows: u32,
     pub col_start: u32,
     pub col_end: u32,
@@ -306,7 +316,9 @@ impl TileGrid {
             origin: [snapped[0], snapped[1]],
             layer_size: [layer_w, layer_h],
             tile_size,
+            #[cfg(any(test, feature = "test-hooks"))]
             cols,
+            #[cfg(any(test, feature = "test-hooks"))]
             rows,
             col_start,
             col_end,

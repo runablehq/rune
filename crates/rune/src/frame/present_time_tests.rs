@@ -7,8 +7,8 @@ impl Source for Fake {
     fn take(&self, out: &mut Vec<Presented>) { out.append(&mut self.0.lock().unwrap()); }
 }
 
-fn written(out: &[u8]) -> Vec<serde_json::Value> {
-    String::from_utf8_lossy(out).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+fn written(out: &[u8]) -> Vec<rune_json::Value> {
+    String::from_utf8_lossy(out).lines().map(|l| rune_json::parse_owned(l).unwrap()).collect()
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn lines_wait_for_their_present_time_and_keep_their_order() {
     presents.push(r#"{"t":4"#.into(), Some(3), true, &mut out);
     let lines = written(&out);
     assert_eq!(lines.len(), 3, "frames 1–3 complete in order: {lines:?}");
-    assert_eq!(lines[0]["present_ms"], 25.0);
+    assert_eq!(lines[0]["present_ms"].as_f64(), Some(25.0));
     assert!(lines[0].get("present_dt_ms").is_none(), "the first present has no interval");
     assert_eq!(lines[1]["present_ms"], 33.333);
     assert_eq!(lines[1]["present_dt_ms"], 8.333);
@@ -64,7 +64,7 @@ fn idle_gaps_and_lost_presents_do_not_count_as_intervals() {
 /// Frames `(seq, continuous, present ms)` around a gap; `None` present: never reported.
 /// Returns the last line, which presented 508 ms in, right after the frame before it.
 #[allow(clippy::type_complexity)]
-fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> serde_json::Value {
+fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> rune_json::Value {
     let start = crate::time::now();
     let fake = Arc::new(Fake::default());
     let mut presents = Presents::new(fake.clone(), start);
@@ -102,7 +102,7 @@ fn a_present_that_never_came_breaks_the_interval() {
     let last = after_gap(&[(Some(1), true, None)]);
     assert!(last.get("present_dt_ms").is_none(), "{last}");
     // The interval still spans two presented frames drawn back to back.
-    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"], 8.0);
+    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"].as_f64(), Some(8.0));
 }
 
 const HEADER: &str = r#"{"type":"header","launch":"rune","width":480,"height":120,"hz":120.0,"scale":2,"clock":"wall"}"#;
@@ -121,7 +121,7 @@ fn summary_counts_bunched_and_missed_intervals_and_lag() {
         (58.0, Some(66.7), Some(8.4)),
     ];
     for (k, (target, present, dt)) in frames.into_iter().enumerate() {
-        let mut line = serde_json::json!({ "t": k, "n": 1, "target_ms": target });
+        let mut line = rune_json::json!({ "t": k, "n": 1, "target_ms": target });
         line["present_ms"] = present.into();
         if let Some(dt) = dt { line["present_dt_ms"] = dt.into(); }
         trace.push(line.to_string());
@@ -378,6 +378,53 @@ fn metal_log_after_presented_active_records_and_clears_without_present_hook() {
     assert!(!log.record_presented_with(4, 200.020, || (now, 200.0)));
     log.poll_and_watch_with(&mut out, false, || (now, 200.0));
     assert!(out.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_set_after_presented_inactive_preserves_unread_entries_until_drained_or_cleared() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    let now = crate::time::now();
+
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(1, 200.010, || (now, 200.0)));
+    assert!(log.record_presented_with(2, 200.020, || (now, 200.0)));
+
+    // Partial drain leaves seq 2 buffered for a not-yet-registered frame.
+    let mut out = Vec::new();
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+    out.clear();
+
+    // Deactivating turns watch and future buffering off immediately (so unrelated completions
+    // cannot keep waking the main loop) while preserving the already-buffered unread seq 2.
+    log.set_after_presented_active(false);
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(3, 200.030, || (now, 200.0)));
+
+    // The preserved unread seq 2 is still readable on the next poll, while seq 3 was ignored.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 200.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(20)))]);
+    out.clear();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(4, 200.040, || (now, 200.0)));
+
+    // Explicit teardown clear discards unread entries and disables temporary buffering.
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(5, 200.050, || (now, 200.0)));
+    log.clear_callbacks();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(6, 200.060, || (now, 200.0)));
+    log.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert!(out.is_empty());
+
+    // Permanent callback logs (`App::on_frame_presented`) ignore `clear_callbacks`.
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 200.010, || (now, 200.0)));
+    permanent.clear_callbacks();
+    permanent.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

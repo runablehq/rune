@@ -178,6 +178,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
@@ -343,6 +344,15 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
+                Effect::NetworkPathChanged => {
+                    host.stack.notify_network_path_change();
+                    if host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                    }
+                }
                 Effect::SetHourCycle(cycle) => host.stack.set_hour_cycle(cycle),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
@@ -648,6 +658,7 @@ pub(super) fn dispatch_with_target(
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_color_scheme = host.take_color_scheme_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -670,6 +681,7 @@ pub(super) fn dispatch_with_target(
             call_void_int(env, obj.obj(), method, icon_type);
         }
         super::apply_bool_sync(env, pending_back_intercept);
+        super::apply_int_sync(env, pending_color_scheme);
     }
 
     #[cfg(feature = "accessibility")]
@@ -778,5 +790,14 @@ pub(super) unsafe extern "system" fn native_network_status(
             kind_code,
         );
         _ = dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut());
+    })
+}
+
+pub(super) unsafe extern "system" fn native_network_path_changed(
+    env: *mut JNIEnv,
+    this: jobject,
+) {
+    bridge::jni_guard((), || {
+        _ = dispatch(env, this, Event::NetworkPathChanged, ptr::null_mut());
     })
 }

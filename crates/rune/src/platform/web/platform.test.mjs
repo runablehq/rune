@@ -2359,7 +2359,7 @@ test('installPageLifecycle coordinates beforeunload across multiple mounted isla
     assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });
 
-function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null, backError = null } = {}) {
     const win = new FakeEventTarget();
     const state = {
         href: initialHref,
@@ -2380,6 +2380,10 @@ function installHistoryEnv(initialHref, { pushError = null, replaceError = null 
             if (replaceError) throw replaceError;
             state.href = new URL(url, state.href).href;
         },
+        back() {
+            state.calls.push({ op: 'back' });
+            if (backError) throw backError;
+        },
     };
     win.location = loc;
     win.history = hist;
@@ -2398,8 +2402,8 @@ test('currentUrl reads startup deep link and watchLocation delivers Back/Forward
     const delivered = [];
     const dispose = platform.watchLocation(href => delivered.push(href));
 
-    // Duplicate event for the initial URL does not fire.
-    win.dispatchEvent({ type: 'popstate' });
+    // Duplicate hashchange for the initial URL does not fire.
+    win.dispatchEvent({ type: 'hashchange' });
     assert.deepEqual(delivered, []);
 
     // Back navigation fires popstate and then hashchange for the same URL: delivered once.
@@ -2482,6 +2486,51 @@ test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch brow
     sec.win.dispatchEvent({ type: 'popstate' });
     assert.deepEqual(seen, ['https://app.example/back']);
     dispose();
+});
+
+test('watchLocation forwards same-URL popstate while deduplicating hashchange, and historyBack invokes history.back cleanly', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42');
+    const events = [];
+    const dispose = platform.watchLocation((href, isPopstate) => events.push([href, isPopstate]));
+
+    // Same-URL pushUrl (modal Back-guard) does not fire callback and leaves history.state null.
+    assert.equal(platform.pushUrl('/items/42'), 'https://app.example/items/42');
+    assert.equal(state.calls[0].data, null);
+    assert.deepEqual(events, []);
+
+    // Same-URL popstate fires with isPopstate=true; trailing hashchange for the same URL is skipped.
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(events, [
+        ['https://app.example/items/42', true],
+        ['https://app.example/items/42', true],
+    ]);
+
+    // Hashchange to a new fragment delivers with isPopstate=false; duplicate hashchange is skipped.
+    state.href = 'https://app.example/items/42#details';
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(events[2], ['https://app.example/items/42#details', false]);
+    assert.equal(events.length, 3);
+
+    // Empty href is ignored on popstate.
+    state.href = '';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(events.length, 3);
+    dispose();
+
+    // historyBack calls history.back(), swallows errors, and no-ops when unavailable.
+    platform.historyBack();
+    assert.deepEqual(state.calls.at(-1), { op: 'back' });
+
+    const errEnv = installHistoryEnv('https://app.example/home', { backError: new Error('blocked') });
+    assert.doesNotThrow(() => platform.historyBack());
+    assert.deepEqual(errEnv.state.calls, [{ op: 'back' }]);
+
+    errEnv.win.history = null;
+    Object.defineProperty(globalThis, 'history', { value: null, configurable: true });
+    assert.doesNotThrow(() => platform.historyBack());
 });
 
 test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {
@@ -3016,6 +3065,112 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     win.dispatchEvent({ type: 'focus' });
     doc.dispatchEvent({ type: 'visibilitychange' });
     assert.equal(events.length, 0);
+});
+
+test('viewport focus retries dropped reentrant callbacks once in a microtask with live document.hasFocus()', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let focused = false;
+    doc.hasFocus = () => focused;
+    let busy = false;
+    let returnVal = undefined;
+    const seen = [];
+    const delivered = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => {
+            const ev = JSON.parse(raw);
+            if (ev.kind !== 'focus') return true;
+            seen.push(ev.focused);
+            if (busy) return false;
+            delivered.push(ev.focused);
+            return returnVal;
+        },
+        false,
+    );
+    await Promise.resolve();
+    try {
+        // (e) Returning undefined or true stays synchronous with no extra microtask.
+        focused = true;
+        returnVal = undefined;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, [true]);
+        returnVal = true;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [true, false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true, false]);
+        assert.deepEqual(seen, [true, false]);
+
+        // (a) Reentrant focus (callback returns false) replays once in a microtask with live hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        assert.deepEqual(delivered, []);
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+
+        // Bounded to a single retry even if callback stays busy in the microtask.
+        seen.length = 0;
+        busy = true;
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(seen, [true, true]);
+
+        // (b) Multiple reentrant focus/blur events in the same turn coalesce to final hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        focused = false;
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (c) A synchronous delivery before the microtask cancels the redundant replay.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        busy = false;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (d) dispose() before the microtask drops the queued retry, and later events are ignored.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        busy = false;
+        dispose();
+        await Promise.resolve();
+        assert.deepEqual(delivered, []);
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+    } finally {
+        dispose();
+    }
 });
 
 test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {

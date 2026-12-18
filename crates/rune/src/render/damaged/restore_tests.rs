@@ -592,7 +592,7 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
 
 #[test]
 fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte() {
-    use rune_render::damaged::{CopyPlan, CopyRingTarget};
+    use rune_render_core::damaged::{CopyPlan, CopyRingTarget};
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let size = (160u32, 96u32);
@@ -703,7 +703,8 @@ fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte(
                 assert_eq!(plan, Some(CopyPlan::Whole));
             }
             2 | 3 => {
-                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                // Preserving CopyPlan::Whole catch-up must report Whole so Present1 presents the full frame.
+                assert_eq!(drawn, Ok(KeptDraw::Whole));
                 assert_eq!(plan, Some(CopyPlan::Whole));
             }
             4 => {

@@ -317,7 +317,10 @@ impl CodeEditor {
         let (spans, syntax_pending) = if edit.is_secure() {
             (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
         } else {
-            if !edit.text.is_empty() && (self.highlighter.is_some() || lang.is_some()) {
+            if !edit.text.is_empty()
+                && (self.highlighter.is_some() || lang.is_some())
+                && edit.certified_text_hash().is_none()
+            {
                 let _ = edit.certify_text_hash();
             }
             let active_line = active_line_for_syntax.unwrap_or_else(|| {
@@ -516,6 +519,7 @@ impl CodeEditor {
                 active_bg: (self.highlight_active_line && !disabled).then(|| active_line_bg(k)),
                 row_fills,
                 gutter_line_fills,
+                explicit_gutter_width: self.gutter_width.is_some_and(|w| w.is_finite() && w > 0.0),
                 stretch_body: false,
                 editor_select: gutter_select,
                 disabled,
@@ -627,6 +631,7 @@ pub(super) struct SurfaceBody {
     pub(super) active_bg: Option<Color>,
     pub(super) row_fills: Vec<ProjectedRowFill>,
     pub(super) gutter_line_fills: Vec<GutterLineFill>,
+    pub(super) explicit_gutter_width: bool,
     pub(super) stretch_body: bool,
     pub(super) editor_select: Option<EditorGutterSelect>,
     pub(super) disabled: bool,
@@ -683,6 +688,13 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             &b.gutter_line_fills,
             surface.on_fold_toggle.as_ref(),
             surface.fold_labels.as_ref(),
+            super::gutter::GutterMarkersConfig {
+                markers: &surface.markers,
+                explicit_lanes: surface.gutter_marker_lanes,
+                explicit_width: b.explicit_gutter_width,
+                key_prefix: surface.key.as_deref(),
+                on_press: surface.on_marker_press.as_ref(),
+            },
             surface.on_gutter_press.as_ref(),
             b.editor_select,
             b.disabled,

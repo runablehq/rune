@@ -61,12 +61,10 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn invalidate_resident_cache_idle_cold(&mut self) {
-        if self.paint.node_caches.iter().any(|(id, c)| {
-            c.awaiting_elision
-                && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
-        }) {
-            self.paint.fast.clear_idle_stamp();
-        }
+        hooks::paint::invalidate_resident_cache_idle(
+            &mut self.paint,
+            &self.text.atlas.resident_caches,
+        );
     }
 
     #[cold]
@@ -111,9 +109,15 @@ impl RuntimeCore {
         build_anim: &mut bool,
         chrome_projected: &mut bool,
     ) {
+        let mut kept_moved = false;
         for _ in 0..3 {
             if !self.follow_keeps() {
                 break;
+            }
+            kept_moved = true;
+            if self.materialize_eager_scroll_culls() {
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
             }
             if self.project_kept_chrome(instant_scroll) {
                 *chrome_projected = true;
@@ -121,7 +125,20 @@ impl RuntimeCore {
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
             }
-            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+            if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
+                hooks::paint::advance_keep_frame(&mut self.paint);
+            }
+            *build_anim |= hooks::paint::build(self);
+        }
+        // Reconcile synchronous `on_scroll_offset` with post-`follow_keeps()` geometry/source so
+        // coexisting `on_scroll_offset` and `on_scroll_offset_tx` receive the same final
+        // `ScrollPos` in every frame (already-projected `scroll_chrome` deduplicates cleanly).
+        if kept_moved && self.tell_scroll_offsets(instant_scroll) {
+            *chrome_projected = true;
+            self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            self.paint
+                .record_moved(self.scene.paint_changed().iter().copied());
+            if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
             *build_anim |= hooks::paint::build(self);
@@ -150,7 +167,7 @@ impl RuntimeCore {
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
         }
-        if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+        if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let repaint_anim = hooks::paint::build(self);

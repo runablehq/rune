@@ -10,6 +10,7 @@ mod ascii;
 mod ascii_tests;
 mod content;
 mod evict;
+mod fallback;
 mod fixed_wrap;
 mod split;
 mod wrap_cache;
@@ -18,7 +19,7 @@ mod wrap_cache_tests;
 pub use ascii::AsciiLine;
 pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
-pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
+pub(super) use ascii::{AsciiPairCache, advance_paragraph_y, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
@@ -29,7 +30,7 @@ pub(super) use fixed_wrap::FixedWrapMetrics;
 pub(in crate::paragraphs) use wrap_cache::{
     BreakGroupPlan, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums, WrapCacheCursor,
     WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
-    finish_spliced_wrap_cache, measure_break_groups, try_rebreak_fixed_wrap_run,
+    finish_spliced_wrap_cache_with_len, measure_break_groups, try_rebreak_fixed_wrap_run,
 };
 #[cfg(test)]
 pub(in crate::paragraphs) use wrap_cache::{
@@ -57,6 +58,7 @@ pub(crate) struct Lazy {
     pub(super) element_features: Box<[([u8; 4], u16)]>,
     pub(super) mono_tab_columns: std::num::NonZeroU8,
     pub(super) byte_order: bool,
+    pub(super) redacted: bool,
     /// Conservative `O(1)` flag set whenever any waiting record in this layout carries `FLAG_FIXED_WRAP`.
     pub(super) has_fixed_wrap_runs: bool,
     pub(super) ascii: Rc<AsciiLine>,
@@ -114,6 +116,7 @@ impl Lazy {
             && self.wrap_anywhere == spec.wrap_anywhere
             && self.mono_tab_columns == spec.mono_tab_columns
             && self.byte_order == spec.is_byte_order()
+            && self.redacted == spec.redacted
             && &*self.element_features == spec.element_features
             && (!spec.by_line || self.ascii.fixed_pitch)
     }
@@ -134,8 +137,7 @@ struct FillMeta<'a> {
 }
 
 struct FillOutcome {
-    moved: bool,
-    left: bool,
+    moved: bool, left: bool, did_work: bool,
     height: f32,
     width_top2: types::Top2Width,
     full_width_top2: types::Top2Width,
@@ -275,8 +277,8 @@ impl TextSystem {
         let key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features).hash(&mut h);
-            if self.family_features_hash != 0 {
-                self.family_features_hash.hash(&mut h);
+            if self.font_state.family_features_hash != 0 {
+                self.font_state.family_features_hash.hash(&mut h);
             }
             h.finish()
         };
@@ -287,6 +289,9 @@ impl TextSystem {
         let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
             .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
+        let sample_features: Option<Box<[rune_font::Feature]>> = raw_table
+            .as_ref()
+            .map(|_| self.engine_scratch.shaper.last_features().into());
         let empty = self.layout_input(&base_in, scale, None, Alignment::Start, Keep::Owned);
         let measured = (|| {
             let line = l.lines().next().filter(|_| l.lines().count() == 1)?;
@@ -308,11 +313,15 @@ impl TextSystem {
             let kern = raw_table.as_ref()
                 .filter(|(table, _)| table.has_any_kerning())
                 .map(|(table, px_scale)| AsciiKern { table: std::sync::Arc::clone(table), px_scale: *px_scale });
+            let face = (!is_platform_face && run.font_size().is_finite() && run.font_size() > 0.0).then(|| {
+                let f = run.font();
+                Box::new(ascii::AsciiFallbackFace::new(f.blob.clone(), f.index, run.font_size(), sample_features.unwrap_or_default()))
+            });
             let mut plan = raw_table
                 .filter(|_| l.shaped.span_preserve_ws(0))
                 .and_then(|(table, px_scale)| {
                     let sm = l.shaped.span_metrics.first()?;
-                    AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing)
+                    AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing, face)
                 });
             let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
             for cluster in run.clusters() {
@@ -423,11 +432,13 @@ impl TextSystem {
         if laid.shaped_epoch.get() != self.shaped_epoch {
             let mut r = (laid.lazy.is_some() && self.is_system_fallback_epoch(laid.shaped_epoch.get())).then(|| Rc::new(laid.clone()))?;
             if !self.refresh_waiting_for_fill(&mut r) { return None; }
-            let (b, m) = self.fill_paragraphs(&r, budget, rows, reach)?;
-            let moved = m || b.height != laid.height;
-            return Some((b, moved));
+            return Some(match self.fill_paragraphs(&r, budget, rows, reach) {
+                Some((b, m)) => { let moved = m || b.height != laid.height; (b, moved) }
+                None => { let m = r.height != laid.height; (r, m) }
+            });
         }
         let mut lazy = laid.lazy.clone()?;
+        let band = types::fill_band(rows, reach).filter(|&(t, b)| laid.has_waiting_in_rows(t, b))?;
         let cache_key = lazy.cache_key;
         let mut paragraphs = (*laid.paragraphs).clone();
         let mut shifts = laid.keyed.as_ref().map_or(types::ShiftTable::Empty, |k| k.shifts.clone());
@@ -443,7 +454,8 @@ impl TextSystem {
             prev_metrics: laid.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
             primary_face: laid.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: false,
         };
-        let out = self.fill_paragraphs_core(&mut paragraphs, &mut shifts, &lazy, meta, budget, rows, reach);
+        let out = self.fill_paragraphs_core(&mut paragraphs, &mut shifts, &lazy, meta, budget, rows, band);
+        if !out.did_work { return None; }
         let new_id = types::ParagraphLayoutId::next();
         let mut raw_built = laid.with_filled(
             new_id,
@@ -488,27 +500,23 @@ impl TextSystem {
         let (stale_h, was_stale) = (laid.height, laid.shaped_epoch.get() != self.shaped_epoch);
         if was_stale && !self.refresh_waiting_for_fill(laid) { return None; }
         let cache_key = laid.lazy.as_ref()?.cache_key;
-        let in_cache = self
-            .paragraphs
-            .get(&cache_key)
-            .is_some_and(|e| Rc::ptr_eq(&e.value, laid));
-        let in_last = self
-            .last_paragraphs
-            .as_ref()
-            .is_some_and(|l| Rc::ptr_eq(l, laid));
+        let Some(band) = types::fill_band(rows, reach).filter(|&(t, b)| laid.has_waiting_in_rows(t, b)) else {
+            return was_stale.then(|| laid.height != stale_h);
+        };
+        let in_cache = self.paragraphs.get(&cache_key).is_some_and(|e| Rc::ptr_eq(&e.value, laid));
+        let in_last = self.last_paragraphs.as_ref().is_some_and(|l| Rc::ptr_eq(l, laid));
         let expected_refs = 1 + usize::from(in_cache) + usize::from(in_last);
         if Rc::strong_count(laid) != expected_refs || Rc::weak_count(laid) != 0 {
-            let (built, moved) = self.fill_paragraphs(laid, budget, rows, reach)?;
-            *laid = built;
-            return Some(moved || (was_stale && laid.height != stale_h));
+            return match self.fill_paragraphs(laid, budget, rows, reach) {
+                Some((built, moved)) => { *laid = built; Some(moved || (was_stale && laid.height != stale_h)) }
+                None => was_stale.then(|| laid.height != stale_h),
+            };
         }
-        if in_last {
-            self.last_paragraphs = None;
-        }
-        let promoted = if in_cache {
-            self.paragraphs.remove_for_inplace(&cache_key).as_ref().is_some_and(Entry::is_promoted)
+        if in_last { self.last_paragraphs = None; }
+        let (promoted, old_meta) = if in_cache {
+            self.paragraphs.remove_for_inplace(&cache_key).map_or((false, None), |e| (e.is_promoted(), Some((e.used, e.cost as usize))))
         } else {
-            self.paragraphs.get(&cache_key).is_some_and(Entry::is_promoted)
+            (self.paragraphs.get(&cache_key).is_some_and(Entry::is_promoted), None)
         };
         let pl = Rc::get_mut(laid).expect("verified sole Rc owner");
         let mut lazy = pl.lazy.take().expect("checked lazy present");
@@ -525,7 +533,15 @@ impl TextSystem {
             prev_metrics: pl.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
             primary_face: pl.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: Rc::strong_count(&lazy) == 1 && Rc::weak_count(&lazy) == 0,
         };
-        let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &mut shifts, &lazy, meta, budget, rows, reach);
+        let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &mut shifts, &lazy, meta, budget, rows, band);
+        if !out.did_work && !was_stale {
+            let whole = pl.whole;
+            pl.lazy = Some(lazy);
+            if let Some(k) = pl.keyed.as_mut() { k.set_shifts(shifts); }
+            if let Some((used, cost)) = old_meta { self.paragraphs.insert(cache_key, Entry::new(laid.clone(), used, cost, whole).with_promoted(promoted)); }
+            if in_last { self.last_paragraphs = Some(laid.clone()); }
+            return None;
+        }
         let new_id = types::ParagraphLayoutId::next();
         pl.id = new_id;
         pl.width = out.width_top2.max;
@@ -567,26 +583,14 @@ impl TextSystem {
         lazy: &Lazy,
         meta: FillMeta<'_>,
         budget: std::time::Duration,
-        rows: (f32, f32),
-        reach: f32,
+        rows: (f32, f32), band: (f32, f32),
     ) -> FillOutcome {
         // The crate's clock: the standard library's has none in a browser, and panics there.
         let start = rune_core::time::now();
-        let distance = |paragraphs: &[Paragraph], shifts: &types::ShiftTable, idx: usize| {
-            let p = &paragraphs[idx];
-            let py = p.y_shifted(shifts.delta_at(idx));
-            if py + p.height >= rows.0 && py <= rows.1 {
-                0.0
-            } else {
-                (rows.0 - py - p.height).max(py - rows.1)
-            }
-        };
-        let mut mid = shifts.partition_point(paragraphs, |p, sh| p.y_shifted(sh) + p.height < rows.0);
-        let mut fwd = paragraphs[mid..]
-            .iter()
-            .position(|p| !p.is_shaped())
-            .map(|i| mid + i);
+        let mut mid = types::fill_anchor(paragraphs, shifts, rows.0, band.0, meta.old_height);
+        let mut fwd = paragraphs[mid..].iter().position(|p| !p.is_shaped()).map(|i| mid + i);
         let mut bwd = paragraphs[..mid].iter().rposition(|p| !p.is_shaped());
+        let mut skipped_waiting = false;
         let mut stats = (lazy.cost_stats.0 == meta.old_id)
             .then_some((lazy.cost_stats.1, lazy.cost_stats.2));
         let mut waiting_records = (lazy.waiting_stats.0 == meta.old_id)
@@ -595,23 +599,20 @@ impl TextSystem {
             Some((wt, fwt, ex)) => (Some(wt), Some(fwt), ex),
             None => (None, None, false),
         };
-        let (mut moved, mut shaped_any, mut all_single_line) = (false, false, true);
+        let (mut moved, mut shaped_any, mut split_any, mut all_single_line) = (false, false, false, true);
         let mut unclean_added = 0u32;
-        let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.script_fallbacks.is_empty() && !self.has_measurer();
+        let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
         let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
+        let can_share_wrapped = can_share_fill && prev_exact_int_y && lazy.ascii.height.is_finite() && lazy.ascii.height.fract() == 0.0 && meta.max_width.is_some_and(|w| w.is_finite() && w > 0.0);
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         loop {
             if shaped_any && start.elapsed() >= budget { break; }
-            let k = match (fwd, bwd) {
-                (Some(u), Some(d)) => if distance(paragraphs, shifts, u) <= distance(paragraphs, shifts, d) { u } else { d },
-                (Some(k), None) | (None, Some(k)) => k,
-                (None, None) => break,
-            };
-            if distance(paragraphs, shifts, k) > reach { break; }
+            let Some(k) = types::pick_in_fill_band(paragraphs, shifts, &mut fwd, &mut bwd, &mut skipped_waiting, rows, band) else { break };
             if paragraphs[k].is_run() {
+                split_any = true;
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.family_features_hash, meta.lazy_unique);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));
@@ -656,7 +657,9 @@ impl TextSystem {
             } else {
                 spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect()
             };
-            let row_shareable = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256 && p.lines == 1;
+            let plain_row = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256;
+            let wrapped_shareable = plain_row && can_share_wrapped && p.lines > 1 && p.is_fixed_wrap() && p.flow() == Flow::Ltr && p.y_frac == 0.0 && p.height.is_finite() && p.height.fract() == 0.0;
+            let row_shareable = (plain_row && p.lines == 1) || wrapped_shareable;
             let slot_idx = (p.key as usize) & 3;
             let hit = if row_shareable && spans.is_empty() {
                 reuse_slots[slot_idx]
@@ -666,6 +669,7 @@ impl TextSystem {
                             && (slot.end - slot.start) as usize == pe - ps
                             && slot.flow == p.flow()
                             && lazy.content.slice(slot.start as usize..slot.end as usize) == words
+                            && if wrapped_shareable { slot.layout.len().max(1) == p.lines as usize && slot.height.to_bits() == p.height.to_bits() } else { slot.layout.len() <= 1 }
                     })
                     .map(|slot| (slot.height, slot.widths, slot.base_clean, Rc::clone(&slot.layout)))
             } else {
@@ -675,7 +679,7 @@ impl TextSystem {
                 reused
             } else {
                 let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow()) };
-                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(&words, &spans, lazy.style) };
+                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, redacted: lazy.redacted, ..TextInput::plain(&words, &spans, lazy.style) };
                 let l = self.layout_input(&para_in, lazy.scale, meta.max_width, meta.align, Keep::Owned);
                 let new_height = l.height();
                 let new_widths = [l.width(), l.full_width()];
@@ -688,7 +692,8 @@ impl TextSystem {
                     *sb += pe - ps;
                     *sc += 1;
                 }
-                if row_shareable && spans.is_empty() && single_line {
+                let can_insert = if wrapped_shareable { l.len().max(1) == p.lines as usize && new_height.is_finite() && new_height.fract() == 0.0 && new_height.to_bits() == p.height.to_bits() && l.exact_height().fract() == 0.0 } else { single_line };
+                if row_shareable && spans.is_empty() && can_insert {
                     reuse_slots[slot_idx] = Some(FillReuseSlot {
                         key: p.key,
                         start: ps as u32,
@@ -727,7 +732,8 @@ impl TextSystem {
             }
             shaped_any = true;
         }
-        let left = fwd.is_some() || bwd.is_some();
+        drop(reuse_slots);
+        let left = skipped_waiting || fwd.is_some() || bwd.is_some();
         #[cfg(debug_assertions)]
         if paragraphs.len() <= 1024 {
             let actual = paragraphs.iter().filter(|p| !p.is_shaped()).count();
@@ -760,6 +766,7 @@ impl TextSystem {
                 let multi = shaped && p.has_multiple_visual_lines();
                 let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
                 if multi && (want_frac - p.y_frac).abs() > 1e-5 {
+                    if Rc::strong_count(&p.layout) > 1 { stats = None; }
                     let old_id = crate::layout::id::of(&p.layout);
                     let para_indent = if k == 0 { meta.text_indent } else { 0.0 };
                     let words = lazy.content.slice(ps..pe);
@@ -777,13 +784,8 @@ impl TextSystem {
                 };
                 p.set_placement(py, y_frac, line_offset);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-                if shaped {
-                    exact_int &= p.height.fract() == 0.0;
-                    y += f64::from(p.height);
-                } else {
-                    exact_int &= lazy.ascii.height.fract() == 0.0 && p.height.fract() == 0.0;
-                    y = advance_waiting_y(y, p.lines, lazy.ascii.height);
-                }
+                y = advance_paragraph_y(y, p, Some(lazy.ascii.height));
+                exact_int &= p.height.fract() == 0.0 && y.fract() == 0.0 && (shaped || lazy.ascii.height.fract() == 0.0);
                 wt.push(p.widths[0]);
                 fwt.push(p.widths[1]);
             }
@@ -792,6 +794,6 @@ impl TextSystem {
             exact_int &= total_h < 16_777_216.0;
             (total_h, wt, fwt, exact_int)
         };
-        FillOutcome { moved, left, height, width_top2, full_width_top2, exact_int_y, stats, waiting_records, unclean_added }
+        FillOutcome { moved, left, did_work: shaped_any || split_any, height, width_top2, full_width_top2, exact_int_y, stats, waiting_records, unclean_added }
     }
 }

@@ -15,6 +15,7 @@ use crate::be::{F2Dot14, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::context::{BufEdit, OuterContext};
+use crate::ot::digest::{FirstGlyphDigest, NO_DIGEST};
 use crate::ot::features::{MASK_FRAC_ALL, RangedPlan, TAG_RVRN};
 use crate::ot::gdef::Gdef;
 use crate::ot::gsub::Gsub;
@@ -46,7 +47,6 @@ pub(crate) fn preprocess(
     outer_chars: (&[char], &[char]),
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
-    has_rphf: bool,
     has_thai_ot: bool,
     max_len: usize,
 ) -> Result<(), FontError> {
@@ -58,8 +58,8 @@ pub(crate) fn preprocess(
         }
         ComplexShaper::Hebrew => hebrew::reorder_marks(glyphs, scratch),
         ComplexShaper::Hangul => hangul::preprocess(cmap, glyphs, scratch, max_len),
-        ComplexShaper::Indic { script, is_v2 } => {
-            indic::preprocess(cmap, glyphs, scratch, script, is_v2, has_rphf, max_len)
+        ComplexShaper::Indic { script, .. } => {
+            indic::preprocess(cmap, glyphs, scratch, script, max_len)
         }
         ComplexShaper::ThaiLao { is_lao } => {
             thai_lao::preprocess(cmap, glyphs, scratch, is_lao, has_thai_ot, max_len)
@@ -80,6 +80,7 @@ pub(crate) fn run_gsub(
     cmap: &Cmap<'_>,
     gsub: Option<Gsub<'_>>,
     lookups: &[LookupEntry],
+    digests: &[FirstGlyphDigest],
     gdef: Option<&Gdef<'_>>,
     outer: OuterContext<'_>,
     has_fraction: bool,
@@ -102,12 +103,18 @@ pub(crate) fn run_gsub(
                 {
                     continue;
                 }
+                let digest = if e.digest == NO_DIGEST {
+                    None
+                } else {
+                    digests.get(e.digest as usize)
+                };
                 gsub.apply_lookup(
                     e.index,
                     e.value,
                     e.only_rtlm,
                     e.mask,
                     e.feat_mask,
+                    digest,
                     gdef,
                     outer,
                     glyphs,
@@ -120,10 +127,14 @@ pub(crate) fn run_gsub(
             Ok(())
         };
     match shaper {
-        ComplexShaper::Indic { script, .. } => {
-            step(0..=indic::FINAL_STAGE - 1, glyphs)?;
+        ComplexShaper::Indic { script, is_v2 } => {
+            step(0..=0, glyphs)?;
+            indic::initial_reorder(glyphs, scratch, script, is_v2, has_rphf)?;
+            step(1..=indic::FINAL_STAGE - 1, glyphs)?;
             indic::final_reorder(glyphs, scratch, script, has_rphf)?;
-            step(indic::FINAL_STAGE..=u8::MAX, glyphs)
+            step(indic::FINAL_STAGE..=indic::FINAL_STAGE, glyphs)?;
+            clear_syllables(glyphs);
+            step(indic::FINAL_STAGE + 1..=u8::MAX, glyphs)
         }
         ComplexShaper::Khmer => {
             step(0..=khmer::CLEAR_STAGE - 1, glyphs)?;
@@ -749,6 +760,7 @@ fn add_staged_feature<'a>(
                     }
                     out.push(LookupEntry {
                         index: li,
+                        digest: NO_DIGEST,
                         value,
                         only_rtlm: tag == tags::RTLM,
                         mask,

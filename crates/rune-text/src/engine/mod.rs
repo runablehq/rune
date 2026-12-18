@@ -189,53 +189,89 @@ impl crate::fonts::shaped_runs::ShapedLayoutRuns for BrokenParagraph {
 /// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FamilyStack {
-    Inline { items: [FamilyId; 8], len: u8 },
-    Heap(Vec<FamilyId>),
+    Inline { items: [FamilyId; 8], len: u8, explicit_len: u8 },
+    Heap { items: Vec<FamilyId>, explicit_len: u32 },
 }
 
 impl Default for FamilyStack {
     fn default() -> Self {
-        Self::Inline { items: [FamilyId::new(0); 8], len: 0 }
+        Self::Inline { items: [FamilyId::new(0); 8], len: 0, explicit_len: 0 }
     }
 }
 
 impl FamilyStack {
     #[inline]
     pub const fn new() -> Self {
-        Self::Inline { items: [FamilyId::new(0); 8], len: 0 }
+        Self::Inline { items: [FamilyId::new(0); 8], len: 0, explicit_len: 0 }
     }
 
     pub fn from_slice(ids: &[FamilyId]) -> Self {
         if ids.len() <= 8 {
             let mut items = [FamilyId::new(0); 8];
             items[..ids.len()].copy_from_slice(ids);
-            Self::Inline { items, len: ids.len() as u8 }
+            Self::Inline { items, len: ids.len() as u8, explicit_len: ids.len() as u8 }
         } else {
-            Self::Heap(ids.to_vec())
+            let explicit_len = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+            Self::Heap { items: ids.to_vec(), explicit_len }
         }
     }
 
     pub fn push(&mut self, id: FamilyId) {
         match self {
-            Self::Inline { items, len } if (*len as usize) < 8 => {
+            Self::Inline { items, len, explicit_len } if (*len as usize) < 8 => {
+                let all_explicit = *explicit_len == *len;
                 items[*len as usize] = id;
                 *len += 1;
+                if all_explicit {
+                    *explicit_len = *len;
+                }
             }
-            Self::Inline { items, len } => {
+            Self::Inline { items, len, explicit_len } => {
+                let all_explicit = *explicit_len == *len;
                 let mut vec = Vec::with_capacity(16);
                 vec.extend_from_slice(&items[..*len as usize]);
                 vec.push(id);
-                *self = Self::Heap(vec);
+                let next = if all_explicit { vec.len() } else { usize::from(*explicit_len) };
+                *self = Self::Heap { items: vec, explicit_len: u32::try_from(next).unwrap_or(u32::MAX) };
             }
-            Self::Heap(vec) => vec.push(id),
+            Self::Heap { items, explicit_len } => {
+                let all_explicit = (*explicit_len as usize) == items.len();
+                items.push(id);
+                if all_explicit {
+                    *explicit_len = u32::try_from(items.len()).unwrap_or(u32::MAX);
+                }
+            }
         }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[FamilyId] {
         match self {
-            Self::Inline { items, len } => &items[..*len as usize],
-            Self::Heap(vec) => vec.as_slice(),
+            Self::Inline { items, len, .. } => &items[..*len as usize],
+            Self::Heap { items, .. } => items.as_slice(),
+        }
+    }
+
+    /// Number of leading resolved family IDs explicitly requested (ahead of appended symbol, math,
+    /// on-demand, and platform fallback tails).
+    #[inline]
+    pub fn explicit_len(&self) -> usize {
+        match self {
+            Self::Inline { explicit_len, .. } => usize::from(*explicit_len),
+            Self::Heap { items, explicit_len } => (*explicit_len as usize).min(items.len()),
+        }
+    }
+
+    /// Marks the first `explicit` resolved family IDs (clamped to `self.len()`) as explicit.
+    #[inline]
+    pub fn set_explicit_len(&mut self, explicit: usize) {
+        match self {
+            Self::Inline { len, explicit_len, .. } => {
+                *explicit_len = explicit.min(usize::from(*len)) as u8;
+            }
+            Self::Heap { items, explicit_len } => {
+                *explicit_len = u32::try_from(explicit.min(items.len())).unwrap_or(u32::MAX);
+            }
         }
     }
 }
@@ -324,6 +360,30 @@ impl EngineScratch {
         quantize: bool,
         collection: &FontCollection,
     ) -> Arc<ShapedParagraph> {
+        self.shape_analyzed_paragraph_with_recycled(
+            text,
+            default_span,
+            override_spans,
+            inline_boxes,
+            quantize,
+            collection,
+            None,
+        )
+    }
+
+    /// Like [`Self::shape_analyzed_paragraph`], reusing a uniquely-owned pooled
+    /// [`Arc<ShapedParagraph>`] and its backing `Vec` capacities when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_analyzed_paragraph_with_recycled(
+        &mut self,
+        text: &str,
+        default_span: &SpanInput<'_>,
+        override_spans: &[SpanInput<'_>],
+        inline_boxes: &[InlineBox],
+        quantize: bool,
+        collection: &FontCollection,
+        recycled: Option<Arc<ShapedParagraph>>,
+    ) -> Arc<ShapedParagraph> {
         self.shape_passes = self.shape_passes.saturating_add(1);
         debug_assert_eq!(
             self.analysis.analyzed_text_len(),
@@ -341,13 +401,15 @@ impl EngineScratch {
                 || self.analysis.char_info().len() == flattened.char_style_indices.len(),
             "analysis char count must match flattened text char count",
         );
-        let mut builder = shaped::ShapedParagraphBuilder::new(
-            text.len() as u32,
-            self.analysis.paragraph_level(),
-            quantize,
-        );
+        let (mut builder, recycled_arc, recycled_boxes, recycled_items) =
+            shaped::ShapedParagraphBuilder::from_recycled(
+                text.len() as u32,
+                self.analysis.paragraph_level(),
+                quantize,
+                recycled,
+            );
         if !self.analysis.para_byte_levels.is_empty() {
-            builder.para_base_levels = self.analysis.para_byte_levels.clone();
+            builder.para_base_levels.clone_from(&self.analysis.para_byte_levels);
         }
         if !text.is_empty() {
             self.shaper.shape_into(
@@ -360,7 +422,14 @@ impl EngineScratch {
             );
         }
         spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
-        builder.finish_with_graphemes(text, self.analysis.char_info(), inline_boxes)
+        builder.finish_with_graphemes_into(
+            text,
+            self.analysis.char_info(),
+            inline_boxes,
+            recycled_arc,
+            recycled_boxes,
+            recycled_items,
+        )
     }
 
     /// Runs Stage 1: analyze + flatten spans + shape into an immutable [`Arc<ShapedParagraph>`].
@@ -378,14 +447,47 @@ impl EngineScratch {
         quantize: bool,
         collection: &FontCollection,
     ) -> Arc<ShapedParagraph> {
+        self.shape_paragraph_with_recycled(
+            text,
+            default_span,
+            override_spans,
+            inline_boxes,
+            no_wrap_ranges,
+            base_direction,
+            mode,
+            line_break,
+            quantize,
+            collection,
+            None,
+        )
+    }
+
+    /// Like [`Self::shape_paragraph`], reusing a uniquely-owned pooled
+    /// [`Arc<ShapedParagraph>`] and its backing `Vec` capacities when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_paragraph_with_recycled(
+        &mut self,
+        text: &str,
+        default_span: &SpanInput<'_>,
+        override_spans: &[SpanInput<'_>],
+        inline_boxes: &[InlineBox],
+        no_wrap_ranges: &[(usize, usize)],
+        base_direction: BaseDirection,
+        mode: AnalysisMode,
+        line_break: LineBreakConfig,
+        quantize: bool,
+        collection: &FontCollection,
+        recycled: Option<Arc<ShapedParagraph>>,
+    ) -> Arc<ShapedParagraph> {
         self.analyze_paragraph(text, no_wrap_ranges, base_direction, mode, line_break);
-        self.shape_analyzed_paragraph(
+        self.shape_analyzed_paragraph_with_recycled(
             text,
             default_span,
             override_spans,
             inline_boxes,
             quantize,
             collection,
+            recycled,
         )
     }
 

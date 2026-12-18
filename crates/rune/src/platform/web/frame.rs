@@ -1,5 +1,8 @@
 //! Per-frame redraw loop and host frame request application.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
@@ -180,8 +183,7 @@ impl FrameHost for WebFrameHost<'_> {
                 .any(|e| e == HandoverEffect::SyncGpuRenderer);
             if sync_gpu {
                 let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
-                self.r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-                self.r.app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
+                super::draw::sync_rt_gpu(self.r.app.rt_mut(), Some(adapter_info));
                 self.flip_synced_gpu = true;
             }
         }
@@ -191,6 +193,7 @@ impl FrameHost for WebFrameHost<'_> {
         }
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
+        if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }
         if self.flip_synced_gpu && self.r.in_canvas.manager.has_visible() {
             self.r.in_canvas.manager.for_each_rt_mut(|child| {
                 if child.renderer_kind() != crate::RendererKind::Gpu {
@@ -247,7 +250,8 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::CompositorOrEffectPass);
             if was_pose { self.r.app.rt_mut().reconcile_retired_pose_frame(); }
         }
-        match reason { ReacquireReason::Reblend => self.reblend() }
+        #[allow(unreachable_patterns)]
+        match reason { ReacquireReason::Reblend => self.reblend(), _ => true }
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
@@ -738,6 +742,10 @@ impl Browser {
                 if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
                     r.last_presented = None;
                     r.reset_idle_surface();
+                }
+                if r.draw.cpu_mut().is_some_and(|c| c.is_gl_lost()) {
+                    r.last_presented = None;
+                    r.frame_touch.mark_full();
                 }
                 let (reclaimed_in_raf, reclaim_was_untouched) = if in_raf {
                     r.prepare_idle_surface_reclaim_in_raf()

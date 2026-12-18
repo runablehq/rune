@@ -189,10 +189,16 @@ use presentation::FitHold;
     url_requests: Vec<String>,
     /// History updates (`Tx::push_url` / `Tx::replace_url`) recorded in headless runs (`Runtime::take_history_requests`).
     history_requests: Vec<crate::open_url::HistoryRequest>,
+    /// Count of `Tx::history_back` calls recorded in headless runs (`Runtime::take_history_back_requests`).
+    history_back_requests: usize,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
     /// Local paths handlers asked to open in a chosen application that this runtime left unopened (`Runtime::take_open_with_requests`).
     open_with_requests: Vec<crate::open_path::OpenWithRequest>,
+    /// In-flight off-thread `Tx::open_paths_with_then` / `Tx::open_with` callbacks and headless override.
+    open_with_pending: crate::open_path::OpenWithPending,
+    /// Pending headless trash requests and in-flight trash callbacks (`Tx::trash_paths`).
+    #[doc(hidden)] pub trash: crate::open_path::TrashQueue,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -234,6 +240,13 @@ use presentation::FitHold;
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
     /// Host network reachability snapshot (`Cx::network_status`, `Runtime::network_status`).
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    /// Monotonic counter incremented on every network status or same-kind path transition
+    /// (`Runtime::network_path_generation`). Not subscribed by `Cx::network_status` so views
+    /// and memos do not rebuild on silent same-kind path switches.
+    #[doc(hidden)] pub network_path_generation: u64,
+    /// Last desktop `NetworkWatch` generation applied to this runtime, preventing duplicate
+    /// per-turn delivery when `NetworkWatch::latest_snapshot` is polled.
+    #[doc(hidden)] pub last_network_watch_gen: u64,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     #[doc(hidden)] pub network_status_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
@@ -456,8 +469,11 @@ impl HostState {
             minimize: Default::default(),
             url_requests: Vec::new(),
             history_requests: Vec::new(),
+            history_back_requests: 0,
             path_requests: Vec::new(),
             open_with_requests: Vec::new(),
+            open_with_pending: Default::default(),
+            trash: Default::default(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),
@@ -478,6 +494,8 @@ impl HostState {
             shader_statuses: Default::default(),
             shader_status_reads: Vec::new(),
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
+            network_path_generation: 0,
+            last_network_watch_gen: 0,
             network_status_read: false,
             shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
             shortcuts_inhibit_status_read: false,
@@ -582,6 +600,17 @@ impl HostState {
         self.history_requests.push(req);
     }
 
+    /// Takes the number of `Tx::history_back` calls recorded in headless runs and tests.
+    #[inline]
+    #[doc(hidden)] pub fn take_history_back_requests(&mut self) -> usize {
+        std::mem::take(&mut self.history_back_requests)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn add_history_back_requests(&mut self, count: u32) {
+        self.history_back_requests = self.history_back_requests.saturating_add(count as usize);
+    }
+
     #[inline]
     #[doc(hidden)] pub fn push_pending_open_urls(&mut self, links: Vec<crate::open_url::Link>) {
         self.pending_open_urls.extend(links);
@@ -675,6 +704,32 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
         self.open_with_requests.push(request);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_open_with_waker(&mut self, wake: rune_core::Waker) {
+        self.open_with_pending.set_waker(wake);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_headless_open_with_error(&mut self, error: Option<crate::open_path::OpenPathError>) {
+        self.open_with_pending.set_headless_error(error);
+    }
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    #[doc(hidden)] pub fn headless_open_with_result(&self) -> Result<(), crate::open_path::OpenPathError> {
+        self.open_with_pending.headless_result()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_open_with_results(&self) -> bool {
+        self.open_with_pending.has_completed()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn open_with_pending_mut(&mut self) -> &mut crate::open_path::OpenWithPending {
+        &mut self.open_with_pending
     }
 
     /// Takes queued system Look Up requests (`Tx::look_up`).

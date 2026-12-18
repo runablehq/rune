@@ -1,3 +1,4 @@
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -57,7 +58,7 @@ impl IslandManager {
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
-                .with_title(pending.title)
+                .with_title(pending.title.as_ref())
                 .with_prevent_default(false)
                 .with_active(false)
                 .with_html_canvas(Some(canvas.clone()))
@@ -117,6 +118,13 @@ impl IslandManager {
             let (island_cpu_first, island_asked) = if cfg!(feature = "cpu-boot") {
                 (pending.cpu_first, asked.as_deref())
             } else {
+                if let Some(msg) = crate::window::cpu_first::warn_missing_cpu_boot(
+                    pending.cpu_first,
+                    "globalThis.RUNE_CPU_FIRST",
+                    asked.as_deref(),
+                ) {
+                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                }
                 (crate::CpuFirst::Off, None)
             };
             let start = web_math::cpu_canvas::resolve_web_start(
@@ -194,7 +202,7 @@ impl IslandManager {
                                             && let Ok(renderer) =
                                                 crate::render::Renderer::try_new(&ready.gpu.device, format)
                                         {
-                                            let ctx = renderer.core.web_effect_warm_context();
+                                            let ctx = renderer.web_effect_warm_context();
                                             let bg_device = ready.gpu.device.clone();
                                             let bg_shared = shared_core.clone();
                                             rune_core::web_promise::spawn_local(async move {
@@ -547,8 +555,7 @@ impl IslandManager {
                     if slot.independent_shared {
                         slot.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                     }
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
+                    super::super::draw::sync_rt_gpu(app.rt_mut(), Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 None => {
@@ -566,12 +573,11 @@ impl IslandManager {
                         }
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    let reason = web_math::draw_mode::CpuReason::for_start(slot.start);
                     if slot.independent_shared {
                         slot.shared.set_gpu_adapter_info(None);
                     }
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                    app.rt_mut().set_gpu_adapter_info(None);
-                    let reason = web_math::draw_mode::CpuReason::for_start(slot.start);
+                    super::super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
                     let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                     Draw::Cpu { cpu, reason }
                 }

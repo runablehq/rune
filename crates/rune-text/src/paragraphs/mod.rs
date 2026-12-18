@@ -28,9 +28,15 @@ mod fallback_retain;
 #[cfg(test)]
 mod fallback_retain_tests;
 #[cfg(test)]
+mod fill_idle_spin_tests;
+#[cfg(test)]
 mod fill_reuse_tests;
 #[cfg(test)]
+mod fill_reuse_wrap_tests;
+#[cfg(test)]
 mod fixed_wrap_evict_tests;
+#[cfg(test)]
+mod fresh_reuse_tests;
 mod flow;
 pub(crate) mod keying;
 mod layout;
@@ -61,6 +67,8 @@ mod splice_tests;
 #[cfg(test)]
 mod tests;
 mod types;
+#[cfg(test)]
+mod two_splice_tests;
 #[cfg(test)]
 mod waiting_flow_tests;
 

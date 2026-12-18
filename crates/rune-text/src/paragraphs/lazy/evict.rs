@@ -11,7 +11,7 @@ use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, Sh
 use super::super::*;
 use super::{
     AsciiLine, BreakGroupPlan, FixedWrapCache, FixedWrapCfg, GROUP_MIN_BYTES, Lazy, LazyContent,
-    MonoCellSums, WrapCacheStamp, WrapStage, advance_waiting_y, encode_break_groups,
+    MonoCellSums, WrapCacheStamp, WrapStage, advance_paragraph_y, advance_waiting_y, encode_break_groups,
     finish_layout_wrap_cache, measure_break_groups,
 };
 
@@ -198,12 +198,8 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             return None;
         };
         if lines as usize == p.visual_lines() {
-            let expected_h = if p.y_frac == 0.0 {
-                advance_waiting_y(0.0, lines, ctx.ascii.height) as f32
-            } else {
-                (advance_waiting_y(f64::from(p.y_frac), lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
-            };
-            if expected_h == p.height {
+            let expected_h = advance_waiting_y(0.0, lines, ctx.ascii.height);
+            if expected_h as f32 == p.height && expected_h.to_bits() == p.layout.exact_height().to_bits() {
                 if let (Some(ews), Some((m, has_g))) = (wrap_stage, fresh) {
                     let (hl, crlf) = (words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
                     if has_g { ews.stage.push_row_with_groups(ps, pe - ps, m, hl, crlf, &ews.buf); }
@@ -419,6 +415,9 @@ impl TextSystem {
             let Some(m) = k.lazy_meta.as_ref() else { return false };
             let ck = laid.lazy.as_deref().map_or(k.cache_key, |l| l.cache_key);
             if ck == 0 || k.doc_len != content.len() || laid.lazy.as_deref().is_some_and(|lz| lz.content.len() != content.len()) {
+                let pinned = normalize_pinned(pinned_bytes);
+                let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
+                k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
                 return false;
             }
             (Rc::clone(m), ck)
@@ -476,7 +475,7 @@ impl TextSystem {
         let scan_all = laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT;
         let (first_cand, probe_cursor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
             let old_wc_ref = wc_stamp.as_ref().and_then(|_| laid.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
             let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
             let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, group_plan: None, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
@@ -530,7 +529,7 @@ impl TextSystem {
             (std::mem::take(&mut k.shifts), k.exact_int_y, k.style_key, k.disjoint_spans, k.spans.clone().unwrap_or_else(|| Rc::from(&[][..])))
         };
         let mut retired: Vec<Paragraph> = Vec::new();
-        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
         let mut wrap_stage = WrapStage::for_existing(old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()), wc_stamp.as_ref());
         let group_plan = fixed_wrap.and_then(|fw| BreakGroupPlan::from_ascii_cfg(&ascii, fw));
         (stats.inspected, stats.exhausted) = (0, false);
@@ -619,6 +618,7 @@ impl TextSystem {
         } else if let Some(mut lz) = old_lazy {
             let m = Rc::make_mut(&mut lz);
             (m.cost_stats, m.waiting_stats) = (cost_stats, waiting_stats);
+            m.redacted |= meta.redacted;
             m.has_fixed_wrap_runs |= stats.any_fixed_wrap_added;
             let prev_wc = m.wrap_cache.take();
             m.wrap_cache = finish_layout_wrap_cache(prev_wc, wc_stamp.map(|s| (s, s)), None, wrap_stage);
@@ -632,7 +632,7 @@ impl TextSystem {
                 style: meta.style, scale: pl.scale, wrap_anywhere: meta.wrap_anywhere,
                 cache_key, style_key, forced: meta.forced, start_flow,
                 element_features: meta.element_features.clone(), mono_tab_columns: meta.mono_tab_columns,
-                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
+                byte_order: meta.byte_order, redacted: meta.redacted, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
             }))
         };
         #[cfg(debug_assertions)]
@@ -648,7 +648,7 @@ impl TextSystem {
         self.paragraphs.insert(cache_key, Entry::new(laid.clone(), g, cost, whole).with_promoted(promoted));
         if in_last { self.last_paragraphs = Some(laid.clone()); }
         if retired.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
-            self.layouts.enqueue_retired_vec(retired, true);
+            self.layouts.enqueue_retired_vec(retired, !meta.redacted);
         } else {
             for old_p in retired { self.layouts.recycle_owned_layout(old_p.layout); }
         }
@@ -676,13 +676,8 @@ impl TextSystem {
             let (py, y_frac) = if !shaped { Paragraph::waiting_y_parts(y) } else { (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac) };
             p.set_placement(py, y_frac, line_offset);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-            if shaped {
-                exact_int &= p.height.fract() == 0.0;
-                y += f64::from(p.height);
-            } else {
-                exact_int &= ascii.height.fract() == 0.0 && p.height.fract() == 0.0;
-                y = advance_waiting_y(y, p.lines, ascii.height);
-            }
+            y = advance_paragraph_y(y, p, Some(ascii.height));
+            exact_int &= p.height.fract() == 0.0 && y.fract() == 0.0 && (shaped || ascii.height.fract() == 0.0);
             wt.push(p.widths[0]);
             fwt.push(p.widths[1]);
         }

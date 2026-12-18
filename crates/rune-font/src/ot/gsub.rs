@@ -2,11 +2,12 @@ use alloc::vec::Vec;
 
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
-use crate::ot::complex::merge_cluster_range;
+use crate::ot::complex::{indic, merge_cluster_range};
 use crate::ot::context::{
     BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
     match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
 };
+use crate::ot::digest::{DigestKind, FirstGlyphDigest};
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
 
@@ -48,6 +49,22 @@ impl<'a> Gsub<'a> {
         self.layout.lookup_count
     }
 
+    /// Precomputes a conservative first-glyph digest for `lookup_idx` when it is a bounded,
+    /// uniform `SingleSubst` (formats 1/2), `LigatureSubst` (format 1), or format-3 contextual /
+    /// chaining-contextual lookup (including uniform `GSUB_EXTENSION` wrappers).
+    pub(crate) fn build_context_digest(&self, lookup_idx: u16) -> Option<FirstGlyphDigest> {
+        let header = self.layout.lookup(lookup_idx)?;
+        let kind = resolve_lookup_kind(&header)?;
+        let digest_kind = match kind {
+            GSUB_SINGLE => DigestKind::Single,
+            GSUB_LIGATURE => DigestKind::Ligature,
+            GSUB_CONTEXT => DigestKind::Context,
+            GSUB_CHAIN_CONTEXT => DigestKind::ChainContext,
+            _ => return None,
+        };
+        FirstGlyphDigest::try_build(&header, GSUB_EXTENSION, kind, digest_kind)
+    }
+
     pub(crate) fn apply_lookup(
         &self,
         lookup_idx: u16,
@@ -55,6 +72,7 @@ impl<'a> Gsub<'a> {
         only_rtlm: bool,
         lookup_mask: u32,
         feat_mask: u64,
+        digest: Option<&FirstGlyphDigest>,
         gdef: Option<&Gdef<'_>>,
         outer: OuterContext<'_>,
         glyphs: &mut Vec<GlyphInfo>,
@@ -118,6 +136,23 @@ impl<'a> Gsub<'a> {
                 env.gdef,
                 &header,
             ) {
+                pos += 1;
+                continue;
+            }
+            if pos <= u32::MAX as usize
+                && digest.is_some_and(|d| !d.may_contain(env.glyphs[pos].gid))
+            {
+                // `lookup_kind` is already unwrapped through `GSUB_EXTENSION`; direct lookups
+                // charge 1 budget unit per subtable in `apply_at` on a coverage miss, while
+                // format-3 contextual lookups charge 2 (outer loop + matcher).
+                let per_subtable = if matches!(lookup_kind, GSUB_SINGLE | GSUB_LIGATURE) {
+                    1
+                } else {
+                    2
+                };
+                *env.budget = env
+                    .budget
+                    .saturating_sub((header.subtable_count as usize).saturating_mul(per_subtable));
                 pos += 1;
                 continue;
             }
@@ -536,6 +571,14 @@ fn apply_ligature(
                     break;
                 }
             }
+        }
+        if glyphs[pos].indic_pos == indic::POS_PRE_C
+            && let Some(&base_idx) = matched_indices[1..comp_count]
+                .iter()
+                .find(|&&idx| glyphs[idx].indic_pos == indic::POS_BASE_C)
+        {
+            glyphs[pos].indic_pos = indic::POS_BASE_C;
+            glyphs[pos].indic_cat = glyphs[base_idx].indic_cat;
         }
         glyphs[pos].gid = GlyphId(lig_gid);
         glyphs[pos].cluster = min_cluster;

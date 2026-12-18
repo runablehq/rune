@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;
@@ -631,4 +631,122 @@ fn custom_chip_renderers_receive_effective_read_only_and_remove_is_disabled() {
             "render_chip mismatch for disabled={disabled}, read_only={read_only}"
         );
     }
+}
+
+#[test]
+fn chip_backspace_delete_without_remove_handler_keeps_focus_and_is_silent() {
+    struct NoRemoveApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+    }
+    fn view(s: &NoRemoveApp, _cx: &mut Cx<NoRemoveApp>) -> El {
+        let mut layer = Vec::new();
+        let cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut NoRemoveApp| &mut s.combo)
+            .label("Tags")
+            .multiple(true)
+            .selected(&s.selected);
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = NoRemoveApp {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("alpha", "Alpha"),
+            ComboboxOption::new("beta", "Beta"),
+            ComboboxOption::new("gamma", "Gamma"),
+        ],
+        selected: vec!["alpha".into(), "beta".into(), "gamma".into()],
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+
+    let before_ann = polite_announcements(&rt);
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    assert_eq!(rt.state.selected, ["alpha", "beta", "gamma"]);
+    assert_eq!(polite_announcements(&rt), before_ann);
+
+    // Arrow/Home/End roving still works; leading chip also stays put on Backspace/Delete.
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
+    press(&mut rt, Key::Home, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    assert_eq!(polite_announcements(&rt), before_ann);
+    press(&mut rt, Key::End, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    press(&mut rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+}
+
+#[test]
+fn chip_remove_bind_chains_caller_on_press_with_and_without_remove_handler() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        with_remove: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Tags")
+            .multiple(true)
+            .selected(&s.selected)
+            .render_chip_with(|_, remove| {
+                row().size(96.0, 24.0).child(
+                    remove.bind(
+                        el().size(20.0, 20.0)
+                            .on_press(|a: &mut App| a.log.push("caller-remove"))
+                            .child(text("x").a11y_hidden()),
+                    ),
+                )
+            });
+        if s.with_remove {
+            cb = cb.on_remove(|a: &mut App, _, _| a.log.push("builder-remove"));
+        }
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![ComboboxOption::new("alpha", "Alpha")],
+        selected: vec!["alpha".into()],
+        with_remove: true,
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let r = find_el(&rt, "tags-chip-remove-alpha").rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove", "builder-remove"]);
+
+    rt.update(|a, _| {
+        a.with_remove = false;
+        a.log.clear();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove"]);
 }

@@ -1,13 +1,49 @@
 //! Paragraph boundary keying and prefix/suffix key reuse across edits and streaming appends.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 
 use super::*;
 
+#[cfg(test)]
+mod group_first_tests;
 pub(crate) mod hints;
+#[cfg(test)]
+mod same_rev_diff_tests;
 mod settled;
 pub(super) use hints::*;
 use settled::settled_paragraph_bounds;
+
+#[cfg(test)]
+thread_local! {
+    static GROUP_FIRST_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_group_first_hits() -> usize {
+    GROUP_FIRST_HITS.with(|c| c.replace(0))
+}
+
+#[inline]
+fn record_group_first_hit() {
+    #[cfg(test)]
+    GROUP_FIRST_HITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[inline]
+fn grouped_row_fits(
+    ascii: &AsciiLine, words_len: usize, floor: f32, max_width: Option<f32>,
+    vlines: u32, widths: [f32; 2], line_h: f32,
+) -> (f32, [f32; 2], u32, bool) {
+    let (row_w, wrapped) = if vlines == 1 {
+        let bound = words_len as f32 * ascii.widest;
+        if bound <= floor && AsciiLine::fits_one_line(bound, max_width) { ([floor, floor], false) }
+        else if AsciiLine::fits_one_line(widths[1], max_width) { ([widths[1], widths[1]], false) }
+        else { (widths, true) }
+    } else { (widths, true) };
+    (lazy::advance_waiting_y(0.0, vlines, line_h) as f32, row_w, vlines, wrapped)
+}
 
 /// Summary of a packed waiting run emitted by [`key_paragraphs`].
 #[derive(Clone, Copy)]
@@ -124,6 +160,13 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let mut wrap_stage = runs.as_mut().and_then(|r| r.wrap_stage.take());
     let mut wrap_lookup = runs.as_mut().and_then(|r| r.wrap_lookup.take());
     let group_plan = runs.as_ref().and_then(|r| r.fixed_wrap.and_then(|fw| lazy::BreakGroupPlan::from_ascii_cfg(r.ascii, fw)));
+    let group_first_ok = !is_narrow
+        && matches!(group_plan, Some(lazy::BreakGroupPlan::Proportional { .. }))
+        && runs.as_ref().is_some_and(|r| {
+            r.ascii.all_positive
+                && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
+                && r.fixed_wrap.is_some_and(|fw| fw.proportional && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
+        });
     let (mut group_buf, mut mono_sums) = (Vec::new(), lazy::MonoCellSums::default());
     let mut run_all_cached = false;
     let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, all_cached: bool, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
@@ -190,21 +233,44 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let mut has_tab = false;
             let mut row_cached = cached_row.is_some();
+            let mut groups_failed = false;
             let active_pairs = if allow_pairs { r.pairs } else { None };
             let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if let Some((vlines, widths, _)) = cached_row {
-                let (row_w, wrapped) = if vlines == 1 {
-                    let bound = words.len() as f32 * r.ascii.widest;
-                    if bound <= floor && AsciiLine::fits_one_line(bound, r.max_width) { ([floor, floor], false) }
-                    else if AsciiLine::fits_one_line(widths[1], r.max_width) { ([widths[1], widths[1]], false) }
-                    else { (widths, true) }
-                } else { (widths, true) };
-                Some((lazy::advance_waiting_y(0.0, vlines, line_h) as f32, row_w, vlines, wrapped))
+                Some(grouped_row_fits(r.ascii, words.len(), floor, r.max_width, vlines, widths, line_h))
             } else if is_narrow {
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
+            } else if group_first_ok && printable != Some(false) && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+                && let Some(fw) = r.fixed_wrap
+                && let Some(plan) = group_plan
+                && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)
+                && let Some(m) = {
+                    let measured = if lazy::encode_break_groups(plan, fw, r.ascii, words.as_bytes(), flow, false, false, active_pairs, &mut group_buf) {
+                        lazy::measure_break_groups(plan, &group_buf, fw.max_width, line_h, &mut mono_sums)
+                    } else {
+                        None
+                    };
+                    if measured.is_none() {
+                        group_buf.clear();
+                        groups_failed = true;
+                    }
+                    measured
+                }
+            {
+                if let Some(ws) = wrap_stage.as_deref_mut() {
+                    ws.push_row_with_groups(a, words.len(), m, letter(), words.len() < raw_len, &group_buf);
+                }
+                row_cached = true;
+                record_group_first_hit();
+                let bound = words.len() as f32 * r.ascii.widest;
+                Some(if bound <= floor && AsciiLine::fits_one_line(bound, r.max_width) {
+                    (r.ascii.height, [floor, floor], 1u32, false)
+                } else {
+                    grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
+                })
             } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
-                if flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+                if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && let Some(plan) = group_plan
                     && let Some(ws) = wrap_stage.as_deref_mut().filter(|ws| ws.can_stage_groups())
@@ -216,7 +282,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), active_pairs, group_plan.filter(|_| wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
                 if let Some(ws) = wrap_stage.as_deref_mut() {
@@ -458,29 +524,7 @@ pub(super) fn reuse_bounds_validated(
         {
             (prev_base_len, prev_base_len)
         } else {
-            let ed = h.last_edit?;
-            if ed.prev_rev != prev_rev
-                || ed.new_rev != h.rev
-                || ed.prev_hash != keyed.text_hash
-                || ed.new_hash != h.text_hash
-            {
-                return None;
-            }
-            let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
-            let after_removed = at.checked_add(removed)?;
-            let after_inserted = at.checked_add(inserted)?;
-            if after_removed > prev_base_len
-                || after_inserted > curr_base_len
-                || prev_base_len - removed + inserted != curr_base_len
-            {
-                return None;
-            }
-            if h.preedit.is_none()
-                && (!content.is_char_boundary(at) || !content.is_char_boundary(after_inserted))
-            {
-                return None;
-            }
-            (at, prev_base_len - after_removed)
+            super::splice::verified_edit_bounds(prev_rev, keyed.text_hash, prev_base_len, h, curr_base_len, content)?
         };
         let pre = pre_p1.min(pre_ed).min(pre_p2);
         let suf = suf_p1.min(suf_ed).min(suf_p2);
@@ -496,12 +540,12 @@ pub(super) fn reuse_bounds_validated(
         Some((pre, suf, certified))
     });
 
-    let can_diff_lazy = if !hint_present {
-        true
-    } else {
-        verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
-            || (keyed.model_id.is_none() && valid_hint.is_some())
-    };
+    let can_diff_lazy = !hint_present
+        || verified_hint.is_some_and(|(prev_rev, h, certified)| {
+            h.rev != prev_rev
+                || (certified && h.text_hash != keyed.text_hash && keyed.preedit.is_none() && h.preedit.is_none())
+        })
+        || (keyed.model_id.is_none() && valid_hint.is_some());
 
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
         (p, s, c)

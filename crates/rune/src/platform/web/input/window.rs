@@ -1,6 +1,8 @@
 //! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
 //! committed inside the DOM handler when the input needs a user activation.
 
+use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
 use rune_window::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -134,7 +136,7 @@ impl Running {
                     }
                     crate::input::host_events::ButtonAction::SecondaryDown => {
                         // The browser's own menu opens where Rune's doesn't (bridge.js).
-                        sync_secondary(&self.input.handle, self.app.rt().secondary_claim());
+                        sync_secondary(&self.input.handle, self.app.rt().secondary_claim_web());
                     }
                     crate::input::host_events::ButtonAction::SecondaryUp
                     | crate::input::host_events::ButtonAction::OtherDown(_)
@@ -201,6 +203,9 @@ impl Running {
                     None => (self.app.rt().now_clock(), performance_now()),
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
+                let pan_pose_before = (is_finger && matches!(touch.phase, TouchPhase::Moved))
+                    .then(|| self.app.rt().touch_pan_pose(touch.id))
+                    .flatten();
                 let was_select_drag = self.app.rt().touch_in_select_drag();
                 let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
                     (touch.location.x, touch.location.y),
@@ -213,12 +218,12 @@ impl Running {
                         .then(|| self.app.map_window_point((tx / surf_scale) as f32, (ty / surf_scale) as f32))
                         .flatten();
                     let rt = self.app.rt();
-                    let before = rt.touch_selection_snapshot();
-                    let had_range = before.is_some_and(|s| matches!(
-                        s.kind,
+                    let before = rt.touch_selection_kind_and_rev();
+                    let had_range = before.is_some_and(|(k, _)| matches!(
+                        k,
                         crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                     ));
-                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                    touch_end_range_before = Some((had_range, before.map(|(_, rev)| rev), was_select_drag));
                     touch_end_guard = Some((
                         rt.touch_suppresses_activation(),
                         rt.touch_release_is_moved_gesture(touch.id, release_pos),
@@ -257,6 +262,16 @@ impl Running {
                     touch_scroll_only = plan.scroll_only
                         && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
                 } else {
+                    if web_math::focus_policy::should_skip_noop_web_touch_move(
+                        matches!(touch.phase, TouchPhase::Moved),
+                        is_finger,
+                        pan_pose_before,
+                        pan_pose_before.and_then(|_| self.app.rt().touch_pan_pose(touch.id)),
+                        was_select_drag,
+                        touch_select_active,
+                    ) {
+                        return false;
+                    }
                     touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 }
             }
@@ -284,12 +299,12 @@ impl Running {
             }
             self.commit_requests(window);
             if let Some((had_range, rev_before, ended_select_drag)) = touch_end_range_before {
-                let after = self.app.rt().touch_selection_snapshot();
-                let has_range = after.is_some_and(|s| matches!(
-                    s.kind,
+                let after = self.app.rt().touch_selection_kind_and_rev();
+                let has_range = after.is_some_and(|(k, _)| matches!(
+                    k,
                     crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                 ));
-                if has_range && (ended_select_drag || !had_range || after.map(|s| s.revision) != rev_before) {
+                if has_range && (ended_select_drag || !had_range || after.map(|(_, rev)| rev) != rev_before) {
                     self.input.touch_selection.note_touch_selection();
                 }
             }

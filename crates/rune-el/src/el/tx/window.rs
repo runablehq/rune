@@ -157,7 +157,9 @@ impl Tx {
     /// native window recreation.
     ///
     /// On Windows this updates the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), on macOS
-    /// `NSWindow.appearance`, on Wayland client-side decorations, and on X11 `_GTK_THEME_VARIANT`.
+    /// `NSWindow.appearance`, on Wayland client-side decorations, on X11 `_GTK_THEME_VARIANT`, and
+    /// on Android status and navigation bar icon contrast (`WindowInsetsController` on API 30+,
+    /// `SYSTEM_UI_FLAG_LIGHT_*` on API 26–29).
     /// Passing [`ColorScheme::System`](crate::ColorScheme::System) clears the per-window override
     /// so the window inherits any app-wide override set via
     /// [`AppHandle::set_color_scheme`](crate::AppHandle::set_color_scheme) or the operating
@@ -390,6 +392,13 @@ impl Tx {
             action: crate::open_url::HistoryAction::Replace,
         });
         Ok(())
+    }
+
+    /// On web, steps back one entry in browser history via `history.back()`.
+    /// Headless runs record calls for [`Runtime::take_history_back_requests`](crate::Runtime::take_history_back_requests); no-op on live native windows.
+    pub fn history_back(&mut self) {
+        let count = &mut self.cold_mut().history_backs;
+        *count = count.saturating_add(1);
     }
 
     /// iOS: asks UIKit to register for remote (APNs) notifications via

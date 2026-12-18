@@ -33,7 +33,7 @@ impl RuntimeCore {
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
-            self.paint.pixel_snap.snap_rigid(id);
+            crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
             let viewport = self.tree.nodes[i].path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
@@ -236,8 +236,10 @@ impl RuntimeCore {
             self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
         }
         self.materialize_eager_scroll_culls();
-        for &(id, _, _, _, _) in &jumps {
-            self.paint.pixel_snap.snap_rigid(id);
+        if self.paint.pixel_snap.as_slot().is_some() {
+            for &(id, _, _, _, _) in &jumps {
+                crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
+            }
         }
         if let Some((id, moved, new_off)) = pose_vp.and_then(|id| {
             let st = self.scroll.scrolls.get(&id)?;

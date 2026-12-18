@@ -102,11 +102,14 @@ impl RuntimeCore {
         &mut self,
         update: PropertyUpdate,
     ) -> Option<Arc<PresentedFrame>> {
+        if !crate::present::PresentBridge::ENABLED {
+            return None;
+        }
         let now_s = hooks::paint::present_clock_s(self);
         let frame = hooks::paint::ensure_present_bridge(self, false)
             .send_property(update, now_s);
         if !self.paint.host_dot_cycles().is_empty() {
-            self.paint.keep.off_once = true;
+            hooks::paint::set_keep_off_once(&mut self.paint);
         }
         let _ = hooks::paint::sync_retained_present_for_upload(self);
         self.paint
@@ -121,12 +124,15 @@ impl RuntimeCore {
         &mut self,
         patch: ScenePatch,
     ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        if !crate::present::PresentBridge::ENABLED {
+            return Err(PatchApplyError::Stopped);
+        }
         let now_s = hooks::paint::present_clock_s(self);
         let res = hooks::paint::ensure_present_bridge(self, false)
             .apply_external_patch(patch, now_s);
         if res.is_ok() {
             if !self.paint.host_dot_cycles().is_empty() {
-                self.paint.keep.off_once = true;
+                hooks::paint::set_keep_off_once(&mut self.paint);
             }
             let _ = hooks::paint::sync_retained_present_for_upload(self);
         }

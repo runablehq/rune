@@ -329,9 +329,9 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     assert_eq!(pl_ret.total_visual_lines(), cold_ret.total_visual_lines());
     assert_layout_bits_eq(&drain_clone(&pl_ret), &drain_clone(&cold_ret), "middle-edit-return-760");
 
-    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): invalidates only
-    // the touched row (599 cached rows), keeps 18 prefix GroupBlocks shared, and serves all 599
-    // surviving waiting rows from break groups on return resize.
+    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): replaces the
+    // touched row in place (all 600 cached rows retained), keeps 18 prefix GroupBlocks shared, and
+    // serves all 599 surviving waiting rows from break groups on return resize.
     let mut ts_f = local_text_system();
     let mut pl_f = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc0, style), true, 1.0, Some(387.0), Alignment::Start, None));
     assert_eq!(pl_f.total_visual_lines(), total * 2);
@@ -343,7 +343,7 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     {
         let ed_wc = wc_of(&pl_f_ed);
         let c = ed_wc.borrow();
-        assert_eq!(c.row_count(), deferred - 1, "only touched row should be invalidated on fast splice");
+        assert_eq!(c.row_count(), deferred, "in-place replacement should retain all cached rows on fast splice");
         assert!(snap_f_wc.borrow().shared_group_block_count(&c) >= 18, "untouched prefix GroupBlocks must stay shared");
         assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
@@ -695,7 +695,7 @@ fn with_shape_table(base: &AsciiLine, table: Arc<AsciiShapeTable>) -> AsciiLine 
         advance: base.advance, widest: base.widest, height: base.height,
         line_height: base.line_height, over: base.over, empty_line_height: base.empty_line_height,
         box_bounds: base.box_bounds, caret_bounds: base.caret_bounds, kern: None,
-        shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern }),
+        shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern, face: None }),
         fast_break: AsciiFastBreak::Ineligible, fixed_pitch: base.fixed_pitch,
         all_positive: base.all_positive, has_letter_spacing: base.has_letter_spacing,
         empty: Rc::clone(&base.empty),
@@ -969,5 +969,21 @@ fn unit_pair_table_first_layout_six_width_resize_and_teardown() {
     assert!(lineage_weak.upgrade().is_none(), "WrapLineage must drop after cache clear");
     if std::env::var_os("NEXTEST_RUN_ID").is_some() && procwatch::gauges_enabled() {
         assert_eq!(g_before - g_after, live_before as i64, "CACHES_GAUGE teardown delta");
+    }
+}
+
+#[test]
+fn printable_break_table_matches_every_printable_context() {
+    use super::super::fixed_wrap::is_soft_wrap_before;
+    use super::groups::pair_break;
+    for a in 0x20..0x7f_u8 {
+        for b in 0x20..0x7f_u8 {
+            let pair = [a, b];
+            assert_eq!(pair_break(&pair, 1), is_soft_wrap_before(&pair, 1), "{pair:?}");
+            for c in 0x20..0x7f_u8 {
+                let triple = [c, a, b];
+                assert_eq!(pair_break(&triple, 2), is_soft_wrap_before(&triple, 2), "{triple:?}");
+            }
+        }
     }
 }

@@ -355,12 +355,12 @@ fn pass_dxbc_is_fresh() {
     if super::BLUR_ATLAS[0].is_empty() && super::BLUR_ATLAS[1].is_empty() {
         assert!(!super::BLUR_ATLAS_FRESH, "absent blur_atlas DXBC must not be marked fresh");
         assert!(
-            super::blur_atlas(&gpu.device, crate::render::uber_wgsl::blur_atlas(), |_| ()).is_none(),
+            super::blur_atlas(&gpu.device, crate::render::fx_wgsl::blur_atlas(), |_| ()).is_none(),
             "absent blur_atlas DXBC must fall back cleanly",
         );
     } else {
         assert!(super::BLUR_ATLAS_FRESH, "blur_atlas: {STALE}");
-        assert_eq!(wgsl_hash(crate::render::uber_wgsl::blur_atlas()), super::BLUR_ATLAS_DXBC_WGSL_BLAKE3, "blur_atlas WGSL: {STALE}");
+        assert_eq!(wgsl_hash(crate::render::fx_wgsl::blur_atlas()), super::BLUR_ATLAS_DXBC_WGSL_BLAKE3, "blur_atlas WGSL: {STALE}");
         assert_eq!(crate::render::blur_atlas_abi_hash(), super::BLUR_ATLAS_DXBC_ABI_FNV64, "blur_atlas ABI: {STALE}");
         assert_eq!(rune_core::blake3::hash(&ba_vs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_VS_BLAKE3, "blur_atlas.vs.dxbc hash: {STALE}");
         assert_eq!(rune_core::blake3::hash(&ba_fs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_FS_BLAKE3, "blur_atlas.fs.dxbc hash: {STALE}");
@@ -375,12 +375,12 @@ fn pass_dxbc_is_fresh() {
     if super::BLUR_ATLAS_COMPOSITE[0].is_empty() && super::BLUR_ATLAS_COMPOSITE[1].is_empty() {
         assert!(!super::BLUR_ATLAS_COMPOSITE_FRESH, "absent blur_atlas_composite DXBC must not be marked fresh");
         assert!(
-            super::blur_atlas_composite(&gpu.device, crate::render::uber_wgsl::blur_atlas_composite(), |_| ()).is_none(),
+            super::blur_atlas_composite(&gpu.device, crate::render::fx_wgsl::blur_atlas_composite(), |_| ()).is_none(),
             "absent blur_atlas_composite DXBC must fall back cleanly",
         );
     } else {
         assert!(super::BLUR_ATLAS_COMPOSITE_FRESH, "blur_atlas_composite: {STALE}");
-        assert_eq!(wgsl_hash(crate::render::uber_wgsl::blur_atlas_composite()), super::BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3, "blur_atlas_composite WGSL: {STALE}");
+        assert_eq!(wgsl_hash(crate::render::fx_wgsl::blur_atlas_composite()), super::BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3, "blur_atlas_composite WGSL: {STALE}");
         assert_eq!(windfoil_abi, super::BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64, "blur_atlas_composite ABI: {STALE}");
         assert_eq!(rune_core::blake3::hash(&bac_vs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3, "blur_atlas_composite.vs.dxbc hash: {STALE}");
         assert_eq!(rune_core::blake3::hash(&bac_fs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3, "blur_atlas_composite.fs.dxbc hash: {STALE}");
@@ -563,14 +563,14 @@ fn fast_pass_dxbc_is_fresh() {
     }
 }
 
-/// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came
+/// rune-media-surface's video pass (native surfaces): its two stages and the hash of the WGSL they came
 /// from, which `native_surface::dxbc` checks before it uses them.
 #[cfg(feature = "media")]
 #[test]
 fn video_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../rune-media");
+    let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../rune-media-surface");
     let wgsl = std::fs::read_to_string(format!("{media}/src/native_surface/video.wgsl")).unwrap();
     let recorded = std::fs::read_to_string(format!("{media}/src/native_surface/dxbc_hash.rs")).unwrap();
     assert!(recorded.contains(&format!("\"{}\"", wgsl_hash(&wgsl))), "video.wgsl: {STALE}");

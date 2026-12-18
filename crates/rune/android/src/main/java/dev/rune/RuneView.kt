@@ -19,6 +19,7 @@ import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -41,10 +42,13 @@ import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewStructure
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -94,6 +98,8 @@ open class RuneView @JvmOverloads constructor(
     private var surfaceAttached = false
     private var firstFramePresented = false
     private var backGestureInterceptEnabled = false
+    private var currentColorScheme: Int = COLOR_SCHEME_SYSTEM
+    private var colorSchemeApplied = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
     private var votedRefreshHz: Float = 0f
@@ -143,6 +149,9 @@ open class RuneView @JvmOverloads constructor(
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetwork: Network? = null
+    private var lastNetworkStatusKey: Int = -1
+    private var lastNetworkPathKey: String? = null
     private var contrastChangeListener: Any? = null
     private val activeImeAnimations: MutableSet<Any> =
         Collections.newSetFromMap(IdentityHashMap())
@@ -267,6 +276,10 @@ open class RuneView @JvmOverloads constructor(
                 value?.invoke(backGestureInterceptEnabled)
             }
         }
+
+    /** Active color scheme raw value (`0 = System`, `1 = Light`, `2 = Dark`). */
+    val colorScheme: Int
+        get() = currentColorScheme
 
     /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
     val isBackGestureInterceptEnabled: Boolean
@@ -397,6 +410,7 @@ open class RuneView @JvmOverloads constructor(
         if (excludeFromCaptureRequested) {
             applyExcludeFromCapture()
         }
+        colorSchemeApplied = applySystemBarAppearance()
         registerCrossWindowBlurListener()
         registerAccessibilityObservers()
         registerNetworkCallback()
@@ -430,6 +444,7 @@ open class RuneView @JvmOverloads constructor(
         super.onConfigurationChanged(newConfig)
         if (detached) return
         syncTouchControls(newConfig)
+        colorSchemeApplied = applySystemBarAppearance(isDarkMode(newConfig))
         syncSystemAppearance()
         syncSystemAccessibility()
         syncHourCycle()
@@ -960,8 +975,8 @@ open class RuneView @JvmOverloads constructor(
         return if (d.isFinite() && d > 0f) d else 1f
     }
 
-    private fun isDarkMode(): Boolean {
-        val mask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    private fun isDarkMode(config: Configuration = resources.configuration): Boolean {
+        val mask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
@@ -1139,15 +1154,19 @@ open class RuneView @JvmOverloads constructor(
         syncNetworkStatus(cm)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                postNetworkStatus(cm)
+                postNetworkStatus(cm, this, network)
             }
 
             override fun onLost(network: Network) {
-                postNetworkStatus(cm)
+                postNetworkStatus(cm, this, network, isLost = true)
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                postNetworkStatus(cm, capabilities)
+                postNetworkStatus(cm, this, network, capabilitiesOverride = capabilities)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                postNetworkStatus(cm, this, network, linkPropertiesOverride = linkProperties)
             }
         }
         try {
@@ -1161,6 +1180,9 @@ open class RuneView @JvmOverloads constructor(
     private fun unregisterNetworkCallback() {
         val callback = networkCallback ?: return
         networkCallback = null
+        lastNetwork = null
+        lastNetworkStatusKey = -1
+        lastNetworkPathKey = null
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         try {
             cm.unregisterNetworkCallback(callback)
@@ -1169,23 +1191,53 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
-    private fun postNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+    private fun postNetworkStatus(
+        cm: ConnectivityManager,
+        expectedCallback: ConnectivityManager.NetworkCallback,
+        network: Network,
+        capabilitiesOverride: NetworkCapabilities? = null,
+        linkPropertiesOverride: LinkProperties? = null,
+        isLost: Boolean = false,
+    ) {
         mainHandler.post {
-            if (!detached && !destroyed) {
-                syncNetworkStatus(cm, capabilitiesOverride)
+            if (!detached && !destroyed && networkCallback === expectedCallback) {
+                syncNetworkStatus(cm, network, capabilitiesOverride, linkPropertiesOverride, isLost)
             }
         }
     }
 
-    private fun syncNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+    private fun syncNetworkStatus(
+        cm: ConnectivityManager,
+        sourceNetwork: Network? = null,
+        capabilitiesOverride: NetworkCapabilities? = null,
+        linkPropertiesOverride: LinkProperties? = null,
+        isLost: Boolean = false,
+    ) {
         if (detached || destroyed) return
         try {
-            val caps = capabilitiesOverride ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-            val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            if (!online) {
+            val currentNetwork = cm.activeNetwork
+            // Drop queued callbacks from superseded networks so stale capabilities/LinkProperties
+            // are never mixed with the current default network handle. Allow `onLost` through when
+            // `currentNetwork` is null so going offline is still reported.
+            if (sourceNetwork != null && (!isLost || currentNetwork != null) && sourceNetwork != currentNetwork) {
+                return
+            }
+            val caps = if (currentNetwork != null) {
+                capabilitiesOverride ?: cm.getNetworkCapabilities(currentNetwork)
+            } else {
+                null
+            }
+            if (currentNetwork == null ||
+                caps == null ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                lastNetwork = null
+                lastNetworkStatusKey = NETWORK_KIND_OFFLINE shl 3
+                lastNetworkPathKey = null
                 nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
                 return
             }
+            val active = currentNetwork
             val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val constrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                 cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
@@ -1195,7 +1247,40 @@ open class RuneView @JvmOverloads constructor(
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NETWORK_KIND_CELLULAR
                 else -> NETWORK_KIND_OTHER
             }
-            nativeNetworkStatus(true, expensive, constrained, kind)
+            val statusKey = (kind shl 3) or 4 or (if (expensive) 2 else 0) or (if (constrained) 1 else 0)
+            val lp = linkPropertiesOverride ?: cm.getLinkProperties(active)
+            val computedPathKey = if (lp != null) {
+                val gws = lp.routes.filter { it.isDefaultRoute }
+                    .mapNotNull { it.gateway?.hostAddress }.distinct().sorted().joinToString(",")
+                val ips = lp.linkAddresses.map { it.address }
+                    .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
+                    .mapNotNull { it.hostAddress }.distinct().sorted().joinToString(",")
+                "${active.networkHandle}|${lp.interfaceName ?: ""}|$gws|$ips"
+            } else {
+                null
+            }
+            val prevNetwork = lastNetwork
+            val prevStatus = lastNetworkStatusKey
+            val prevPath = lastNetworkPathKey
+            val networkChanged = prevNetwork != active
+            // Preserve the previous fingerprint when `getLinkProperties(active)` is transiently
+            // null on the same network; only clear or replace it once valid properties arrive or
+            // `currentNetwork` changes.
+            val nextPath = when {
+                computedPathKey != null -> computedPathKey
+                networkChanged -> null
+                else -> prevPath
+            }
+            lastNetwork = active
+            lastNetworkStatusKey = statusKey
+            lastNetworkPathKey = nextPath
+            val pathChanged = (computedPathKey != null && prevPath != null && prevPath != computedPathKey) ||
+                (networkChanged && prevNetwork != null)
+            if (prevStatus == statusKey && pathChanged) {
+                nativeNetworkPathChanged()
+            } else {
+                nativeNetworkStatus(true, expensive, constrained, kind)
+            }
         } catch (_: Throwable) {
             // Ignore missing ACCESS_NETWORK_STATE permission.
         }
@@ -2529,6 +2614,9 @@ open class RuneView @JvmOverloads constructor(
     fun onDarkModeChanged(dark: Boolean) {
         if (detached) return
         nativeDarkMode(dark)
+        if (currentColorScheme == COLOR_SCHEME_SYSTEM) {
+            colorSchemeApplied = applySystemBarAppearance(dark)
+        }
         syncSystemAppearance()
         syncSystemAccessibility()
     }
@@ -2584,6 +2672,30 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) when the top page's color scheme (`App::color_scheme`,
+     * `WindowSpec::color_scheme`, `Tx::set_color_scheme`, `WindowHandle::set_color_scheme`, or
+     * `AppHandle::set_color_scheme`) changes, updating status and navigation bar icon appearance.
+     */
+    fun setColorScheme(scheme: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setColorScheme(scheme) }
+            return
+        }
+        val normalized = when (scheme) {
+            COLOR_SCHEME_LIGHT, COLOR_SCHEME_DARK -> scheme
+            else -> COLOR_SCHEME_SYSTEM
+        }
+        if (detached || (colorSchemeApplied && currentColorScheme == normalized)) return
+        currentColorScheme = normalized
+        colorSchemeApplied = applySystemBarAppearance()
+    }
+
+    private fun applySystemBarAppearance(systemDark: Boolean = isDarkMode()): Boolean {
+        val window = hostActivity()?.window ?: return false
+        return Companion.applySystemBarAppearance(window, currentColorScheme, systemDark)
     }
 
     /**
@@ -2711,6 +2823,8 @@ open class RuneView @JvmOverloads constructor(
         onUserPresence = null
         onBackGestureInterceptChanged = null
         backGestureInterceptEnabled = false
+        currentColorScheme = COLOR_SCHEME_SYSTEM
+        colorSchemeApplied = false
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
         clearPreparedImeAnimation()
@@ -2952,6 +3066,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
     private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
+    private external fun nativeNetworkPathChanged()
     private external fun nativeSpellCheckResult(
         requestId: Long,
         offsetsUtf16: IntArray,
@@ -2960,7 +3075,54 @@ open class RuneView @JvmOverloads constructor(
         flatSuggestions: Array<String>,
     )
 
+    /** Isolated API 30+ helper so ART on API 26–29 never verifies `WindowInsetsController`. */
+    private object Api30SystemBars {
+        fun apply(window: Window, lightBars: Boolean): Boolean {
+            val controller = window.insetsController ?: return false
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val appearance = if (lightBars) mask else 0
+            controller.setSystemBarsAppearance(appearance, mask)
+            return true
+        }
+    }
+
     companion object {
+        const val COLOR_SCHEME_SYSTEM: Int = 0
+        const val COLOR_SCHEME_LIGHT: Int = 1
+        const val COLOR_SCHEME_DARK: Int = 2
+
+        /**
+         * Applies status and navigation bar icon contrast on [window] for [scheme] (`0 = System`,
+         * `1 = Light` -> dark icons, `2 = Dark` -> light icons). Uses [WindowInsetsController] on
+         * API 30+ and preserves existing layout flags while toggling `SYSTEM_UI_FLAG_LIGHT_*` on
+         * API 26–29. Returns `true` when applied to a controller or decor view.
+         */
+        @Suppress("DEPRECATION")
+        internal fun applySystemBarAppearance(
+            window: Window,
+            scheme: Int,
+            systemDark: Boolean,
+        ): Boolean {
+            val lightBars = when (scheme) {
+                COLOR_SCHEME_LIGHT -> true
+                COLOR_SCHEME_DARK -> false
+                else -> !systemDark
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                return Api30SystemBars.apply(window, lightBars)
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            val decor = window.decorView
+            val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            val current = decor.systemUiVisibility
+            val updated = if (lightBars) current or flags else current and flags.inv()
+            if (updated != current) {
+                decor.systemUiVisibility = updated
+            }
+            return true
+        }
         /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
         const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
         private const val TAG: String = "RuneView"

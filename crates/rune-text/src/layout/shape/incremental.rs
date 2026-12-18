@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -32,10 +33,11 @@ use crate::{CodeBlockLayout, Keep, LineHeightMode, TextInput, TextSystem};
 
 use super::{LINE_BREAK_CONFIG, justify, line_break};
 
-const INCR_SLOTS: usize = 2;
-/// Maximum UTF-8 byte length eligible for retention in a single [`IncrementalEditCache`] slot.
-pub(crate) const MAX_INCR_TEXT_BYTES: usize = 256 * 1024;
-const TEXT_GROWTH_HEADROOM: usize = 512;
+#[path = "incremental_budget.rs"]
+mod budget;
+
+pub(crate) use budget::{MAX_INCR_TEXT_BYTES, MIN_INCR_TEXT_BYTES};
+use budget::{INCR_SLOTS, TEXT_GROWTH_HEADROOM};
 
 #[cfg(test)]
 thread_local! {
@@ -199,7 +201,7 @@ impl OwnedDefaultSpan {
     fn heap_bytes(&self) -> usize {
         let fam_bytes = match &self.families {
             FamilyStack::Inline { .. } => 0,
-            FamilyStack::Heap(v) => v.capacity() * std::mem::size_of::<crate::FamilyId>(),
+            FamilyStack::Heap { items, .. } => items.capacity() * std::mem::size_of::<crate::FamilyId>(),
         };
         fam_bytes + std::mem::size_of_val(&*self.features) + std::mem::size_of_val(&*self.variations)
     }
@@ -232,6 +234,7 @@ struct IncrementalSlot {
     has_brackets_or_explicit: bool,
     top2_width: Option<[Top2Width; 2]>,
     same_commit_diff: Option<SameCommitDiff>,
+    certified_ascii_table: Option<NonZeroU64>,
 }
 
 impl IncrementalSlot {
@@ -270,6 +273,12 @@ impl IncrementalEditCache {
 
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize { self.slots.iter().flatten().count() }
+
+    #[cfg(test)]
+    pub(super) fn slot_lens(&self) -> Vec<usize> { self.slots.iter().flatten().map(|s| s.text.len()).collect() }
+
+    #[cfg(test)]
+    pub(super) fn text_capacity_bytes(&self) -> usize { self.slots.iter().flatten().map(|s| s.text.capacity()).sum() }
 }
 
 fn collect_verified_default_faces(bp: &BrokenParagraph, default_style_idx: u32) -> Vec<VerifiedFace> {
@@ -415,9 +424,17 @@ impl TextSystem {
         key: u64,
         layout: &BrokenParagraph,
         default_span: OwnedDefaultSpan,
+        certified_ascii_table: Option<NonZeroU64>,
     ) {
         let text = spec.content;
-        if keep == Keep::Secret || spec.redacted || !stamp_id || text.is_empty() || text.len() > MAX_INCR_TEXT_BYTES {
+        if keep == Keep::Secret || spec.redacted || !stamp_id || text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES {
+            if text.len() > MAX_INCR_TEXT_BYTES && keep != Keep::Secret && !spec.redacted && self.incremental_edit.slots.iter().any(Option::is_some) {
+                self.incremental_edit.release_owned(lookup_edit_hint(text).map(|h| h.model_id), None);
+            }
+            return;
+        }
+        let hint = lookup_edit_hint(text);
+        if keep != Keep::Owned && hint.is_none() {
             return;
         }
         let Some(layout_id) = crate::layout::id::of(layout) else { return };
@@ -427,51 +444,35 @@ impl TextSystem {
         if verified_default_faces.iter().any(|vf| crate::fonts::platform_face::is_blob(vf.blob_id)) { return; }
 
         let config = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.language),
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
+            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.font_state.language),
         );
-        let hint = lookup_edit_hint(text);
         let model_id = hint.map(|h| h.model_id);
         let text_hash = hint.map_or_else(|| fx_hash_bytes(text.as_bytes()), |h| h.content_hash());
         let (is_plain_ascii, has_bidi, has_brackets_or_explicit) = scan_text_flags(text);
         let top2_width = max_width.filter(|w| w.is_finite() && *w >= 0.0).map(|_| scan_broken_top2(layout));
 
-        let mut owned = String::with_capacity((text.len() + TEXT_GROWTH_HEADROOM).min(MAX_INCR_TEXT_BYTES + TEXT_GROWTH_HEADROOM));
-        owned.push_str(text);
-
-        let target_idx = self
-            .incremental_edit
-            .slots
-            .iter()
-            .position(|s| {
-                s.as_ref().is_some_and(|sl| {
-                    (model_id.is_some() && sl.model_id == model_id)
-                        || (shape_key != 0 && sl.shape_key == shape_key && sl.config == config)
-                })
+        let owned_idx = self.incremental_edit.slots.iter().position(|s| {
+            s.as_ref().is_some_and(|sl| {
+                (model_id.is_some() && sl.model_id == model_id)
+                    || (shape_key != 0 && sl.shape_key == shape_key && sl.config == config)
             })
-            .or_else(|| self.incremental_edit.slots.iter().position(Option::is_none))
-            .unwrap_or_else(|| {
-                let len0 = self.incremental_edit.slots[0].as_ref().map_or(0, |s| s.text.len());
-                let len1 = self.incremental_edit.slots[1].as_ref().map_or(0, |s| s.text.len());
-                if text.len() < 64 && len0 >= 128 && len1 >= 128 {
-                    return INCR_SLOTS;
-                }
-                if len0 != len1 {
-                    usize::from(len1 < len0)
-                } else {
-                    let idx = self.incremental_edit.next_evict % INCR_SLOTS;
-                    self.incremental_edit.next_evict = (idx + 1) % INCR_SLOTS;
-                    idx
-                }
-            });
-        if target_idx >= INCR_SLOTS {
+        });
+        let Some((target_idx, max_cap)) = self.incremental_edit.prepare_insert(owned_idx, text.len()) else {
+            return;
+        };
+        let mut owned = String::with_capacity((text.len() + TEXT_GROWTH_HEADROOM).min(max_cap));
+        owned.push_str(text);
+        if owned.capacity() > max_cap {
+            if owned_idx == Some(target_idx) { self.incremental_edit.slots[target_idx] = None; }
+            self.incremental_edit.sync_gauge();
             return;
         }
 
         self.incremental_edit.slots[target_idx] = Some(IncrementalSlot {
             config, default_span, verified_default_faces, shape_key, last_key: key, layout_id,
             text: Zeroizing::new(owned), text_hash, model_id, is_plain_ascii, has_bidi,
-            has_brackets_or_explicit, top2_width, same_commit_diff: None,
+            has_brackets_or_explicit, top2_width, same_commit_diff: None, certified_ascii_table,
         });
         self.incremental_edit.sync_gauge();
     }
@@ -483,27 +484,27 @@ impl TextSystem {
         cache: bool,
         prev_hint: Option<&BrokenParagraph>,
     ) -> Option<(usize, Option<u64>)> {
-        for pass in 0..2 {
-            for (idx, slot_opt) in self.incremental_edit.slots.iter().enumerate() {
-                let Some(slot) = slot_opt else { continue };
-                if slot.config != *cfg { continue; }
-                if pass == 0 && (hint_model.is_none() || slot.model_id != hint_model) { continue; }
-                if let Some(prev_bp) = prev_hint {
-                    if crate::layout::id::of(prev_bp) == Some(slot.layout_id) {
-                        return Some((idx, None));
-                    }
-                } else if cache {
-                    let is_match = |e: &crate::Entry<Rc<BrokenParagraph>>| {
-                        e.shape() == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
-                    };
-                    if self.layouts.get(&slot.last_key).is_some_and(is_match) {
-                        return Some((idx, Some(slot.last_key)));
-                    }
-                    if let Some(&sk_key) = self.shape_index.get(&slot.shape_key)
-                        && self.layouts.get(&sk_key).is_some_and(is_match)
-                    {
-                        return Some((idx, Some(sk_key)));
-                    }
+        if hint_model.is_none() && prev_hint.is_none() {
+            return None;
+        }
+        for (idx, slot_opt) in self.incremental_edit.slots.iter().enumerate() {
+            let Some(slot) = slot_opt else { continue };
+            if slot.config != *cfg { continue; }
+            if let Some(prev_bp) = prev_hint {
+                if crate::layout::id::of(prev_bp) == Some(slot.layout_id) {
+                    return Some((idx, None));
+                }
+            } else if cache && hint_model.is_some() && slot.model_id == hint_model {
+                let is_match = |e: &crate::Entry<Rc<BrokenParagraph>>| {
+                    e.shape() == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
+                };
+                if self.layouts.get(&slot.last_key).is_some_and(is_match) {
+                    return Some((idx, Some(slot.last_key)));
+                }
+                if let Some(&sk_key) = self.shape_index.get(&slot.shape_key)
+                    && self.layouts.get(&sk_key).is_some_and(is_match)
+                {
+                    return Some((idx, Some(sk_key)));
                 }
             }
         }
@@ -537,22 +538,31 @@ impl TextSystem {
         prev_hint: Option<&BrokenParagraph>,
     ) -> Option<Rc<BrokenParagraph>> {
         let text = spec.content;
-        if keep == Keep::Secret || spec.redacted || !stamp_id || text.is_empty()
-            || text.len() > MAX_INCR_TEXT_BYTES || !spec.spans.is_empty()
+        if text.len() > MAX_INCR_TEXT_BYTES && keep != Keep::Secret && !spec.redacted && self.incremental_edit.slots.iter().any(Option::is_some) {
+            self.incremental_edit.release_owned(lookup_edit_hint(text).map(|h| h.model_id), prev_hint.and_then(crate::layout::id::of));
+            return None;
+        }
+        if keep == Keep::Secret || spec.redacted || !stamp_id
+            || text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES
+            || self.incremental_edit.slots.iter().all(Option::is_none)
+            || !spec.spans.is_empty()
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
             || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.style.size <= 0.0
-            || !self.script_fallbacks.is_empty()
+            || !self.font_state.script_fallbacks.is_empty()
             || (matches!(spec.style.family, Family::Mono | Family::SystemMono) && !text.is_ascii())
         {
             return None;
         }
-        let base_lang = spec.language.or(self.language);
+        let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
+        if hint_model.is_none() && prev_hint.is_none() {
+            return None;
+        }
+        let base_lang = spec.language.or(self.font_state.language);
         let cfg = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
             byte_order, no_wrap_analysis, allow_keyboard_route, base_lang,
         );
-        let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
         let (slot_idx, old_cache_key) =
             self.find_matching_incremental_slot(&cfg, hint_model, cache, prev_hint)?;
 
@@ -620,9 +630,10 @@ impl TextSystem {
                 has_bidi: matched.has_bidi_now,
                 has_brackets_or_explicit: matched.has_brackets_now,
                 verified_faces: Some(&slot.verified_default_faces),
+                old_certified_ascii_table: slot.certified_ascii_table,
             };
             self.engine_scratch.shaper.ascii_font_hint = slot.default_span.ascii_font_hint;
-            let res = self.engine_scratch.try_shape_incremental(&self.fonts, &params);
+            let res = self.engine_scratch.try_shape_incremental(&self.font_state.fonts, &params);
             self.engine_scratch.shaper.ascii_font_hint = None;
             res?
         };
@@ -678,10 +689,11 @@ impl TextSystem {
         };
 
         let window_has_notdef = s1.window_has_notdef;
+        let certified_ascii_table = s1.certified_ascii_table;
         // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
         drop(s1);
-        if !self.has_unresolved_fallback && window_has_notdef {
-            self.has_unresolved_fallback = true;
+        if !self.font_state.has_unresolved_fallback && window_has_notdef {
+            self.font_state.has_unresolved_fallback = true;
         }
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id, plain_single,
@@ -689,34 +701,38 @@ impl TextSystem {
         );
         let new_layout_id = crate::layout::id::of(&finished).unwrap_or(0);
 
-        if let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut() {
+        let mut drop_slot = false;
+        if let Some(max_cap) = self.incremental_edit.prepare_update(slot_idx, text.len())
+            && let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut()
+        {
             let inserted = &text[matched.edit_start..matched.new_edit_end];
-            if text.len() > slot.text.capacity() {
-                let extra = (text.len() - slot.text.len()).saturating_add(TEXT_GROWTH_HEADROOM);
-                slot.text.reserve(extra);
-            }
-            slot.text.replace_range(matched.edit_start..matched.old_edit_end, inserted);
-            slot.text_hash = matched.new_text_hash;
-            slot.model_id = matched.new_model_id;
-            slot.is_plain_ascii = matched.whole_plain_ascii;
-            slot.has_bidi = matched.has_bidi_now;
-            slot.has_brackets_or_explicit = matched.has_brackets_now;
-            slot.shape_key = shape_key;
-            slot.last_key = key;
-            slot.layout_id = new_layout_id;
-            if cache && max_width == Some(0.0) && matched.old_was_definite
-                && let Some(prev_def_key) = old_cache_key
-            {
-                slot.same_commit_diff = Some(SameCommitDiff {
-                    generation: g, new_shape_key: shape_key, prev_definite_key: prev_def_key,
-                    prev_definite_layout_id: matched.old_layout_id, prev_top2: matched.old_slot_top2, diff,
-                });
-                slot.top2_width = None;
+            if budget::update_slot_text(&mut slot.text, matched.edit_start, matched.old_edit_end, inserted, text.len(), max_cap) {
+                slot.text_hash = matched.new_text_hash;
+                slot.model_id = matched.new_model_id;
+                slot.is_plain_ascii = matched.whole_plain_ascii;
+                slot.has_bidi = matched.has_bidi_now;
+                slot.has_brackets_or_explicit = matched.has_brackets_now;
+                slot.shape_key = shape_key;
+                slot.last_key = key;
+                slot.layout_id = new_layout_id;
+                slot.certified_ascii_table = certified_ascii_table;
+                if cache && max_width == Some(0.0) && matched.old_was_definite
+                    && let Some(prev_def_key) = old_cache_key
+                {
+                    slot.same_commit_diff = Some(SameCommitDiff {
+                        generation: g, new_shape_key: shape_key, prev_definite_key: prev_def_key,
+                        prev_definite_layout_id: matched.old_layout_id, prev_top2: matched.old_slot_top2, diff,
+                    });
+                    slot.top2_width = None;
+                } else {
+                    slot.same_commit_diff = None;
+                    slot.top2_width = new_top2;
+                }
             } else {
-                slot.same_commit_diff = None;
-                slot.top2_width = new_top2;
+                drop_slot = true;
             }
         }
+        if drop_slot { self.incremental_edit.slots[slot_idx] = None; }
         self.incremental_edit.sync_gauge();
         #[cfg(test)]
         INCR_SHAPE_HITS.with(|c| c.set(c.get() + 1));
@@ -772,6 +788,16 @@ impl TextSystem {
         }
     }
 
+    /// Rebinds an evicted `Source::Moved` slot `(old_key, old_id)` to `(new_key, new_id)` when
+    /// `eligible`, clearing stale `top2_width` and any `same_commit_diff` referencing it.
+    pub(super) fn rebind_moved_rebreak(&mut self, old_key: u64, old_id: LayoutId, new_key: u64, new_id: LayoutId, eligible: bool) {
+        for slot in self.incremental_edit.slots.iter_mut().flatten() {
+            let hit = slot.layout_id == old_id || slot.last_key == old_key;
+            if hit || slot.same_commit_diff.is_some_and(|s| s.prev_definite_key == old_key || s.prev_definite_layout_id == old_id) { slot.same_commit_diff = None; }
+            if eligible && old_id != 0 && new_id != 0 && slot.layout_id == old_id { slot.last_key = new_key; slot.layout_id = new_id; slot.top2_width = None; }
+        }
+    }
+
     /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
     /// re-break restamps a paragraph's [`LayoutId`].
     pub(crate) fn rebind_incremental_layout_id(&mut self, old: LayoutId, new: LayoutId) {
@@ -788,3 +814,7 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "incremental_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "incremental_budget_tests.rs"]
+mod budget_tests;

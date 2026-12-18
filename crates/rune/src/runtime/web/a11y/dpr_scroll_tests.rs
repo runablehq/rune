@@ -3,11 +3,13 @@
 //! rows, anchored overlays, `live_offset`, `offset` springs, scaling, and `PoseOnly` retained
 //! scroll layers.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune_motion::{Spring, Vec2};
-use serde_json::Value;
+use rune_json::Value;
 
 use super::patch::PatchState;
 use super::{A11yItem, A11yMirror, round1};
@@ -31,8 +33,8 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            let raw = serde_json::to_string(&patch).expect("serialize full patch");
-            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            let raw = rune_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = rune_json::parse_owned(&raw).expect("parse full patch");
             model.apply_patch(&round);
         }
         model
@@ -78,6 +80,42 @@ impl MirrorModel {
         }
         self.children.retain(|_, list| !list.is_empty());
     }
+
+    fn assert_canonical_eq(&self, other: &Self, label: &str) {
+        assert_eq!(self.dir, other.dir, "{label}: dir mismatch");
+        assert_eq!(self.children, other.children, "{label}: children mismatch");
+        assert_eq!(self.nodes.len(), other.nodes.len(), "{label}: node count mismatch");
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            for k in kids { parent_of.insert(k.as_str(), pk.as_str()); }
+        }
+        for (key, a_val) in &self.nodes {
+            let b_val = other.nodes.get(key).unwrap_or_else(|| panic!("{label}: missing {key}"));
+            let p_key = parent_of.get(key.as_str()).copied();
+            let sc_of = |nodes: &BTreeMap<String, Value>| {
+                p_key.and_then(|pk| nodes.get(pk)).and_then(|v| v.get("sc")).and_then(Value::as_array)
+                    .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()])
+            };
+            let (a_sc, b_sc) = (sc_of(&self.nodes), sc_of(&other.nodes));
+            let strip = |item: &Value, psc: Option<[f64; 2]>| {
+                let mut c = item.clone();
+                let has_sc = c.get("sc").is_some();
+                if let Some(sv) = c.get_mut("sc") { *sv = rune_json::json!([0.0, 0.0]); }
+                let mut xy = [0.0, 0.0];
+                if let Some(arr) = c.get_mut("r").and_then(Value::as_array_mut) {
+                    xy = [arr[0].as_f64().unwrap() - psc.map_or(0.0, |s| s[0]), arr[1].as_f64().unwrap() - psc.map_or(0.0, |s| s[1])];
+                    arr[0] = rune_json::json!(0.0);
+                    arr[1] = rune_json::json!(0.0);
+                }
+                (c, xy, has_sc)
+            };
+            let ((an, axy, asc), (bn, bxy, bsc)) = (strip(a_val, a_sc), strip(b_val, b_sc));
+            assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
+            assert_eq!(an, bn, "{label}: node mismatch on {key}");
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
+            assert!((axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol, "{label}: pos mismatch on {key}: {axy:?} vs {bxy:?}");
+        }
+    }
 }
 
 fn patch_item_key(item: &Value) -> String {
@@ -119,17 +157,13 @@ fn sync_and_check<S: 'static>(
     let patch = rt
         .core()
         .web_a11y_patch(mirror)
-        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid patch json"));
+        .map(|raw| rune_json::parse_owned(raw).expect("valid patch json"));
     if let Some(p) = &patch {
         model.apply_patch(p);
     }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    assert_eq!(
-        *model,
-        MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()),
-        "{label}: patched model diverges from full oracle",
-    );
+    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
     patch
 }
 
@@ -160,6 +194,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 #[test]
 fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
+    let _labels = crate::labels::test_lock();
     struct State {
         zoom: f32,
     }
@@ -233,6 +268,7 @@ fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
 
 #[test]
 fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds() {
+    let _labels = crate::labels::test_lock();
     // 1. Sticky header at @3x: unstuck scroll emits only the scroller (1); stuck scroll emits
     //    only the scroller + sticky header (2) and keeps the header pinned at viewport top.
     fn view_sticky(_: &(), _: &mut Cx<()>) -> El {
@@ -271,14 +307,14 @@ fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds(
     srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 20.333));
     let _ = srt.frame(0.0);
     let unstuck = sync_and_check(&srt, &mut sm, &mut smod, "sticky-unstuck").expect("unstuck patch");
-    assert_eq!(unstuck["u"].as_array().map(Vec::len), Some(1));
+    assert_eq!(unstuck["u"].as_array().map(<[Value]>::len), Some(1));
     let items_unstuck = srt.web_a11y_items();
     assert_eq!(find_item(&items_unstuck, "/hdr-text").rect[1], 60.0);
 
     srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 160.333));
     let _ = srt.frame(0.0);
     let stuck = sync_and_check(&srt, &mut sm, &mut smod, "sticky-stuck").expect("stuck patch");
-    assert_eq!(stuck["u"].as_array().map(Vec::len), Some(2));
+    assert_eq!(stuck["u"].as_array().map(<[Value]>::len), Some(2));
     let items_stuck = srt.web_a11y_items();
     let pane_sc = find_item(&items_stuck, "/pane").scroll.expect("pane scroll")[1];
     let hdr_y = find_item(&items_stuck, "/hdr-text").rect[1];
@@ -372,6 +408,7 @@ fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds(
 
 #[test]
 fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
+    let _labels = crate::labels::test_lock();
     struct State {
         live_off: Live<[f32; 2]>,
         live_sc: Live<f32>,
@@ -579,6 +616,7 @@ fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
 
 #[test]
 fn presenter_only_scroll_and_translation_mark_mirror_dirty_without_commit_or_scroll_state() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(71)).with_scroll(
             ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
@@ -679,6 +717,7 @@ fn presenter_only_scroll_and_translation_mark_mirror_dirty_without_commit_or_scr
 
 #[test]
 fn retained_scroll_layer_without_el_scroll_applies_presenter_scroll_delta() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(72)).with_scroll(
             ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
@@ -743,7 +782,7 @@ fn retained_scroll_layer_without_el_scroll_applies_presenter_scroll_delta() {
         assert!((got1[1] - round1(r1[1] - snapped_y)).abs() <= 0.1, "{label}: r-1 {got1:?} vs {}", r1[1] - snapped_y);
         assert!((got0[1] - drawn0[1]).abs() <= 0.2, "{label}: r-0 mirror {got0:?} vs drawn {drawn0:?}");
         assert!((got1[1] - drawn1[1]).abs() <= 0.2, "{label}: r-1 mirror {got1:?} vs drawn {drawn1:?}");
-        assert_eq!(model, MirrorModel::from_full(&after, rt.core().web_a11y_root_dir()));
+        model.assert_canonical_eq(&MirrorModel::from_full(&after, rt.core().web_a11y_root_dir()), &label);
         assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
         assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
     }

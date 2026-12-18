@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, XcbConn, randr, resource_manager, shape, sync, xinput, xkb,
     xproto::{self, ClientMessageData, ClientMessageEvent},
 };
@@ -36,7 +36,19 @@ pub(crate) fn take_bounded_property_bytes(
     Some(reply.value)
 }
 
-/// Shared X11 connection state built directly over `rune_core::linux_x11::XcbConn`.
+/// XKB event and map-part masks requested by [`XConnection::select_xkb_events`].
+///
+/// `XkbSelectEvents` carries `MapNotify`'s filter in `affect_map`/`map` rather than `select_all`
+/// or `details`; leaving them zero keeps the server's map-notify mask empty and suppresses
+/// `XkbMapNotify` on `ChangeKeyboardMapping` (`xmodmap`, `xdotool`, Steam OSK).
+pub(crate) fn xkb_select_events_masks() -> (xkb::EventType, xkb::MapPart) {
+    let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+        | xkb::EventType::MAP_NOTIFY
+        | xkb::EventType::STATE_NOTIFY;
+    (events, xkb::MapPart::ALL)
+}
+
+/// Shared X11 connection state built directly over `rune_x11::XcbConn`.
 pub(crate) struct XConnection {
     xcb: XcbConn,
     atoms: Box<Atoms>,
@@ -357,18 +369,17 @@ impl XConnection {
             c.reply().ok();
         }
         let details = xkb::SelectEventsAux::new();
-        let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
-            | xkb::EventType::MAP_NOTIFY
-            | xkb::EventType::STATE_NOTIFY;
+        let (events, map_parts) = xkb_select_events_masks();
         if let Ok(c) = self.xcb.xkb_select_events(
             xkb::ID::USE_CORE_KBD.into(),
             xkb::EventType::default(),
             events,
-            xkb::MapPart::default(),
-            xkb::MapPart::default(),
+            map_parts,
+            map_parts,
             &details,
-        ) {
-            c.ignore_error();
+        ) && let Err(err) = c.check()
+        {
+            crate::diag_log!(warn, "X11 XKB SelectEvents failed: {err}");
         }
     }
 

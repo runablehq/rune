@@ -955,12 +955,12 @@ fn run() -> Result<(), String> {
         (
             Bucket::MediaSurface,
             "rune-media (surface)",
-            "crates/rune-media/src/native_surface/spv_table.rs",
+            "crates/rune-media-surface/src/native_surface/spv_table.rs",
         ),
         (
             Bucket::MediaGrade,
             "rune-media (grade)",
-            "crates/rune-media/src/grade/spv_table.rs",
+            "crates/rune-media-av/src/grade/spv_table.rs",
         ),
     ];
     for (bucket, label, rel) in crate_tables {
@@ -1021,7 +1021,7 @@ override INFERRED_FLAG = false;
     #[test]
     fn image_fast_dxbc_binds_images_at_t1_and_images_plain_at_t3() {
         let root = repo_root();
-        let src = inventory::read_lf(&root, "crates/rune-render/src/shaders/image_fast.wgsl");
+        let src = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/image_fast.wgsl");
         let module = naga::front::wgsl::parse_str(&src).expect("parse image_fast.wgsl");
         let info = Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
@@ -1060,8 +1060,8 @@ override INFERRED_FLAG = false;
     #[test]
     fn pinned_classic_k7_dxbc_binds_images_plain_at_t3() {
         let root = repo_root();
-        let clip = inventory::read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-        let shader = inventory::read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
+        let clip = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+        let shader = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
         let src = inventory::pinned_wgsl(&format!("{clip}\n{shader}"), 7);
         let module = naga::front::wgsl::parse_str(&src).expect("parse pin_c7");
         let opts = dxbc_gen::build_hlsl_options(&module, inventory::DxbcLayoutKind::WindfoilGroup0);
@@ -1075,7 +1075,7 @@ override INFERRED_FLAG = false;
     #[test]
     fn vulkan_external_texture_matches_descriptors_abi() {
         let root = repo_root();
-        let src = inventory::read_lf(&root, "crates/rune-media/src/grade/pass_external.wgsl");
+        let src = inventory::read_lf(&root, "crates/rune-media-av/src/grade/pass_external.wgsl");
         let lowered = lower_external_texture_for_spv(&src);
         assert!(lowered.contains("@group(0) @binding(1) var t_ext_planes: binding_array<texture_2d<f32>, 3>;"));
         assert!(lowered.contains("@group(0) @binding(3) var<uniform> t_ext_params: RuneExternalTextureParams;"));

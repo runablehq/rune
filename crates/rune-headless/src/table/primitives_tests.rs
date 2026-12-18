@@ -2,7 +2,7 @@ use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text}
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -174,7 +174,7 @@ fn cell_selection_press_extend_and_row_queries() {
 
 #[test]
 fn aria_cell_selected_emits_selected_and_unselected_only_for_gridcells() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -346,7 +346,7 @@ fn cell_selection_handle_key_accepts_real_cmd_ctrl_home_end_and_rejects_unrelate
 
 #[test]
 fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -406,7 +406,7 @@ fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
 
 #[test]
 fn aria_row_header_blank_label_derives_name_and_preserves_optional_index_and_spans() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -585,4 +585,63 @@ fn table_guards_overflow_non_finite_widths_treegrid_bounds_and_tsv_fill_cap() {
         .len(),
         4
     );
+}
+
+#[test]
+fn plan_tsv_paste_in_range_enforces_fill_byte_budget() {
+    const _: () = assert!(tsv::MAX_TSV_FILL_CELLS == 1_024 * 1_024);
+    let max_bytes = tsv::MAX_TSV_FILL_BYTES;
+
+    // 1_048_576 * 1_024 (~1 GiB) fits MAX_TSV_FILL_CELLS but exceeds MAX_TSV_FILL_BYTES.
+    let one_kb = "a".repeat(1_024);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 1_023))),
+            1_024,
+            1_024,
+            &one_kb,
+        )
+        .is_empty()
+    );
+
+    // 1_024 * (MAX / 1_024 + 1) exceeds the byte budget.
+    let over_chunk = "b".repeat(max_bytes / 1_024 + 1);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 0))),
+            1_024,
+            1,
+            &over_chunk,
+        )
+        .is_empty()
+    );
+
+    // Exact boundary: 2 * (MAX / 2) bytes succeeds.
+    let half = "c".repeat(max_bytes / 2);
+    let exact = plan_tsv_paste_in_range(
+        CellCoord::new(0, 0),
+        Some((CellCoord::new(0, 0), CellCoord::new(0, 1))),
+        1,
+        2,
+        &half,
+    );
+    assert_eq!(exact.len(), 2);
+    assert_eq!(exact[0].0, CellCoord::new(0, 0));
+    assert_eq!(exact[1].0, CellCoord::new(0, 1));
+    assert_eq!(exact[0].1.len(), max_bytes / 2);
+    assert_eq!(exact[1].1.len(), max_bytes / 2);
+    drop(exact);
+    drop(half);
+
+    // Single-cell (1x1) paste skips the multi-cell fill guard.
+    let single = plan_tsv_paste_in_range(
+        CellCoord::new(1, 2),
+        Some((CellCoord::new(1, 2), CellCoord::new(1, 2))),
+        4,
+        4,
+        &one_kb,
+    );
+    assert_eq!(single, [(CellCoord::new(1, 2), one_kb)]);
 }

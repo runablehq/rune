@@ -4,12 +4,27 @@ use super::*;
 
 #[doc(hidden)] pub mod bitvec;
 #[doc(hidden)] pub mod layer_order;
+#[doc(hidden)] pub mod pixel_snap;
+#[doc(hidden)] pub mod pods;
 #[doc(hidden)] pub mod scratch;
+#[doc(hidden)] pub mod slot;
+#[doc(hidden)] pub mod sticky_frame;
 
 #[doc(hidden)] pub use bitvec::BitVec;
+#[doc(hidden)] pub use pods::{
+    AnotherFrame, AppDragPreviewState, CaDotCandidate, Caster, HostDotCycleDraw, LeafBox,
+    NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
+    TextLeaf, own_paints,
+};
 #[doc(hidden)] pub use scratch::{
     PooledRanges, caret_center_offset_px, caret_pixel_rect, caret_radius_px, caret_vertical_span,
-    caret_width_px, current_epoch, highlight_caret_style, next_epoch, shrink_live_vec,
+    caret_width_px, current_epoch, expand_text_line_layout_x, highlight_caret_style, next_epoch,
+    reserve_twin_headroom, shrink_live_vec, shrink_tight_clear,
+};
+#[doc(hidden)] pub use sticky_frame::{StickyFrameIter, StickyFrameTable};
+#[doc(hidden)] pub use slot::{
+    GradientGlyphsSlot, NodeCachesSlot, PaintEngineSlot, PaintFastSlot, PaintKeepSlot,
+    PixelSnapSlot, StaticScalesSlot, TextQuadsSlot,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use scratch::clear_range_pool_for_test;
@@ -77,7 +92,7 @@ use super::*;
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     #[doc(hidden)] pub node_animated_icon: bool,
-    #[doc(hidden)] pub node_image: paint_keep::NodeImage,
+    #[doc(hidden)] pub node_image: NodeImage,
     /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
     #[doc(hidden)] pub passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
@@ -112,11 +127,11 @@ use super::*;
     #[doc(hidden)] pub seen: BitVec,
     /// Drawn videos' state generations; a change re-runs the view.
     #[doc(hidden)] pub video_signature: u64,
-    #[doc(hidden)] pub pixel_snap: pixel_snap::Glides,
+    #[doc(hidden)] pub pixel_snap: PixelSnapSlot,
     /// Last scale observation per node that has a scale or had one. See [`ScaleMotion`].
-    #[doc(hidden)] pub static_scales: HashMap<NodeId, ScaleSettle>,
+    #[doc(hidden)] pub static_scales: StaticScalesSlot,
     /// What the last paint painted, for subtrees that would paint it again (`paint_keep`).
-    #[doc(hidden)] pub keep: paint_keep::PaintKeep,
+    #[doc(hidden)] pub keep: PaintKeepSlot,
     /// The composed turns `Inh::turn` points into, rebuilt each paint.
     #[doc(hidden)] pub turn_scratch: Vec<Turn>,
     /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
@@ -172,7 +187,7 @@ use super::*;
     #[doc(hidden)] pub cache_check_scratch: BitVec,
     #[doc(hidden)] pub cache_paint_scratch: Vec<u64>,
     #[doc(hidden)] pub cache_inside_scratch: BitVec,
-    #[doc(hidden)] pub node_caches: HashMap<NodeId, NodeCache>,
+    #[doc(hidden)] pub node_caches: NodeCachesSlot,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     #[doc(hidden)] pub text_rows: HashMap<NodeId, (f32, f32)>,
     /// Round-robin cursor rotated across waiting `text_fill` candidates when a budgeted pass
@@ -180,10 +195,10 @@ use super::*;
     #[doc(hidden)] pub text_fill_cursor: usize,
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
-    #[doc(hidden)] pub text_quads: quads::TextQuads,
+    #[doc(hidden)] pub text_quads: TextQuadsSlot,
     /// Persistent grayscale text-quad cache reserved for isolated `paint_*_at_scale` passes so
     /// repeated scaled repaints hit warm glyph quads without polluting live `text_quads`.
-    #[doc(hidden)] pub isolated_text_quads: quads::TextQuads,
+    #[doc(hidden)] pub isolated_text_quads: TextQuadsSlot,
     /// Pooled per-node scratch reused across isolated `paint_*_at_scale` and
     /// `prepare_subtree_capture` walks (`SavedNodeScratch`), released on idle `rest()`.
     #[doc(hidden)] pub isolated_node_scratch: Vec<(usize, Inh, [f32; 4])>,
@@ -197,13 +212,16 @@ use super::*;
     /// Cached `(build_gen, nodes_gen, node_len, max_backdrop_blur_pt)` for O(1) repeated
     /// `backdrop_blur_crop_pad` checks in `paint_rect_at_scale`.
     #[doc(hidden)] pub isolated_backdrop_blur: Option<(u64, u64, usize, f32)>,
+    /// Reusable [`ScaledPaint`] buffer pooled across `Frame::draw_ui_at_scale` /
+    /// `Frame::draw_ui_rect_at_scale` and `PaintFrame` counterparts, released on `rest()`.
+    #[doc(hidden)] pub isolated_scaled_paint: Option<Box<ScaledPaint>>,
     /// Cached `TextSystem::atlas.page_gens()` snapshot keyed by
     /// `(clock, resets, page_count, page0_epoch)` so warm `TextQuads` probes borrow
     /// `&[u64; MAX_OVERFLOW_PAGES]` without per-piece array copies or cross-atlas aliasing.
     #[doc(hidden)] pub cached_page_gens_stamp: (u64, u64, usize, u64),
     #[doc(hidden)] pub cached_page_gens: [u64; crate::text::MAX_OVERFLOW_PAGES],
     /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
-    #[doc(hidden)] pub gradient_glyphs: super::content::GradientGlyphCache,
+    #[doc(hidden)] pub gradient_glyphs: GradientGlyphsSlot,
     /// `El::system_material` elements built this frame, in paint order.
     #[doc(hidden)] pub materials: Vec<crate::system_material::MaterialDraw>,
     /// `El::web_image` / `El::web_image_fit` elements built this frame, in paint order.
@@ -211,9 +229,9 @@ use super::*;
     /// `El::native_view` elements built this frame, in paint order.
     #[doc(hidden)] pub native_views: Vec<crate::native_view::NativeViewDraw>,
     /// Pending macOS Core Animation `El::dot_cycle` offload candidates before overlap check.
-    #[doc(hidden)] pub ca_dot_candidates: Vec<paint_keep::cycle::dot_cycle::CaDotCandidate>,
+    #[doc(hidden)] pub ca_dot_candidates: Vec<CaDotCandidate>,
     /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
-    #[doc(hidden)] pub host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
+    #[doc(hidden)] pub host_dot_cycles: Vec<HostDotCycleDraw>,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
     #[doc(hidden)] pub dot_cycle_ambient: Option<f64>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
@@ -245,9 +263,9 @@ use super::*;
     /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
     /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    #[doc(hidden)] pub pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
+    #[doc(hidden)] pub pixel_probes: Option<Box<dyn PaintEngineSlot>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
-    #[doc(hidden)] pub fast: super::content::shape_patch::PaintFastState,
+    #[doc(hidden)] pub fast: PaintFastSlot,
     #[doc(hidden)] pub paint_gauge: procwatch::Lease,
     #[doc(hidden)] pub interaction_gauge: procwatch::Lease,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
@@ -264,6 +282,31 @@ use super::*;
 #[doc(hidden)] pub const MAX_UNRESOLVED_ANCHOR_WARNINGS: usize = 256;
 
 impl PaintState {
+    /// Clears every vector in `sp` in place (retaining heap capacities) and parks it on
+    /// `self.isolated_scaled_paint` for reuse by later `draw_ui_*_at_scale` calls.
+    #[inline]
+    #[doc(hidden)]
+    pub fn park_scaled_paint(&mut self, mut sp: Box<ScaledPaint>) {
+        sp.instances.clear();
+        sp.marks.clear();
+        #[cfg(feature = "media")]
+        sp.surfaces.clear();
+        sp.element_shaders.clear();
+        sp.layer_masks.clear();
+        sp.layer_motion_blurs.clear();
+        sp.layer_scroll_fade_blurs.clear();
+        sp.layer_drop_shadows.clear();
+        sp.backdrop_filters.clear();
+        sp.effect_backdrops.clear();
+        if self
+            .isolated_scaled_paint
+            .as_deref()
+            .is_none_or(|cur| sp.instances.capacity() > cur.instances.capacity())
+        {
+            self.isolated_scaled_paint = Some(sp);
+        }
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
@@ -296,7 +339,7 @@ impl PaintState {
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
-            node_image: paint_keep::NodeImage::None,
+            node_image: NodeImage::None,
             passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
@@ -313,9 +356,9 @@ impl PaintState {
             drawn_scale: Vec::new(),
             seen: BitVec::new(),
             video_signature: 0,
-            pixel_snap: Default::default(),
-            static_scales: HashMap::default(),
-            keep: Default::default(),
+            pixel_snap: PixelSnapSlot::new(),
+            static_scales: StaticScalesSlot::new(),
+            keep: PaintKeepSlot::new(),
             turn_scratch: Vec::new(),
             unturned_drawn: Vec::new(),
             self_origin_delta: Vec::new(),
@@ -351,19 +394,20 @@ impl PaintState {
             cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
             cache_inside_scratch: BitVec::new(),
-            node_caches: HashMap::default(),
+            node_caches: NodeCachesSlot::new(),
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
-            text_quads: quads::TextQuads::new(),
-            isolated_text_quads: quads::TextQuads::new(),
+            text_quads: TextQuadsSlot::new(),
+            isolated_text_quads: TextQuadsSlot::new(),
             isolated_node_scratch: Vec::new(),
             isolated_inh_scratch: Vec::new(),
             isolated_layers_scratch: Vec::new(),
             isolated_instance_cap: 0,
             isolated_backdrop_blur: None,
+            isolated_scaled_paint: None,
             cached_page_gens_stamp: (u64::MAX, u64::MAX, usize::MAX, u64::MAX),
             cached_page_gens: [0; crate::text::MAX_OVERFLOW_PAGES],
-            gradient_glyphs: super::content::GradientGlyphCache::new(),
+            gradient_glyphs: GradientGlyphsSlot::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
             native_views: Vec::new(),
@@ -381,8 +425,8 @@ impl PaintState {
             paint_rank: None,
             icon_aprons: Vec::new(),
             #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-            pixel_probes: Vec::new(),
-            fast: super::content::shape_patch::PaintFastState::default(),
+            pixel_probes: None,
+            fast: PaintFastSlot::new(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             present: None,
@@ -390,61 +434,6 @@ impl PaintState {
             #[cfg(any(test, feature = "test-helpers"))]
             quads_copied: 0,
         }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn rest(
-        &mut self,
-        live_nodes: usize,
-        live_inst: usize,
-        live_hits: [usize; 5],
-        live_marks: usize,
-        live_sticky_frames: usize,
-        idle_rest: bool,
-        tree: &types::TreeState,
-    ) {
-        paint_keep::rest_paint_state(
-            self,
-            live_nodes,
-            live_inst,
-            live_hits,
-            live_marks,
-            live_sticky_frames,
-            idle_rest,
-            tree,
-        );
-        if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
-        if idle_rest {
-            self.clear_isolated_caches();
-            scratch::clear_range_pool();
-        } else {
-            self.isolated_text_quads.trim_unused(
-                |id| tree.node_index.contains_key(&id),
-                |id| tree.node_index.get(&id).is_some_and(|&i| self.seen.get(i).copied().unwrap_or(false)),
-            );
-            if self.isolated_node_scratch.capacity() > 64 {
-                self.isolated_node_scratch = Vec::new();
-            }
-            if self.isolated_inh_scratch.capacity() > 64 {
-                self.isolated_inh_scratch = Vec::new();
-            }
-            if self.isolated_layers_scratch.capacity() > 16 {
-                self.isolated_layers_scratch = Vec::new();
-            }
-        }
-    }
-
-    /// Releases persistent isolated-paint quad cache and pooled scratch buffers (on idle rest or
-    /// hidden-window cleanup).
-    #[inline]
-    #[doc(hidden)] pub fn clear_isolated_caches(&mut self) {
-        self.isolated_text_quads.clear();
-        self.isolated_node_scratch = Vec::new();
-        self.isolated_inh_scratch = Vec::new();
-        self.isolated_layers_scratch = Vec::new();
-        self.isolated_instance_cap = 0;
-        self.isolated_backdrop_blur = None;
     }
 
     #[inline]
@@ -487,44 +476,12 @@ impl PaintState {
         self.native_materials
     }
 
-    /// Debug builds: total `PaintKeep` self-check mismatches observed (both unshifted and
-    /// scroll-shifted copies). Always `0` in release builds.
-    #[inline]
-    #[doc(hidden)] pub fn keep_check_mismatches(&self) -> usize {
-        #[cfg(debug_assertions)]
-        {
-            self.keep.check_mismatches + self.keep.verify_mismatches
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            0
-        }
-    }
-
-    #[doc(hidden)] pub fn reset_keep_frame_counts(&mut self) { self.keep.frame_hits = 0; self.keep.frame_misses = 0; }
-    #[doc(hidden)] pub fn keep_frame_counts(&self) -> (u32, u32) { (self.keep.frame_hits, self.keep.frame_misses) }
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn keep_last_kept(&self) -> usize { self.keep.last_kept }
-    /// Debug builds: copy kept subtrees instead of repainting them for the self-check. No-op in release.
-    #[inline]
-    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-    #[doc(hidden)] pub fn set_paint_keep_copies(&mut self, copies: bool) {
-        #[cfg(debug_assertions)] { self.keep.force_copy = copies; }
-    }
-    /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch. No-op in release.
-    #[inline]
-    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-    #[doc(hidden)] pub fn set_paint_keep_strict(&mut self, strict: bool) {
-        #[cfg(debug_assertions)] { self.keep.strict_check = strict; }
-    }
-    #[cfg(any(test, feature = "test-helpers"))] #[inline]
-    #[doc(hidden)] pub fn keep_mut(&mut self) -> &mut super::keep::PaintKeep { &mut self.keep }
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "macos"))] #[inline]
     #[doc(hidden)] pub fn set_native_materials(&mut self, native: bool) { self.native_materials = native; }
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "macos"))] #[inline]
     #[doc(hidden)] pub fn set_native_dot_cycles(&mut self, native: bool) { self.native_dot_cycles = native; }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
-    #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] { &self.host_dot_cycles }
+    #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[HostDotCycleDraw] { &self.host_dot_cycles }
 
     #[inline]
     #[doc(hidden)] pub fn truncate_selection_rects(&mut self, inst_len: usize) {
@@ -648,6 +605,19 @@ impl PaintState {
     #[doc(hidden)] pub fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] { &self.effect_backdrops }
     #[inline]
     #[doc(hidden)] pub fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
+
+    /// Whether the last painted frame emitted any custom shader, layer-effect, or backdrop draw
+    /// requiring `has_dynamic_or_unowned_element_shader` or `custom_layer_draw_bounds` scans.
+    #[inline]
+    #[doc(hidden)] pub fn has_custom_layer_draws(&self) -> bool {
+        !self.element_shaders.is_empty()
+            || !self.layer_masks.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.backdrop_filters.is_empty()
+            || !self.effect_backdrops.is_empty()
+    }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]

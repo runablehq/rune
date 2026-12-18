@@ -94,8 +94,9 @@ use crate::states::downcast;
     pub ring_except: Vec<Rc<str>>,
     /// `default_button`: Return presses it.
     pub default: bool,
-    /// [`crate::El::press_on_return`]: Return presses this element while it has focus.
-    pub press_on_return: bool,
+    /// [`crate::El::press_on_return`] / [`crate::El::no_press_on_return`]: `Some(true)` opts into
+    /// Return activation; `Some(false)` opts out even when role/context defaults accept Return.
+    pub press_on_return: Option<bool>,
     /// [`crate::El::press_on_space_release`] / [`crate::El::space_activates_on_release`]:
     /// `Some(true)` activates on Space key-up; `Some(false)` forces Space-down; `None` inherits.
     pub press_on_space_release: Option<bool>,
@@ -128,6 +129,8 @@ use crate::states::downcast;
     /// [`crate::El::caret_browsing`]: opt-in keyboard caret browsing on selectable text or a
     /// `selection_group(true)` container.
     pub caret_browsing: bool,
+    /// [`crate::El::caret_on_pointer_focus`]: paint the collapsed caret on pointer focus too.
+    pub caret_on_pointer_focus: bool,
     /// [`crate::El::caret_row_stops`]: opt-in per-row `Tab` / `Shift+Tab` caret stops inside a
     /// `selection_group(true).caret_browsing(true)` host, interleaved with each row's focusable
     /// controls and inline links.
@@ -168,7 +171,7 @@ impl crate::cold::Empty for FocusSpec {
         ring_always: false,
         ring_except: Vec::new(),
         default: false,
-        press_on_return: false,
+        press_on_return: None,
         press_on_space_release: None,
         highlight: None,
         fill: None,
@@ -185,6 +188,7 @@ impl crate::cold::Empty for FocusSpec {
         key: None,
         key_preview: None,
         caret_browsing: false,
+        caret_on_pointer_focus: false,
         caret_row_stops: false,
     };
 }
@@ -444,7 +448,7 @@ impl El {
         /// )
         /// # ;
         /// ```
-        [focus(selected_row)] virtual_selected_row(key: Option<&str>) => Some(key.map(Rc::from));
+        [el(e)] virtual_selected_row(key: Option<&str>) => if e.cold.focus.selected_row.as_ref().map(Option::as_deref) != Some(key) { e.cold_mut().focus.selected_row = Some(key.map(Rc::from)); };
         /// A press on this element or its unfocusable descendants leaves the current field
         /// focused instead of blurring it. Works on any element, not only popups: a list row, a
         /// button, a toolbar. The press still reaches `on_press` and the other handlers, and a
@@ -602,7 +606,11 @@ impl El {
         ///     .press_on_return()
         ///     .on_press(|s: &mut App| s.count += 1);
         /// ```
-        [focus(press_on_return)] press_on_return() => true;
+        [focus(press_on_return)] press_on_return() => Some(true);
+        /// Opt out of Return-key activation even when a role or context default would accept it
+        /// (such as a manual-activation `tab`, [`Cx::press_on_return`](crate::Cx::press_on_return),
+        /// or [`Cx::web_focus`](crate::Cx::web_focus)). `Space` activation is unaffected.
+        [focus(press_on_return)] no_press_on_return() => Some(false);
         /// Hold press state on unmodified Space key-down and activate on Space key-up instead of
         /// Rune's default Space-down activation.
         ///
@@ -614,7 +622,7 @@ impl El {
         /// Per-element override for [`El::press_on_space_release`] and
         /// [`Cx::press_on_space_release`](crate::Cx::press_on_space_release): `true` activates on
         /// Space key-up, `false` keeps Space-down activation even when enabled window-wide.
-        [focus(press_on_space_release)] space_activates_on_release(on: bool) => Some(on);
+        [el(e)] space_activates_on_release(on: bool) => if e.cold.focus.press_on_space_release != Some(on) { e.cold_mut().focus.press_on_space_release = Some(on); };
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
         [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
@@ -651,7 +659,7 @@ impl El {
         /// Off by default. Ignored on elements without a press handler, on zero-delta or momentum
         /// wheels, and when a higher-painted anchored overlay covers the pointer. If the dismissal
         /// callback leaves this layer mounted or opens a new modal, the reposted wheel is dropped.
-        [focus(wheel_dismiss)] wheel_dismiss_below(enabled: bool) => enabled;
+        [focus_bool(wheel_dismiss)] wheel_dismiss_below(enabled: bool);
         /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a
         /// dialog: a Cancel button, say. Without one the modal focuses its first text field, else
         /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
@@ -742,9 +750,14 @@ impl El {
     pub fn focusable(mut self, enabled: bool) -> Self {
         // Recorded even on a bare element: under `Cx::web_focus` it keeps a pressable control
         // out of the Tab order.
-        let focus = &mut self.cold_mut().focus;
-        focus.enabled = enabled && !focus.disabled;
-        focus.opt_out = !enabled || focus.disabled;
+        let focus = &*self.cold.focus;
+        let next_enabled = enabled && !focus.disabled;
+        let next_opt_out = !enabled || focus.disabled;
+        if focus.enabled != next_enabled || focus.opt_out != next_opt_out {
+            let focus = &mut self.cold_mut().focus;
+            focus.enabled = next_enabled;
+            focus.opt_out = next_opt_out;
+        }
         self
     }
 

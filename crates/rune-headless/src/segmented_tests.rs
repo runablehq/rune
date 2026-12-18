@@ -19,14 +19,14 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -128,7 +128,7 @@ fn segmented_radio_mode_single_select_roving_rtl_and_cross_axis() {
     assert_eq!(s0["role"], "radio-button");
     assert_eq!(s0["position"], 1);
     assert_eq!(s0["shortcut"], "F2");
-    assert_eq!(s0["controls"], serde_json::json!(["chart"]));
+    assert_eq!(s0["controls"], rune::rune_json::json!(["chart"]));
     assert!(has_state(s0, "checked"));
     assert!(has_state(find_a11y(range, "range-item-1").unwrap(), "disabled"));
     assert_eq!(find_a11y(range, "range-item-2").unwrap()["description"], "Last 30 days");
@@ -224,7 +224,7 @@ fn segmented_tabs_mode_delegates_to_tabs_automatic_and_manual() {
     let t0 = find_a11y(auto_list, "auto-tabs-item-0").unwrap();
     assert_eq!(t0["role"], "tab");
     assert!(has_state(t0, "selected") && !has_state(t0, "checked"));
-    assert_eq!(t0["controls"], serde_json::json!(["panel"]));
+    assert_eq!(t0["controls"], rune::rune_json::json!(["panel"]));
     assert_eq!(t0["shortcut"], "F3");
     assert!(t0["description"].is_null());
     assert_eq!(find_a11y(auto_list, "auto-tabs-item-2").unwrap()["description"], "2 alerts");
@@ -445,4 +445,35 @@ fn segmented_aria_disabled_and_no_focus_follows_across_modes() {
     press_text(&mut rt, " ");
     click_key(&mut rt, "sg-item-1");
     assert!(rt.state.toggle.is_empty());
+}
+
+#[test]
+fn segmented_tabs_forwards_axis_and_press_on_return() {
+    struct App {
+        selected: Option<usize>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        Segmented::new("st-ax")
+            .as_tabs()
+            .axis(RovingAxis::Both)
+            .activation(TabActivation::Manual)
+            .press_on_return(false)
+            .selected_opt(s.selected)
+            .item(SegmentedItem::new("a", "A"))
+            .item(SegmentedItem::new("b", "B"))
+            .render_item(|st| row().size(48.0, 20.0).child(text(st.label).a11y_hidden()))
+            .on_select(|a: &mut App, i, _| a.selected = Some(i))
+            .build()
+    }
+
+    let mut rt = Runtime::new(App { selected: Some(0) }, view, (200.0, 60.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("st-ax-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("st-ax-item-1"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(0), "Enter ignored when press_on_return(false)");
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.selected, Some(1), "Space still selects");
 }

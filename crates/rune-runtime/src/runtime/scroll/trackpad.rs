@@ -485,7 +485,7 @@ impl RuntimeCore {
                     };
                     if in_bounds {
                         *self.pointer.touch_scroll_mut() = None;
-                        self.paint.pixel_snap.settle_rigid(id);
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
                     }
                 }
                 let mut settled_ids = Vec::new();
@@ -525,8 +525,10 @@ impl RuntimeCore {
                         settled_ids.push(id);
                     }
                 }
-                for id in settled_ids {
-                    self.paint.pixel_snap.settle_rigid(id);
+                if self.paint.pixel_snap.as_slot().is_some() {
+                    for id in settled_ids {
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
+                    }
                 }
             }
             Some((id, horizontal)) => {
@@ -555,12 +557,12 @@ impl RuntimeCore {
                 if interrupted {
                     if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
                         if horizontal {
-                            self.paint.pixel_snap.snap_rigid_x(id);
+                            crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);
                         } else {
-                            self.paint.pixel_snap.snap_rigid_y(id);
+                            crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
                         }
                     } else {
-                        self.paint.pixel_snap.settle_rigid(id);
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
                     }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {

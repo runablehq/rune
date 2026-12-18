@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use rune_objc::app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSView, NSWindow,
@@ -262,20 +263,32 @@ pub(crate) struct ActiveDirectKeyDown {
     pub(crate) alt: bool,
     pub(crate) option_as_alt: bool,
     pub(crate) commit: Option<String>,
+    pub(crate) replacement: Option<Range<usize>>,
 }
 
 /// Decides whether an `insertText:replacementRange:` call without marked text during `keyDown:`
-/// is text substituted by an input method (such as full-width CJK punctuation `，` for `,`).
+/// is text substituted by an input method (such as full-width CJK punctuation `，` for `,`) or
+/// non-alphabetic, non-whitespace layout output produced under `Ctrl` that differs from
+/// `charactersIgnoringModifiers` (such as `Ctrl+Option+,` / `Ctrl+Option+.` on the Russian
+/// layout), which `KeyboardInput` would otherwise drop as a command chord.
 pub(crate) fn should_direct_commit(
     key_down: &ActiveDirectKeyDown,
     has_marked_text: bool,
     inserted: &str,
+    has_replacement_range: bool,
 ) -> bool {
     if has_marked_text || inserted.is_empty() || inserted.chars().any(char::is_control) {
         return false;
     }
-    if key_down.ctrl || key_down.cmd || (key_down.alt && key_down.option_as_alt) {
+    if key_down.cmd || (key_down.alt && key_down.option_as_alt) {
         return false;
+    }
+    if key_down.ctrl {
+        return key_down.chars_ignoring_mods.as_deref().is_some_and(|ign| ign != inserted)
+            && !inserted.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
+    }
+    if has_replacement_range {
+        return true;
     }
     if key_down.chars.as_deref() == Some(inserted) {
         return false;
@@ -295,6 +308,7 @@ pub(crate) type RestorationHandlerBlock = Block<dyn Fn(*mut AnyObject)>;
 pub(crate) struct KeyEventMetadata {
     pub(crate) key_commands: Vec<String>,
     pub(crate) direct_commit: Option<String>,
+    pub(crate) direct_commit_replacement: Option<Option<Range<usize>>>,
 }
 
 /// FIFO queue + active dispatch slot ensuring reentrant deferred keyboard events never overwrite
@@ -326,6 +340,7 @@ impl KeyMetadataQueue {
     pub(crate) fn clear_active(&mut self) {
         self.active.key_commands.clear();
         self.active.direct_commit = None;
+        self.active.direct_commit_replacement = None;
     }
 
     pub(crate) fn take_key_commands(&mut self) -> Vec<String> {
@@ -334,6 +349,10 @@ impl KeyMetadataQueue {
 
     pub(crate) fn take_direct_commit(&mut self) -> Option<String> {
         self.active.direct_commit.take()
+    }
+
+    pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Option<Range<usize>>> {
+        self.active.direct_commit_replacement.take()
     }
 }
 

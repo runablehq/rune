@@ -1,8 +1,8 @@
 //! Universal zero-dependency lexical fallback highlighter (`Lang::AUTO`).
 //!
-//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.mojo`,
-//! `.odin`, `.lean`, `.prisma`, `.cue`, `.nu`, `.v`, `.kdl`, `.ron`, `.wit`, `.capnp`, `.sv`, and
-//! unknown Markdown code fences) in linear `O(n)` time using compact 2-byte per-line state so
+//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.capnp`,
+//! `.purs`, `.jison`, `.soy`, and unknown Markdown code fences) in linear `O(n)` time using
+//! compact 2-byte per-line state so
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
@@ -222,7 +222,8 @@ pub(crate) struct AutoRun {
     pub(crate) token: Token,
 }
 
-/// Returns `true` when `name` explicitly names plain text, logs, or tabular non-code output.
+/// Returns `true` when `name` explicitly names plain text, logs, prose markup, or other
+/// non-code output. A plain tag stays plain even when Highlights has a lexer under that name.
 pub(crate) fn is_plain_tag(name: &str) -> bool {
     let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
     PLAIN_TAGS.binary_search_by(|k| k.bytes().cmp(lower())).is_ok()
@@ -685,10 +686,10 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 25] = [
-    "adoc", "ansi", "ascii", "asciidoc", "console", "csv", "log", "logs", "math",
-    "no-highlight", "nohighlight", "none", "off", "org", "output", "plain", "plaintext", "raw",
-    "rst", "stderr", "stdout", "terminal", "text", "tsv", "txt",
+pub(super) const PLAIN_TAGS: [&str; 23] = [
+    "adoc", "ansi", "ascii", "asciidoc", "imba", "logs", "marko", "math", "no-highlight",
+    "nohighlight", "none", "off", "output", "plain", "plaintext", "raw", "restructuredtext", "rst",
+    "stderr", "stdout", "terminal", "text", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [

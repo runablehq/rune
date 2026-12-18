@@ -1,8 +1,8 @@
 #!/bin/sh
-# Regenerates crates/rune-render/src/shaders/uber_native.metallib
-# (Rune's own, `metal-backend`) and crates/rune-render/src/uber/metallib_hash.rs from
-# crates/rune-render/src/shaders/{clip,shader}.wgsl using wgpu::naga and Xcode's Metal toolchain, the Windfoil
-# variant's crates/rune-render/src/shaders/uber_windfoil_native.metallib and crates/rune-render/src/uber/windfoil_hash.rs, then
+# Regenerates crates/rune-render-core/src/shaders/uber_native.metallib
+# (Rune's own, `metal-backend`) and crates/rune-render-core/src/uber/metallib_hash.rs from
+# crates/rune-render-core/src/shaders/{clip,shader}.wgsl using wgpu::naga and Xcode's Metal toolchain, the Windfoil
+# variant's crates/rune-render-core/src/shaders/uber_windfoil_native.metallib and crates/rune-render-core/src/uber/windfoil_hash.rs, then
 # the split native Metal libraries and tables:
 # - Core:       crates/rune-gpu/src/shaders/builtin_native{,_ios,_ios_sim}.metallib + crates/rune-gpu/src/metal/builtin_table.rs
 #               (flat-frame shaders only; macOS excludes duplicate uber_classic/uber_windfoil; iOS keeps them)
@@ -10,7 +10,7 @@
 #               (lazily registered offscreen layer effects, blur-atlas, drop-shadow, scroll-fade-blur, backdrop-blur, and mipmap shaders)
 # - rune-fx:    crates/rune-fx/src/shaders/fx_native{,_ios,_ios_sim}.metallib + crates/rune-fx/src/metal_table.rs
 # - rune-light: crates/rune-light/src/shaders/light_native{,_ios,_ios_sim}.metallib + crates/rune-light/src/metal_table.rs
-# - rune-media: crates/rune-media/shaders/metal/video_native{,_ios,_ios_sim}.metallib + crates/rune-media/src/native_surface/metal_table.rs
+# - rune-media: crates/rune-media-surface/shaders/metal/video_native{,_ios,_ios_sim}.metallib + crates/rune-media-surface/src/native_surface/metal_table.rs
 # Pass `--builtin-only` to regenerate only the split core + crate-local native Metal libraries and tables.
 # App builds embed the committed libraries and do not run xcrun. Needs a Mac with a GPU.
 set -eu
@@ -28,8 +28,8 @@ for arg in "$@"; do
     esac
 done
 
-if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-    echo "error: xcrun -sdk macosx metal not found (install Xcode or Metal Toolchain)" >&2
+if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    echo "error: xcrun -sdk macosx metal cannot run (install Xcode and run: xcodebuild -downloadComponent MetalToolchain)" >&2
     exit 1
 fi
 
@@ -113,11 +113,11 @@ hash_rs_path.write_text(
     + f"pub const UBER_NATIVE_METALLIB_FNV64: u64 = 0x{native_h:016x};\n"
 )
 (tmp / "uber_native.msg").write_text(
-    f"wrote crates/rune-render/src/shaders/uber_native.metallib ({len(data)} bytes, fnv64=0x{native_h:016x})\n"
+    f"wrote crates/rune-render-core/src/shaders/uber_native.metallib ({len(data)} bytes, fnv64=0x{native_h:016x})\n"
 )
 PY
 
-# The Windfoil uber variant (crates/rune-render/src/variant.rs), which only a renderer drawing
+# The Windfoil uber variant (crates/rune-render-core/src/variant.rs), which only a renderer drawing
 # glyphs from outlines loads: uber_windfoil.metallib (wgpu) and uber_windfoil_native.metallib (Rune's).
 # shellcheck disable=SC2086
 xcrun -sdk macosx metal $native_flags -c "$tmp/windfoil_native_vs.metal" -o "$tmp/windfoil_native_vs.air"
@@ -132,10 +132,10 @@ printf '%s\n' \
 else
 native_flags="$(python3 - <<'PY'
 import pathlib, re
-src = pathlib.Path("crates/rune-render/src/metallib.rs").read_text()
+src = pathlib.Path("crates/rune-render-core/src/metallib.rs").read_text()
 m = re.search(r'pub const NATIVE_METAL_COMPILE_FLAGS:\s*&str\s*=\s*"([^"]+)";', src, re.S)
 if not m:
-    raise SystemExit("missing NATIVE_METAL_COMPILE_FLAGS in crates/rune-render/src/metallib.rs")
+    raise SystemExit("missing NATIVE_METAL_COMPILE_FLAGS in crates/rune-render-core/src/metallib.rs")
 print(m.group(1))
 PY
 )"
@@ -264,7 +264,7 @@ def fmt_rows(rows):
 crate_tables = [
     ("fx", "rune-fx", pathlib.Path("crates/rune-fx/src/metal_table.rs")),
     ("light", "rune-light", pathlib.Path("crates/rune-light/src/metal_table.rs")),
-    ("media", "rune-media", pathlib.Path("crates/rune-media/src/native_surface/metal_table.rs")),
+    ("media", "rune-media", pathlib.Path("crates/rune-media-surface/src/native_surface/metal_table.rs")),
 ]
 generated_tables = {bucket_name for bucket_name, _, _ in crate_tables}
 
@@ -311,9 +311,9 @@ link_plan = [
     ("macosx", "light", "crates/rune-light/src/shaders/light_native.metallib"),
     ("iphoneos", "light", "crates/rune-light/src/shaders/light_native_ios.metallib"),
     ("iphonesimulator", "light", "crates/rune-light/src/shaders/light_native_ios_sim.metallib"),
-    ("macosx", "media", "crates/rune-media/shaders/metal/video_native.metallib"),
-    ("iphoneos", "media", "crates/rune-media/shaders/metal/video_native_ios.metallib"),
-    ("iphonesimulator", "media", "crates/rune-media/shaders/metal/video_native_ios_sim.metallib"),
+    ("macosx", "media", "crates/rune-media-surface/shaders/metal/video_native.metallib"),
+    ("iphoneos", "media", "crates/rune-media-surface/shaders/metal/video_native_ios.metallib"),
+    ("iphonesimulator", "media", "crates/rune-media-surface/shaders/metal/video_native_ios_sim.metallib"),
 ]
 
 stage = cap / "stage"
@@ -434,13 +434,13 @@ staged_outputs.append((
 if sys.argv[3] == "0":
     tmp = cap.parent
     staged_outputs.extend([
-        (tmp / "uber_native.metallib", pathlib.Path("crates/rune-render/src/shaders/uber_native.metallib"), (tmp / "uber_native.msg").read_text().rstrip("\n")),
-        (tmp / "metallib_hash.rs", pathlib.Path("crates/rune-render/src/uber/metallib_hash.rs"), ""),
-        (tmp / "uber_windfoil_native.metallib", pathlib.Path("crates/rune-render/src/shaders/uber_windfoil_native.metallib"), ""),
-        (tmp / "windfoil_hash.rs", pathlib.Path("crates/rune-render/src/uber/windfoil_hash.rs"), "wrote crates/rune-render/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"),
+        (tmp / "uber_native.metallib", pathlib.Path("crates/rune-render-core/src/shaders/uber_native.metallib"), (tmp / "uber_native.msg").read_text().rstrip("\n")),
+        (tmp / "metallib_hash.rs", pathlib.Path("crates/rune-render-core/src/uber/metallib_hash.rs"), ""),
+        (tmp / "uber_windfoil_native.metallib", pathlib.Path("crates/rune-render-core/src/shaders/uber_windfoil_native.metallib"), ""),
+        (tmp / "windfoil_hash.rs", pathlib.Path("crates/rune-render-core/src/uber/windfoil_hash.rs"), "wrote crates/rune-render-core/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"),
     ])
 
-staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs"]
+staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs" and staged.name not in ("metallib_hash.rs", "windfoil_hash.rs")]
 rustfmt = shutil.which("rustfmt")
 if rustfmt and staged_rs:
     subprocess.run([rustfmt, "--edition", "2024", *staged_rs], check=True)

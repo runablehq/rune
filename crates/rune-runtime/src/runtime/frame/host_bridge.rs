@@ -141,6 +141,24 @@ impl RuntimeCore {
         }
     }
 
+    /// Applies queued `Tx::history_back` requests: calls `history.back()` on live `wasm32` pages,
+    /// records them in headless runs, and no-ops on live native windows or offscreen renders.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn apply_history_backs(&mut self, count: u32) {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return;
+        }
+        if !self.host.open_urls_natively {
+            self.host.add_history_back_requests(count);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        for _ in 0..count {
+            crate::runtime::host_hooks::web_history_back();
+        }
+    }
+
     /// Steps the minimize the app asked for, saying whether this shell carries it out now. The
     /// one effect is a minimize, run once the window is as the turn leaves it.
     #[inline]
@@ -298,6 +316,18 @@ impl RuntimeCore {
         self.commit.is_strict_keys()
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        self.commit.memo.virtual_row_cold_budget()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_virtual_row_cold_budget(&mut self, max_bytes: u64, max_entries: usize) {
+        if self.commit.memo.set_virtual_row_cold_budget(max_bytes, max_entries) {
+            self.commit.memo_reuse.prune_against(&self.commit.memo);
+        }
+    }
+
     // --- Tree state accessors ---
 
     #[inline]
@@ -319,7 +349,7 @@ impl RuntimeCore {
 
     #[cfg(feature = "media")]
     #[inline]
-    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
+    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
         self.tree.videos()
     }
 

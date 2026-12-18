@@ -346,7 +346,7 @@ impl RuntimeCore {
             self.commit.sync_virtuals_gauge();
         }
         if !land.is_empty() {
-            self.paint.fast.last_build_landed_entrance = true;
+            crate::runtime::hooks::paint::set_last_build_landed_entrance(&mut self.paint);
             let tracing = self.tracing();
             for id in land {
                 if tracing {
@@ -380,7 +380,7 @@ impl RuntimeCore {
         if old_nodes.get(o + 1).is_none_or(|c| c.parent() != Some(o)) {
             return false;
         }
-        let end = match self.paint.keep.subtree_end_for_gen(o, old_nodes.len(), self.tree.nodes_gen()) {
+        let end = match crate::runtime::hooks::paint::keep_subtree_end_for_gen(&self.paint, o, old_nodes.len(), self.tree.nodes_gen()) {
             Some(e) => e,
             None => {
                 let mut e = o + 1;
