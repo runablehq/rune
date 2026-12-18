@@ -21,7 +21,7 @@ use rune_core::system_prefs::SystemScrollBars;
 use rune_el::QuitReason;
 use rune_el::el::SharedWindowRequest;
 #[cfg(feature = "desktop-shell")]
-use rune_el::open_path::{OpenPathError, OpenWithRequest, PathRequest};
+use rune_el::open_path::{OpenPathError, OpenWithReply, OpenWithRequest, PathRequest, TrashError, TrashReply};
 
 use crate::frame::profile::Phase;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -128,6 +128,9 @@ pub struct PlatformRuntimeHooks {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     pub web_replace_url_resolved: fn(&str) -> Result<String, String>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    pub web_history_back: fn(),
 
     // Lazy service triggers & URL dispatch.
     #[doc(hidden)]
@@ -164,7 +167,10 @@ pub struct PlatformRuntimeHooks {
     pub open_path_native: fn(PathRequest) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)]
-    pub open_with_path_native: fn(OpenWithRequest) -> Result<(), OpenPathError>,
+    pub open_with_path_native: fn(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)]
+    pub trash_paths_native: fn(Vec<std::path::PathBuf>, TrashReply) -> Result<(), TrashError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -212,6 +218,17 @@ pub struct ShareHostHooks {
     #[cfg(target_os = "macos")]
     #[doc(hidden)]
     pub forget_native: fn(&rune_el::runtime_pods::share::Sharing),
+}
+
+/// Headless media clock callbacks (`recorder` and `video`) supplied by the host crate when
+/// `feature = "media"` is enabled.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub struct MediaHeadlessHooks {
+    #[doc(hidden)]
+    pub headless_reset: fn(),
+    #[doc(hidden)]
+    pub headless_frame: fn(f64),
 }
 
 fn default_ensure_el_hooks() {
@@ -303,6 +320,8 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     web_push_url_resolved: |_| Err("host web history is not registered".to_owned()),
     #[cfg(target_arch = "wasm32")]
     web_replace_url_resolved: |_| Err("host web history is not registered".to_owned()),
+    #[cfg(target_arch = "wasm32")]
+    web_history_back: || {},
     ensure_el_hooks: default_ensure_el_hooks,
     clipboard_flush_memory: |_| {},
     register_clipboard: || {},
@@ -323,7 +342,12 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     open_path_native: |_| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
-    open_with_path_native: |_| Err(OpenPathError::Unsupported),
+    open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
+    #[cfg(feature = "desktop-shell")]
+    trash_paths_native: |_, reply| {
+        reply.disarm();
+        Err(TrashError::Unsupported)
+    },
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
@@ -350,18 +374,27 @@ static DEFAULT_SUBTREE_CPU: SubtreeCpuHooks = SubtreeCpuHooks {
         Err("CPU subtree capture host hook is not registered".to_owned())
     },
 };
+#[cfg(feature = "media")]
+static DEFAULT_MEDIA_HEADLESS: MediaHeadlessHooks = MediaHeadlessHooks {
+    headless_reset: || {},
+    headless_frame: |_| {},
+};
 
 static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
 static SUBTREE_CPU: OnceLock<SubtreeCpuHooks> = OnceLock::new();
+#[cfg(feature = "media")]
+static MEDIA_HEADLESS: OnceLock<MediaHeadlessHooks> = OnceLock::new();
 
 static PLATFORM_BOOTSTRAP: OnceLock<fn() -> &'static PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW_BOOTSTRAP: OnceLock<fn() -> &'static WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST_BOOTSTRAP: OnceLock<fn() -> &'static ShareHostHooks> = OnceLock::new();
 static SUBTREE_CPU_BOOTSTRAP: OnceLock<fn() -> &'static SubtreeCpuHooks> = OnceLock::new();
+#[cfg(feature = "media")]
+static MEDIA_HEADLESS_BOOTSTRAP: OnceLock<fn() -> &'static MediaHeadlessHooks> = OnceLock::new();
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 static HOT_DLOPEN_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 static RUNTIME_TOOLING_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
@@ -391,6 +424,13 @@ pub fn register_share_host_bootstrap(boot: fn() -> &'static ShareHostHooks) {
 #[doc(hidden)]
 pub fn register_subtree_cpu_bootstrap(boot: fn() -> &'static SubtreeCpuHooks) {
     SUBTREE_CPU_BOOTSTRAP.get_or_init(|| boot);
+}
+
+/// Registers the lazy headless-media bootstrap callback; the first registration wins.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub fn register_media_headless_bootstrap(boot: fn() -> &'static MediaHeadlessHooks) {
+    MEDIA_HEADLESS_BOOTSTRAP.get_or_init(|| boot);
 }
 
 /// Registers the lazy hot-reload dynamic-loader bootstrap callback; the first registration wins.
@@ -467,6 +507,13 @@ pub fn register_subtree_cpu(hooks: SubtreeCpuHooks) -> &'static SubtreeCpuHooks 
     SUBTREE_CPU.get_or_init(|| hooks)
 }
 
+/// Registers the lazy headless-media hook table; the first registration wins.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub fn register_media_headless(hooks: MediaHeadlessHooks) -> &'static MediaHeadlessHooks {
+    MEDIA_HEADLESS.get_or_init(|| hooks)
+}
+
 #[inline(always)]
 fn platform() -> &'static PlatformRuntimeHooks {
     if let Some(hooks) = PLATFORM.get() {
@@ -512,6 +559,31 @@ fn subtree_cpu() -> &'static SubtreeCpuHooks {
         return boot();
     }
     &DEFAULT_SUBTREE_CPU
+}
+
+#[cfg(feature = "media")]
+#[inline(always)]
+fn media_headless() -> &'static MediaHeadlessHooks {
+    if let Some(hooks) = MEDIA_HEADLESS.get() {
+        return hooks;
+    }
+    media_headless_cold()
+}
+
+#[cfg(feature = "media")]
+#[cold]
+#[inline(never)]
+fn media_headless_cold() -> &'static MediaHeadlessHooks {
+    if MEDIA_HEADLESS_BOOTSTRAP.get().is_none() {
+        ensure_el_hooks();
+    }
+    if let Some(hooks) = MEDIA_HEADLESS.get() {
+        return hooks;
+    }
+    if let Some(boot) = MEDIA_HEADLESS_BOOTSTRAP.get() {
+        return boot();
+    }
+    &DEFAULT_MEDIA_HEADLESS
 }
 
 /// Thread-local guard restoring the active view scroll-bar preference scope on drop.
@@ -822,6 +894,13 @@ pub fn web_replace_url_resolved(url: &str) -> Result<String, String> {
     (platform().web_replace_url_resolved)(url)
 }
 
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)]
+pub fn web_history_back() {
+    (platform().web_history_back)();
+}
+
 #[inline]
 #[doc(hidden)]
 pub fn ensure_el_hooks() {
@@ -910,8 +989,21 @@ pub fn open_path_native(request: PathRequest) -> Result<(), OpenPathError> {
 #[cfg(feature = "desktop-shell")]
 #[inline]
 #[doc(hidden)]
-pub fn open_with_path_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
-    (platform().open_with_path_native)(request)
+pub fn open_with_path_native(
+    request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
+    (platform().open_with_path_native)(request, on_done)
+}
+
+#[cfg(feature = "desktop-shell")]
+#[inline]
+#[doc(hidden)]
+pub fn trash_paths_native(
+    paths: Vec<std::path::PathBuf>,
+    reply: TrashReply,
+) -> Result<(), TrashError> {
+    (platform().trash_paths_native)(paths, reply)
 }
 
 #[inline]
@@ -978,4 +1070,18 @@ pub fn paint_prepared_subtree_pixels(
     images: &crate::pixels::ImageAtlas,
 ) -> Result<crate::Pixels, String> {
     (subtree_cpu().paint_prepared_subtree_pixels)(capture, key, atlas, images)
+}
+
+#[cfg(feature = "media")]
+#[inline]
+#[doc(hidden)]
+pub fn media_headless_reset() {
+    (media_headless().headless_reset)();
+}
+
+#[cfg(feature = "media")]
+#[inline]
+#[doc(hidden)]
+pub fn media_headless_frame(clock: f64) {
+    (media_headless().headless_frame)(clock);
 }

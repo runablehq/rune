@@ -52,6 +52,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bidiff"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae58bd32799998ad11ed44ebd9f440a129352883ca082a836d073d8e15d8a9be"
+dependencies = [
+ "byteorder",
+ "divsufsort",
+ "integer-encoding",
+ "log",
+ "rayon",
+ "sacabase",
+ "sacapart",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -86,12 +101,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "cc"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+dependencies = [
+ "find-msvc-tools",
+ "jobserver",
+ "libc",
+ "shlex",
 ]
 
 [[package]]
@@ -120,6 +153,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "417bef24afe1460300965a25ff4a24b8b45ad011948302ec221e8a0a81eb2c79"
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "cursed-settings"
 version = "0.0.1"
 dependencies = [
@@ -142,6 +200,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "divsufsort"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e57e36c45fe0b4ef9bc690e53cce2f46dc193f7be3bc93bb7d23ca6dc1be820"
+dependencies = [
+ "sacabase",
 ]
 
 [[package]]
@@ -207,6 +274,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,6 +317,17 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
 ]
 
 [[package]]
@@ -461,6 +545,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "integer-encoding"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c27df786dcc3a75ccd134f83ece166af0a1e5785d52b12b7375d0d063e1d5c47"
+
+[[package]]
 name = "ios-hello"
 version = "0.0.1"
 dependencies = [
@@ -481,6 +571,16 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom",
+ "libc",
+]
 
 [[package]]
 name = "js-sys"
@@ -756,6 +856,12 @@ version = "0.0.1"
 dependencies = [
  "rune",
 ]
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "matched"
@@ -1154,6 +1260,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "playground"
 version = "0.0.1"
 dependencies = [
@@ -1190,8 +1302,8 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.8.0"
-source = "git+https://github.com/anomalyco/psychoscript?rev=4afd35dcbc47fad83a18cbe259e9de957f16a6f7#4afd35dcbc47fad83a18cbe259e9de957f16a6f7"
+version = "0.9.0"
+source = "git+https://github.com/anomalyco/psychoscript?rev=8e22e3f360341c831c7483b6fa3589da310fd180#8e22e3f360341c831c7483b6fa3589da310fd180"
 dependencies = [
  "hashbrown",
  "icu_locale_core",
@@ -1239,17 +1351,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "react-port"
 version = "0.0.1"
 dependencies = [
  "rune",
- "serde_json",
 ]
 
 [[package]]
@@ -1280,24 +1417,31 @@ dependencies = [
  "rune-a11y",
  "rune-codecs",
  "rune-core",
+ "rune-cpu-boot",
  "rune-dbus",
+ "rune-devtools",
  "rune-edit",
  "rune-el",
  "rune-font",
  "rune-gpu",
+ "rune-host",
  "rune-image",
  "rune-json",
  "rune-layout",
  "rune-log",
- "rune-media",
+ "rune-media-av",
+ "rune-media-surface",
  "rune-motion",
  "rune-objc",
  "rune-paint",
  "rune-present",
- "rune-preview",
- "rune-render",
+ "rune-render-core",
+ "rune-render-fx",
  "rune-runtime",
+ "rune-runtime-a11y",
+ "rune-runtime-paint",
  "rune-shape",
+ "rune-shell",
  "rune-speech",
  "rune-spell",
  "rune-split-macro",
@@ -1305,14 +1449,12 @@ dependencies = [
  "rune-svg",
  "rune-text",
  "rune-transfer",
- "rune-unix",
  "rune-vector",
+ "rune-wayland",
  "rune-wgsl",
  "rune-win32",
  "rune-window",
- "serde",
- "serde_json",
- "subsecond",
+ "rune-x11",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -1384,6 +1526,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-cpu-boot"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-image",
+ "rune-paint",
+ "rune-text",
+]
+
+[[package]]
 name = "rune-dbus"
 version = "0.0.1"
 dependencies = [
@@ -1396,6 +1550,34 @@ name = "rune-deflate"
 version = "0.1.0"
 
 [[package]]
+name = "rune-devtools"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "procwatch",
+ "rune-codecs",
+ "rune-core",
+ "rune-el",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-json",
+ "rune-media-av",
+ "rune-motion",
+ "rune-preview",
+ "rune-runtime",
+ "rune-runtime-a11y",
+ "rune-runtime-paint",
+ "rune-staging",
+ "rune-transfer",
+ "rune-unix",
+ "rune-win32",
+ "rune-window",
+ "subsecond",
+]
+
+[[package]]
 name = "rune-edit"
 version = "0.0.1"
 dependencies = [
@@ -1404,7 +1586,6 @@ dependencies = [
  "rune-json",
  "rune-text",
  "rune-text-types",
- "serde_json",
 ]
 
 [[package]]
@@ -1426,8 +1607,6 @@ dependencies = [
  "rune-text-types",
  "rune-transfer",
  "rune-vector",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1492,7 +1671,10 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-staging",
+ "rune-vk-ffi",
+ "rune-wayland",
  "rune-wgsl",
+ "rune-win-com",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -1516,6 +1698,44 @@ dependencies = [
  "rune-core",
  "rune-unicode",
  "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "rune-host"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "libc",
+ "procwatch",
+ "raw-window-handle",
+ "rune-a11y",
+ "rune-codecs",
+ "rune-core",
+ "rune-cpu-boot",
+ "rune-dbus",
+ "rune-el",
+ "rune-gpu",
+ "rune-image",
+ "rune-json",
+ "rune-media-av",
+ "rune-media-surface",
+ "rune-motion",
+ "rune-objc",
+ "rune-paint",
+ "rune-present",
+ "rune-render-core",
+ "rune-render-fx",
+ "rune-runtime",
+ "rune-staging",
+ "rune-text",
+ "rune-transfer",
+ "rune-unix",
+ "rune-wayland",
+ "rune-win32",
+ "rune-window",
+ "rune-x11",
  "web-sys",
 ]
 
@@ -1584,7 +1804,6 @@ dependencies = [
  "rune-kit-core",
  "rune-svg",
  "rune-theme-opencode",
- "serde_json",
 ]
 
 [[package]]
@@ -1604,7 +1823,6 @@ dependencies = [
  "rune-svg",
  "rune-theme-opencode",
  "rune-unicode",
- "serde_json",
  "wasm-bindgen",
  "wasmi",
  "web-sys",
@@ -1657,13 +1875,31 @@ name = "rune-markdown"
 version = "0.1.0"
 
 [[package]]
-name = "rune-media"
+name = "rune-media-av"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
  "js-sys",
  "libc",
  "rune-audio",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-media-surface",
+ "rune-objc",
+ "rune-staging",
+ "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "rune-media-surface"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "libc",
  "rune-core",
  "rune-gpu",
  "rune-image",
@@ -1802,7 +2038,7 @@ name = "rune-register"
 version = "0.1.0"
 
 [[package]]
-name = "rune-render"
+name = "rune-render-core"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
@@ -1811,7 +2047,6 @@ dependencies = [
  "rune-core",
  "rune-gpu",
  "rune-image",
- "rune-motion",
  "rune-objc",
  "rune-paint",
  "rune-present",
@@ -1821,6 +2056,25 @@ dependencies = [
  "rune-wgsl",
  "rune-win32",
  "web-sys",
+]
+
+[[package]]
+name = "rune-render-fx"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-motion",
+ "rune-objc",
+ "rune-paint",
+ "rune-present",
+ "rune-render-core",
+ "rune-staging",
+ "rune-text",
+ "rune-win32",
 ]
 
 [[package]]
@@ -1836,17 +2090,52 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-layout",
- "rune-media",
+ "rune-media-surface",
  "rune-motion",
  "rune-paint",
  "rune-present",
  "rune-preview",
- "rune-render",
+ "rune-render-core",
  "rune-spell",
  "rune-text",
  "rune-transfer",
- "serde_json",
  "subsecond",
+]
+
+[[package]]
+name = "rune-runtime-a11y"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune-a11y",
+ "rune-core",
+ "rune-el",
+ "rune-json",
+ "rune-layout",
+ "rune-motion",
+ "rune-runtime",
+ "rune-text",
+]
+
+[[package]]
+name = "rune-runtime-paint"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-edit",
+ "rune-el",
+ "rune-image",
+ "rune-layout",
+ "rune-media-surface",
+ "rune-motion",
+ "rune-paint",
+ "rune-present",
+ "rune-render-core",
+ "rune-runtime",
+ "rune-spell",
+ "rune-text",
 ]
 
 [[package]]
@@ -1858,6 +2147,32 @@ name = "rune-shape"
 version = "0.0.1"
 dependencies = [
  "rune-core",
+]
+
+[[package]]
+name = "rune-shell"
+version = "0.0.1"
+dependencies = [
+ "js-sys",
+ "libc",
+ "raw-window-handle",
+ "rune-core",
+ "rune-dbus",
+ "rune-el",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-json",
+ "rune-motion",
+ "rune-objc",
+ "rune-staging",
+ "rune-transfer",
+ "rune-wayland",
+ "rune-win32",
+ "rune-window",
+ "rune-x11",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1910,13 +2225,9 @@ dependencies = [
 name = "rune-text"
 version = "0.0.1"
 dependencies = [
- "bytemuck",
- "js-sys",
  "libc",
  "procwatch",
- "rune-brotli",
  "rune-core",
- "rune-deflate",
  "rune-font",
  "rune-image",
  "rune-json",
@@ -1926,8 +2237,49 @@ dependencies = [
  "rune-paint",
  "rune-shape",
  "rune-svg",
+ "rune-text-fonts",
+ "rune-text-raster",
  "rune-text-types",
  "rune-unicode",
+ "rune-win32",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "rune-text-fonts"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "procwatch",
+ "rune-brotli",
+ "rune-core",
+ "rune-deflate",
+ "rune-font",
+ "rune-objc",
+ "rune-text-types",
+ "rune-unicode",
+ "rune-win32",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "rune-text-raster"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "libc",
+ "procwatch",
+ "rune-core",
+ "rune-font",
+ "rune-image",
+ "rune-motion",
+ "rune-objc",
+ "rune-paint",
+ "rune-shape",
+ "rune-svg",
+ "rune-text-fonts",
+ "rune-text-types",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -1975,8 +2327,9 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-objc",
+ "rune-wayland",
  "rune-win32",
- "serde_json",
+ "rune-x11",
  "wasm-bindgen",
 ]
 
@@ -1995,6 +2348,7 @@ dependencies = [
 name = "rune-update"
 version = "0.0.1"
 dependencies = [
+ "bidiff",
  "libc",
  "rune-base64",
  "rune-core",
@@ -2007,6 +2361,7 @@ dependencies = [
  "rune-sha",
  "rune-win32",
  "rune-zstd",
+ "zstd",
 ]
 
 [[package]]
@@ -2025,12 +2380,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-vk-ffi"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "rune-wayland"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-webp"
 version = "0.1.0"
 
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
+
+[[package]]
+name = "rune-win-com"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-win32",
+]
 
 [[package]]
 name = "rune-win32"
@@ -2050,7 +2427,9 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-unix",
+ "rune-wayland",
  "rune-win32",
+ "rune-x11",
  "rune-xkb",
  "wasm-bindgen",
  "web-sys",
@@ -2064,6 +2443,13 @@ dependencies = [
  "rune-kit",
  "rune-motion",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "rune-x11"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2101,6 +2487,26 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "sacabase"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9883fc3d6ce3d78bb54d908602f8bc1f7b5f983afe601dabe083009d86267a84"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "sacapart"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35d1b03f7f300330cd30da84fea80f64c1d20558c39dc04efbcba7ce52023971"
+dependencies = [
+ "num-traits",
+ "rayon",
+ "sacabase",
+]
 
 [[package]]
 name = "self_cell"
@@ -2180,6 +2586,12 @@ dependencies = [
  "procwatch",
  "rune",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "showreel"
@@ -2593,9 +3005,9 @@ dependencies = [
 name = "web-split"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
  "rune",
  "rune-headless",
- "serde_json",
  "wasm-bindgen",
 ]
 
@@ -2730,3 +3142,31 @@ name = "zmij_ecma"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

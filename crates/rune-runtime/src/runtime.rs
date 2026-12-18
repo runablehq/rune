@@ -95,7 +95,7 @@ pub use input::arena as gesture_arena;
 pub use input::LargeContentItem;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use input::paste::MAX_PENDING_PASTES;
-pub use input::paste::PasteRequest;
+pub use input::paste::{PasteCompletion, PasteRequest};
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use input::PointerTarget;
@@ -114,13 +114,11 @@ pub use layout_seed::LayoutSeed;
 #[doc(hidden)] pub mod node_lists;
 use node_index::NodeIndex;
 #[doc(hidden)] pub mod paint;
-#[doc(hidden)] pub use paint::build::drag_preview::PreparedDragPreview;
+#[doc(hidden)] pub use paint::state::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
 #[doc(hidden)] pub use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod paint_probe;
 #[doc(hidden)] pub mod panic_recovery;
 #[doc(hidden)] pub mod pick;
 #[doc(hidden)] pub mod playground;
@@ -142,7 +140,6 @@ pub use rest::{
 #[doc(hidden)] pub use shared_state::SharedState;
 #[doc(hidden)] pub mod subtree_capture;
 #[doc(hidden)] pub mod system_settings;
-#[doc(hidden)] pub mod text_fill;
 #[doc(hidden)] pub mod tooling_hooks;
 #[doc(hidden)] pub mod turn;
 #[doc(hidden)] pub mod types;
@@ -156,10 +153,6 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod web;
-#[cfg(not(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers"))))]
-#[path = "runtime/web_stub.rs"]
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
@@ -193,7 +186,7 @@ pub use input::help_look::HelpLook;
 #[doc(hidden)] pub use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
-#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy};
+#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy, TouchPanPose};
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 use input::primary_selection;
 use input::{
@@ -216,13 +209,11 @@ use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, Reve
 use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 #[doc(hidden)] pub use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
-use paint::{
-    border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
-    raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
-    tracks as paint_tracks,
-};
-use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
-use paint::helpers::*;
+use paint::blend::glyph_or_image;
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+use paint::blend::rect_inst;
+use paint::{exit_mask, state as paint_state, tracks as paint_tracks};
+use paint::state::AnotherFrame;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 #[doc(hidden)] pub use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
@@ -283,14 +274,10 @@ use selection::{caret, click as input_click, links, text_marks};
 
 use virtual_list::{fill as virtual_fill, row_reorder};
 
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use web::a11y as web_a11y;
 #[doc(hidden)] pub use web::{export as web_export, page as web_page};
 pub use web::export::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
-#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-#[doc(hidden)] pub use web::runtime as web_runtime;
 
 #[doc(hidden)] pub use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};

@@ -102,6 +102,14 @@ unsafe extern "C-unwind" fn imp_did_finish(
     }
 }
 
+unsafe extern "C-unwind" fn imp_did_resign_active(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _n: *mut NSNotification,
+) {
+    super::quit_key::cancel_active();
+}
+
 unsafe extern "C-unwind" fn imp_will_terminate(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -189,6 +197,13 @@ impl RuneApplicationDelegate {
                             b,
                             sel!(applicationDidFinishLaunching:),
                             imp_did_finish,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
+                            ENC_VOID_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationDidResignActive:),
+                            imp_did_resign_active,
                             unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
                             ENC_VOID_1
                         );
@@ -383,6 +398,7 @@ impl RuneApplicationDelegate {
         if !self.ivars().panic_info.is_panicking() {
             self.handle_event(Event::LoopExiting);
         }
+        super::quit_key::teardown();
         self.set_is_running(false);
     }
 
@@ -502,7 +518,11 @@ impl RuneApplicationDelegate {
         self.ivars().run_loop.wakeup();
     }
 
-    fn maybe_queue_event(&self, event: Event<()>) {
+    pub(crate) fn event_handler_in_use(&self) -> bool {
+        self.ivars().event_handler.in_use()
+    }
+
+    pub(crate) fn maybe_queue_event(&self, event: Event<()>) {
         if !self.ivars().event_handler.in_use() {
             self.handle_event(event);
         } else {
@@ -511,7 +531,7 @@ impl RuneApplicationDelegate {
         }
     }
 
-    fn handle_event(&self, event: Event<()>) {
+    pub(crate) fn handle_event(&self, event: Event<()>) {
         if self.ivars().panic_info.is_panicking() {
             return;
         }
@@ -582,11 +602,10 @@ impl RuneApplicationDelegate {
 
         let now = time::now();
         self.ivars().start_time.set(Some(now));
-        let deadline = match self.control_flow() {
-            ControlFlow::Wait => None,
-            ControlFlow::Poll => Some(now),
-            ControlFlow::WaitUntil(instant) => Some(instant),
-        };
+        let has_pending_redraw = !self.exiting()
+            && !panic_info.is_panicking()
+            && !self.ivars().pending_redraw.borrow().is_empty();
+        let deadline = cleared_wake_deadline(self.control_flow(), now, has_pending_redraw);
         self.ivars().waker.borrow_mut().start_at(deadline);
     }
 }
@@ -721,6 +740,11 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
             rune_view.record_fn_flags_changed(event);
         }
 
+        // Opt-in pre-menu Command-Q interception (runs before Cmd+keyUp forwarding and NSMenu).
+        if super::quit_key::handle_send_event(mtm, app, event) {
+            return;
+        }
+
         // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.
         if event.event_type() == NSEventType::SystemDefined
             && let Some(key_window) = app.key_window()
@@ -820,6 +844,28 @@ fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEve
             });
         }
         _ => {}
+    }
+}
+
+/// Computes the `EventLoopWaker` deadline at the end of a `kCFRunLoopBeforeWaiting` turn.
+///
+/// When a redraw was queued after `pending_redraw` was drained (for example during
+/// `Event::AboutToWait` or `WindowEvent::RedrawRequested`), `CFRunLoopWakeUp` alone is a no-op
+/// because Core Foundation has not marked the run loop sleeping yet; arming the timer for `now`
+/// ensures the loop wakes immediately on the next turn instead of sleeping in `mach_msg`.
+#[inline]
+pub(crate) fn cleared_wake_deadline(
+    control_flow: ControlFlow,
+    now: Instant,
+    has_pending_redraw: bool,
+) -> Option<Instant> {
+    if has_pending_redraw {
+        return Some(now);
+    }
+    match control_flow {
+        ControlFlow::Wait => None,
+        ControlFlow::Poll => Some(now),
+        ControlFlow::WaitUntil(instant) => Some(instant),
     }
 }
 

@@ -16,7 +16,7 @@ use map::{code_span_content_range, map_code_span};
 use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
-pub(super) use builder::{MAX_TABLE_COLUMNS, build_deep_tail, line_indent_cols};
+pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;
@@ -31,7 +31,14 @@ const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
 
 #[inline]
 pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
-    Parser::new_ext_with_max_block_depth(src, opts, PARSER_MAX_BLOCK_DEPTH)
+    // `Table` tracks column count via `align`/`head` and omits absent trailing cells, so skipping
+    // synthetic trailing `TableCell` padding avoids `O(rows * cols)` event amplification on sparse
+    // wide tables while preserving interior empty cells.
+    Parser::new_ext_with_max_block_depth(
+        src,
+        opts | Options::NO_TABLE_CELL_PADDING,
+        PARSER_MAX_BLOCK_DEPTH,
+    )
 }
 
 /// What the source ends inside, from the last block-level start the walk met.
@@ -253,7 +260,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         if starts_block && b.stack.len() == 1 && b.code.is_none() {
             b.past_bound_items = 0;
             b.flush_inline();
-            let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let at = src[..range.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
             b.root_start = at;
             let hold_cut = math.holds_cut(at);
             top_list_cut = None;
@@ -344,7 +351,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
+        if b.code.is_none() && math.claim(&mut b, src, parse_src, &ev, &range) {
             continue;
         }
         match ev {

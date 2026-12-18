@@ -113,7 +113,7 @@ export const principles: Entry[] = [
     ),
     spec: [{ label: "Render", values: [<code>--snap out.png --at 0.25</code>], mono: true }],
     code: [
-      at("crates/rune/src/tooling.rs", "--snap, --scene, --script, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--snap, --scene, --script, --trace"),
     ],
   },
   {
@@ -157,7 +157,7 @@ export const principles: Entry[] = [
     ),
     code: [
       at("crates/rune-motion/src/trace.rs", "motion traces"),
-      at("crates/rune/src/tooling.rs", "--tree, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--tree, --trace"),
     ],
   },
   {
@@ -183,7 +183,7 @@ export const principles: Entry[] = [
         mono: true,
       },
     ],
-    code: [at("crates/rune/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
+    code: [at("crates/rune-devtools/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
   },
   {
     slug: "budgets",
@@ -334,7 +334,7 @@ export const layers: Entry[] = [
       { label: "Not", values: ["Skia, compute Vello, hand-written Vulkan/D3D12"] },
     ],
     code: [
-      at("crates/rune/src/render.rs"),
+      at("crates/rune-host/src/render.rs"),
       at("crates/rune/src/shaders/shader.wgsl", "one uber-quad pipeline"),
       at("crates/rune-shape/src/lib.rs", "strokes and fills"),
     ],
@@ -354,10 +354,10 @@ export const layers: Entry[] = [
       { label: "Not", values: ["SDL3, another UI framework"] },
     ],
     code: [
-      at("crates/rune/src/window/mod.rs", "window host"),
-      at("crates/rune/src/platform/macos.rs"),
-      at("crates/rune/src/platform/win32.rs", "overlays"),
-      at("crates/rune/src/platform/layer_shell.rs", "Wayland overlays"),
+      at("crates/rune-host/src/window/mod.rs", "window host"),
+      at("crates/rune-host/src/platform/macos.rs"),
+      at("crates/rune-host/src/platform/win32.rs", "overlays"),
+      at("crates/rune-host/src/platform/layer_shell.rs", "Wayland overlays"),
       at("crates/rune/src/a11y/mod.rs", "UI Automation, NSAccessibility and AT-SPI adapters"),
     ],
   },
@@ -386,7 +386,7 @@ export const layers: Entry[] = [
       </p>
     ),
     code: [
-      at("crates/rune/src/tooling.rs", "scenes and flags"),
+      at("crates/rune-devtools/src/tooling.rs", "scenes and flags"),
       at("crates/rune-motion/src/trace.rs", "motion traces"),
     ],
   },
@@ -402,7 +402,7 @@ export const layers: Entry[] = [
         timed steps running on the logical clock, the same every time.
       </p>
     ),
-    code: [at("crates/rune/src/playground.rs", "stories, triggers and replay")],
+    code: [at("crates/rune-devtools/src/playground.rs", "stories, triggers and replay")],
   },
 ]
 

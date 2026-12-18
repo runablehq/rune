@@ -2,15 +2,22 @@
 //!
 //! Registers lazy `fn()` bootstrap pointers (rather than eagerly populating every hook table) so
 //! apps without share sheets or CPU subtree captures keep dead-stripping intact under Thin LTO.
-//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` and all `App` / shell
-//! entry points) and from a pre-main native constructor so standalone `rune::Runtime::new` calls
-//! (including unit/integration tests and downstream callers) observe host hooks automatically.
+//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` via `App`,
+//! `platform::web::ensure_target_host_hooks`, and all shell entry points) and from a pre-main
+//! native constructor so standalone `rune::Runtime::new` calls (including unit/integration tests
+//! and downstream callers) observe host hooks automatically. On `wasm32` (where `wasm-ld` has no
+//! `.init_array` auto-constructor), standalone callers constructing `rune::Runtime::new` directly
+//! without `App` or `platform::web` must call `rune::ensure_el_hooks()` first (matching the
+//! `#9032` `HOST_HOOKS` contract so `rune::Runtime<S>` stays type-identical to
+//! `rune_runtime::Runtime<S>`).
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
 use std::cell::RefCell;
 
 use rune_core::system_prefs::SystemScrollBars;
+#[cfg(feature = "media")]
+use rune_runtime::runtime::host_hooks::MediaHeadlessHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use rune_runtime::runtime::host_hooks::ShareHostHooks;
 use rune_runtime::runtime::host_hooks::{
@@ -150,6 +157,8 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         web_push_url_resolved: crate::platform::web::push_url_resolved,
         #[cfg(target_arch = "wasm32")]
         web_replace_url_resolved: crate::platform::web::replace_url_resolved,
+        #[cfg(target_arch = "wasm32")]
+        web_history_back: crate::platform::web::history_back,
 
         ensure_el_hooks: crate::ensure_el_hooks,
         clipboard_flush_memory: crate::clipboard::flush_memory,
@@ -172,6 +181,8 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(feature = "desktop-shell")]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
+        #[cfg(feature = "desktop-shell")]
+        trash_paths_native: crate::open_path::dispatch_trash_paths_native,
     })
 }
 
@@ -233,6 +244,29 @@ pub(crate) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
     })
 }
 
+#[cfg(feature = "media")]
+fn media_headless_reset() {
+    crate::recorder::headless_reset();
+    crate::video::headless_reset();
+}
+
+#[cfg(feature = "media")]
+fn media_headless_frame(clock: f64) {
+    crate::video::headless_frame(clock);
+    // Fake recorders publish this frame's level to bound meters, drawn this frame.
+    crate::recorder::headless_frame(clock);
+}
+
+#[cfg(feature = "media")]
+#[cold]
+#[inline(never)]
+pub(crate) fn ensure_media_headless() -> &'static MediaHeadlessHooks {
+    rune_runtime::runtime::host_hooks::register_media_headless(MediaHeadlessHooks {
+        headless_reset: media_headless_reset,
+        headless_frame: media_headless_frame,
+    })
+}
+
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
@@ -273,6 +307,69 @@ fn ensure_mobile_inspect_hooks() {
 pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
+    // Publish companion bootstrap pointers before primary app/window bootstraps.
+    crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        feature = "desktop-shell",
+    ))]
+    crate::platform::wayland::popup::register_bootstrap(
+        crate::popup::wayland::wire::ensure_event_hooks,
+    );
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::web::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "android")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::android::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "ios")]
+    crate::platform::target_hooks::register_ios_run(crate::platform::ios::run);
+    #[cfg(target_os = "ios")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::ios::ensure_target_host_hooks,
+    );
+    crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::shell_hooks::register_clipboard_watch_bootstrap(
+        crate::clipboard::watch::register_clipboard_watch,
+    );
+    crate::app::shell_hooks::register_native_menu_bootstrap(
+        crate::native_menu::register_native_menu,
+    );
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        crate::window::shell_hooks::register_bootstrap(
+            crate::open_url::instance::ensure_window_shell_hooks,
+        );
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        crate::window::shell_hooks::register_windows_material_bootstrap(
+            crate::system_material::windows::ensure_windows_material_hooks,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_bootstrap(
+            crate::file_dialog::Presenter::register_host,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_bootstrap(
+            crate::popup_menu::register_popup_menu,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_clipboard_bootstrap(
+            crate::clipboard::register_clipboard,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_drag_out_bootstrap(
+            crate::drag_out::register_drag_out,
+        );
+        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+        {
+            crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_window_focus(
+                crate::file_dialog::window_focus,
+            );
+            crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_window_hidden(
+                crate::file_dialog::window_hidden,
+            );
+        }
+    }
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
     #[cfg(all(
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
@@ -285,11 +382,18 @@ pub(crate) fn register_bootstraps() {
         ),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
+    #[cfg(any(feature = "layer-effects", test))]
+    rune_render_fx::register_fx_bootstrap();
+    rune_runtime_paint::register_paint_hooks();
+    rune_runtime_a11y::register_a11y_hooks();
+    rune_runtime_a11y::register_web_hooks();
     host_hooks::register_platform_bootstrap(ensure_platform);
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     host_hooks::register_share_host_bootstrap(ensure_share_host);
     host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
+    #[cfg(feature = "media")]
+    host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
     #[cfg(any(

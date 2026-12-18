@@ -345,6 +345,12 @@ impl El {
     }
 
     #[inline(never)]
+    fn set_on_scroll_offset_tx_inner(mut self, f: crate::el::ScrollOffsetTxFn) -> Self {
+        self.handlers.on_scroll_offset_tx = Some(f);
+        self
+    }
+
+    #[inline(never)]
     fn chain_scroll_offset_inner(mut self, next: crate::el::ScrollOffsetFn) -> Self {
         let h = &mut *self.handlers;
         h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
@@ -684,6 +690,20 @@ impl El {
     /// ```
     pub fn drawn_rect_into(mut self, rect: &crate::Live<[f32; 4]>) -> Self {
         self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = None;
+        self
+    }
+    /// Like [`Self::drawn_rect_into`], also writing the element's pre-scale local layout width
+    /// (in layout points) into `layout_width` on every painted frame with no handler or view commit,
+    /// so callers can compute the element's own transform scale (`drawn_w / layout_w`).
+    #[doc(hidden)]
+    pub fn drawn_rect_and_layout_width_into(
+        mut self,
+        rect: &crate::Live<[f32; 4]>,
+        layout_width: &crate::Live<f32>,
+    ) -> Self {
+        self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = Some(layout_width.clone());
         self
     }
     /// Writes the trailing visual caret rect `[x, y, w, h]` in window points of the last
@@ -728,6 +748,33 @@ impl El {
     /// installed observer first and `f` second.
     pub fn chain_scroll_offset(self, f: impl Fn(ScrollPos) + 'static) -> Self {
         self.chain_scroll_offset_inner(Rc::new(f))
+    }
+
+    /// Stateful counterpart to [`El::on_scroll_offset`]: called with `&mut S`, the viewport's
+    /// [`ScrollPos`], and a [`Tx`] once after initial layout and whenever scroll offset, range,
+    /// viewport/drawn size, or writing direction changes.
+    ///
+    /// Coexists with [`El::on_scroll_offset`] on the same viewport and runs in the stateful
+    /// scroll-report phase. State mutations commit unless the handler calls [`Tx::live_only`]
+    /// (which skips view commits while keeping [`Live`](crate::Live) and transaction requests).
+    pub fn on_scroll_offset_state<S: 'static>(
+        self,
+        f: impl Fn(&mut S, ScrollPos, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_scroll_offset_tx_inner(Rc::new(move |s, pos, tx| f(downcast::<S>(s), pos, tx)))
+    }
+
+    /// Like [`El::on_scroll_offset_state`], delivering the active state via [`StateAccess`] so
+    /// non-generic component builders can observe scroll offsets without naming `S`.
+    ///
+    /// Call [`Tx::live_only`] when updating only [`Live`](crate::Live) values or bookkeeping.
+    pub fn on_scroll_offset_handler(
+        self,
+        f: impl Fn(StateAccess<'_>, ScrollPos, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_scroll_offset_tx_inner(Rc::new(move |s, pos, tx| {
+            f(StateAccess::new(s), pos, tx)
+        }))
     }
 }
 

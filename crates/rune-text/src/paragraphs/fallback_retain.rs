@@ -33,7 +33,7 @@ pub(super) struct PrimaryFace {
 
 /// Resolves `PrimaryFace` before shaping a plain-block paragraph layout.
 pub(super) fn resolve_layout_primary_face(ts: &mut TextSystem, no_pills_or_blocks: bool, style: TextStyle) -> Option<PrimaryFace> {
-    if !no_pills_or_blocks || !ts.script_fallbacks.is_empty() || ts.has_measurer() {
+    if !no_pills_or_blocks || !ts.font_state.script_fallbacks.is_empty() || ts.has_measurer() {
         return None;
     }
     if ts.needs_system_mono(style.family, false) { ts.system_mono(); }
@@ -79,7 +79,7 @@ pub(super) fn resolve_stable_primary_face(
     weight: f32,
     italic: bool,
 ) -> Option<PrimaryFace> {
-    let system = ts.system_mono.as_deref().unwrap_or_default();
+    let system = ts.font_state.system_mono.as_deref().unwrap_or_default();
     let candidates: Vec<FontFamilyName<'_>> = match family {
         Family::Sans => family_list(&ts.sans, system, &ts.sans),
         Family::Mono => family_list(&ts.mono, system, &ts.sans),
@@ -91,8 +91,8 @@ pub(super) fn resolve_stable_primary_face(
         match cand {
             FontFamilyName::Generic(_) => return None,
             FontFamilyName::Named(name) => {
-                if let Some(id) = ts.family_aliases.resolve_id(&ts.fonts, &name)
-                    && ts.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
+                if let Some(id) = ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, &name)
+                    && ts.font_state.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
                 {
                     first_id = Some(id);
                     break;
@@ -103,8 +103,8 @@ pub(super) fn resolve_stable_primary_face(
     let id = first_id?;
     let mut query_weight = weight;
     if cfg!(target_os = "windows")
-        && ts.font_files.family_ids().contains(&id)
-        && let Some(fam) = ts.fonts.family(id)
+        && ts.font_state.font_files.family_ids().contains(&id)
+        && let Some(fam) = ts.font_state.fonts.family(id)
         && !fam.fonts().iter().any(|f| f.has_weight_axis())
     {
         use crate::fonts::locale::{FontStyle as RuneStyle, FontWidth as RuneWidth};
@@ -133,7 +133,7 @@ pub(super) fn resolve_stable_primary_face(
         if italic { RuneStyle::Italic } else { RuneStyle::Normal },
         RuneWeight::new(query_weight),
     );
-    match ts.fonts.for_each_matching_face(id, attrs, |face| {
+    match ts.font_state.fonts.for_each_matching_face(id, attrs, |face| {
         let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
             return std::ops::ControlFlow::Continue(());
         };
@@ -263,7 +263,7 @@ impl TextSystem {
     /// parity at the current `shaped_epoch`.
     fn verify_doc_invariants(&mut self, p: &ParagraphLayout, spec: &TextInput<'_>, scale: f32, expected: PrimaryFace) -> bool {
         if self.has_measurer()
-            || !self.script_fallbacks.is_empty()
+            || !self.font_state.script_fallbacks.is_empty()
             || resolve_stable_primary_face(self, spec.style.family, spec.style.weight, spec.style.italic) != Some(expected)
         {
             return false;
@@ -535,6 +535,7 @@ impl TextSystem {
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
                     dir: para_dir, language: spec.language,
+                    redacted: spec.redacted,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
                 self.reshape_dirty_para(pl, i, &para_in, scale, max_width, align, a == b, line, primary, spans_vec.is_empty());
@@ -569,6 +570,9 @@ impl TextSystem {
         let clean = is_paragraph_base_clean(&new_layout, para_in.content, primary, no_spans);
         let paras = Rc::make_mut(&mut pl.paragraphs);
         let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
+        if para_in.redacted {
+            old_layout.redacted.set(true);
+        }
         self.layouts.recycle_owned_layout(old_layout);
         let p = &mut paras[i];
         (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
@@ -578,7 +582,7 @@ impl TextSystem {
 
     fn reflow_after_dirty<'a>(&mut self, pl: &mut ParagraphLayout, first: usize, primary: PrimaryFace, hanging_indent: HangingIndent, style: TextStyle, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, align: Alignment, slice: impl Fn(usize, usize) -> Cow<'a, str>) {
         let (line, waiting_line_h) = (style.line_px() * scale, pl.lazy.as_deref().map(|l| l.ascii.height));
-        let advance_y = |acc: f64, p: &Paragraph| if p.is_shaped() { acc + f64::from(p.height) } else if let Some(lh) = waiting_line_h { lazy::advance_waiting_y(acc, p.lines, lh) } else { acc + f64::from(p.height) };
+        let advance_y = |acc: f64, p: &Paragraph| lazy::advance_paragraph_y(acc, p, waiting_line_h);
         let mut y = if first == 0 { 0.0f64 } else if pl.keyed.as_ref().is_some_and(|k| k.exact_int_y) { f64::from(pl.paragraph(first).expect("first < len").y) } else { pl.paragraphs[..first].iter().fold(0.0f64, advance_y) };
         let mut line_offset = if first == 0 { 0u32 } else { let prev_p = pl.paragraph(first - 1).expect("first > 0"); prev_p.line_offset.saturating_add(flow::para_visual_lines(prev_p.raw).min(u32::MAX as usize) as u32) };
         for p in &mut Rc::make_mut(&mut pl.paragraphs)[first..] {
@@ -600,7 +604,7 @@ impl TextSystem {
             y = advance_y(y, p);
         }
         let ((width_top2, full_width_top2), total_h) = (types::Top2Width::scan_paragraphs(&pl.paragraphs), y as f32);
-        let exact_int_y = total_h < 16_777_216.0 && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0) && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0);
+        let exact_int_y = total_h < 16_777_216.0 && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0) && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0 && (!p.is_shaped() || p.height.to_bits() != p.layout.height.to_bits() || p.layout.exact_height().fract() == 0.0));
         let next_unclean = pl.paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count().min(u32::MAX as usize) as u32;
         let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
         (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);
@@ -624,7 +628,7 @@ impl TextSystem {
                 if crate::is_hidden_size(gr.run().font_size()) { continue; }
                 saw_run = true;
                 let bid = gr.run().font().blob.id();
-                let boot = self.fallbacks.own_families.iter().any(|&id| !sys_fams.contains(&id) && self.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == bid)));
+                let boot = self.font_state.fallbacks.own_families.iter().any(|&id| !sys_fams.contains(&id) && self.font_state.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == bid)));
                 if !boot || gr.glyphs().any(|g| g.id == 0) { return false; }
             }
         }
@@ -641,14 +645,14 @@ impl TextSystem {
         let Some(lz) = laid.lazy.clone() else { return (false, false) };
         if laid.scale.to_bits() != lz.scale.to_bits() { return (false, false); }
         let check_dir = if lz.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(lz.start_flow) };
-        let check_spec = TextInput { wrap_anywhere: lz.wrap_anywhere, element_features: &lz.element_features, mono_tab_columns: lz.mono_tab_columns, dir: check_dir, ..TextInput::plain("", &[], lz.style) };
+        let check_spec = TextInput { wrap_anywhere: lz.wrap_anywhere, element_features: &lz.element_features, mono_tab_columns: lz.mono_tab_columns, dir: check_dir, redacted: lz.redacted, ..TextInput::plain("", &[], lz.style) };
         let primary = match verified_primary {
             Some(pf) => pf,
             None => match self.can_retain_across_fallback(laid, &check_spec, lz.scale) { Some(pf) => pf, None => return (false, false) },
         };
         let (mut dirty_indices, mut poison_indices) = (Vec::new(), Vec::new());
         if laid.keyed.as_ref().map_or(u32::MAX, |k| k.unclean_shaped) > 0 {
-            let (sys_fams, mut cur) = (self.font_files.family_ids(), laid.shift_cursor_at(0));
+            let (sys_fams, mut cur) = (self.font_state.font_files.family_ids(), laid.shift_cursor_at(0));
             for (i, p) in laid.paragraphs.iter().enumerate() {
                 if !p.is_shaped() || p.is_base_clean() { continue; }
                 let (a, b) = p.byte_range_shifted(cur.delta_at(i));

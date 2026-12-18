@@ -418,7 +418,7 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn top_page(&self) -> Option<&dyn AndroidPage> {
+    pub(super) fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
         self.slots.get(slot)?.as_deref()
     }
@@ -664,6 +664,15 @@ impl PageStack {
         if let Some(page) = self.top_page_mut() {
             page.handle_release();
         }
+    }
+
+    /// Delivers a same-kind network path transition to every initialized page.
+    #[cfg(target_os = "android")]
+    pub(crate) fn notify_network_path_change(&mut self) {
+        for page in self.slots.iter_mut().flatten() {
+            page.notify_network_path_change();
+        }
+        _ = self.pump();
     }
 
     /// Delivers a system wall-clock or time-zone change notification to every initialized page.

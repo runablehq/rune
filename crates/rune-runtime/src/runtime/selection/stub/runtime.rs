@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use rune_el::runtime::text_selection::LazyVirtualSelection;
 use rune_el::runtime::toolbar::OnPress;
+use rune_el::runtime::touch_ui::TouchSelectionKind;
 
 use self::selectable::caret_browse::TabFilterCtx;
 use self::selectable::edge_scroll::EdgeLaid;
@@ -37,7 +38,7 @@ use crate::runtime::capture::SecondaryLink;
 use crate::runtime::input::focus::FocusKeyOutcome;
 use crate::runtime::key_index::KeyIndex;
 use crate::runtime::layout_read::{FieldSelection, SelectedRange};
-use crate::runtime::paint_content::LeafBox;
+use crate::runtime::paint::state::LeafBox;
 use crate::runtime::{
     AppDriver, ElementInfo, Node, PointerEvent, RuntimeCore, ScrollReveal, ViewDriver,
 };
@@ -229,6 +230,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn can_select_all_text(&self) -> bool = false;
         #[doc(hidden)] pub fn caret_blink_alpha(&mut self, _t: CaretFingerprint, _a: bool, _p: Option<std::time::Duration>) -> f32 = 1.0;
         #[doc(hidden)] pub fn caret_blink_eligible(&self) -> bool = false;
+        #[doc(hidden)] pub fn caret_browse_caret_visible(&self, _host: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, _i: usize) -> Option<(usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in(&self, _nodes: &[Node]) -> Option<(usize, usize, Affinity)> = None;
@@ -323,6 +325,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn text_selection(&self) -> Option<(&str, Range<usize>)> = None;
         #[doc(hidden)] pub fn touch_handle_drag(&mut self, _a: &mut dyn AppDriver, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn touch_handle_grab(&mut self, _h: Handle, _x: f32, _y: f32) -> bool = false;
+        #[doc(hidden)] pub fn touch_selection_handles(&self) -> Option<TouchSelectionSnapshot> = None;
+        #[doc(hidden)] pub fn touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> = None;
         #[doc(hidden)] pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn touch_selection_snapshot_in(&self, _n: &[Node], _r: Option<&[SelectedRange]>) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn try_virtual_document_copy(&self) -> Option<String> = None;

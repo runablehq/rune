@@ -222,7 +222,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     large_line_item_lens: &mut Vec<(u32, u32)>,
     out_width: &mut f32,
     out_full_width: &mut f32,
-    out_height: &mut f32,
+    out_height: &mut f64,
     mut constraint_for: Option<F>,
 ) {
     let fit_plan = params.total_fit.as_ref().map(|(text, cfg)| {
@@ -248,6 +248,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
         line_extras,
         large_line_item_lens,
         line_y: params.y_frac,
+        height_f64: 0.0,
         gap_cursor: 0,
         line_gaps: params.line_gaps,
         isolate_cursor: align::IsolateCursor::default(),
@@ -438,6 +439,88 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                 let run = &shaped.runs[ri as usize];
                 if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
                 let mut broke = false;
+                if !run.has_multi_span()
+                    && shaped.cluster_style_indices.is_empty()
+                    && shaped.ligature_advances.is_empty()
+                    && lc.char_cap.is_none()
+                    && !keep_prev.enabled
+                    && !keep_prev.has_zero_keep_prev
+                    && !has_zero_keep_next
+                {
+                    let style_idx = shaped.run_style_indices.get(ri as usize).copied().unwrap_or(0);
+                    let text_wrap = shaped.span_text_wrap(style_idx);
+                    let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
+                    let run_end = run.cluster_end as usize;
+                    let clusters = &shaped.clusters[..run_end];
+                    let mut ci = cur.cluster_idx as usize;
+                    while ci < run_end {
+                        let c = clusters[ci];
+                        if c.is_ligature_cont() || (ci + 1 < run_end && clusters[ci + 1].is_ligature_cont()) {
+                            cur.cluster_idx = ci as u32;
+                            break;
+                        }
+                        let ws = c.whitespace();
+                        let prev_wrap = cur.text_wrap();
+                        cur.set_text_wrap(text_wrap);
+                        if ws == Whitespace::Newline {
+                            cur.add_span_box(shaped, style_idx);
+                            cur.flags |= BC_HAS_CONTENT;
+                            cur.cluster_idx = (ci + 1) as u32;
+                            if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
+                            sink.commit(
+                                &mut cur, &mut start_item, &mut start_cluster,
+                                BreakReason::Explicit, lc.line_x, lc.break_max, lc.indent,
+                                lc.align_width, scratch,
+                            );
+                            soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0; line_chars = 0;
+                            lc = constraints(para_idx, line_in_para);
+                            avail = lc.break_max - lc.indent;
+                            broke = true; break;
+                        }
+                        if !cur.no_break_after() && prev_wrap && cur.x != 0.0 {
+                            if c.is_soft_wrap_before() {
+                                cur.cluster_idx = ci as u32;
+                                soft_break = Some(cur);
+                            } else if overflow_wrap {
+                                cur.cluster_idx = ci as u32;
+                                emerg_break = Some(cur);
+                            }
+                        }
+                        let next_x = cur.x + c.advance;
+                        let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
+                        if next_x <= avail || hangs_full || (soft_break.is_none() && emerg_break.is_none()) {
+                            cur.x = next_x;
+                            cur.flags |= BC_HAS_CONTENT;
+                            if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
+                            if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
+                            if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
+                            ci += 1;
+                        } else {
+                            let (prev, reason) = if let Some(p) = soft_break.take() {
+                                emerg_break = None;
+                                (p, BreakReason::Regular)
+                            } else {
+                                (emerg_break.take().expect("checked Some"), BreakReason::Emergency)
+                            };
+                            cur = prev;
+                            sink.commit(
+                                &mut cur, &mut start_item, &mut start_cluster,
+                                reason, lc.line_x, lc.break_max, lc.indent,
+                                lc.align_width, scratch,
+                            );
+                            line_in_para += 1; line_chars = 0;
+                            lc = constraints(para_idx, line_in_para);
+                            avail = lc.break_max - lc.indent;
+                            broke = true; break;
+                        }
+                    }
+                    if broke { continue; }
+                    if ci >= run_end {
+                        cur.cluster_idx = ci as u32;
+                        cur.item_idx += 1;
+                        continue;
+                    }
+                }
                 while cur.cluster_idx < run.cluster_end {
                     let ci = cur.cluster_idx as usize;
                     let mut atom_end = ci + 1;
@@ -574,13 +657,14 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     );
     *out_width = width;
     *out_full_width = full_width;
-    *out_height = if sink.lines.is_empty() { 0.0 } else { (sink.line_y - params.y_frac) as f32 };
+    *out_height = if sink.lines.is_empty() { 0.0 } else { sink.height_f64 };
 }
 
 /// Output of [`break_range_until_converged`].
 pub(super) struct IncrementalRangeResult {
     pub(super) converged_old_tail: Option<usize>,
     pub(super) end_y: f64,
+    pub(super) end_height_f64: f64,
 }
 
 /// Breaks greedy single-paragraph lines starting at `(start_item, start_cluster)` and stops as
@@ -682,7 +766,7 @@ pub(super) fn break_range_until_converged(
                 sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, 0.0, max_w, line_indent, None, scratch);
                 line_in_para += 1;
                 if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
-                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y, end_height_f64: sink.height_f64 });
                 }
                 line_indent = indent_for(line_in_para); avail = max_w - line_indent;
                 broke = true; break;
@@ -691,7 +775,7 @@ pub(super) fn break_range_until_converged(
                 sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, 0.0, max_w, line_indent, None, scratch);
                 line_in_para += 1;
                 if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
-                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y, end_height_f64: sink.height_f64 });
                 }
                 line_indent = indent_for(line_in_para); avail = max_w - line_indent;
                 broke = true; break;
@@ -709,5 +793,5 @@ pub(super) fn break_range_until_converged(
     if cur.has_content() || sink.lines.is_empty() {
         sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, 0.0, max_w, line_indent, None, scratch);
     }
-    Some(IncrementalRangeResult { converged_old_tail: None, end_y: sink.line_y })
+    Some(IncrementalRangeResult { converged_old_tail: None, end_y: sink.line_y, end_height_f64: sink.height_f64 })
 }

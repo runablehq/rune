@@ -225,6 +225,9 @@ macro_rules! common_field_setters {
             /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this field
             /// ([`El::smart_dashes`](rune::El::smart_dashes)).
             [vis] smart_dashes(on: bool);
+            /// Enable or disable automatic double-space period substitution (`"  "` -> `". "`) on
+            /// this field ([`El::smart_period`](rune::El::smart_period)).
+            [vis] smart_period(on: bool);
             /// Enable or disable system Text Replacement on this field
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);
@@ -280,6 +283,14 @@ macro_rules! common_field_setters {
         )]
         pub fn read_only(mut self, read_only: bool) -> Self {
             self.read_only = read_only;
+            self
+        }
+        /// Opt into coalescing consecutive same-frame plain text edits when this field's binding
+        /// and edit policy stay stable without callbacks ([`El::coalesce_edits`](rune::El::coalesce_edits)).
+        /// May borrow `on_edit` once across a contiguous plain-text burst (so `on_edit` must stay a
+        /// side-effect-free accessor). Off by default (`false`).
+        pub fn coalesce_edits(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.coalesce_edits(on));
             self
         }
         crate::controls::state_setters!();

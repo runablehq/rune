@@ -3,7 +3,7 @@
 Rune's core crate: views, layout, animation, GPU rendering, text, native platform bridges, and
 headless agent tooling. Apps depend on `rune` alone; it re-exports the public APIs of the
 foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-image`, `rune-text`,
-`rune-edit`, `rune-spell`, `rune-media`).
+`rune-edit`, `rune-spell`, `rune-media-surface`, `rune-media-av`).
 
 - **How it works internally:** [`ARCHITECTURE.md`](../../ARCHITECTURE.md) (crate layering,
   single-thread frame pipeline, `RuntimeCore` state ownership, hosts, and shader variants).
@@ -351,7 +351,7 @@ consumes them:
   an Apple `CAMetalLayer` on macOS and iOS.
 - **Images, video, and audio:** `Pixels` updates dynamic RGBA buffers without re-running `view`;
   `NativeSurface` imports zero-copy GPU video frames (macOS `IOSurface` via `CVMetalTextureCache`,
-  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`); `rune-media` provides
+  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`, via `rune-media-surface`); `rune-media-av` provides
   `Player`, `Thumbnails`, `Recorder`, and `AudioOutput`.
 
 ## Accessibility
@@ -385,7 +385,8 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 - **CPU-first startup (`CpuFirst`):** on Windows, Linux, and full-window web pages, opaque windows
   paint frame 1 immediately on `CpuPainter` / 2D canvas and hand over to the GPU in the background
   (`CpuFirst::Auto`, overridable via `RUNE_CPU_FIRST`), staying on `CpuPainter` at idle when only
-  software adapters (WARP, lavapipe) exist.
+  software adapters (WARP, lavapipe) exist (requires the default-on `cpu-boot` feature when using
+  `default-features = false`).
 - **Defer non-visual startup to `on_ready`:** network, indexing, tray icons, and secondary windows
   belong in `App::on_ready`, which runs after frame 1. Land post-launch state within the first
   second via `tx.instant()` so startup stays still and holds at most two drawables.

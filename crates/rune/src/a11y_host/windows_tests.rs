@@ -353,9 +353,10 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
 #[test]
 fn rune_a11y_windows_exposes_table_headers() {
     let node_rs = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let patterns_rs = include_str!("../../../rune-a11y/src/windows/patterns.rs").replace("\r\n", "\n");
     let table_rs = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
     let util_rs = include_str!("../../../rune-a11y/src/windows/util.rs").replace("\r\n", "\n");
-    let combined = format!("{node_rs}\n{table_rs}\n{util_rs}");
+    let combined = format!("{node_rs}\n{patterns_rs}\n{table_rs}\n{util_rs}");
 
     for needle in [
         "ITableItemProvider",
@@ -363,12 +364,13 @@ fn rune_a11y_windows_exposes_table_headers() {
         "UIA_TableItemPatternId",
         "UIA_TablePatternId",
         "UIA_TableRowOrColumnMajorPropertyId",
-        "fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY>",
+        "GetRowHeaderItems: table_item_get_row_header_items,",
+        "GetColumnHeaderItems: table_item_get_column_header_items,",
+        "GetRowHeaders: table_get_row_headers,",
+        "GetColumnHeaders: table_get_column_headers,",
         "RowOrColumnMajor_RowMajor",
-        "impl From<RowOrColumnMajor> for Variant",
+        "RowOrColumnMajor: table_row_or_column_major,",
+        "prop_getter!(table_row_or_column_major, 17, UIA_TablePatternId, table_row_or_column_major, RowOrColumnMajor);",
     ] {
         assert!(
             combined.contains(needle),
@@ -472,9 +474,9 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "GetModuleHandleW",
         "GetProcAddress",
         "fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing>",
-        "fn notification_display_string(wide: &[u16]) -> Option<BSTR>",
-        "fn notification_activity_id(node_id: NodeId) -> BSTR",
-        "fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void",
+        "fn notification_display_string(wide: &[u16]) -> Option<BStr>",
+        "fn notification_activity_id(node_id: NodeId) -> BStr",
+        "fn bstr_abi(value: &BStr) -> *mut core::ffi::c_void",
         "fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn>",
         "fn raise_notification_with(",
         "QueuedEvent::Notification {",
@@ -489,8 +491,8 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "pub(crate) fn as_slice(&self) -> &[u16]",
         "pub(crate) fn trim_notification_wide(wide: &[u16]) -> &[u16]",
         "Notification {",
-        "display_string: BSTR,",
-        "activity_id: BSTR,",
+        "display_string: BStr,",
+        "activity_id: BStr,",
     ] {
         assert!(
             util_rs.contains(needle),
@@ -654,7 +656,7 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     assert!(!shared.state.borrow().adapter.is_active());
     assert_eq!(shared.state.borrow().idle_probe, IdleProbe::Inactive);
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 2. Non-minimized bare root-only probe (!has_tree_traversed) arms at +2 s and deactivates at +2 s
     //    even with clients_listening = true (refcount == 1), dropping A11yTree.
@@ -675,7 +677,7 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     ));
     assert!(!shared.state.borrow().adapter.is_active());
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 3. Traversed AT client (has_tree_traversed == true) keeps full 10 s grace + clients_listening
     //    protection across +15 s, then releases cleanly once no client listens.
@@ -708,11 +710,11 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
         })
     }, &sample, drop));
     assert!(disconnected_unlocked && !shared.state.borrow().adapter.is_active());
-    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y().is_none());
+    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y_slot().is_none());
 
     // 4. Subsequent activation restores tree and host focus cleanly.
     let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
-    assert!(shared.state.borrow().adapter.is_active() && rt.core().host.a11y().is_some());
+    assert!(shared.state.borrow().adapter.is_active() && rt.core().host.a11y_slot().is_some());
     assert!(adapter_is_host_focused(&shared));
 }
 

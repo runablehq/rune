@@ -43,7 +43,7 @@ impl RunLayout {
             for item in line.items() {
                 let PositionedItem::GlyphRun(glyph_run) = item else { continue };
                 let mut coords = Vec::new();
-                let face = Face::of(&glyph_run, &mut coords);
+                let face = crate::atlas::glyph_emit::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
                 faces.push(RunFace { face, coords });
                 let face = faces.len() as u16 - 1;
@@ -100,7 +100,7 @@ impl TextSystem {
     /// `run` shaped as one line in `style`, cached as [`Self::end_commit`] keeps layouts.
     pub fn run_layout(&mut self, run: &Run, style: TextStyle, scale: f32) -> Rc<RunLayout> {
         self.follow_family_features();
-        let key = hash::mix_family_features_hash(run.key(style, scale), self.family_features_hash);
+        let key = hash::mix_family_features_hash(run.key(style, scale), self.font_state.family_features_hash);
         let g = self.generation;
         if let Some(Entry { value: r, used, .. }) = self.runs.get_mut(&key) {
             *used = g;

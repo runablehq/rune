@@ -25,14 +25,14 @@ fn click<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -49,17 +49,72 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
 
 #[test]
 fn closed_dialog_mounts_nothing_and_skips_lazy_content() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     let mut layer = Vec::new();
-    let mut called = false;
+    let called = Rc::new(Cell::new(0usize));
+    let bump = |flag: &Rc<Cell<usize>>, key: &'static str| {
+        let flag = Rc::clone(flag);
+        move || {
+            flag.set(flag.get() + 1);
+            col().child(col().key(key))
+        }
+    };
+
     Dialog::new("confirm")
         .open(false)
-        .content_with(|| {
-            called = true;
-            col()
-        })
+        .content_with(bump(&called, "never-1"))
+        .build(&mut layer);
+    Dialog::new("confirm")
+        .content_with(bump(&called, "never-2"))
+        .open(false)
+        .build(&mut layer);
+    Dialog::new("confirm")
+        .open(true)
+        .content_with(bump(&called, "never-3"))
+        .open(false)
         .build(&mut layer);
     assert!(layer.is_empty());
-    assert!(!called);
+    assert_eq!(called.get(), 0);
+
+    // Calling `content_with` before `open(true)` evaluates lazily during `build()`.
+    Dialog::new("confirm")
+        .content_with(bump(&called, "body"))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 1);
+
+    layer.clear();
+    AlertDialog::new("alert-confirm")
+        .content_with(bump(&called, "alert-body"))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 2);
+
+    // Subsequent `content` replaces a pending lazy closure without invoking it.
+    layer.clear();
+    Dialog::new("override")
+        .content_with(bump(&called, "skipped"))
+        .content(col().child(col().key("eager-body")))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 2);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("lazy")
+            .content_with(|| col().size(120.0, 60.0).child(col().size(80.0, 24.0).key("lazy-body")))
+            .open(true)
+            .build(&mut layer);
+        crate::root(col().size(300.0, 200.0), layer)
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "lazy-body").key.as_deref(), Some("lazy-body"));
 }
 
 #[test]
@@ -671,4 +726,75 @@ fn on_key_and_on_key_handler_compose_with_content_and_escape_dismissal() {
     settle(&mut rt);
     assert!(!rt.state.open);
     assert_eq!(rt.state.log, vec!["content-enter", "dialog-enter", "dialog-escape", "closed"]);
+}
+
+#[test]
+fn non_modal_dialog_chains_caller_on_escape_on_content() {
+    struct App {
+        open: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("chain-esc")
+            .open(s.open)
+            .modal(false)
+            .label("Inspector")
+            .on_close(|a: &mut App| {
+                a.log.push("builder-close");
+                a.open = false;
+            })
+            .content(
+                col()
+                    .size(200.0, 100.0)
+                    .on_escape(|a: &mut App, _| a.log.push("caller-escape"))
+                    .child(text("Body")),
+            )
+            .build(&mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mut rt =
+        Runtime::new(App { open: true, log: Vec::new() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.log, ["caller-escape", "builder-close"]);
+}
+
+#[test]
+fn dialog_and_alert_dialog_omit_blank_description() {
+    fn view_dlg(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("d-blank")
+            .open(true)
+            .label("Info")
+            .description("   ")
+            .described_by("d-hint")
+            .content(col().size(200.0, 80.0).child(text("Fallback").key("d-hint")))
+            .build(&mut layer);
+        crate::root(col(), layer)
+    }
+    fn view_alert(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        AlertDialog::new("a-blank")
+            .open(true)
+            .label("Warn")
+            .description("")
+            .content(col().size(200.0, 80.0))
+            .build(&mut layer);
+        crate::root(col(), layer)
+    }
+
+    let mut rt_d = Runtime::new((), view_dlg, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt_d);
+    let d_node = find_a11y(&rt_d.accessibility_json(), "d-blank-dialog").unwrap().clone();
+    assert_eq!(d_node["description"], "Fallback");
+
+    let mut rt_a = Runtime::new((), view_alert, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt_a);
+    let a_node = find_a11y(&rt_a.accessibility_json(), "a-blank-dialog").unwrap().clone();
+    assert!(a_node["description"].is_null());
 }

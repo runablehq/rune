@@ -42,7 +42,7 @@ class GenApiIndexTests(unittest.TestCase):
             "`El::set_w(&mut self, w: f32) -> &mut Self`",
             "`App::new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self`",
             "`AppSpec::new(",
-            "`AppSpec.title: &'static str`",
+            "`AppSpec.title: Cow<'static, str>`",
             "`Tx::live_only(&mut self)`",
             '`Tx::requested(&self) -> Requested<\'_>` `[cfg(feature = "test-support")]`',
             '`Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]`',
@@ -264,9 +264,9 @@ class GenApiIndexTests(unittest.TestCase):
             rune_src = root / "crates" / "rune" / "src"
             rune_src.mkdir(parents=True)
             (rune_src / "lib.rs").write_text(
-                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                '#[cfg(feature = "full-runtime")]\n'
                 'mod app;\n'
-                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                '#[cfg(feature = "full-runtime")]\n'
                 '#[cfg(feature = "devtools")]\n'
                 'mod playground;\n'
                 '#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]\n'

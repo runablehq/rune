@@ -428,7 +428,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn clear_help_hits(&mut self) {
         self.hit.clear_help_hits();
-        self.paint.keep.off_once = true;
+        crate::runtime::hooks::paint::set_keep_off_once(&mut self.paint);
     }
 
     /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.

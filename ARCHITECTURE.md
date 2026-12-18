@@ -33,6 +33,7 @@ rune-core ─────────┼─────────────�
   │   ▼     ▼      │              │       │                    │            │
   │  rune-text ◄───┘ (also depends on procwatch, rune-motion)  │            │
   │     │                                                      │            │
+  ├──► rune-cpu-boot (depends on procwatch, rune-core, rune-image, rune-paint, rune-text)
   ├──► rune-edit (depends on rune-core, rune-text)             │            │
   │       │                                                    │            │
   │       └──► rune-transfer (depends on rune-core, rune-edit, rune-image)  │
@@ -40,7 +41,8 @@ rune-core ─────────┼─────────────�
   │       │                                                    │            │
   │       └──► rune-present (depends on procwatch, rune-core, rune-motion, rune-paint)
   ├──► rune-spell (depends on rune-core)                       │            │
-  └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
+  ├──► rune-media-surface (depends on rune-core, rune-gpu, rune-image, rune-staging)
+  └──► rune-media-av (depends on rune-core, rune-gpu, rune-image, rune-media-surface, rune-staging)
                    │
                    ▼
              crates/rune (depends on all core crates above, including procwatch and rune-preview)
@@ -53,9 +55,11 @@ rune-core ─────────┼─────────────�
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
+- `crates/rune-cpu-boot`: software CPU rasterizer for first-frame startup, GPU-less fallback, permanent CPU overlays, and synchronous subtree captures (depends on `procwatch`, `rune-core`, `rune-image`, `rune-paint`, and `rune-text`; zero GPU, render, runtime, or windowing dependencies).
 - `crates/rune-edit`: single-line and rich text editing (`TextEdit`), undo history, IME composition, key events, and HTML import/export.
 - `crates/rune-transfer`: cross-platform clipboard and drag-out payload codecs and OS byte transport (macOS, Windows, Wayland, X11, iOS, Android, and `wasm32` file handles); host window/seat wiring stays in `crates/rune`.
-- `crates/rune-media`: video and audio playback, zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs), and audio recording.
+- `crates/rune-media-surface`: zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs, Android `AHardwareBuffer`, web external textures), refcounted video frame handles, and rational time primitives.
+- `crates/rune-media-av`: video and audio playback, color grading, remote streaming, thumbnails, voice, and audio recording (depends on `rune-media-surface`).
 - `crates/rune`: element tree (`el`), retained runtime and commit/paint pipeline (`runtime`), GPU renderer and shaders (`render`, `shaders`), native window/overlay/web/embedded hosts (`window`, `overlay`, `platform`), accessibility (`a11y`), and headless agent tooling (`tooling`).
 
 ### Crates above and beside `rune`
@@ -67,7 +71,7 @@ rune-core ─────────┼─────────────�
 
 ## Single-thread frame model and background work
 
-Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, `rune-layout` layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Three narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`), plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`), opt-in `El::retained_layer` presentation sampling on a native `ThreadedPresenter` (`crates/rune-present/src/bridge/mod.rs`), and—on macOS with native Metal (`metal-backend`)—an opt-in exclusive revocable single-direct-layer `PoseOnly` presentation lease (`RetainedLayerSpec::with_independent_present`, `crates/rune/src/window/host/present/lease.rs`, `PoseLeaseEncoder` in `crates/rune-render/src/pose/lease.rs`, and `MetalSurfaceLease` in `crates/rune-gpu/src/metal/exports/surface.rs`) that acquires, encodes, and presents new poses on the `ThreadedPresenter` worker while the UI thread is busy, bounded by 16 pending reports and revoked before resize, frame-latency updates, mutating drains, host draws, hide, or close.
+Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, `rune-layout` layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Three narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`), plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`), opt-in `El::retained_layer` presentation sampling on a native `ThreadedPresenter` (`crates/rune-present/src/bridge/mod.rs`), and—on macOS with native Metal (`metal-backend`)—an opt-in exclusive revocable single-direct-layer `PoseOnly` presentation lease (`RetainedLayerSpec::with_independent_present`, `crates/rune/src/window/host/present/lease.rs`, `PoseLeaseEncoder` in `crates/rune-render-core/src/pose/lease.rs`, and `MetalSurfaceLease` in `crates/rune-gpu/src/metal/exports/surface.rs`) that acquires, encodes, and presents new poses on the `ThreadedPresenter` worker while the UI thread is busy, bounded by 16 pending reports and revoked before resize, frame-latency updates, mutating drains, host draws, hide, or close.
 
 Views still never run just to animate. A view returns target styles and structure on commits; between commits, retained tracks, scroll physics, growth stacks, live bindings, and reveals advance without calling the view function.
 
@@ -76,7 +80,7 @@ Slow or blocking work stays off the UI thread through dedicated mechanisms:
 - **Shared task pool and service threads** (`crates/rune-core/src/task.rs`): `rune::task::spawn` runs work on a shared worker pool on native targets (and on JS Promise Integration fibers on `wasm32`); `rune::task::serve` runs long-lived services on dedicated threads.
 - **Latest-wins requests** (`crates/rune-core/src/latest.rs`): `rune::Latest` runs debounced queries (such as search) on a bounded shared worker pool, drops stale results, and wakes the UI thread through a `Waker` so `poll` delivers only the latest answer.
 - **Image decoding** (`crates/rune-image/src/lib.rs`): image decode jobs run on `rune_core::task::spawn` rather than on the UI thread.
-- **Media pipelines** (`crates/rune-media/src/`): video/audio decoding, audio output, and native-surface completion run on background threads.
+- **Media pipelines** (`crates/rune-media-surface/src/`, `crates/rune-media-av/src/`): video/audio decoding, audio output, and native-surface completion run on background threads.
 - **GPU prewarming** (`crates/rune/src/render/prewarm.rs`, `crates/rune/src/render/warm.rs`): `prewarm_gpu` creates the GPU device and compiles pipelines on a background thread while the OS window loop starts up.
 
 ## One frame: OS event to present
@@ -128,7 +132,7 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 - **Android** (`crates/rune/src/platform/android/`, `crates/rune/android/`, [`ANDROID.md`](ANDROID.md)): Kotlin `RuneActivity`/`RuneView` (`SurfaceView` + `Choreographer`) driving `LayerHost` over `ANativeWindow` via JNI, with an in-activity `open_window` page stack, `InputConnection` IME, native selection handles/toolbar/magnifier, TalkBack (`rune_a11y::android` over `jni-sys`), clipboard, and haptics.
 - **Custom `Compositor`** (`crates/rune/src/compose.rs`): apps attach a `Compositor<S>` via `App::compositor` or `rune::run_with` to take over frame encoding (for example, drawing `rune-fx` or `rune-light` passes and custom `El::effect` slots) while keeping Rune's layout, animation, input, windows, and headless tooling.
 - **Web canvas** (`crates/rune/src/platform/web.rs`, `crates/rune/src/runtime/web/`): `wasm32` host drawing to an HTML `<canvas>` via WebGPU (or WebGL2 with the `webgl` feature), with a DOM accessibility mirror (`web/a11y`), a sliding-window hidden `<textarea>` IME bridge (`web/runtime.rs`), and static `--html` first-frame export (`web/export`).
-- **Headless tooling** (`crates/rune/src/tooling.rs`, `crates/rune/src/tooling/`): drives the same `Runtime` and `Renderer` offscreen on a fixed virtual clock for `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`, `--html`, and `--desktop`. Always compiled in debug builds; opt-in via the `tooling` feature in release builds.
+- **Headless tooling** (`crates/rune-devtools/src/tooling.rs`, `crates/rune-devtools/src/tooling/`): drives the same `Runtime` and `Renderer` offscreen on a fixed virtual clock for `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`, `--html`, and `--desktop`. Always compiled in debug builds; opt-in via the `tooling` feature in release builds.
 
 ## Renderer, backends, and shaders
 

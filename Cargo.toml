@@ -11,8 +11,10 @@ members = [
     "crates/rune-cli",
     "crates/rune-codecs",
     "crates/rune-core",
+    "crates/rune-cpu-boot",
     "crates/rune-dbus",
     "crates/rune-deflate",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-embed",
@@ -20,6 +22,7 @@ members = [
     "crates/rune-font",
     "crates/rune-fs-watch",
     "crates/rune-gpu",
+    "crates/rune-host",
     "crates/rune-http",
     "crates/rune-hunspell",
     "crates/rune-image",
@@ -28,21 +31,28 @@ members = [
     "crates/rune-libm",
     "crates/rune-log",
     "crates/rune-markdown",
-    "crates/rune-media",
+    "crates/rune-media-av",
+    "crates/rune-media-surface",
     "crates/rune-paint",
     "crates/rune-patch",
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-rand",
-    "crates/rune-render",
+    "crates/rune-render-core",
+    "crates/rune-render-fx",
     "crates/rune-runtime",
+    "crates/rune-runtime-a11y",
+    "crates/rune-runtime-paint",
     "crates/rune-sha",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
     "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-text-fonts",
+    "crates/rune-text-raster",
     "crates/rune-text-types",
     "crates/rune-time",
     "crates/rune-toml",
@@ -52,6 +62,7 @@ members = [
     "crates/rune-update",
     "crates/rune-url",
     "crates/rune-vector",
+    "crates/rune-vk-ffi",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -74,10 +85,13 @@ members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
+    "crates/rune-wayland",
     "crates/rune-webp",
     "crates/rune-wgsl",
+    "crates/rune-win-com",
     "crates/rune-win32",
     "crates/rune-window",
+    "crates/rune-x11",
     "crates/rune-xkb",
     "crates/rune-zstd",
     "themes/opencode",
@@ -138,23 +152,35 @@ default-members = [
     "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
+    "crates/rune-cpu-boot",
     "crates/rune-dbus",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-gpu",
+    "crates/rune-host",
     "crates/rune-image",
-    "crates/rune-media",
+    "crates/rune-media-av",
+    "crates/rune-media-surface",
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
-    "crates/rune-render",
+    "crates/rune-render-core",
+    "crates/rune-render-fx",
     "crates/rune-runtime",
+    "crates/rune-runtime-a11y",
+    "crates/rune-runtime-paint",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-text-fonts",
+    "crates/rune-text-raster",
     "crates/rune-transfer",
     "crates/rune-vector",
+    "crates/rune-vk-ffi",
+    "crates/rune-wayland",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -171,7 +197,9 @@ default-members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-layout",
+    "crates/rune-win-com",
     "crates/rune-window",
+    "crates/rune-x11",
     "themes/opencode",
 ]
 exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack"]
@@ -193,8 +221,10 @@ rune-base64 = { path = "crates/rune-base64" }
 rune-brotli = { path = "crates/rune-brotli", default-features = false }
 rune-codecs = { path = "crates/rune-codecs" }
 rune-core = { path = "crates/rune-core", default-features = false }
+rune-cpu-boot = { path = "crates/rune-cpu-boot" }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
+rune-devtools = { path = "crates/rune-devtools", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-el = { path = "crates/rune-el", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
@@ -203,6 +233,7 @@ rune-font = { path = "crates/rune-font" }
 rune-fs-watch = { path = "crates/rune-fs-watch" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
+rune-host = { path = "crates/rune-host", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-http = { path = "crates/rune-http" }
@@ -219,7 +250,8 @@ rune-light = { path = "crates/rune-light" }
 rune-log = { path = "crates/rune-log" }
 rune-markdown = { path = "crates/rune-markdown" }
 rune-psychoscript = { path = "crates/rune-psychoscript" }
-rune-media = { path = "crates/rune-media", default-features = false }
+rune-media-av = { path = "crates/rune-media-av", default-features = false }
+rune-media-surface = { path = "crates/rune-media-surface", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
@@ -234,16 +266,22 @@ rune-preview = { path = "crates/rune-preview" }
 rune-rand = { path = "crates/rune-rand" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
-rune-render = { path = "crates/rune-render", default-features = false }
+rune-render-core = { path = "crates/rune-render-core", default-features = false }
+rune-render-fx = { path = "crates/rune-render-fx", default-features = false }
 rune-runtime = { path = "crates/rune-runtime", default-features = false }
+rune-runtime-a11y = { path = "crates/rune-runtime-a11y", default-features = false }
+rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
 rune-shape = { path = "crates/rune-shape" }
+rune-shell = { path = "crates/rune-shell", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-text = { path = "crates/rune-text", default-features = false }
+rune-text-fonts = { path = "crates/rune-text-fonts", default-features = false }
+rune-text-raster = { path = "crates/rune-text-raster", default-features = false }
 rune-text-types = { path = "crates/rune-text-types" }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
@@ -253,10 +291,14 @@ rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-url = { path = "crates/rune-url" }
 rune-vector = { path = "crates/rune-vector", default-features = false }
+rune-vk-ffi = { path = "crates/rune-vk-ffi" }
+rune-wayland = { path = "crates/rune-wayland", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-wgsl = { path = "crates/rune-wgsl" }
+rune-win-com = { path = "crates/rune-win-com" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
+rune-x11 = { path = "crates/rune-x11" }
 rune-xkb = { path = "crates/rune-xkb" }
 rune-zstd = { path = "crates/rune-zstd" }
 rune-theme-opencode = { path = "themes/opencode" }
@@ -265,7 +307,7 @@ rune-theme-opencode = { path = "themes/opencode" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 js-sys = "0.3"
 libc = "0.2.191"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "8e22e3f360341c831c7483b6fa3589da310fd180", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
@@ -302,7 +344,7 @@ debug = 0
 # debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
 # overrides) to keep rustc/rust-lld memory and target disk usage lower on large test binaries.
 # opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
-# at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
+# at opt-level 1 (rune-media-av's `video::phases::tests` fail on identical values; 0 and 2 pass).
 [profile.test]
 opt-level = 2
 debug = 0
@@ -318,7 +360,7 @@ debug = 0
 
 # Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
 # while dependencies and leaf compute crates (rune-motion, rune-paint, rune-layout, rune-svg,
-# rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
+# rune-text, rune-image, rune-render-core, rune-render-fx, rune-core) remain at opt-level = 2.
 [profile.test.package.rune]
 opt-level = 0
 
@@ -331,6 +373,21 @@ opt-level = 0
 opt-level = 0
 
 [profile.test.package.rune-runtime]
+opt-level = 0
+
+[profile.test.package.rune-runtime-a11y]
+opt-level = 0
+
+[profile.test.package.rune-runtime-paint]
+opt-level = 0
+
+[profile.test.package.rune-host]
+opt-level = 0
+
+[profile.test.package.rune-shell]
+opt-level = 0
+
+[profile.test.package.rune-devtools]
 opt-level = 0
 
 [profile.test.package.rune-kit-core]
@@ -377,6 +434,21 @@ opt-level = 0
 [profile.test-quick.package.rune-runtime]
 opt-level = 0
 
+[profile.test-quick.package.rune-runtime-a11y]
+opt-level = 0
+
+[profile.test-quick.package.rune-runtime-paint]
+opt-level = 0
+
+[profile.test-quick.package.rune-host]
+opt-level = 0
+
+[profile.test-quick.package.rune-shell]
+opt-level = 0
+
+[profile.test-quick.package.rune-devtools]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -398,13 +470,37 @@ codegen-units = 16
 [profile.release.package.rune-runtime]
 codegen-units = 16
 
+[profile.release.package.rune-runtime-a11y]
+codegen-units = 16
+
+[profile.release.package.rune-runtime-paint]
+codegen-units = 16
+
+[profile.release.package.rune-host]
+codegen-units = 16
+
+[profile.release.package.rune-shell]
+codegen-units = 16
+
+[profile.release.package.rune-devtools]
+codegen-units = 16
+
 [profile.release.package.rune-el]
 codegen-units = 8
 
 [profile.release.package.rune-text]
 codegen-units = 8
 
-[profile.release.package.rune-render]
+[profile.release.package.rune-text-fonts]
+codegen-units = 8
+
+[profile.release.package.rune-text-raster]
+codegen-units = 8
+
+[profile.release.package.rune-render-core]
+codegen-units = 8
+
+[profile.release.package.rune-render-fx]
 codegen-units = 8
 
 [profile.release.package.rune-image]
@@ -413,13 +509,20 @@ codegen-units = 8
 [profile.release.package.rune-core]
 codegen-units = 8
 
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+codegen-units = 4
+
 [profile.release.package.rune-gpu]
 codegen-units = 8
 
 [profile.release.package.rune-window]
 codegen-units = 8
 
-[profile.release.package.rune-media]
+[profile.release.package.rune-media-surface]
+codegen-units = 8
+
+[profile.release.package.rune-media-av]
 codegen-units = 8
 
 [profile.release.package.rune-present]
@@ -471,21 +574,42 @@ debug = 0
 codegen-units = 1
 [profile.release-lean.package.rune-runtime]
 codegen-units = 1
+[profile.release-lean.package.rune-runtime-a11y]
+codegen-units = 1
+[profile.release-lean.package.rune-runtime-paint]
+codegen-units = 1
+[profile.release-lean.package.rune-host]
+codegen-units = 1
+[profile.release-lean.package.rune-shell]
+codegen-units = 1
+[profile.release-lean.package.rune-devtools]
+codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1
 [profile.release-lean.package.rune-text]
 codegen-units = 1
-[profile.release-lean.package.rune-render]
+[profile.release-lean.package.rune-text-fonts]
+codegen-units = 1
+[profile.release-lean.package.rune-text-raster]
+codegen-units = 1
+[profile.release-lean.package.rune-render-core]
+codegen-units = 1
+[profile.release-lean.package.rune-render-fx]
 codegen-units = 1
 [profile.release-lean.package.rune-image]
 codegen-units = 1
 [profile.release-lean.package.rune-core]
 codegen-units = 1
+[profile.release-lean.package.rune-cpu-boot]
+opt-level = "z"
+codegen-units = 1
 [profile.release-lean.package.rune-gpu]
 codegen-units = 1
 [profile.release-lean.package.rune-window]
 codegen-units = 1
-[profile.release-lean.package.rune-media]
+[profile.release-lean.package.rune-media-surface]
+codegen-units = 1
+[profile.release-lean.package.rune-media-av]
 codegen-units = 1
 [profile.release-lean.package.rune-present]
 codegen-units = 1
@@ -514,7 +638,16 @@ incremental = false
 [profile.perf.package.rune-text]
 codegen-units = 16
 
-[profile.perf.package.rune-render]
+[profile.perf.package.rune-text-fonts]
+codegen-units = 16
+
+[profile.perf.package.rune-text-raster]
+codegen-units = 16
+
+[profile.perf.package.rune-render-core]
+codegen-units = 16
+
+[profile.perf.package.rune-render-fx]
 codegen-units = 16
 
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction

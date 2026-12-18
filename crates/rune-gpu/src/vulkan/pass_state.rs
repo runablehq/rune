@@ -422,7 +422,7 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
                 let (bm, mc, bl, lc) = view_subresource_range(view);
                 for mip in bm..bm.saturating_add(mc) {
                     for layer in bl..bl.saturating_add(lc) {
-                        if let Some((_, _, current)) = encoder.local_images.get(&(key, mip, layer)) {
+                        if let Some((_, _, current, _)) = encoder.local_images.get(&(key, mip, layer)) {
                             if current.layout != *req_layout {
                                 return Err(VulkanError::InvalidArgument(
                                     "bound texture subresource is in an incompatible layout for render pass",
@@ -460,7 +460,7 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
                         let entry = encoder
                             .local_images
                             .entry((key, mip, layer))
-                            .or_insert_with(|| (tex.clone(), req, req));
+                            .or_insert_with(|| (tex.clone(), req, req, false));
                         entry.2.stage |= req.stage;
                         entry.2.access |= req.access;
                     }
@@ -646,6 +646,11 @@ pub(crate) fn transition_texture_selector(
         }
         None => (0, tex.mip_level_count(), 0, tex.array_layer_count()),
     };
+    if tex.usage().contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        // Render passes own transient attachment transitions; an explicit `UNDEFINED -> optimal`
+        // barrier neither initializes contents nor is safe ahead of an earlier unsubmitted `Store`.
+        return Ok(());
+    }
     if mc > 0 && lc > 0 {
         enc.transition_subresources(tex, bm, mc, bl, lc, state_for_layout(layout));
     }

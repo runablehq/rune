@@ -38,7 +38,7 @@ fn painted_first_baseline<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     oy + base_px / s
 }
 
-fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+fn tree_el<'a>(tree: &'a rune_json::Value, key: &str) -> &'a rune_json::Value {
     tree["elements"]
         .as_array()
         .expect("elements array")

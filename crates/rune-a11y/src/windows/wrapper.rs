@@ -255,7 +255,7 @@ impl NodeWrapper<'_> {
                 )
                 .unwrap();
         }
-        if let Some(level) = self.node.level() {
+        if let Some(level) = self.node.level().and_then(|l| l.checked_add(1)) {
             properties.write_usize_property("level", level).unwrap();
         }
         if self.node.is_multiline() {
@@ -413,6 +413,10 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn is_text_pattern_supported(&self) -> bool {
         self.node.supports_text_ranges() || long_text(self.node).is_some()
+    }
+
+    pub(crate) fn is_text_child_pattern_supported(&self) -> bool {
+        super::document::enclosing_text_container(self.node).is_some()
     }
 
     pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {

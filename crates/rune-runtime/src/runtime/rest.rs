@@ -40,7 +40,7 @@ impl paint_state::PaintState {
         inst_cap
             .saturating_mul(size_of::<Instance>())
             .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
-            .saturating_add(self.keep.retained_bytes())
+            .saturating_add(hooks::paint::keep_retained_bytes(self))
             .saturating_add(self.scratch_retained_bytes())
     }
 
@@ -197,7 +197,7 @@ impl RuntimeCore {
             dropped = true;
         }
         if dropped || has_memo_pixels {
-            self.paint.fast.invalidate_idle();
+            hooks::paint::invalidate_idle(&mut self.paint);
             self.commit.dirty = true;
         }
     }
@@ -207,12 +207,11 @@ impl RuntimeCore {
     /// The next visible frame places what it draws again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn drop_hidden_masks(&mut self) {
-        self.paint.fast.invalidate_idle();
+        hooks::paint::invalidate_idle(&mut self.paint);
         self.motion.clear_flights();
         self.text.release_masks();
-        self.paint.text_quads.clear();
+        hooks::paint::clear_text_and_gradient_quads(&mut self.paint);
         self.paint.clear_isolated_caches();
-        self.paint.gradient_glyphs.clear();
     }
 
     /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
@@ -266,13 +265,12 @@ impl RuntimeCore {
             self.hit.help_hits.len(),
             self.hit.drop_hits.len(),
         ];
-        paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
+        paint_state::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
-            paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
+            paint_state::shrink_live_vec(&mut self.marks, 64, idle_rest);
         } else {
             if !self.marks.is_empty() {
-                self.paint.keep.invalidate();
-                self.paint.fast.invalidate_idle();
+                hooks::paint::invalidate_keep_and_idle(&mut self.paint, false);
             }
             self.marks = Vec::new();
         }
@@ -358,7 +356,7 @@ impl RuntimeCore {
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
-        self.evict_offscreen_text(text_fill::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
+        self.evict_offscreen_text(paint_state::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
         self.text.trim_unused();
         if rune_core::render_used::image_used() {
             self.images.trim_unused();
@@ -399,9 +397,7 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         if self.text.trim_after_view_close() {
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+            hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.invalidate();
         }
         if rune_core::render_used::image_used() {
@@ -461,14 +457,12 @@ impl RuntimeCore {
 
     /// Invalidates `UploadPrefixTracker` after a visible-only quiet settlement.
     #[inline]
-    #[doc(hidden)] pub fn invalidate_upload_prefix(&mut self) { self.paint.fast.upload_prefix.invalidate(); }
+    #[doc(hidden)] pub fn invalidate_upload_prefix(&mut self) { hooks::paint::invalidate_upload_prefix(&mut self.paint); }
 
     fn finish_compacted_image_moves(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         if moved.is_empty() { return; }
         self.remap_compacted_image_uvs(moved);
-        self.paint.keep.cycles.bump_paint();
-        self.paint.keep.invalidate();
-        self.paint.fast.invalidate_idle();
+        hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
     }
 
     fn element_shader_pinned_rects(&self) -> Vec<(usize, [f32; 4])> {
@@ -483,11 +477,9 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
-        self.evict_offscreen_text(text_fill::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
+        self.evict_offscreen_text(paint_state::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
         if self.text.rest_held_only() {
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+            hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.invalidate();
         }
         self.trim_idle_node_paragraphs();

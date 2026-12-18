@@ -784,7 +784,7 @@ impl RuntimeCore {
         self.tree.nodes_changed();
         let after_gen = self.tree.nodes_gen();
         self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
-        self.paint.keep.on_identity_nodes_gen(before_gen, after_gen);
+        crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_gen, after_gen);
         if self.commit.apply_scratch.prev_summary.matches(
             before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
         ) {

@@ -3,9 +3,10 @@
 mod config;
 pub(crate) mod epochs;
 mod fonts;
+mod forward;
 mod frame;
 mod icons;
 mod pipelines;
-pub(crate) mod shared_fonts;
+pub(crate) use crate::fonts::shared_fonts;
 
 pub use config::FontConfig;

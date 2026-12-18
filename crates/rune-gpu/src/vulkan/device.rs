@@ -29,7 +29,7 @@ use crate::types::{
     AdapterInfo, BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, DeviceLostReason,
     ErrorFilter, ExternalTextureDescriptor, Features, InternalCounters, Label, Limits,
     PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor,
-    TextureDescriptor, TextureDimension, TextureFormat,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
@@ -86,6 +86,7 @@ pub struct VulkanDeviceShared {
     pub enabled_extensions: Vec<&'static CStr>,
     pub has_dedicated_allocation: bool,
     pub has_incremental_present: bool,
+    pub has_display_timing: bool,
     pub has_sampler_ycbcr_conversion: bool,
     pub has_queue_family_foreign: bool,
     pub has_external_semaphore_fd: bool,
@@ -284,6 +285,8 @@ impl VulkanDevice {
 
         let has_dedicated = supports_dedicated_allocation(&enabled_extensions, inst_ver, dev_ver);
         let use_timeline = has_timeline && raw.has_timeline_semaphore();
+        let has_display_timing =
+            enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing();
         // SAFETY: `raw` is stored alongside `sync` in `VulkanDeviceShared`, and `Drop` runs
         // `sync.shutdown` before `raw.destroy_device()`.
         let sync = match unsafe { VulkanSync::new(&raw, use_timeline) } {
@@ -311,6 +314,7 @@ impl VulkanDevice {
             physical_properties: adapter.physical_properties,
             has_dedicated_allocation: has_dedicated,
             has_incremental_present: enabled_extensions.contains(&vk::KHR_INCREMENTAL_PRESENT_NAME),
+            has_display_timing,
             has_sampler_ycbcr_conversion: has_ycbcr,
             has_queue_family_foreign: enabled_extensions.contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME),
             has_external_semaphore_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME),
@@ -437,7 +441,7 @@ impl VulkanDevice {
             array_layers,
             samples: super::sample_count_to_vk(desc.sample_count),
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
+            usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
@@ -457,8 +461,10 @@ impl VulkanDevice {
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
         // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
         let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
+        let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
+        let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
         // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, MemoryClass::GpuOnly, AllocationKind::Image(raw)) } {
+        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound image on allocation failure.
@@ -475,8 +481,12 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
-        let init_state = super::state_for_layout(super::texture::initial_texture_layout(desc.usage));
+        let init_layout = super::texture::initial_texture_layout(desc.usage);
+        let init_state = super::state_for_layout(init_layout);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
+        let transient_valid_aspects = super::texture::initial_transient_valid_aspects(
+            desc.usage, desc.format, init_layout, subresources,
+        );
         let tex = VulkanTexture {
             inner: Arc::new(VulkanTextureInner {
                 shared: Arc::clone(&self.shared),
@@ -492,12 +502,15 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
-        lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        if !is_transient {
+            lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        }
         Ok(tex)
     }
 
@@ -573,6 +586,9 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects: super::texture::initial_transient_valid_aspects(
+                    desc.usage, desc.format, initial_layout, subresources,
+                ),
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),

@@ -14,6 +14,8 @@ use crate::time::Instant;
     /// Whether the handler called [`Tx::retained_only`](crate::Tx::retained_only), skipping a
     /// full root `view()` commit while preserving input cause for retained-region transitions.
     #[doc(hidden)] pub retained_only: bool,
+    /// Whether `ran` came solely from a built-in focused-field edit with no callbacks or side-effecting `Tx` requests.
+    #[doc(hidden)] pub pure_focused_edit: bool,
 }
 
 /// Whether node `i` in `nodes` (or its nearest ancestor setting `El::local_only`) is marked
@@ -197,6 +199,8 @@ impl Action {
             | Action::CopyImageDone(..)
             | Action::Shared(..)
             | Action::UrlOpened(..)
+            | Action::OpenWithDone(..)
+            | Action::Trashed(..)
             | Action::FrameCaptured(..)
             | Action::AfterPresented(..)
             | Action::FrameLanded(_)
@@ -654,6 +658,8 @@ impl IntoIterator for ActionQueue {
         Action::Shared(..) => "a `share` callback",
         Action::UserPresence(..) => "a `request_user_presence` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
+        Action::OpenWithDone(..) => "an `open_paths_with` callback",
+        Action::Trashed(..) => "a `trash_paths` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",
         Action::FrameLanded(_) => "an `on_frame_landed` callback",

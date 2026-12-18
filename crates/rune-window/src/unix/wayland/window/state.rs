@@ -1,37 +1,35 @@
 //! Wayland window handle (`wl_surface` + `xdg_surface` + `xdg_toplevel`) and [`PlatformWindow`].
 
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_output::WlOutput;
-use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_callback::WlCallback;
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_output::WlOutput;
+use rune_wayland::protocol::wl_pointer::WlPointer;
+use rune_wayland::protocol::wl_seat::WlSeat;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::protocol::wl_shm::WlShm;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use rune_wayland::protocol::wl_shm::WlShm;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Proxy, QueueHandle};
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
-use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
-use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use rune_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use rune_wayland::xdg::shell::client::xdg_surface::XdgSurface;
+use rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use rune_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use crate::cursor::Cursor;
-#[cfg(feature = "wayland-full")]
-use crate::dpi::LogicalPosition;
-use crate::dpi::LogicalSize;
+use crate::dpi::{LogicalPosition, LogicalSize};
 #[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
 #[cfg(feature = "wayland-full")]
@@ -49,11 +47,15 @@ use super::configure::{
     resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
-/// Snapshot of an entered pointer's identity and latest serials needed by window requests.
+/// Snapshot of an entered pointer's identity, logical position, and latest serials.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowPointerRef {
     pub(crate) pointer: WlPointer,
     pub(crate) seat: WlSeat,
+    pub(crate) position: LogicalPosition<f64>,
+    /// Set when keyboard focus leaves so the next stationary press emits `CursorMoved` before
+    /// `MouseInput` in FIFO order (preserving coordinates across same-batch `motion`/`leave`).
+    pub(crate) needs_cursor_resync: bool,
     #[cfg(feature = "wayland-full")]
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
@@ -266,7 +268,13 @@ impl WaylandWindowState {
     pub(crate) fn remove_seat_focus(&mut self, seat: &ObjectId) -> bool {
         let was_focused = self.has_focus();
         self.focused_seats.retain(|s| s != seat);
-        was_focused && !self.has_focus()
+        let lost_focus = was_focused && !self.has_focus();
+        if lost_focus {
+            for p in &mut self.entered_pointers {
+                p.needs_cursor_resync = true;
+            }
+        }
+        lost_focus
     }
 
     pub(crate) fn touch_down(&mut self, id: i32, seat: WlSeat, serial: u32) {
@@ -290,10 +298,37 @@ impl WaylandWindowState {
         self.entered_pointers.retain(|p| p.pointer != *pointer);
     }
 
-    pub(crate) fn update_pointer_button_serial(&mut self, pointer: &WlPointer, serial: u32) {
-        if let Some(p) = self.entered_pointers.iter_mut().find(|p| p.pointer == *pointer) {
-            p.latest_button_serial = serial;
+    pub(crate) fn update_pointer_position(
+        &mut self,
+        pointer: &WlPointer,
+        position: LogicalPosition<f64>,
+    ) {
+        if let Some(idx) = self.entered_pointers.iter().position(|p| p.pointer == *pointer) {
+            let mut pref = self.entered_pointers.remove(idx);
+            pref.position = position;
+            pref.needs_cursor_resync = false;
+            self.entered_pointers.push(pref);
         }
+    }
+
+    pub(crate) fn update_pointer_button_serial(
+        &mut self,
+        pointer: &WlPointer,
+        serial: u32,
+        pressed: bool,
+    ) -> Option<(LogicalPosition<f64>, f64)> {
+        let idx = self.entered_pointers.iter().position(|p| p.pointer == *pointer)?;
+        let mut pref = self.entered_pointers.remove(idx);
+        pref.latest_button_serial = serial;
+        let mut resync = None;
+        if pressed && pref.needs_cursor_resync {
+            pref.needs_cursor_resync = false;
+            if pref.position.x.is_finite() && pref.position.y.is_finite() {
+                resync = Some((pref.position, self.scale_factor));
+            }
+        }
+        self.entered_pointers.push(pref);
+        resync
     }
 
     pub(super) fn with_interactive_serial(&self, mut f: impl FnMut(&WlSeat, u32)) {

@@ -197,6 +197,7 @@ impl RuntimeCore {
         self.scroll
             .begin_wheel_drain(pending_actions.iter().map(|q| &q.action));
         let mut cancel_seq = self.pointer.cancel_pointer_seq;
+        let mut deferred_text_edit: Option<input::action::DeferredTextEdit> = None;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
@@ -310,24 +311,42 @@ impl RuntimeCore {
                 }
             }
             let retained_routed = routed && self.commit.retained.prune_and_has_live();
+            let scroll_tell = self.scroll_tell_pending();
+            let dirty = self.commit.dirty || scroll_tell;
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause()
                 && *why & CommitWhy::POLL != 0
                 && (input || routed);
-            if split
-                || (*ran || self.commit.dirty || retained_routed || !tx.reveals_asked().is_empty())
-                    && routed
+            let text_kind =
+                input::action::classify_text_action(&action, ext.hyper() || ext.xkb_meta());
+            let defer_route_commit = deferred_text_edit.is_some_and(|t| {
+                !split
+                    && !dirty
+                    && !retained_routed
+                    && tx.reveals_asked().is_empty()
+                    && tx.cold().is_none_or(|c| c.select.is_none())
+                    && !self.commit.is_settling()
+                    && !self.kbd.armed_space.is_held()
+                    && self.kbd.focus_request.is_none()
+                    && self.kbd.pending_focus_step.is_none()
+                    && t.matches(self)
+                    && t.allows(text_kind)
+            });
+            if !defer_route_commit
+                && (split
+                    || (*ran || dirty || retained_routed || !tx.reveals_asked().is_empty())
+                        && routed)
             {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
                     deferred.restore_into(tx);
                 }
-                if *ran || self.commit.dirty || retained_routed {
+                if *ran || dirty || retained_routed {
                     if retained_routed
                         && !*ran
-                        && !self.commit.dirty
+                        && !dirty
                         && !self.commit.is_settling()
                         && !*ran_layout
                     {
@@ -354,9 +373,17 @@ impl RuntimeCore {
                         }
                         commit::PendingSettle::None => {}
                     }
+                    let other_work = *ran
+                        || self.commit.dirty
+                        || self.commit.relayout
+                        || self.commit.is_settling()
+                        || retained_routed;
+                    let saved_scroll_tell_tx = (tx.commit, tx.preserve_scroll_slack);
+                    let snapped_scroll_tell =
+                        super::step::apply_pure_deferred_scroll_tell(tx, scroll_tell, other_work);
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
-                    if *ran_other || self.commit.dirty || *ran_layout {
+                    if *ran_other || dirty || *ran_layout {
                         self.frame.clear_live_check();
                     }
                     self.capture_highlight_read_anchors(tx);
@@ -370,10 +397,21 @@ impl RuntimeCore {
                     if routed {
                         *why |= CommitWhy::ROUTE;
                     }
-                    if self.commit.dirty {
+                    if dirty {
                         *why |= CommitWhy::DIRTY;
                     }
+                    if scroll_tell {
+                        if other_work {
+                            self.scroll.tell_followups = 0;
+                        } else {
+                            self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
+                            self.count_layout_echo(true, false);
+                        }
+                    }
                     self.commit_for(app, tx, std::mem::take(why));
+                    if snapped_scroll_tell {
+                        (tx.commit, tx.preserve_scroll_slack) = saved_scroll_tell_tx;
+                    }
                     #[cfg(debug_assertions)]
                     {
                         let check = self.frame.take_live_check();
@@ -411,6 +449,7 @@ impl RuntimeCore {
                         self.reveal_row(app, &r, tx.commit.snaps(), &released);
                     }
                 }
+                deferred_text_edit = None;
             }
             if let Some(fence) = a11y_fence
                 && !self.verify_queued_a11y_fence(fence)
@@ -443,6 +482,7 @@ impl RuntimeCore {
                 *ran_layout |= self
                     .run_action(app, action, press_activation, mods_snapshot, tx)
                     .ran;
+                deferred_text_edit = None;
             } else {
                 let observer = matches!(
                     action,
@@ -467,8 +507,53 @@ impl RuntimeCore {
                         ),
                     );
                 }
+                let had_non_deferred_ran = *ran && deferred_text_edit.is_none();
+                #[cfg_attr(not(feature = "text-edit"), allow(unused_mut))]
+                let mut input = input;
+                let mut text_kind = text_kind;
                 self.kbd.space_arm_suppressed = space_suppressed;
-                let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
+                let burst_res = {
+                    #[cfg(feature = "text-edit")]
+                    {
+                        if !had_non_deferred_ran
+                            && deferred_text_edit.is_none()
+                            && !*drag_cancelled
+                            && a11y_fence.is_none()
+                            && press_activation.is_none()
+                            && !self.commit.dirty
+                            && !self.scroll_tell_pending()
+                            && !self.commit.is_settling()
+                            && tx.reveals_asked().is_empty()
+                            && tx.cold().is_none_or(|c| c.select.is_none())
+                        {
+                            self.try_run_exclusive_text_edit_burst(
+                                app,
+                                action,
+                                at,
+                                input,
+                                space_suppressed,
+                                mods_snapshot,
+                                ext.hyper() || ext.xkb_meta(),
+                                &mut pending_actions,
+                                tx,
+                                &mut input,
+                            )
+                        } else {
+                            Err(action)
+                        }
+                    }
+                    #[cfg(not(feature = "text-edit"))]
+                    {
+                        Err(action)
+                    }
+                };
+                let res = match burst_res {
+                    Ok((res, last_kind)) => {
+                        text_kind = last_kind;
+                        res
+                    }
+                    Err(action) => self.run_action(app, action, press_activation, mods_snapshot, tx),
+                };
                 self.kbd.space_arm_suppressed = false;
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
@@ -492,11 +577,20 @@ impl RuntimeCore {
                 } else if res.retained_only && input {
                     *why |= CommitWhy::INPUT;
                 }
+                deferred_text_edit = self.next_deferred_text_edit(
+                    app,
+                    deferred_text_edit,
+                    text_kind,
+                    had_non_deferred_ran,
+                    res,
+                    tx,
+                );
             }
             if self.commit.panic.caught_in_frame() {
                 break;
             }
             if self.has_raw_touch_replay() {
+                deferred_text_edit = None;
                 self.flush_raw_touch_replay(
                     app,
                     tx,
@@ -520,9 +614,17 @@ impl RuntimeCore {
                     });
                 }
             }
-            self.run_pick_reads(app, tx);
+            if self.run_pick_reads(app, tx) {
+                deferred_text_edit = None;
+            }
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if tx
+                .cold()
+                .is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
+            {
+                deferred_text_edit = None;
             }
             *drag_cancelled |= self.flush_cancel_pointer(
                 app,
@@ -667,7 +769,7 @@ impl RuntimeCore {
                         ended,
                         &mut c.rt.pointer.drags_open,
                     );
-                    let q = c.rt.hold_files(q, *c.ran || c.rt.commit.dirty);
+                    let q = c.rt.hold_files(q, *c.ran || c.rt.commit.dirty || c.rt.scroll_tell_pending());
                     c.rt.run_action_queue(
                         c.app,
                         q,

@@ -184,28 +184,27 @@ impl RuntimeCore {
             && nodes.len() == present_len
             && is_same_id_topo(&old_nodes, &nodes, &memo_reused);
         if same_id_topo {
-            let clean_epochs_proven = self.paint.keep.matches_cur_nodes_gen(prev_nodes_gen)
-                && matches!(
-                    kind,
-                    relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout
-                )
-                && !self.tree.node_index.last_solve_bumped_reused_epoch()
+            let base_clean_epochs = matches!(
+                kind,
+                relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout
+            ) && !self.tree.node_index.last_solve_bumped_reused_epoch()
                 && prev_summary_valid
                 && scratch.prev_summary.node_lists.live.is_empty()
                 && next_summary.node_lists.live.is_empty()
                 && self.motion.reflow_widths.is_empty();
-            self.paint.keep.note_same_id_topo(
+            crate::runtime::hooks::paint::note_same_id_topo(
+                &mut self.paint,
                 prev_nodes_gen,
                 self.tree.nodes_gen(),
                 present_len,
-                clean_epochs_proven,
+                base_clean_epochs,
                 &skip_spans,
                 &memo_reused,
                 &next_summary.virtual_list,
                 self.tree.text_fill_gen,
             );
         } else {
-            self.paint.keep.clear_same_id_topo();
+            crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
         }
         if !any_gone {
             self.tree.exit_slots.clear();
@@ -252,6 +251,7 @@ impl RuntimeCore {
         }
         drew_nothing.clear();
         scratch.drew_nothing = drew_nothing;
+        scratch.culled.clear();
         self.tree.spare_nodes = old_nodes;
 
         if time_scaled {

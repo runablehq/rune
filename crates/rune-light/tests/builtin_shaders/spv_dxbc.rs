@@ -36,12 +36,12 @@ fn parse_spv_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinSpvEntry> 
 }
 
 fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
-    let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl").replace("\r\n", "\n");
-    let shader = include_str!("../../../rune-render/src/shaders/shader.wgsl").replace("\r\n", "\n");
-    let outline = include_str!("../../../rune-render/src/shaders/outline.wgsl").replace("\r\n", "\n");
+    let clip = include_str!("../../../rune-render-core/src/shaders/clip.wgsl").replace("\r\n", "\n");
+    let shader = include_str!("../../../rune-render-core/src/shaders/shader.wgsl").replace("\r\n", "\n");
+    let outline = include_str!("../../../rune-render-core/src/shaders/outline.wgsl").replace("\r\n", "\n");
     let classic = format!("{clip}\n{shader}");
     let windfoil = windfoil_wgsl(&clip, &shader, &outline);
-    let variant_rs = include_str!("../../../rune-render/src/variant.rs");
+    let variant_rs = include_str!("../../../rune-render-core/src/variant.rs");
     let dual_entry = extract_raw_wgsl(variant_rs, "pub const DUAL_ENTRY: &str = r#\"");
     let dual_body = windfoil
         .replacen(
@@ -69,34 +69,30 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
             "rune/glyph_compact_lcd.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_compact_lcd.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_compact_lcd.wgsl")
             ),
         ),
         (
             "rune/glyph_compact_lcd_unfaded.wgsl",
             format!(
                 "enable dual_source_blending;\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_compact_lcd_unfaded.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_compact_lcd_unfaded.wgsl")
             ),
         ),
         (
             "rune/glyph_lcd_atlas.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_lcd_atlas.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_lcd_atlas.wgsl")
             ),
         ),
         (
             "rune/image_fast.wgsl",
-            include_str!("../../../rune-render/src/shaders/image_fast.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/image_fast.wgsl").to_owned(),
         ),
         (
             "rune/rect_opaque.wgsl",
-            include_str!("../../../rune-render/src/shaders/rect_opaque.wgsl").to_owned(),
-        ),
-        (
-            "rune/rect_fast.wgsl",
-            include_str!("../../../rune-render/src/shaders/rect_fast.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/rect_opaque.wgsl").to_owned(),
         ),
         ("rune/pinned_classic (k0 rect)", pin(&classic, 0)),
         ("rune/pinned_classic (k1 shadow)", pin(&classic, 1)),
@@ -127,17 +123,17 @@ fn every_builtin_shader_has_precompiled_spv() {
     static LIGHT_SPV: &rune_gpu::AlignedSpv<[u8]> =
         &rune_gpu::AlignedSpv(*include_bytes!("../../src/shaders/light_vulkan.spv"));
     static SURFACE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../../rune-media/shaders/vulkan/surface_vulkan.spv"
+        "../../../rune-media-surface/shaders/vulkan/surface_vulkan.spv"
     ));
     static GRADE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../../rune-media/shaders/vulkan/grade_vulkan.spv"
+        "../../../rune-media-av/shaders/vulkan/grade_vulkan.spv"
     ));
 
     let gpu_table = include_str!("../../../rune-gpu/src/spv_table.rs");
     let fx_table = include_str!("../../../rune-fx/src/spv_table.rs");
     let light_table = include_str!("../../src/spv_table.rs");
-    let surface_table = include_str!("../../../rune-media/src/native_surface/spv_table.rs");
-    let grade_table = include_str!("../../../rune-media/src/grade/spv_table.rs");
+    let surface_table = include_str!("../../../rune-media-surface/src/native_surface/spv_table.rs");
+    let grade_table = include_str!("../../../rune-media-av/src/grade/spv_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");
@@ -289,18 +285,18 @@ fn extract_escaped_wgsl(rs_src: &str, marker: &str) -> String {
 }
 
 fn extra_archived_shaders() -> Vec<(&'static str, String)> {
-    let dmabuf = include_str!("../../../rune-media/src/native_surface/dmabuf_format.rs");
-    let hdr = include_str!("../../../rune/src/tooling/headless/hdr_encode.rs");
-    let vd = include_str!("../../../rune/src/tooling/virtual_desktop/composite.rs");
+    let dmabuf = include_str!("../../../rune-media-surface/src/native_surface/dmabuf_format.rs");
+    let hdr = include_str!("../../../rune-devtools/src/tooling/headless/hdr_encode.rs");
+    let vd = include_str!("../../../rune-devtools/src/tooling/virtual_desktop/composite.rs");
     vec![
-        ("rune/hdr_encode", extract_raw_wgsl(hdr, "pub(super) const WGSL: &str = r#\"")),
-        ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub(super) const SHADER: &str = r#\"")),
+        ("rune/hdr_encode", extract_raw_wgsl(hdr, "pub const WGSL: &str = r#\"")),
+        ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub const SHADER: &str = r#\"")),
         ("rune-media/dmabuf_alpha_fill", extract_escaped_wgsl(dmabuf, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
         ("rune-media/dmabuf_swap_rb", extract_escaped_wgsl(dmabuf, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
-        ("rune-media/grade_single.wgsl", include_str!("../../../rune-media/src/grade/pass_single.wgsl").to_owned()),
-        ("rune-media/grade_lut.wgsl", include_str!("../../../rune-media/src/grade/pass_lut.wgsl").to_owned()),
-        ("rune-media/grade_dual.wgsl", include_str!("../../../rune-media/src/grade/pass_dual.wgsl").to_owned()),
-        ("rune-media/grade_external.wgsl", include_str!("../../../rune-media/src/grade/pass_external.wgsl").to_owned()),
+        ("rune-media/grade_single.wgsl", include_str!("../../../rune-media-av/src/grade/pass_single.wgsl").to_owned()),
+        ("rune-media/grade_lut.wgsl", include_str!("../../../rune-media-av/src/grade/pass_lut.wgsl").to_owned()),
+        ("rune-media/grade_dual.wgsl", include_str!("../../../rune-media-av/src/grade/pass_dual.wgsl").to_owned()),
+        ("rune-media/grade_external.wgsl", include_str!("../../../rune-media-av/src/grade/pass_external.wgsl").to_owned()),
     ]
 }
 
@@ -344,14 +340,14 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     static EFFECTS_DXBC: &[u8] = include_bytes!("../../../rune-gpu/src/shaders/effects_dx12.dxbc");
     static FX_DXBC: &[u8] = include_bytes!("../../../rune-fx/src/shaders/fx_dx12.dxbc");
     static LIGHT_DXBC: &[u8] = include_bytes!("../../src/shaders/light_dx12.dxbc");
-    static SURFACE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/surface_dx12.dxbc");
-    static GRADE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/grade_dx12.dxbc");
+    static SURFACE_DXBC: &[u8] = include_bytes!("../../../rune-media-surface/shaders/dxbc/surface_dx12.dxbc");
+    static GRADE_DXBC: &[u8] = include_bytes!("../../../rune-media-av/shaders/dxbc/grade_dx12.dxbc");
 
     let gpu_table = include_str!("../../../rune-gpu/src/builtin_dxbc/table.rs");
     let fx_table = include_str!("../../../rune-fx/src/dxbc_table.rs");
     let light_table = include_str!("../../src/dxbc_table.rs");
-    let surface_table = include_str!("../../../rune-media/src/dxbc_table.rs");
-    let grade_table = include_str!("../../../rune-media/src/grade/dxbc_table.rs");
+    let surface_table = include_str!("../../../rune-media-surface/src/dxbc_table.rs");
+    let grade_table = include_str!("../../../rune-media-av/src/grade/dxbc_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");

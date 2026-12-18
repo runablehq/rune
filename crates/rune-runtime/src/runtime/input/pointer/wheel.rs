@@ -462,7 +462,7 @@ impl RuntimeCore {
             self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         }
         if moved && snap_rigid {
-            self.paint.pixel_snap.snap_rigid_y(id);
+            crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
         }
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self

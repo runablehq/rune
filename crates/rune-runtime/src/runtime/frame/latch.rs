@@ -316,10 +316,14 @@ impl RuntimeCore {
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let history_urls = tx.take_cold(|cold| &mut cold.history_urls);
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
+        let history_backs = tx.take_cold(|cold| &mut cold.history_backs);
+        if history_backs > 0 { self.apply_history_backs(history_backs); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let open_with_paths = tx.take_cold(|cold| &mut cold.open_with_paths);
         if !open_with_paths.is_empty() { self.open_paths_with(open_with_paths); }
+        let trash_paths = tx.take_cold(|cold| &mut cold.trash_paths);
+        if !trash_paths.is_empty() { self.trash_paths(trash_paths); }
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
@@ -552,7 +556,7 @@ impl RuntimeCore {
         }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
-            let a11y_active = self.host.a11y().is_some();
+            let a11y_active = self.host.a11y_slot().is_some();
             for (text, how) in announcements {
                 self.host.announcement.say(text, how, a11y_active);
             }

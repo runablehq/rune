@@ -109,10 +109,9 @@ impl RuntimeCore {
     /// move or [`Cx::zoom`]), preserving GPU sparse backing on live GPU windows so new-scale
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
-        self.paint.fast.invalidate_idle();
+        hooks::paint::invalidate_idle(&mut self.paint);
         self.paint.text_rows.clear();
-        self.paint.text_quads.clear();
-        self.paint.gradient_glyphs.clear();
+        hooks::paint::clear_text_and_gradient_quads(&mut self.paint);
         if self.text.has_masks() {
             self.text.release_masks_keeping_backing();
         } else {
@@ -124,6 +123,17 @@ impl RuntimeCore {
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
     /// Losing focus is also `keys_lost`. Returns whether the window's focus state changed.
     #[doc(hidden)] pub fn window_focus(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
+        self.window_focus_inner(app, focused, false)
+    }
+
+    /// Like [`Self::window_focus`], preserving pointer position, immediate hover, and hover-delay
+    /// timers on blur (used by Wayland layer-shell overlays whose keyboard focus is independent of
+    /// pointer focus).
+    #[doc(hidden)] pub fn window_focus_keep_hover(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
+        self.window_focus_inner(app, focused, true)
+    }
+
+    fn window_focus_inner(&mut self, app: &mut dyn AppDriver, focused: bool, keep_hover: bool) -> bool {
         // Every focus gain, even one a hide without blur left unreported.
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
         self.host.press_activation.on_focus(focused);
@@ -179,7 +189,11 @@ impl RuntimeCore {
             // grip (or the focus callback clears the app's drag state).
             if !focused {
                 self.dismiss_popup_menu_fallback(app);
-                self.cancel_pointer();
+                if keep_hover {
+                    self.cancel_pointer_keep_hover();
+                } else {
+                    self.cancel_pointer();
+                }
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
             if self.commit.commits == 0 || self.commit.dirty || self.tree.nodes.get(self.app_root()).is_some_and(|n| n.handlers.on_window_focus.is_some()) {
@@ -188,17 +202,23 @@ impl RuntimeCore {
             if !focused {
                 self.finish_composition();
                 self.keys_lost(app);
-                // Losing the window ends hover, rather than waiting out an exit grace. A window
-                // that isn't key still hears the pointer, so its next move starts the wait again.
-                self.end_hover_delays();
-                self.pointer.hover_paused = true;
+                if !keep_hover {
+                    // Losing the window ends hover, rather than waiting out an exit grace. A window
+                    // that isn't key still hears the pointer, so its next move starts the wait again.
+                    self.end_hover_delays();
+                    self.pointer.hover_paused = true;
+                }
             }
         } else if !focused {
             // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
             // have left stale held pointers, modifiers, keys, or composition: clear them without
             // re-firing `App::on_focus(false)` or `Action::WindowFocus(false)`.
             if self.has_active_pointer_interaction() || self.any_button_down() {
-                self.cancel_pointer();
+                if keep_hover {
+                    self.cancel_pointer_keep_hover();
+                } else {
+                    self.cancel_pointer();
+                }
             }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
@@ -215,7 +235,21 @@ impl RuntimeCore {
     /// from the current URL. Consecutive identical URLs (such as a `popstate` + `hashchange`
     /// double-fire for the same navigation) are deduplicated and return `false`.
     #[doc(hidden)] pub fn notify_url_change(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
-        if url.is_empty() || !self.host.set_current_url(Some(url)) {
+        self.deliver_url_event(app, url, false)
+    }
+
+    /// Delivers a browser `popstate` event even when `url` matches the current URL (for same-URL
+    /// history entries such as modal Back-guards). Empty URLs are ignored and return `false`.
+    #[doc(hidden)] pub fn notify_popstate(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
+        self.deliver_url_event(app, url, true)
+    }
+
+    fn deliver_url_event(&mut self, app: &mut dyn AppDriver, url: &str, allow_same: bool) -> bool {
+        if url.is_empty() {
+            return false;
+        }
+        let changed = self.host.set_current_url(Some(url));
+        if !changed && !allow_same {
             return false;
         }
         if self.host.syncs_live_page_url
@@ -223,7 +257,9 @@ impl RuntimeCore {
         {
             self.host.live_url_gen = crate::runtime::host_hooks::live_page_url_gen();
         }
-        self.commit.dirty = true;
+        if changed {
+            self.commit.dirty = true;
+        }
         if app.has_on_url_change() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
@@ -244,8 +280,10 @@ impl RuntimeCore {
                 app.on_url_change(url, &mut one);
                 self.finish_update(app, stall, one, true, false);
             }
+            true
+        } else {
+            changed
         }
-        true
     }
 
     /// Whether stale held modifiers, keys, or queued keyboard/physical events remain that a
@@ -335,7 +373,9 @@ impl RuntimeCore {
     /// to the front can hide the window, and its result still has to reach the app.
     #[doc(hidden)] pub fn keys_queued(&self) -> bool {
         self.has_share_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
+            || self.has_open_with_results()
+            || self.has_trash_answers()
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
     }
 
     /// Host time on the logical clock.

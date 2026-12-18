@@ -29,6 +29,8 @@ mod verify_tests;
 #[cfg(test)]
 mod built_tests;
 #[cfg(test)]
+mod vrow_budget_tests;
+#[cfg(test)]
 #[path = "memo"]
 mod t_memo_retention {
     #[allow(unused_imports)] use rune_el::memo::retention::*;
@@ -45,6 +47,6 @@ mod derived_tests {
     use super::*;
     pub(super) fn scope(cache: MemoCache) -> Guard {
         enter(cache, crate::Env::default(), crate::SystemAccent::DEFAULT, false, false, false, 0, true,
-            [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), false, None, crate::runtime::layout_read::LayoutRects::default())
+            [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), false, false, None, crate::runtime::layout_read::LayoutRects::default())
     }
 }

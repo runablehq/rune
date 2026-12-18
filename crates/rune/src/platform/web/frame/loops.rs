@@ -1,6 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
@@ -22,15 +23,14 @@ pub(super) fn restore_cpu_if_flip_deferred(
     }
     let rt = app.rt_mut();
     crate::window::cpu_takes_atlases_back(rt);
-    rt.set_renderer_kind(crate::RendererKind::Cpu);
-    rt.set_gpu_adapter_info(None);
+    super::super::draw::sync_rt_cpu(rt, None);
     app.frame(0.0);
+    in_canvas.set_cpu_render_tier(None);
     if !in_canvas.manager.is_empty() {
         in_canvas.manager.for_each_rt_mut(|c| {
             if c.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(c);
-                c.set_renderer_kind(crate::RendererKind::Cpu);
-                c.set_gpu_adapter_info(None);
+                super::super::draw::sync_rt_cpu(c, None);
             }
         });
         in_canvas.manager.sync_window_gpu_adapter_info(None, |_| false);
@@ -72,6 +72,7 @@ pub(super) fn paint_handover_cpu(
     let cap = cpu.cap().effective(!in_canvas.manager.has_visible());
     *drawn = cpu.paint(app, size, cap, false, 0.0, 0.0).is_ok();
     if *drawn {
+        in_canvas.set_cpu_render_tier(app.rt().render_tier());
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
     }
@@ -407,6 +408,7 @@ impl Running {
     fn trim_unused_covered(&mut self) {
         self.app.rt_mut().trim_unused();
         let stale = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         self.app.rt_mut().schedule_pending_wakes();
         let in_canvas_dirty = self.in_canvas.trim_unused_covered();
         if stale || in_canvas_dirty || self.app.rt().stale() || self.app.rt().needs_commit() {
@@ -419,6 +421,7 @@ impl Running {
     fn trim_unused(&mut self) -> bool {
         self.app.rt_mut().trim_unused();
         let mut needs_redraw = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         if !needs_redraw {
             self.app.rt_mut().schedule_pending_wakes();
         } else {
@@ -468,6 +471,7 @@ impl Running {
         }
         self.app.rt_mut().rest();
         let stale = self.app.run_on_rest();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all });
         let mut needs_redraw = !all && stale;
         if needs_redraw {
             self.frame_touch.mark_full();
@@ -722,7 +726,7 @@ impl Running {
         let rt = self.app.rt_mut();
         let incoming = rt.take_prewarm_shaders();
         if !incoming.is_empty() {
-            rune_render::element_shader::merge_prewarm_specs(
+            rune_render_core::element_shader::merge_prewarm_specs(
                 &mut self.prewarm_shaders,
                 incoming.iter().cloned(),
             );

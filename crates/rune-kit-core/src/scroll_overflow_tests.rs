@@ -207,7 +207,7 @@ fn chevrons_are_non_focusable_and_absent_from_accessibility_tree() {
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
         assert!(!info.focusable, "{key} must stay out of focus order");
     }
-    fn has_key(v: &serde_json::Value, key: &str) -> bool {
+    fn has_key(v: &rune::rune_json::Value, key: &str) -> bool {
         if v["key"] == key {
             return true;
         }
@@ -216,6 +216,26 @@ fn chevrons_are_non_focusable_and_absent_from_accessibility_tree() {
     let tree = rt.accessibility_json();
     assert!(!has_key(&tree, "overflow-start"), "overflow-start leaked into a11y tree: {tree}");
     assert!(!has_key(&tree, "overflow-end"), "overflow-end leaked into a11y tree: {tree}");
+}
+
+#[test]
+fn chevrons_stay_non_focusable_under_web_focus() {
+    fn web_view(s: &App, cx: &mut rune::Cx<App>) -> El {
+        cx.web_focus();
+        view(s, cx)
+    }
+    for count in [2, 10] {
+        let mut rt = Runtime::new(App::new(count, Kit::neutral(true)), web_view, (300.0, 100.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        for key in ["overflow-start", "overflow-end"] {
+            let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+            assert!(!info.focusable, "{key} must stay out of web_focus order (count={count})");
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(1.0 / 60.0);
+            let after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+            assert!(!after.focused, "{key} must not accept programmatic focus (count={count})");
+        }
+    }
 }
 
 fn scroll_pos(offset: [f32; 2], viewport_x: f32, max_x: f32, source: ScrollSource) -> ScrollPos {

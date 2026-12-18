@@ -106,6 +106,7 @@ impl ToastStackState {
 }
 
 /// Events accepted by [`ToastStack::step`].
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToastEvent<O> {
     /// A toast shows (`toast.shown`): `secs` until it closes on its own, or `None` to stay.
     Shown { key: String, options: O, secs: Option<f64>, now: f64 },
@@ -347,7 +348,7 @@ impl<O> ToastStack<O> {
         let timer = match secs {
             Some(s) if s.is_finite() => {
                 let left = s.max(0.0);
-                if self.paused() {
+                if self.paused() || !now.is_finite() {
                     ToastTimer::Paused { left }
                 } else {
                     let due = now + left;
@@ -482,9 +483,10 @@ impl Toast {
         self
     }
 
-    /// Accessible description (`aria-description`) on the toast.
+    /// Accessible description (`aria-description`) on the toast (blank values leave it unset so
+    /// [`Self::described_by`] can take effect).
     pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
+        self.description = nonblank(description);
         self
     }
 

@@ -41,30 +41,6 @@ pub mod keys;
 pub mod languages;
 pub mod latest;
 pub mod lazy;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "redox"
-    )),
-    any(feature = "wayland", feature = "wayland-core")
-))]
-#[doc(hidden)]
-pub mod linux_wayland;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "redox"
-    )),
-    feature = "x11"
-))]
-#[doc(hidden)]
-pub mod linux_x11;
 pub mod live;
 pub mod locale;
 pub mod machine;
@@ -76,6 +52,7 @@ pub mod network;
 #[doc(hidden)]
 pub mod offscreen_latch;
 pub mod prefs;
+pub mod process;
 #[doc(hidden)]
 pub mod render_used;
 pub mod renderer_kind;

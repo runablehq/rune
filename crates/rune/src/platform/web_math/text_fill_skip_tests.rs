@@ -691,7 +691,8 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
     }
 
     let start = crate::time::now();
-    let mut host = MockWebTextFillHost::new(start, 10_000, false, FrameCap::default());
+    // 50_000 lines keeps lazy text fill active across all disqualifier ticks on Apple Silicon after #9446's lazy glyph masks and ASCII breaker speedup.
+    let mut host = MockWebTextFillHost::new(start, 50_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
     let mut t = start + Duration::from_millis(16);
     assert_eq!(host.run_at(t), Outcome::Unchanged);
@@ -830,7 +831,8 @@ fn frame_cap_paces_skipped_text_fill_and_preserves_rest_past_two_point_five_seco
 
     // Unfocused host runs skipped active text fill > 2.5 s at 4 fps: Rest stays Drawing (0 give-backs).
     let mut host_cap = FrameCap::new(Some(ambient), Some(unfocused), false);
-    let mut host = MockWebTextFillHost::new(start, 10_000, false, host_cap);
+    // 50_000 lines keeps lazy text fill active past 11 1.5 ms budget frames on Apple Silicon after #9446's lazy glyph masks and ASCII breaker speedup.
+    let mut host = MockWebTextFillHost::new(start, 50_000, false, host_cap);
     assert_eq!(host.run_at(start), Outcome::Presented);
     assert_eq!(host.rest_give_backs, 0);
 

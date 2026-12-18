@@ -14,7 +14,8 @@ use crate::cold::{Cold, Empty};
 use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
-    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
+    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
+    SelectionChangeFn,
     SelectionCopy, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
     SystemContextMenuBuildFn, VirtualDocumentCopy,
     VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
@@ -297,9 +298,12 @@ impl DerefMut for HandlersMid {
     pub on_unmount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
+    /// Companion pre-scale local layout width written alongside `drawn_rect`.
+    pub drawn_layout_width: Option<crate::Live<f32>>,
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
+    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>,
     pub selection_copy: Option<SelectionCopy>,
     pub selection_copy_html: Option<SelectionCopy>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
@@ -717,8 +721,10 @@ impl Empty for HandlersRare {
         on_mount: None,
         on_unmount: None,
         drawn_rect: None,
+        drawn_layout_width: None,
         reveal_caret: None,
         on_scroll_offset: None,
+        on_scroll_offset_tx: None,
         selection_copy: None,
         selection_copy_html: None,
         virtual_document_copy: None,

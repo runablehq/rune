@@ -73,6 +73,158 @@ impl RebreakReuseCache {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FreshRowSlot {
+    idx: usize,
+    start: usize,
+    end: usize,
+    key: u64,
+    flow: Flow,
+    epoch: u64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FRESH_ROW_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with pass-level [`FreshRowReuse`] disabled so test oracles never share adjacent rows.
+#[cfg(test)]
+pub(in crate::paragraphs) fn without_fresh_row_reuse<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FRESH_ROW_REUSE_DISABLED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FRESH_ROW_REUSE_DISABLED.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Single-slot pass-local reuse of the immediately preceding identical plain nonempty paragraph
+/// during a fresh layout pass or an eligible multi-row incremental `input` pass.
+///
+/// Stores the preceding output index in `paragraphs` rather than an `Rc` clone so unique rows keep
+/// `Rc::strong_count == 1` (preserving in-place rebreak and avoiding `has_shaped_blank` when no
+/// adjacent duplicate occurs).
+pub(in crate::paragraphs) struct FreshRowReuse {
+    enabled: bool,
+    epoch: u64,
+    slot: Option<FreshRowSlot>,
+}
+
+impl FreshRowReuse {
+    #[inline]
+    pub(in crate::paragraphs) const fn new(enabled: bool, epoch: u64) -> Self {
+        Self { enabled, epoch, slot: None }
+    }
+
+    /// Creates a [`FreshRowReuse`] for a `lay_out_paragraphs` pass. Enables reuse on fresh passes
+    /// (`!has_prev`) and on eligible incremental passes (`incremental_ok`) replacing at least two
+    /// contiguous rows (`replaced_len >= 2`), while honoring [`without_fresh_row_reuse`] in tests.
+    #[inline]
+    pub(in crate::paragraphs) fn for_pass(
+        can_enable: bool,
+        has_prev: bool,
+        incremental_ok: bool,
+        replaced_len: usize,
+        epoch: u64,
+    ) -> Self {
+        let enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
+        #[cfg(test)]
+        let enabled = enabled && !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
+        Self::new(enabled, epoch)
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn clear(&mut self) {
+        self.slot = None;
+    }
+
+    /// Evaluates whether the current row is eligible for fresh adjacent reuse, clearing any armed
+    /// slot whenever the row breaks adjacency (non-plain, blank, non-fresh pass, or epoch change).
+    #[inline]
+    pub(in crate::paragraphs) fn begin_row(
+        &mut self,
+        eligible_fast: bool,
+        check_plain: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.enabled && eligible_fast && check_plain() {
+            true
+        } else {
+            self.slot = None;
+            false
+        }
+    }
+
+    /// Returns `(layout, height, widths, base_clean)` from the immediately preceding fresh plain
+    /// paragraph when its key, flow, epoch, exact UTF-8 bytes, and integral-`y` phase match.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn lookup(
+        &self,
+        paragraphs: &[Paragraph],
+        content: &str,
+        words: &str,
+        key: u64,
+        flow: Flow,
+        epoch: u64,
+        y: f64,
+    ) -> Option<(Rc<BrokenParagraph>, f32, [f32; 2], bool)> {
+        let slot = self.slot?;
+        if !self.enabled
+            || epoch != self.epoch
+            || slot.epoch != epoch
+            || slot.key != key
+            || slot.flow != flow
+            || slot.end.saturating_sub(slot.start) != words.len()
+        {
+            return None;
+        }
+        if content.get(slot.start..slot.end) != Some(words) {
+            return None;
+        }
+        let p = paragraphs.get(slot.idx)?;
+        if !p.is_shaped()
+            || p.key != key
+            || p.flow() != flow
+            || p.y_frac != 0.0
+            || (p.layout.len() > 1 && y.fract() != 0.0)
+        {
+            return None;
+        }
+        Some((Rc::clone(&p.layout), p.height, p.widths, p.is_base_clean()))
+    }
+
+    /// Records the newly shaped row as the adjacent candidate when the pass is enabled, the row is
+    /// eligible, `epoch` matches pass start, and any wrapped layout sits on an integral `y`
+    /// (`want_frac == 0.0`); otherwise clears the slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn record(
+        &mut self,
+        eligible: bool,
+        idx: usize,
+        start: usize,
+        end: usize,
+        key: u64,
+        flow: Flow,
+        epoch: u64,
+        layout: &BrokenParagraph,
+        y: f64,
+    ) {
+        if self.enabled
+            && eligible
+            && start < end
+            && epoch == self.epoch
+            && (layout.len() <= 1 || y.fract() == 0.0)
+        {
+            self.slot = Some(FreshRowSlot { idx, start, end, key, flow, epoch });
+        } else {
+            self.slot = None;
+        }
+    }
+}
+
 /// Whether paragraph byte range `a..b` has no per-row block, indent, `LineLayout`, pill/isolate,
 /// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<BrokenParagraph>`.
 #[allow(clippy::too_many_arguments)]
@@ -562,7 +714,7 @@ pub(super) fn finish_layout_lazy(
         disjoint_spans: ctx.layout_disjoint,
         style: ctx.spec.style, scale: ctx.scale, wrap_anywhere: ctx.spec.wrap_anywhere, cache_key: ctx.cache_key, style_key: ctx.style_key,
         forced: ctx.forced, start_flow: ctx.start_flow, element_features: Box::from(ctx.spec.element_features),
-        mono_tab_columns: ctx.spec.mono_tab_columns, byte_order: ctx.spec.is_byte_order(), has_fixed_wrap_runs: ctx.has_fixed_wrap_runs, ascii,
+        mono_tab_columns: ctx.spec.mono_tab_columns, byte_order: ctx.spec.is_byte_order(), redacted: ctx.spec.redacted, has_fixed_wrap_runs: ctx.has_fixed_wrap_runs, ascii,
         cost_stats: if ctx.has_shaped_blank { (ParagraphLayoutId::next(), 0, 0) } else { (ctx.id, ctx.shaped_bytes, ctx.shaped_count) },
         waiting_stats: (ctx.id, ctx.waiting),
         wrap_cache,

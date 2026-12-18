@@ -249,8 +249,8 @@ fn unfocused_quiet_blit_probe_fails_closed_on_every_ineligible_input() {
 #[test]
 fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
     use super::prepare::{UnfocusedQuietArm, prepare_unfocused_synthetic_quiet_blit};
-    use rune_render::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
-    use rune_render::damaged::{RetainedDamagePolicy, RetainedState};
+    use rune_render_core::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
+    use rune_render_core::damaged::{RetainedDamagePolicy, RetainedState};
     use std::time::Duration;
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -604,5 +604,23 @@ fn unchanged_present_blit_matches_retained_pixels_and_fails_closed_when_armed_or
         assert!(!super::ui_baseline_ready_for_unchanged_draw(
             rt.core(), &renderer, rune_gpu::TextureFormat::Rgba8Unorm,
         ));
+    }
+}
+
+#[test]
+fn unchanged_present_blit_fallback_clears_synthetic_part_and_presents_whole() {
+    let mut part = Some(super::damage::RectList::single([0, 0, 1, 1]));
+    let mut synthetic_present = true;
+    super::quiet_blit::reset_unchanged_blit_fallback_present(&mut part, &mut synthetic_present);
+    assert!(part.is_none());
+    assert!(!synthetic_present);
+    let mut present_rect = None;
+    for drawn in [Ok(KeptDraw::Partial), Ok(KeptDraw::Whole), Err("effect")] {
+        match (drawn, part.take()) {
+            (Ok(KeptDraw::Partial), p) => present_rect = p,
+            (Err(_), Some(p)) => present_rect = Some(p),
+            (Ok(KeptDraw::Whole) | Err(_), _) => {}
+        }
+        assert!(present_rect.is_none(), "stale {drawn:?} must not populate present_rect after fallback");
     }
 }

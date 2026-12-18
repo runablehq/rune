@@ -100,11 +100,11 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         crate::text::edit::hints::evict_model_edit_hints(model_id);
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-        edit.refresh_view_snapshot_into(&mut pooled.edit);
+        edit.refresh_view_snapshot_certified_into(&mut pooled.edit);
         pooled.model_flags = model_flags; pooled.selectable = false;
         pooled
     } else {
-        Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
+        Box::new(InputSpec::new(edit.view_snapshot_certified(), model_flags))
     };
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
     spec.edit.set_single_line(false);
@@ -263,6 +263,20 @@ impl El {
         /// with [`.drag_selection(false)`](El::drag_selection) to disable all built-in text
         /// drag-and-drop on a text field.
         [input(i)] accepts_text_drop(on: bool) => i.accepts_text_drop = on;
+        /// Declare that plain built-in text edits (without running any app callback) leave this
+        /// field mounted with the same [`El::on_edit`] binding, edit policy ([`El::read_only`],
+        /// [`El::disabled`], [`El::inert`], length budget), and key interceptors across queued
+        /// events in the same frame. When `true`, consecutive plain text keys and non-empty
+        /// `Ime::Commit` events coalesce their mid-queue pre-route rebuilds into a single frame
+        /// commit while keeping per-event ordering and `content_revision` increments. When two or
+        /// more consecutive plain text keys or `Ime::Commit` events arrive without `on_change` or
+        /// `on_selection_change`, the runtime may invoke [`El::on_edit`] once and hold its
+        /// `&mut TextEdit` borrow exclusively across the contiguous burst so it can publish one
+        /// verified combined edit range; `on_edit` must therefore be a side-effect-free field
+        /// accessor and must not expect to observe intermediate per-event revisions. Off by
+        /// default (`false`) so views that derive `read_only`, `disabled`, or the binding
+        /// directly from `TextEdit::text` without a callback still rebuild between queued events.
+        [input(i)] coalesce_edits(on: bool) => i.coalesce_edits = on;
         /// Configure modifier+click additive multi-caret placement and dragging on this
         /// [`text_input`]. Accepts a [`MultiCaretClick`] mode or `bool` (`true` ->
         /// [`MultiCaretClick::Primary`], `false` -> [`MultiCaretClick::Off`]).
@@ -441,6 +455,15 @@ impl El {
         /// Automatically suppressed on secure and non-prose fields.
         [input(i)] smart_dashes(on: bool) => {
             let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_dashes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable automatic period substitution on double-space (`"  "` -> `". "`) on
+        /// this [`text_input`]. Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_period(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_period(on);
             i.substitutions_override = Some(next);
             if !i.edit.is_secure() {
                 i.edit.set_substitutions(next);
@@ -625,6 +648,7 @@ impl El {
             t.wrap = true;
             t.set_wrap_anywhere(edit.is_secure());
             t.redacted = edit.is_secure();
+            edit.clear_certified_text_hash();
             t.sync_input_content(&mut edit);
             if edit.is_byte_order() {
                 t.set_dir(TextDir::ByteOrder);
@@ -653,6 +677,10 @@ impl InputSpec {
     /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
     /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
+    ///
+    /// Leaves the returned snapshot uncertified because `edit.text` is publicly mutable before
+    /// [`Self::into_text_input`]; in-place same-length writes would otherwise keep the previous
+    /// `(ptr, capacity, len)` and revision and feed a stale hash into paragraph layout.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
         crate::el::used::mark_edit();

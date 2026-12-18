@@ -45,24 +45,36 @@ fn dirty_rect_row_slice_clamps_bounds_and_computes_tight_row_range() {
 }
 
 #[test]
-fn cpu_strip_height_caps_at_256_rows_and_strip_slices_cover_rects_exactly() {
+fn cpu_strip_height_caps_rows_and_bytes_and_strip_slices_cover_rects_exactly() {
     assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 256);
-    assert_eq!(cpu_strip_height(1), 1);
-    assert_eq!(cpu_strip_height(120), 120);
-    assert_eq!(cpu_strip_height(256), 256);
-    assert_eq!(cpu_strip_height(2796), 256);
+    assert_eq!(CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS, 512);
+    assert_eq!(CPU_IMAGE_STRIP_MAX_BYTES, 4 * 1024 * 1024);
+    assert_eq!(cpu_strip_height(1290, 1, true), 1);
+    assert_eq!(cpu_strip_height(1290, 120, true), 120);
+    assert_eq!(cpu_strip_height(1290, 256, true), 256);
+    assert_eq!(cpu_strip_height(1290, 2796, true), 256);
+    assert_eq!(cpu_strip_height(1290, 2796, false), 512);
+    for (w, mob, desk) in [
+        (0u32, 256u32, 512u32), (880, 256, 512), (1290, 256, 512), (2048, 256, 512),
+        (2160, 256, 485), (2732, 256, 383), (3840, 256, 273), (4096, 256, 256),
+        (4097, 255, 255), (1_048_577, 1, 1), (u32::MAX, 1, 1),
+    ] {
+        assert_eq!(strip_max_rows(w, true), mob, "mobile strip_max_rows({w})");
+        assert_eq!(strip_max_rows(w, false), desk, "desktop strip_max_rows({w})");
+    }
+    let desktop: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160, false)).collect();
+    assert_eq!(desktop.iter().map(|s| s.rh).collect::<Vec<_>>(), vec![485, 485, 320]);
+    assert!((2160usize * 485 * 4) <= CPU_IMAGE_STRIP_MAX_BYTES);
+    let mobile_wide: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160, true)).collect();
+    assert_eq!(mobile_wide.iter().map(|s| s.rh).collect::<Vec<_>>(), vec![256, 256, 256, 256, 256, 10]);
 
     // Full 3x iPhone viewport (1290 x 2796): 10 strips of 256 rows + final 236-row strip = 11 chunks.
-    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], strip_max_rows(1290, true)).collect();
     assert_eq!(full.len(), 11);
     let mut expected_y = 0u32;
     for (idx, strip) in full.iter().enumerate() {
         let expected_h = if idx < 10 { 256 } else { 236 };
-        assert_eq!(strip.x0, 0);
-        assert_eq!(strip.rw, 1290);
-        assert_eq!(strip.y0, expected_y);
-        assert_eq!(strip.rh, expected_h);
-        assert!(strip.rh <= CPU_IMAGE_STRIP_MAX_ROWS);
+        assert_eq!((strip.x0, strip.rw, strip.y0, strip.rh), (0, 1290, expected_y, expected_h));
         assert_eq!(strip.byte_start, expected_y as usize * 1290 * 4);
         assert_eq!(strip.byte_end, (expected_y + expected_h) as usize * 1290 * 4);
         expected_y += expected_h;
@@ -74,30 +86,9 @@ fn cpu_strip_height_caps_at_256_rows_and_strip_slices_cover_rects_exactly() {
     assert_eq!(
         partial,
         vec![
-            DirtyRectUpload {
-                x0: 100,
-                y0: 300,
-                rw: 400,
-                rh: 256,
-                byte_start: 300 * 1290 * 4,
-                byte_end: 556 * 1290 * 4,
-            },
-            DirtyRectUpload {
-                x0: 100,
-                y0: 556,
-                rw: 400,
-                rh: 256,
-                byte_start: 556 * 1290 * 4,
-                byte_end: 812 * 1290 * 4,
-            },
-            DirtyRectUpload {
-                x0: 100,
-                y0: 812,
-                rw: 400,
-                rh: 88,
-                byte_start: 812 * 1290 * 4,
-                byte_end: 900 * 1290 * 4,
-            },
+            DirtyRectUpload { x0: 100, y0: 300, rw: 400, rh: 256, byte_start: 300 * 1290 * 4, byte_end: 556 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 556, rw: 400, rh: 256, byte_start: 556 * 1290 * 4, byte_end: 812 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 812, rw: 400, rh: 88, byte_start: 812 * 1290 * 4, byte_end: 900 * 1290 * 4 },
         ],
     );
 
@@ -279,7 +270,7 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
     assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
     assert_eq!(CPU_PERMANENT_MAX_DPR, 2.0);
-    assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 6_000_000);
+    assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 8_300_000);
     assert_eq!(CPU_PERMANENT_HARD_MAX_PIXELS, 8_300_000);
 
     assert_eq!(CpuBackingCap::for_reason(CpuReason::PendingGpu), CpuBackingCap::Boot);
@@ -322,13 +313,23 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert_eq!(phone_perm, (880, 1912));
     assert_eq!(cpu_backing_size(phone, 3.0, cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Native)), phone);
 
-    // 2x MBP 14" (3024 x 1964 = 5.94M <= 6M soft): stays full 2.0x in Permanent.
-    assert_eq!(cpu_backing_scale_for_size((3024, 1964), 2.0, CpuBackingCap::Permanent), 2.0);
-    assert_eq!(cpu_backing_size((3024, 1964), 2.0, 2.0), (3024, 1964));
-
-    // 4K @ 1x (3840 x 2160 = 8.29M): floored at 1.0x and <= 8.3M hard ceiling -> stays crisp 1.0x.
-    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 1.0, CpuBackingCap::Permanent), 1.0);
-    assert_eq!(cpu_backing_size((3840, 2160), 1.0, 1.0), (3840, 2160));
+    // 14"/16" MBP and 4K (1x-2x, <= 8.3M) stay native 1:1 in Permanent (no paint_at_scale blur).
+    for (sz, dpr) in [
+        ((3024, 1964), 2.0f32),
+        ((3456, 2234), 2.0),
+        ((3840, 2010), 1.25),
+        ((3840, 2160), 1.0),
+        ((3840, 2160), 1.25),
+        ((3840, 2160), 1.5),
+        ((3840, 2160), 2.0),
+    ] {
+        assert_eq!(cpu_backing_scale_for_size(sz, dpr, CpuBackingCap::Permanent), dpr, "{sz:?}@{dpr}");
+        assert_eq!(cpu_backing_size(sz, dpr, dpr), sz, "{sz:?}@{dpr}");
+    }
+    // 5K @ 2x (14.75M) stays capped at <= 8.3M; 5K @ 3x caps to 2.0x DPR (3413x1920 = 6.55M).
+    assert!(cpu_backing_scale_for_size((5120, 2880), 2.0, CpuBackingCap::Permanent) < 2.0);
+    assert_eq!(cpu_backing_scale_for_size((5120, 2880), 3.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_size((5120, 2880), 3.0, 2.0), (3413, 1920));
 
     // Standard 1x desktop (1280 x 800): uncapped in both Boot and Permanent (no upgrade redraw).
     assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, CpuBackingCap::Boot), 1.0);
@@ -339,11 +340,14 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     for (label, native_size, native_dpr, perm_ceiling) in [
         ("1920x1200 1x", (1920, 1200), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("3024x1964 2x", (3024, 1964), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("16\" MBP 2x", (3456, 2234), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("3440x1440 1x", (3440, 1440), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("iPad Pro 13 2x", (2048, 2732), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K max 1.25x", (3840, 2010), 1.25f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K 1.25x", (3840, 2160), 1.25f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("4K Retina 2x", (3840, 2160), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("4K 1x", (3840, 2160), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
-        ("5K Retina 2x", (5120, 2880), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("5K Retina 2x", (5120, 2880), 2.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
         ("5K Retina 3x", (5120, 2880), 3.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("8K 1x", (7680, 4320), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
         ("8K 2x", (7680, 4320), 2.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
@@ -483,7 +487,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
         if resized {
             buffer.clear();
             buffer.resize(w as usize * h as usize * 4, 0);
-            *strip_h = cpu_strip_height(h);
+            *strip_h = cpu_strip_height(w, h, true);
             painter.forget();
             *size = (w, h);
         }
@@ -548,7 +552,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
     assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
     assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
     assert_eq!(size, NATIVE_SIZE);
-    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.1));
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.0, NATIVE_SIZE.1, true));
     let strips: Vec<_> = rects_resume
         .iter()
         .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
@@ -742,13 +746,13 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     let mut out = Vec::new();
     // 1. Invalid / empty / out-of-bounds / short inputs fail and clear out_rgba.
     out.extend_from_slice(&[1, 2, 3, 4]);
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 0, 0, 1, 1, false, &mut out));
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 0, 0, 1, 1, false, &mut out), None);
     assert!(out.is_empty());
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 0, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 1, 0, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 3, 2, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 12], 4, 0, 4, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, u32::MAX, 1, 1, false, &mut out));
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 0, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 1, 0, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 3, 2, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 12], 4, 0, 4, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, u32::MAX, 1, 1, false, &mut out), None);
 
     // 2. Prime widths (1, 3, 7, 17, 65) exercise 16B SIMD, 8B SWAR, and 4B tail in full & sub-width modes.
     for transparent in [false, true] {
@@ -767,14 +771,16 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
                 px[3] = a;
             }
             // Full-width swizzle.
-            assert!(swizzle_bgra_strip_to_rgba(&buf, w, 0, w, h, transparent, &mut out));
-            assert_eq!(out, scalar_swizzle_oracle(&buf, w, 0, w, h, transparent), "full w={w} t={transparent}");
+            let full_n = (w * h * 4) as usize;
+            assert_eq!(swizzle_bgra_strip_to_rgba(&buf, w, 0, w, h, transparent, &mut out), Some(full_n));
+            assert_eq!(&out[..full_n], scalar_swizzle_oracle(&buf, w, 0, w, h, transparent).as_slice(), "full w={w} t={transparent}");
             // Sub-width slices covering odd/even offsets and widths.
             if w >= 3 {
                 let x0 = 1;
                 let rw = w - 2;
-                assert!(swizzle_bgra_strip_to_rgba(&buf, w, x0, rw, h, transparent, &mut out));
-                assert_eq!(out, scalar_swizzle_oracle(&buf, w, x0, rw, h, transparent), "sub w={w} t={transparent}");
+                let sub_n = (rw * h * 4) as usize;
+                assert_eq!(swizzle_bgra_strip_to_rgba(&buf, w, x0, rw, h, transparent, &mut out), Some(sub_n));
+                assert_eq!(&out[..sub_n], scalar_swizzle_oracle(&buf, w, x0, rw, h, transparent).as_slice(), "sub w={w} t={transparent}");
             }
         }
     }
@@ -798,8 +804,9 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
         let r3 = (768 + a) * 4;
         ramp[r3..r3 + 4].copy_from_slice(&[240, 200, 180, if a % 3 == 0 { 0 } else { a as u8 }]);
     }
-    assert!(swizzle_bgra_strip_to_rgba(&ramp, w, 0, w, h, true, &mut out));
-    assert_eq!(out, scalar_swizzle_oracle(&ramp, w, 0, w, h, true));
+    let ramp_n = (w * h * 4) as usize;
+    assert_eq!(swizzle_bgra_strip_to_rgba(&ramp, w, 0, w, h, true, &mut out), Some(ramp_n));
+    assert_eq!(&out[..ramp_n], scalar_swizzle_oracle(&ramp, w, 0, w, h, true).as_slice());
     // Verify white glow unpremultiplies cleanly to [255, 255, 255, a] and alpha=0 clears junk RGB.
     assert_eq!(&out[0..4], &[0, 0, 0, 0]);
     for a in 1..256usize {
@@ -817,7 +824,10 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 290], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(strips.len(), 2);
     for s in strips {
-        assert!(swizzle_bgra_strip_to_rgba(&tall[s.byte_start..s.byte_end], mw, s.x0, s.rw, s.rh, false, &mut out));
+        assert_eq!(
+            swizzle_bgra_strip_to_rgba(&tall[s.byte_start..s.byte_end], mw, s.x0, s.rw, s.rh, false, &mut out),
+            Some((s.rw * s.rh * 4) as usize),
+        );
         for row in 0..s.rh as usize {
             let dst = ((s.y0 as usize + row) * mw as usize + s.x0 as usize) * 4;
             let src = row * s.rw as usize * 4;
@@ -894,7 +904,7 @@ fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() 
         // Replay ONLY `&painted.rects` via strip swizzle (ZERO drawImage self-blit!).
         for &rect in &painted.rects {
             for u in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
-                assert!(swizzle_bgra_strip_to_rgba(&bgra[u.byte_start..u.byte_end], w, u.x0, u.rw, u.rh, false, &mut strip));
+                assert_eq!(swizzle_bgra_strip_to_rgba(&bgra[u.byte_start..u.byte_end], w, u.x0, u.rw, u.rh, false, &mut strip), Some((u.rw * u.rh * 4) as usize));
                 for row in 0..u.rh as usize {
                     let dst = ((u.y0 as usize + row) * w as usize + u.x0 as usize) * 4;
                     let src = row * u.rw as usize * 4;
@@ -913,7 +923,7 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     // 1. Tall 440 x 5000 CSS island at DPR 3 whose host size was clamped to 4096 px tall:
     // computing scale against clamped `(1320, 4096)` would pick 2.0x and let `paint_at_scale(2.0)`
     // allocate `880 x 10000 = 8.8M` px (> 8.3M hard cap). Using `cpu_effective_native_size` keeps
-    // the actual painted buffer strictly within soft (6M) and hard (8.3M) limits.
+    // the actual painted buffer strictly within the 8.3M soft and hard limits.
     let clamped_host = (1320u32, 4096u32);
     let tall_vp = (440.0f32, 5000.0f32);
     let paint_native = cpu_effective_native_size(clamped_host, tall_vp, 3.0);
@@ -922,7 +932,7 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     assert!(tall_scale < 2.0, "440x5000@3x must scale below 2.0x, got {tall_scale}");
     let tall_size = cpu_backing_size(paint_native, 3.0, tall_scale);
     let tall_px = u64::from(tall_size.0) * u64::from(tall_size.1);
-    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 6M");
+    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
     assert!(tall_px <= CPU_PERMANENT_HARD_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
 
     let mut tall_rt = Runtime::new(

@@ -122,8 +122,10 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
+        on_scroll_offset_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -248,12 +250,18 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
         && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
+        && opt_rc_eq(&a.on_scroll_offset_tx, on_scroll_offset_tx)
         && opt_rc_eq(&a.selection_copy, selection_copy)
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
         && match (&a.virtual_document_copy, virtual_document_copy) {

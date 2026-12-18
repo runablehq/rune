@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -35,6 +36,8 @@ mod segmented;
 #[cfg(test)]
 mod segmented_tests;
 mod window;
+
+pub(crate) use window::AsciiCert;
 
 use cache::{
     DataKey, InstanceKey, InstanceKeyRef, MetricsKey, MetricsKeyRef, PlanKey, PlanKeyRef, SmallLru,
@@ -95,6 +98,7 @@ pub struct Shaper {
     pub ascii_font_hint: Option<AsciiFontHint>,
     pub ascii_hits: u64,
     last_ascii_table: Option<(Arc<AsciiShapeTable>, f32)>,
+    last_certified_ascii_table: Option<NonZeroU64>,
     last_reported_bytes: usize,
 }
 
@@ -132,6 +136,7 @@ impl Shaper {
             ascii_font_hint: None,
             ascii_hits: 0,
             last_ascii_table: None,
+            last_certified_ascii_table: None,
             last_reported_bytes: 0,
         }
     }
@@ -144,6 +149,21 @@ impl Shaper {
     #[inline]
     pub(crate) fn take_last_ascii_table(&mut self) -> Option<(Arc<AsciiShapeTable>, f32)> {
         self.last_ascii_table.take()
+    }
+
+    #[inline]
+    pub(crate) fn last_features(&self) -> &[FontFeature] {
+        &self.features_scratch
+    }
+
+    #[inline]
+    pub(crate) fn clear_last_certified_ascii_table(&mut self) {
+        self.last_certified_ascii_table = None;
+    }
+
+    #[inline]
+    pub(crate) fn take_last_certified_ascii_table(&mut self) -> Option<NonZeroU64> {
+        self.last_certified_ascii_table.take()
     }
 
     #[doc(hidden)] #[inline]
@@ -170,6 +190,7 @@ impl Shaper {
         self.metrics_cache.clear();
         self.ascii_cache.clear();
         self.last_ascii_table = None;
+        self.last_certified_ascii_table = None;
         self.seg_scratch.clear_and_shrink();
         self.buffer = Some(UnicodeBuffer::new());
         self.peak_buffer_chars = 0;
@@ -230,6 +251,7 @@ impl Shaper {
         collection: &FontCollection,
         builder: &mut ShapedParagraphBuilder,
     ) {
+        self.last_certified_ascii_table = None;
         if text.is_empty() || flattened.styles.is_empty() { return; }
         let char_count = analysis.char_info().len();
         self.face_buckets.begin_shape();
@@ -325,7 +347,7 @@ impl Shaper {
                 text, infos, (char_range.start + c)..(char_range.start + g_end), char_offsets[c]..char_offsets[g_end],
             );
             let Some(next_face) = select_face_for_cluster_cached(
-                collection, c_si, &c_style.families, c_style.attributes(), script, c_style.locale,
+                collection, c_si, &c_style.families, c_style.families.explicit_len(), c_style.attributes(), script, c_style.locale,
                 &self.cluster_scratch, &mut self.family_scratch, &mut self.face_buckets,
             ) else { c = g_end; continue; };
             let Some(next_req) = face_allowed(next_face.face.blob(), next_face.face.index()) else {
@@ -396,6 +418,7 @@ impl Shaper {
         allow_segmented_ascii: bool,
         require_ascii_table: bool,
     ) -> bool {
+        self.last_certified_ascii_table = None;
         let direction = if bidi_level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
         let hb_script = script_to_opentype(script);
         let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
@@ -435,6 +458,9 @@ impl Shaper {
                             &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
                         );
                         self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
+                        if whole_text && analysis.is_plain_ascii && !bidi_level.is_rtl() && script == Script::from_bytes(*b"Latn") && !require_ascii_table {
+                            self.last_certified_ascii_table = table.id();
+                        }
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
@@ -509,6 +535,9 @@ impl Shaper {
                             &mut self.metrics_cache, &blob, face_index, style.font_size, t.normalized_coords(), grew,
                         );
                         self.last_ascii_table = Some((Arc::clone(t), style.font_size / upem));
+                        if whole_text && analysis.is_plain_ascii && !bidi_level.is_rtl() && script == Script::from_bytes(*b"Latn") && !require_ascii_table {
+                            self.last_certified_ascii_table = t.id();
+                        }
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
@@ -742,7 +771,9 @@ fn emit_platform_run(
             if is_nl { 0 } else { 1 }, !is_nl, info.whitespace, info.is_soft_wrap_before(),
             info.is_word_boundary(), false, true,
         ));
-        builder.cluster_style_indices.push(c_style);
+        if !char_style_indices.is_empty() {
+            builder.cluster_style_indices.push(c_style);
+        }
     }
     let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);

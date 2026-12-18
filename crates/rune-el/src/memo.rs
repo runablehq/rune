@@ -79,7 +79,7 @@ mod selector_fast_path_tests;
 
 #[doc(hidden)] pub use built::{Built, BuiltRc, Shared, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub use reads::{
-    Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
@@ -94,7 +94,9 @@ use reads::Seen;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use reads::dedup_states;
 
-#[doc(hidden)] pub use retention::note_dropped_virtual_row_active;
+#[doc(hidden)] pub use retention::{
+    note_dropped_virtual_row_active, note_dropped_virtual_rows_overflow_active,
+};
 
 /// Shared `rune.runtime.memo.live` gauge leased by live memo entries and cache/reuse tables.
 #[inline]
@@ -155,9 +157,10 @@ pub use verify::{
     #[doc(hidden)] pub pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     #[doc(hidden)] pub nested_scratch: Vec<(EntryKey, u64)>,
     #[doc(hidden)] pub dead_built_ids: rune_core::HashSet<u64>,
-    #[doc(hidden)] pub dropped_virtual_rows: rune_core::HashSet<u64>,
+    #[doc(hidden)] pub dropped_virtual_rows: retention::DroppedVirtualRows,
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
+    #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
     #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub pass: u64,
     #[doc(hidden)] pub last_since: u64,
@@ -185,7 +188,7 @@ impl MemoCache {
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
         self.dead_built_ids = rune_core::HashSet::default();
-        self.dropped_virtual_rows = rune_core::HashSet::default();
+        self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
         self.present_len = 0;
@@ -231,6 +234,7 @@ impl MemoCache {
             keep_epoch: self.keep_epoch,
             hits: self.hits,
             misses: self.misses,
+            virtual_row_cold_budget: self.virtual_row_cold_budget,
             #[cfg(debug_assertions)]
             verify_mode: self.verify_mode,
             #[cfg(debug_assertions)]
@@ -352,7 +356,7 @@ thread_local! {
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool, a11y_active: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -383,7 +387,7 @@ thread_local! {
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size, viewport_metrics, window_focused },
+        seen: Seen { caret, layout, window_size, viewport_metrics, window_focused, a11y_active },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -511,13 +515,13 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool, a11y_active: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| e.virtual_row == 0 || kept_rows.contains(&e.virtual_row));
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, a11y_active, caret, layout)
 }
 
 /// [`enter`] for an isolated [`RetainedRegion`] splice that skips running root `view()` and
@@ -536,7 +540,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool, a11y_active: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -544,7 +548,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
     revive_matching(&mut cache, next, |e| {
         e.cold.retained_region == 0 || !dirty_regions.contains(&e.cold.retained_region)
     });
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, a11y_active, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -739,6 +743,8 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
     });
 }
 
-#[doc(hidden)] pub use retention::vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+#[doc(hidden)] pub use retention::vrow::{
+    VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, clamp_virtual_row_cold_budget,
+};
 
 #[doc(hidden)] pub use built::el_has_retained;

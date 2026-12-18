@@ -54,6 +54,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         key,
         key_preview,
         caret_browsing,
+        caret_on_pointer_focus,
         caret_row_stops,
     } = b;
     a.physical.is_some() == physical.is_some()
@@ -102,6 +103,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_on_pointer_focus == *caret_on_pointer_focus
         && a.caret_row_stops == *caret_row_stops
 }
 
@@ -186,6 +188,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
         || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.coalesce_edits != ib.coalesce_edits
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
@@ -523,8 +526,10 @@ fn diff_handlers_rare(
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
+        on_scroll_offset_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -580,6 +585,11 @@ fn diff_handlers_rare(
         && a.virtual_document_copy.as_ref().map(|v| v.revision)
             == virtual_document_copy.as_ref().map(|v| v.revision)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
@@ -641,6 +651,7 @@ fn diff_handlers_rare(
         && a.on_mount.is_some() == on_mount.is_some()
         && a.on_unmount.is_some() == on_unmount.is_some()
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
+        && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
         && a.on_selection_change.is_some() == on_selection_change.is_some();

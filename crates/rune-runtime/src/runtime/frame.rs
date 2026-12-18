@@ -18,7 +18,8 @@ use super::*;
 #[doc(hidden)] pub struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
-    pub open_with_paths: Vec<crate::open_path::OpenWithRequest>,
+    pub open_with_paths: Vec<crate::open_path::OpenWithCall>,
+    pub trash_paths: Vec<crate::open_path::TrashCall>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
@@ -29,6 +30,7 @@ impl EndOfFrameRequests {
         self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
     }
@@ -42,6 +44,7 @@ impl EndOfFrameRequests {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
             open_with_paths: std::mem::take(&mut cold.open_with_paths),
+            trash_paths: std::mem::take(&mut cold.trash_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -55,6 +58,7 @@ impl EndOfFrameRequests {
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
         self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
+        self.trash_paths.extend(std::mem::take(&mut cold.trash_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -63,6 +67,7 @@ impl EndOfFrameRequests {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
         self.open_with_paths.extend(other.open_with_paths);
+        self.trash_paths.extend(other.trash_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -71,6 +76,7 @@ impl EndOfFrameRequests {
         if self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -80,6 +86,7 @@ impl EndOfFrameRequests {
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
         cold.open_with_paths.extend(self.open_with_paths);
+        cold.trash_paths.extend(self.trash_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -90,6 +97,7 @@ impl RuntimeCore {
     /// one asked for a scroll or text flight that waits for the next frame.
     #[doc(hidden)] pub fn needs_commit(&self) -> bool {
         self.commit.dirty
+            || self.scroll_tell_pending()
             || self.frame.pending.frame_work()
             || self.patch_pending()
             || self.commit.retained.has_pending_live()
@@ -101,6 +109,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn needs_commit_excluding_pose_scroll(&self) -> bool {
         self.commit.dirty
+            || self.scroll_tell_pending()
             || (self.frame.pending.frame_work()
                 && !self.frame.pending.is_only_instant_vertical_scroll_offsets())
             || self.patch_pending()
@@ -190,7 +199,7 @@ impl RuntimeCore {
             || self.commit.relayout
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
-            || self.paint.fast.image_resume_pending
+            || hooks::paint::image_resume_pending(&self.paint)
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
@@ -301,9 +310,7 @@ impl RuntimeCore {
     /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
     /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
     #[doc(hidden)] pub fn invalidate_rendered_text(&mut self) {
-        self.paint.keep.cycles.bump_paint();
-        self.paint.keep.invalidate();
-        self.paint.fast.invalidate_idle();
+        hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
         self.invalidate();
     }
 
@@ -400,6 +407,8 @@ impl RuntimeCore {
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
+        let _ = self.take_open_with_results();
+        let _ = self.take_trash_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so
@@ -481,9 +490,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn fast_path_paint_keep_snapshot(&self) -> crate::frame::stage::PaintKeepFastPathSnapshot {
-        self.paint
-            .keep
-            .stats
+        hooks::paint::paint_keep_stats(&self.paint)
             .with_producer(self.host.companion.runtime_id())
     }
 
@@ -501,7 +508,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_exec_path(&self) -> crate::frame::stage::FrameExecPath {
-        self.paint.keep.frame_exec_path
+        hooks::paint::last_frame_exec_path(&self.paint)
     }
 
     /// Number of paint passes (`build()`) executed by the latest runtime frame step (`0` on idle
@@ -509,13 +516,13 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_paint_passes(&self) -> u8 {
-        self.paint.keep.frame_paint_passes
+        hooks::paint::last_frame_paint_passes(&self.paint)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn keep_track_reasons(&self) -> bool {
-        self.paint.keep.track_reasons
+        hooks::paint::keep_track_reasons(&self.paint)
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
@@ -604,32 +611,14 @@ impl RuntimeCore {
         paint_hits: u32,
         paint_misses: u32,
     ) {
-        let passes = self.paint.keep.frame_paint_passes;
-        let hits = u64::from(paint_hits);
-        let misses = u64::from(paint_misses);
-        let unshifted = if passes == 0 {
-            hits
-        } else {
-            self.paint.keep.frame_unshifted_hits.min(hits)
-        };
-        let shifted = hits.saturating_sub(unshifted);
-        let k = &mut self.paint.keep;
-        k.stats.hits = k.stats.hits.saturating_add(hits);
-        k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
-        k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
-        k.stats.misses = k.stats.misses.saturating_add(misses);
-        if passes > 0 {
-            k.stats.frames_built = k.stats.frames_built.saturating_add(1);
-            if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
-                k.frame_exec_path = if retained_spliced && !view_committed {
-                    crate::frame::stage::FrameExecPath::RetainedSplice
-                } else if committed {
-                    crate::frame::stage::FrameExecPath::Commit
-                } else {
-                    crate::frame::stage::FrameExecPath::PaintKeep
-                };
-            }
-        }
+        hooks::paint::finish_frame_telemetry(
+            &mut self.paint,
+            committed,
+            retained_spliced,
+            view_committed,
+            paint_hits,
+            paint_misses,
+        );
     }
 
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has

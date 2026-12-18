@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::desktop::displays::VirtualDesktop;
 use crate::desktop::{AnyWindowSpecDesktopExt as _, DesktopOverlay};
@@ -490,7 +490,7 @@ fn gpu_overlay_snap_transparent_scene_and_trace() {
     assert!(inside[1] > 200 && inside[0] < 30 && inside[3] == 255, "scene green rect: {inside:?}");
     assert_eq!(clear[3], 0, "clear overlay area must stay transparent: {clear:?}");
 
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
     assert!(tree_keys(&tree).contains(&"selection-box".to_owned()));
     let trace = std::fs::read_to_string(&trace_path).unwrap();
     assert!(trace.contains("selection-box"), "trace must record overlay element keys: {trace}");
@@ -523,11 +523,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
             })
     });
     let mut app = App::new(main_tap_spec);
-    app.window_options = WindowOptions {
-        position: Some((0, 0)),
-        borderless: true,
-        ..Default::default()
-    };
+    app.window_options = { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((0, 0)); __o.borderless = true; __o };
     let overlay = app.overlay(
         OverlaySpec::new("cover", (100.0, 100.0), |_: &(), _| {
             el().key("cover-blue").w_full().h_full().fill(BLUE)
