@@ -207,7 +207,10 @@ impl<'a> NodeRef<'a> {
                 }
                 Frame::Visit(node, pt) => {
                     let res = filter(&node);
-                    if res == FilterResult::ExcludeSubtree {
+                    if res == FilterResult::ExcludeSubtree
+                        || (node.clips_children()
+                            && node.raw_bounds().is_some_and(|r| !r.contains(pt)))
+                    {
                         continue;
                     }
                     if res == FilterResult::Include {
@@ -674,6 +677,15 @@ impl<'a> NodeRef<'a> {
         let tree = self.tree;
         self.node
             .controls()
+            .iter()
+            .filter_map(move |&id| tree.node_by_id(id))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    pub(crate) fn labelled_by(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let tree = self.tree;
+        self.node
+            .labelled_by()
             .iter()
             .filter_map(move |&id| tree.node_by_id(id))
     }

@@ -107,7 +107,7 @@ impl OverlayCore {
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
             .chain(self.rest.deadline())
-            .chain(self.retire.deadline()).min()
+            .chain(self.retire.deadline()).chain(self.hidden_drawable_drain_deadline()).min()
     }
 
     #[doc(hidden)] pub fn clear_app_wake(&self) {
@@ -189,6 +189,7 @@ impl OverlayCore {
         self.close_after_presented(app);
         self.close_after_committed(app);
         self.hide(app);
+        crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
         self.release();
         crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
         self.set_availability(Availability::Unavailable);

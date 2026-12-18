@@ -96,16 +96,19 @@ impl FrameHost for WebFrameHost<'_> {
     fn gate(&mut self) -> Gate { self.quiet_gate() }
 
     fn needs_reblend(&self) -> bool {
-        matches!(&self.r.draw, Draw::Gpu(side) if side.renderer.srgb_blend() != self.r.app.rt().srgb_blend())
+        let rt = self.r.app.rt();
+        matches!(&self.r.draw, Draw::Gpu(side) if side.renderer.srgb_blend() != rt.srgb_blend())
+            || self.r.draw.needs_under_alpha_reconfigure(rt.transparent, super::draw::draws_need_under_alpha(rt.native_views()))
     }
 
     fn reblend(&mut self) -> bool {
-        let target = self.r.app.rt().srgb_blend();
-        self.reblend_tried = Some(target);
+        self.reblend_tried = Some(self.r.app.rt().srgb_blend());
         if let Draw::Gpu(side) = &mut self.r.draw {
-            gpu::reblend(side, self.r.app.rt_mut());
-            self.r.last_presented = None;
-            self.r.reset_idle_surface();
+            let rt = self.r.app.rt_mut();
+            let want_under = super::draw::draws_need_under_alpha(rt.native_views());
+            gpu::reblend(side, rt);
+            gpu::sync_under_alpha(side, rt.transparent, want_under);
+            self.r.last_presented = None; self.r.reset_idle_surface();
         }
         true
     }
@@ -192,6 +195,8 @@ impl FrameHost for WebFrameHost<'_> {
             self.touch = web_math::present::WebFrameTouch::Full;
             self.frame_decision = web_math::present::WebFrameDecision::Full;
         }
+        let sup = !self.r.draw.supports_under_alpha(self.r.app.rt().transparent);
+        self.r.app.rt_mut().paint.set_suppress_under_punch(sup);
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
         if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }
@@ -232,17 +237,10 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
-        if let Draw::Gpu(side) = &self.r.draw
-            && web_math::should_post_step_reblend(
-                side.renderer.srgb_blend(),
-                self.r.app.rt().srgb_blend(),
-                self.reblend_tried,
-            )
-        {
-            PostStepCheck::Reacquire(ReacquireReason::Reblend)
-        } else {
-            PostStepCheck::Keep
-        }
+        let rt = self.r.app.rt();
+        let need_srgb = matches!(&self.r.draw, Draw::Gpu(side) if web_math::should_post_step_reblend(side.renderer.srgb_blend(), rt.srgb_blend(), self.reblend_tried));
+        let need_alpha = self.r.draw.needs_under_alpha_reconfigure(rt.transparent, super::draw::draws_need_under_alpha(rt.native_views()));
+        if need_srgb || need_alpha { PostStepCheck::Reacquire(ReacquireReason::Reblend) } else { PostStepCheck::Keep }
     }
 
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
@@ -311,7 +309,7 @@ impl FrameHost for WebFrameHost<'_> {
         let rt = self.r.app.rt();
         let skip_cursor = self.pose_plan.is_some() && (rt.pointer().is_none() || rt.is_touch_input());
         if !skip_cursor && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
-        #[cfg(not(feature = "web-video"))]
+        #[cfg(not(feature = "native-surface"))]
         if !rt.surfaces.is_empty() {
             self.fatal_error = Some("native video surfaces are unsupported on web".into());
         }
@@ -335,12 +333,12 @@ impl FrameHost for WebFrameHost<'_> {
                 return RenderPrep::Abort;
             };
             if pose_only {
-                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, fid)));
+                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, self.r.whole_frames, fid)));
             }
             let (dirty, comp_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
             if dirty { side.damage.reset(); }
             let looped = if dirty { None } else { self.looped.take() };
-            let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, looped, comp_own, fid,
+            let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, looped, comp_own, self.r.whole_frames, fid,
                 |s, rt, sz, img, lp| Running::maybe_stage_arm_retained_pose_on(s, rt, comp_own, sz, img, lp));
             return RenderPrep::Ready(PreparedWeb::Gpu(prepared));
         }
@@ -386,7 +384,7 @@ impl FrameHost for WebFrameHost<'_> {
                             let cpu_size = web_math::cpu_canvas::cpu_backing_size(paint_native, rt.env.scale, backing_scale);
                             let readback = !flipping && gpu::drift_wanted()
                                 && web_math::cpu_canvas::should_count_handover_drift_for_size(true, false, cpu_size, (side.config.width, side.config.height));
-                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, None, |_, _, _, _, _| false))
+                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, self.r.whole_frames, None, |_, _, _, _, _| false))
                         }
                         Err(missed) => {
                             let msg = format!("the GPU's hand-over frame wasn't drawn ({missed:?})");

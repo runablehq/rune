@@ -60,6 +60,8 @@ impl Markdown {
             tasks_read_only: false,
             selectable: false,
             copy_source: false,
+            copy_html: true,
+            mono_tab_columns: rune::text::DEFAULT_MONO_TAB_COLUMNS,
             scroll_wide: false,
             wrap_code: false,
             wrap_anywhere: false,
@@ -83,6 +85,7 @@ impl Markdown {
             trailing_last_line: None,
             justify: false,
             reveal_lines: None,
+            heading_level_offset: 0,
         }
     }
 
@@ -174,6 +177,10 @@ impl Markdown {
     markdown_setters! {
         /// Replaces the kit-derived style in [`Self::build`].
         [some] style(style: MarkdownStyle) => style;
+        /// Shifts the accessibility heading level (ARIA `aria-level`, clamped to `1..=6`) of every
+        /// Markdown heading by `offset` (`0` by default) without changing visual font size, colour,
+        /// or margins.
+        [set] heading_level_offset(offset: u8) => heading_level_offset;
         /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
         /// code and links whole. Headings, code, tables and quotes with code stay ragged.
         /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
@@ -216,6 +223,12 @@ impl Markdown {
         /// selection inside one block that leaves part of it out (a word, a line, one list item)
         /// still copies the text as drawn.
         [set] copy_source(on: bool) => copy_source;
+        /// With [`Self::selectable`], whether copying also writes a `text/html` clipboard flavor
+        /// alongside plain text (`true` by default). Pass `false` for plain-text-only copy.
+        [set] copy_html(on: bool) => copy_html;
+        /// Width of each monospace tab stop in space columns inside code blocks (defaults to `4`,
+        /// [`rune::text::DEFAULT_MONO_TAB_COLUMNS`]).
+        [set] mono_tab_columns(columns: std::num::NonZeroU8) => mono_tab_columns;
         /// The direction the document reads in until its first strong character arrives (and a block
         /// with none in it, before any block has one): a reply's, the direction of the prompt it
         /// answers. Each block then reads the way its own words do, a block with none the way the
@@ -398,6 +411,8 @@ impl Markdown {
             inline_text_key,
             selectable,
             copy_source,
+            copy_html,
+            mono_tab_columns,
             scroll_wide,
             wrap_code,
             wrap_anywhere,
@@ -421,6 +436,7 @@ impl Markdown {
             trailing_last_line: _,
             justify,
             reveal_lines,
+            heading_level_offset,
         } = self;
         Markdown {
             src: MarkdownSource::default(),
@@ -454,6 +470,8 @@ impl Markdown {
             inline_text_key: *inline_text_key,
             selectable: *selectable,
             copy_source: *copy_source,
+            copy_html: *copy_html,
+            mono_tab_columns: *mono_tab_columns,
             scroll_wide: *scroll_wide,
             wrap_code: *wrap_code,
             wrap_anywhere: *wrap_anywhere,
@@ -477,6 +495,7 @@ impl Markdown {
             trailing_last_line: None,
             justify: *justify,
             reveal_lines: *reveal_lines,
+            heading_level_offset: *heading_level_offset,
         }
     }
 }

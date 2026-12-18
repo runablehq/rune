@@ -11,12 +11,14 @@ use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{
-    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeRef, Orientation, Role, SortDirection,
-    Toggled, common_filter as filter,
+    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeId, NodeRef, Orientation, Role,
+    SortDirection, Toggled, common_filter as filter,
 };
 
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
+use super::document::{VisibleClip, visible_clip_rect};
+use super::node::PlatformNodeHandle;
 use super::util::{AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
@@ -28,10 +30,11 @@ impl NodeWrapper<'_> {
     pub(crate) fn control_type(&self) -> UIA_CONTROLTYPE_ID {
         match self.node.role() {
             Role::Unknown | Role::TextRun => UIA_CustomControlTypeId,
-            Role::Cell | Role::GridCell | Role::Row | Role::RowHeader | Role::ColumnHeader => {
-                UIA_DataItemControlTypeId
+            Role::Cell | Role::GridCell | Role::Row => UIA_DataItemControlTypeId,
+            Role::RowHeader | Role::ColumnHeader => UIA_HeaderItemControlTypeId,
+            Role::Label | Role::Alert | Role::Code | Role::Heading | Role::ListMarker => {
+                UIA_TextControlTypeId
             }
-            Role::Label | Role::Alert | Role::Code | Role::Heading => UIA_TextControlTypeId,
             Role::Image | Role::Canvas | Role::SvgRoot => UIA_ImageControlTypeId,
             Role::Link => UIA_HyperlinkControlTypeId,
             Role::ListItem | Role::ListBoxOption | Role::MenuListOption | Role::Term => {
@@ -70,7 +73,13 @@ impl NodeWrapper<'_> {
             Role::ScrollBar => UIA_ScrollBarControlTypeId,
             Role::Slider => UIA_SliderControlTypeId,
             Role::SpinButton => UIA_SpinnerControlTypeId,
-            Role::Splitter => UIA_SeparatorControlTypeId,
+            Role::Splitter => {
+                if self.is_focusable() {
+                    UIA_ThumbControlTypeId
+                } else {
+                    UIA_SeparatorControlTypeId
+                }
+            }
             Role::Status => UIA_StatusBarControlTypeId,
             Role::Tab => UIA_TabItemControlTypeId,
             Role::TabList => UIA_TabControlTypeId,
@@ -112,7 +121,7 @@ impl NodeWrapper<'_> {
             Role::GenericContainer => Some("generic"),
             Role::Grid => Some("grid"),
             Role::GridCell => Some("gridcell"),
-            Role::Group | Role::Details | Role::ListMarker => Some("group"),
+            Role::Group | Role::Details => Some("group"),
             Role::Heading => Some("heading"),
             Role::Image | Role::Canvas => Some("img"),
             Role::Link => Some("link"),
@@ -192,6 +201,31 @@ impl NodeWrapper<'_> {
             ok
         };
         wrote.then_some(result)
+    }
+
+    /// UIA `Name` property value: strips trailing `U+200B` parity markers appended by Rune's
+    /// `Announcement::words()` on live regions while leaving raw [`Self::name`] intact so
+    /// `changes.rs` still detects repeated identical announcements and raises notifications.
+    fn exposed_name(&mut self) -> Option<WideString<'_>> {
+        if self.node.live() == Live::Off {
+            return self.name();
+        }
+        let mut raw = String::new();
+        let wrote = if self.node.label_comes_from_value() {
+            self.node.write_value(&mut raw).unwrap()
+        } else {
+            self.node.write_label(&mut raw).unwrap()
+        };
+        if !wrote {
+            return None;
+        }
+        let trimmed = raw.trim_end_matches('\u{200B}');
+        if trimmed.is_empty() && !raw.is_empty() {
+            return None;
+        }
+        let mut result = WideString::new(self.string_buffer);
+        result.write_str(trimmed).unwrap();
+        Some(result)
     }
 
     pub(crate) fn description(&mut self) -> Option<WideString<'_>> {
@@ -342,6 +376,9 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_value_pattern_supported(&self) -> bool {
+        if value_pattern_forbidden(self.node.role()) {
+            return false;
+        }
         self.node.supports_url() || (self.node.has_value() && !self.node.label_comes_from_value())
     }
 
@@ -485,6 +522,10 @@ impl NodeWrapper<'_> {
         self.node.is_modal()
     }
 
+    pub(crate) fn is_offscreen(&self) -> bool {
+        matches!(visible_clip_rect(self.node), VisibleClip::Hidden)
+    }
+
     pub(crate) fn enqueue_property_changes(
         &mut self,
         queue: &mut Vec<QueuedEvent>,
@@ -513,6 +554,20 @@ impl NodeWrapper<'_> {
             });
         }
     }
+}
+
+/// Roles whose text lives solely in `TextPattern` and must never expose `ValuePattern` (or
+/// synthesize `document_range().write_text()` inline on focus / `NVDA+Tab`).
+#[inline]
+pub(crate) fn value_pattern_forbidden(role: Role) -> bool {
+    matches!(role, Role::Document | Role::RootWebArea | Role::Terminal)
+}
+
+/// Returns the first included `labelled_by` target node ID for `UIA_LabeledByPropertyId`.
+pub(crate) fn labeled_by_id(node: &NodeRef<'_>) -> Option<NodeId> {
+    node.labelled_by()
+        .find(|label| filter(label) == FilterResult::Include)
+        .map(|label| label.id())
 }
 
 pub(crate) fn long_value_unchanged(new: &NodeRef<'_>, old: &NodeRef<'_>) -> bool {
@@ -611,6 +666,22 @@ macro_rules! properties {
                         controls.into(),
                     );
                 }
+
+                let old_labeled_by = labeled_by_id(old.node);
+                let new_labeled_by = labeled_by_id(self.node);
+                if old_labeled_by != new_labeled_by {
+                    let new_value = new_labeled_by
+                        .and_then(|id| context.get_or_create_platform_node(id).ok())
+                        .map(PlatformNodeHandle::into_unknown)
+                        .into();
+                    enqueue_property_change(
+                        queue,
+                        element,
+                        UIA_LabeledByPropertyId,
+                        Variant::empty(),
+                        new_value,
+                    );
+                }
             }
         }
     };
@@ -620,7 +691,7 @@ properties! {
     (UIA_ControlTypePropertyId, control_type),
     (UIA_LocalizedControlTypePropertyId, localized_control_type),
     (UIA_AriaRolePropertyId, aria_role),
-    (UIA_NamePropertyId, name),
+    (UIA_NamePropertyId, exposed_name),
     (UIA_FullDescriptionPropertyId, description),
     (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),
@@ -628,6 +699,7 @@ properties! {
     (UIA_IsControlElementPropertyId, is_content_element),
     (UIA_IsEnabledPropertyId, is_enabled),
     (UIA_IsKeyboardFocusablePropertyId, is_focusable),
+    (UIA_IsOffscreenPropertyId, is_offscreen),
     (UIA_HasKeyboardFocusPropertyId, is_focused),
     (UIA_LiveSettingPropertyId, live_setting),
     (UIA_AutomationIdPropertyId, automation_id),

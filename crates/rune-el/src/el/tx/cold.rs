@@ -238,6 +238,8 @@ tx_cold_fields! {
             open_paths: Vec<crate::open_path::PathRequest>,
             open_with_paths: Vec<crate::open_path::OpenWithCall>,
             trash_paths: Vec<crate::open_path::TrashCall>,
+            /// `Tx::quick_look_path`, in call order.
+            quick_look_paths: Vec<std::path::PathBuf>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
             /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
@@ -285,7 +287,7 @@ tx_cold_fields! {
             release_damage_copy: bool,
             /// `Tx::request_cold_trim`: runs one post-frame cold-cache trim after closing a heavy view.
             cold_trim: bool,
-            /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
+            /// `Tx::register_remote_notifications`: calls `UIApplication` / `NSApplication` `registerForRemoteNotifications` on iOS and macOS.
             register_remote_notifications: bool,
         }
 
@@ -347,6 +349,8 @@ tx_cold_fields! {
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::hide_app` / `Tx::unhide_app`: monotonic request order and whole-app hide action.
+            app_hide: Option<(std::num::NonZeroU64, super::AppHideRequest)>,
             /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
             cursor_override: Option<Option<crate::Cursor>>,
             /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
@@ -413,6 +417,9 @@ tx_cold_fields! {
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,
+            /// `Tx::forward_wheel_event_to`: optional transformed `WheelEvent` paired with
+            /// `wheel_route`, consumed immediately after the `on_wheel` handler returns.
+            wheel_forward_event: Option<Box<crate::input::canvas_input::WheelEvent>>,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -619,6 +626,7 @@ impl TxCold {
     fn local_clean(local: TxColdLocalRef<'_>) -> bool {
         let TxColdLocalRef {
             drop_op_set, drop_desc_set, drag_repeat_after, defer_hover_enter, wheel_route,
+            wheel_forward_event,
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
             app_drag_pointer: _, input_visual: _, virtual_selection: _, keymap_snapshot: _,
@@ -629,6 +637,7 @@ impl TxCold {
             && drag_repeat_after.is_none()
             && defer_hover_enter.is_none()
             && wheel_route.is_none()
+            && wheel_forward_event.is_none()
             && link_rect.is_none()
             && shortcut_activation_token.is_none()
             && !*retained_only

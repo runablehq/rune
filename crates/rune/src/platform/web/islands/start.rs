@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use wasm_bindgen::JsCast;
 use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
 use rune_window::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
 use rune_window::window::Window;
@@ -31,30 +30,36 @@ impl IslandManager {
                 continue;
             }
             let extra = std::mem::take(&mut pending.extra_windows);
-            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
-                error(&err, None, true, false);
+            let canvas = match pending.canvas.take() {
+                Some(c) => match super::super::canvas::validate_direct(&c) {
+                    Ok(()) => c,
+                    Err(msg) => {
+                        error(&msg, Some(&c), true, false);
+                        pending.control.fail(msg);
+                        continue;
+                    }
+                },
+                None => match super::super::canvas::resolve_by_id(&pending.canvas_id) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        error(&msg, None, true, false);
+                        pending.control.fail(msg);
+                        continue;
+                    }
+                },
+            };
+            if self.has_active_canvas(&pending.registry_key, &canvas) {
+                let msg = super::super::canvas::already_mounted(&pending.canvas_id);
+                error(&msg, Some(&canvas), true, false);
+                pending.control.fail(msg);
+                continue;
+            }
+            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.registry_key) {
+                error(&err, Some(&canvas), true, false);
                 pending.control.fail(err);
                 continue;
             }
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail("document is unavailable");
-                continue;
-            };
-            let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                let msg = format!("canvas #{} not found in document", pending.canvas_id);
-                error(&msg, None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail(msg);
-                continue;
-            };
-            let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                let msg = format!("element #{} is not a <canvas>", pending.canvas_id);
-                error(&msg, None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail(msg);
-                continue;
-            };
+            self.active_canvases.borrow_mut().push((pending.id, canvas.clone()));
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
@@ -69,6 +74,7 @@ impl IslandManager {
                     let msg = e.to_string();
                     error(&msg, Some(&canvas), true, false);
                     borrowed.give_back();
+                    self.active_canvases.borrow_mut().retain(|(sid, _)| *sid != pending.id);
                     self.registry.borrow_mut().unregister(pending.id);
                     pending.control.fail(msg);
                     continue;
@@ -417,7 +423,7 @@ impl IslandManager {
             let ambient_period = pending.ambient_period;
             let unfocused_period = pending.unfocused_period;
             let rest_after = pending.rest_after;
-            let idle_surface_after = pending.web_idle_surface_reconfigure;
+            let (idle_surface_after, whole_frames) = (pending.web_idle_surface_reconfigure, pending.whole_frames);
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -616,6 +622,7 @@ impl IslandManager {
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
+            let _service_worker_watch = app.has_on_service_worker_update().then(|| super::super::service_worker::ServiceWorkerWatch::start(Rc::downgrade(&slot.running), slot.window.clone()));
             let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
             app.rt_mut().set_gpu_resources_hosted(true);
             let window_handle = crate::WindowHandle::new(&window_key);
@@ -633,7 +640,7 @@ impl IslandManager {
                 frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
                 rest: crate::window::Rest::default(),
                 rest_after,
-                idle_surface_after,
+                idle_surface_after, whole_frames,
                 idle_surface_config: Default::default(),
                 idle_surface: Default::default(),
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
@@ -647,7 +654,7 @@ impl IslandManager {
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _font_watch, _location_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
+                _font_watch, _location_watch, _service_worker_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
                 _memory,
             };

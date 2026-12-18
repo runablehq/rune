@@ -34,6 +34,7 @@ impl RuntimeCore {
             || matches!(owners.rotate, capture::GestureOwner::Owned(_))
             || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
         let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
+        self.clear_observed_pointer_down();
         self.cancel_pointer_keep_raw_touches_with(keep_hover && !was_left);
         unended
     }
@@ -62,6 +63,7 @@ impl RuntimeCore {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
+        let _ = self.cancel_mouse_scroll_drag();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
@@ -114,6 +116,7 @@ impl RuntimeCore {
         if self.cancel_app_drag_with(escaped) { return true; }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_long_press_drag_with(escaped) { return true; }
+        if self.cancel_mouse_scroll_drag().is_some() { return true; }
         if self.edit.text_drag.cancel() {
             self.edit.input_click.clear();
             self.drop_press();

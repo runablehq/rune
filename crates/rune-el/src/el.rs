@@ -100,7 +100,7 @@ pub use handlers::{
     DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, GestureArenaHandler,
     HoverOffsetHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler,
     KeyHandler, LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
+    LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
     PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase,
     PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerKind,
     PointerLockHandler, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler,
@@ -143,7 +143,7 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[doc(hidden)]
 pub use tx::{SharedWindowOpen, SharedWindowRequest};
 #[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
+pub use tx::{AppHideRequest, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};

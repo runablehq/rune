@@ -341,7 +341,7 @@ pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 #[cfg(feature = "full-runtime")]
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
+    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BoolHandler,
     ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
@@ -354,26 +354,25 @@ pub use el::{
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
-    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagnifyHandler,
-    OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
-    PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
-    PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
-    PointerHandler, PointerKind, PointerLockHandler, PointerMetrics, PointerPress, PressActivation,
-    RadialRadius,
-    RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
-    ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler,
-    SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
-    ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
-    SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
-    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
-    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
-    canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
-    icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
-    rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
-    text_static,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagicTapHandler,
+    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
+    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
+    PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
+    PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler, PointerMetrics,
+    PointerPress, PressActivation, RadialRadius, RevealUnit, RotateHandler, ScaleMode, ScreenScale,
+    ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide, ScrollSnapAlign,
+    ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens,
+    SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SelectionStyle,
+    ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side,
+    SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
+    SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
+    TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
+    VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
+    WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector,
+    canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
+    edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
+    positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(any(feature = "test-support", test))]
@@ -443,9 +442,9 @@ pub use frame::stage::UploadFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadRejectCounts;
 #[cfg(feature = "full-runtime")]
-pub use frame::stage::WindowFocusEvent;
-#[cfg(feature = "full-runtime")]
-pub use frame::stage::WindowKeyEvent;
+pub use frame::stage::{
+    PointerHandled, WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
+};
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::damage_area_pct;
 #[cfg(feature = "full-runtime")]
@@ -641,7 +640,7 @@ pub use native_view::{
 #[cfg(feature = "full-runtime")]
 pub use open_path::{
     OpenPathError, OpenWithRequest, PathAction, PathRequest, TrashError, TrashFailure, TrashRequest,
-    open_path, open_paths_with, reveal_path, trash_paths,
+    open_path, open_paths_with, quick_look_path, reveal_path, trash_paths,
 };
 #[cfg(feature = "full-runtime")]
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
@@ -716,8 +715,14 @@ pub use platform::scroll_bars::{
 #[cfg(feature = "full-runtime")]
 pub use platform::shortcuts_inhibit::ShortcutsInhibitStatus;
 #[cfg(feature = "full-runtime")]
-#[cfg(target_arch = "wasm32")]
-pub use platform::web;
+/// Browser-oriented helpers available across targets (with native headless stubs off `wasm32`)
+/// plus the full `wasm32` web runtime surface.
+pub mod web {
+    #[cfg(target_arch = "wasm32")]
+    pub use crate::platform::web::*;
+    pub use crate::platform::web_sw as service_worker;
+    pub use rune_core::prefs::web_storage::{WebStorageError, session_storage, storage};
+}
 #[cfg(feature = "full-runtime")]
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking
 /// only this process's threads.
@@ -844,7 +849,7 @@ pub use rune_json;
 #[cfg(feature = "media")]
 pub use rune_media_av as media;
 #[cfg(feature = "full-runtime")]
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 pub use rune_media_surface::{
     DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
     NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
@@ -885,11 +890,11 @@ pub use rune_media_av::{
 #[cfg(feature = "full-runtime")]
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    Easing, Edge, Effect, FlingRule, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
     MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
     Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
-    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
-    rubber_band_clamp, rubber_band_with,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, deceleration,
+    fling_commits, project, rubber_band, rubber_band_clamp, rubber_band_with,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "speech")]
@@ -928,9 +933,9 @@ pub use runtime::gesture_arena::{
 pub use runtime::{
     CaretKind, ClickError, Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DISPLAY_FEATURES_ENV, DisplayFeature,
     DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
-    DuplicateKey, EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
+    DuplicateKey, EdrHeadroom, ElementDetails, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
     HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
-    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
+    LargeContentItem, LayoutNode, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
     OverflowWarning, PaintCluster,
     PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteCompletion, PasteRequest, Pick, Picked, Pose,
     Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,
@@ -984,7 +989,7 @@ pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
-    LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };

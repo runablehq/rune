@@ -12,6 +12,7 @@ use rune_motion::{Anim, Spring};
 
 use crate::el::*;
 
+mod app_hide;
 mod appearance;
 mod capture;
 mod cold;
@@ -33,6 +34,7 @@ mod window;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
+pub use app_hide::AppHideRequest;
 pub use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
@@ -163,6 +165,8 @@ pub struct Tx {
     #[doc(hidden)] pub assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     #[doc(hidden)] pub window_hidden: bool,
+    /// True when the owning runtime dispatches OS URL/path actions natively (false in headless runs).
+    #[doc(hidden)] pub open_urls_natively: bool,
     /// Key of the host window (`Tx::window_key`).
     #[doc(hidden)] pub window_key: Option<Rc<str>>,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
@@ -261,7 +265,7 @@ impl Tx {
             drag_operations: _, drop_operation: _, button: _, pressing: _, touch_tap: _,
             press_activation: _, press_point: _, mods: _, key_modifier_state: _,
             key_platform: _, focus_visible: _, keyboard_focus_only: _,
-            keyboard_cues_latched: _, assistive: _, window_hidden: _, window_key: _,
+            keyboard_cues_latched: _, assistive: _, window_hidden: _, open_urls_natively: _, window_key: _,
             window_maximized: _, pointer_mode: _, raw_pointer: _, by_keys: _, selection: _,
             local_only: _, frame_id: _, clock: _, wall_time_ns: _, t: _, scale: _,
             press_clicks: _, double_click_interval: _,

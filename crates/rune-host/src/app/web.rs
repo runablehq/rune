@@ -193,6 +193,8 @@ impl<S: 'static> App<S> {
     /// Ignored on native.
     pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
         let handle = self.shared.new_web_island_handle(island.canvas_id());
+        #[cfg(target_arch = "wasm32")]
+        super::web_island::rebind_direct_canvas_to_island(&island.canvas_id, handle.inner.id());
         self.web_islands.push((island, handle.clone()));
         handle
     }
@@ -214,12 +216,31 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
-    /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
-    /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a
-    /// scrollable page, or add [`Self::full_viewport`] to cover the screen. Ignored on native.
+    /// Mount onto an existing `<canvas id="…">` in the web document (or an open shadow root)
+    /// instead of appending a full-viewport canvas and locking `document.body`. Clears any earlier
+    /// [`Self::canvas`] on `wasm32`. The canvas sits inline in the page at its parent's width: pair
+    /// with [`Self::fit_content_height`] to embed a Rune view in a scrollable page, or add
+    /// [`Self::full_viewport`] to cover the screen. Ignored on native.
     pub fn canvas_id(mut self, id: impl Into<String>) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
+        }
         self.canvas_id = Some(id.into());
+        self
+    }
+
+    /// Mount directly onto an existing `web_sys::HtmlCanvasElement` instead of looking up an `id`
+    /// in the document. Supports anonymous canvases and canvases inside open or closed shadow
+    /// roots. Clears any earlier [`Self::canvas_id`]. The canvas sits inline in the page unless
+    /// paired with [`Self::full_viewport`] or [`Self::web_document`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn canvas(mut self, canvas: web_sys::HtmlCanvasElement) -> Self {
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
+        }
+        let owner = self.shared.core.id();
+        self.canvas_id = Some(super::web_island::encode_direct_canvas(canvas, owner));
         self
     }
 
@@ -439,6 +460,20 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, runs when an already-registered Service Worker has a waiting update
+    /// (`reg.waiting` on attach, or `updatefound` -> `installed` while `navigator.serviceWorker.controller`
+    /// is active, so first-ever installs do not fire). Listeners are torn down automatically on
+    /// app teardown.
+    ///
+    /// Call `rune::web::service_worker::apply_update()` (or
+    /// `rune::web::service_worker::apply_update_with_message`) to ask the waiting worker to
+    /// activate and reload once on `controllerchange`. Ignored on live native windows; testable in
+    /// headless runs with [`Runtime::notify_service_worker_update`](crate::Runtime::notify_service_worker_update).
+    pub fn on_service_worker_update(mut self, f: fn(&mut S, &mut Tx)) -> Self {
+        self.runtime.on_service_worker_update = Some(f);
+        self
+    }
+
     /// On web, runs on the browser's main thread when the page permanently falls back off the GPU
     /// or exhausts GPU recovery (initial async GPU acquisition failure including a rejected
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,
@@ -508,6 +543,19 @@ impl<S: 'static> App<S> {
     /// platforms.
     pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
         self.web_idle_surface_reconfigure = after.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// On the web, disables retained partial-redraw tracking so every GPU frame draws whole
+    /// directly without allocating the full-canvas `"last frame"` texture.
+    ///
+    /// Defaults to `false`. Sibling shared-state [`WebIsland`] canvases inherit this setting
+    /// (independent islands mounted with `rune::web::mount_island` configure their own [`App`]).
+    /// Setting `globalThis.RUNE_WHOLE_FRAMES` (`true`/`1`/`"on"`/`"yes"` or `false`/`0`/`"off"`/
+    /// `"no"`) overrides it at runtime without a rebuild. Ignored on native platforms (use
+    /// `RUNE_WHOLE_FRAMES=1` there).
+    pub fn whole_frames(mut self, enabled: bool) -> Self {
+        self.window_options.set_whole_frames(enabled);
         self
     }
 }

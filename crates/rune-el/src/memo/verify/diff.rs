@@ -245,6 +245,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         surface,
         surface_place,
         border_bottom,
+        border_linear,
         border_sides,
         border_layout,
         border_dash,
@@ -264,6 +265,8 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         shape,
         shape_builder,
         grid,
+        grid_caret_color,
+        grid_color,
         dot_cycle,
         pixels,
         pixels_fit,
@@ -362,6 +365,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         }
     }) && a.surface_place == *surface_place
         && a.border_bottom == *border_bottom
+        && opt_box_eq(&a.border_linear, border_linear)
         && a.border_sides == *border_sides
         && a.border_layout == *border_layout
         && a.border_dash == *border_dash
@@ -391,14 +395,22 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
                         && x.rows.iter().zip(&y.rows).all(|(p, q)| {
                             Rc::ptr_eq(p, q)
                                 || (p.wraps == q.wraps
+                                    && p.wrap_spacer == q.wrap_spacer
                                     && p.byte_order == q.byte_order
                                     && p.line.content == q.line.content
+                                    && p.line.color == q.line.color
+                                    && p.line.inked() == q.line.inked()
+                                    && p.line.cold.text_decorations == q.line.cold.text_decorations
+                                    && p.line.cold.links.len() == q.line.cold.links.len()
                                     && p.cells.len() == q.cells.len()
+                                    && p.line.cold.grid_cell_extras == q.line.cold.grid_cell_extras
                                     && p.fills.len() == q.fills.len())
                         }))
             }
             _ => false,
         }
+        && a.grid_caret_color == *grid_caret_color
+        && a.grid_color == *grid_color
         && opt_box_eq(&a.dot_cycle, dot_cycle)
         && match (&a.pixels, pixels) {
             (None, None) => true,
@@ -624,6 +636,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.hanging_indent == rb.hanging_indent
         && ra.line_layouts == rb.line_layouts
         && ra.middle_truncate == rb.middle_truncate
+        && opt_box_eq(&ra.middle_truncate_options, &rb.middle_truncate_options)
         && ra.strikes == rb.strikes
         && ra.double_strikes == rb.double_strikes
         && ra.double_underlines == rb.double_underlines
@@ -661,6 +674,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
             (Some(pa), Some(pb)) => pa.eq_bits(pb),
             _ => false,
         }
+        && ra.grid_cell_extras == rb.grid_cell_extras
 }
 
 fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
@@ -719,12 +733,11 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
         return Some(d);
     }
     if a.live.len() != b.live.len()
-        || !a.live.iter().zip(&b.live).all(|(x, y)| {
-            Arc::ptr_eq(&x.source, &y.source)
-                && x.property == y.property
-                && x.enter == y.enter
-                && x.leave == y.leave
-        })
+        || !a
+            .live
+            .iter()
+            .zip(&b.live)
+            .all(|(x, y)| x.matches_for_diff(y))
     {
         return Some(diff(path, "live binding", None));
     }

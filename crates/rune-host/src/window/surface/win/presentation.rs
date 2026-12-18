@@ -13,23 +13,70 @@ use crate::window::surface::{self, BackoffEffect, BackoffEvent, Presented};
 impl Win {
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) {
-        for effect in self
-            .native
-            .hidden_drawable
-            .step(surface::HiddenDrawableEvent::Hide)
-        {
-            if effect == surface::HiddenDrawableEffect::Shrink
-                && let Some(surface) = &self.surface
-            {
-                crate::platform::macos::set_drawable_size(surface, 1, 1);
-                self.swap_generation = surface::configure::next_generation();
-                self.damage.reset();
-            }
+        if self.shrink_hidden_drawable_internal(surface::HiddenDrawableEvent::Hide) {
+            self.native.hidden_drawable_drain.record_busy_if_idle(crate::time::now());
         }
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn shrink_hidden_drawable_internal(
+        &mut self,
+        event: surface::HiddenDrawableEvent,
+    ) -> bool {
+        let mut still_busy = self.native.hidden_drawable_drain.is_draining() && self.surface.is_some();
+        for effect in self.native.hidden_drawable.step(event) {
+            if effect == surface::HiddenDrawableEffect::Shrink {
+                still_busy = self.run_hidden_drawable_release();
+            }
+        }
+        still_busy
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retry_hidden_drawable_shrink_internal(&mut self) -> bool {
+        if self.native.hidden_drawable != surface::HiddenDrawable::Shrunk {
+            self.native.hidden_drawable_drain.clear();
+            return false;
+        }
+        self.run_hidden_drawable_release()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_hidden_drawable_release(&mut self) -> bool {
+        self.native.system_cover_shrink_at = None;
+        let Some(surface) = &self.surface else {
+            self.native.hidden_drawable_drain.clear();
+            return false;
+        };
+        let busy = crate::platform::macos::surface::release_hidden_drawable(surface);
+        self.swap_generation = surface::configure::next_generation();
+        self.damage.reset();
+        self.presented = None;
+        if !busy {
+            self.native.hidden_drawable_drain.clear();
+        }
+        busy
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn schedule_hidden_drawable_drain(&mut self, now: Instant, retire_armed: bool) {
+        let shrunk = self.native.hidden_drawable == surface::HiddenDrawable::Shrunk;
+        let surface = self.surface.as_ref();
+        self.native.hidden_drawable_drain.schedule_after_busy(now, retire_armed, || {
+            shrunk && surface.is_some_and(crate::platform::macos::surface::release_hidden_drawable)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn restore_hidden_drawable(&mut self) {
+        let _ = self.restore_hidden_drawable_internal();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restore_hidden_drawable_internal(&mut self) -> bool {
+        self.native.hidden_drawable_drain.clear();
+        self.native.system_cover_shrink_at = None;
+        let mut restored = false;
         for effect in self
             .native
             .hidden_drawable
@@ -38,15 +85,32 @@ impl Win {
             if effect == surface::HiddenDrawableEffect::Restore
                 && let Some(surface) = &self.surface
             {
-                crate::platform::macos::set_drawable_size(
+                crate::platform::macos::surface::restore_hidden_drawable(
                     surface,
                     self.config.width,
                     self.config.height,
                 );
                 self.swap_generation = surface::configure::next_generation();
                 self.damage.reset();
+                self.presented = None;
+                restored = true;
             }
         }
+        if !restored
+            && let Some(surface) = &self.surface
+            && crate::platform::macos::surface::is_hidden_drawable_suppressed(surface)
+        {
+            crate::platform::macos::surface::restore_hidden_drawable(
+                surface,
+                self.config.width,
+                self.config.height,
+            );
+            self.swap_generation = surface::configure::next_generation();
+            self.damage.reset();
+            self.presented = None;
+            restored = true;
+        }
+        restored
     }
 
     #[cfg(target_os = "macos")]
@@ -56,6 +120,7 @@ impl Win {
                 .hidden_drawable
                 .step(surface::HiddenDrawableEvent::Configured),
         );
+        self.native.hidden_drawable_drain.clear();
         if let Some(surface) = self.surface.as_ref() {
             self.native.slot_wake.reconfigure_surface(surface);
         }
@@ -87,9 +152,12 @@ impl Win {
         #[cfg(target_os = "windows")]
         {
             self.reset_cpu_pacing();
-            self.native
-                .cloak
-                .hold(&self.window, crate::time::now() + READY_FALLBACK, false);
+            let until = crate::time::now() + READY_FALLBACK;
+            if self.is_full_screen() {
+                self.native.cloak.hold_fullscreen(&self.window, until, false);
+            } else {
+                self.native.cloak.hold(&self.window, until, false);
+            }
             self.request_redraw();
         }
         self.window.set_visible(true);

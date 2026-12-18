@@ -67,8 +67,8 @@ pub mod zoom_pan;
 
 #[cfg(feature = "ansi-log")]
 pub use ansi_log::{
-    AnsiColor, AnsiLine, AnsiLog, AnsiLogView, AnsiMatch, AnsiPalette, AnsiResolved, AnsiRun, AnsiStyle, AnsiUnderline,
-    LogView,
+    AnsiColor, AnsiLine, AnsiLink, AnsiLog, AnsiLogView, AnsiMatch, AnsiPalette, AnsiResolved, AnsiRun, AnsiStyle,
+    AnsiUnderline, FilePathSpan, LogLevel, LogView, detect_file_paths, detect_log_level, detect_timestamp,
 };
 #[cfg(feature = "chart")]
 pub use chart::{BarChart, LineChart};
@@ -103,6 +103,7 @@ pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
 pub use containers::table::ColumnFit;
+pub use containers::table::ColumnResizeMode;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;
@@ -155,6 +156,7 @@ pub use controls::link::LinkVariant;
 pub use controls::number_field::CodecDraft;
 pub use controls::number_field::DecimalSymbols;
 pub use controls::number_field::FixedDecimalCodec;
+pub use controls::number_field::FixedDecimalError;
 pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
 pub use controls::number_field::NumberFieldCodec;
@@ -305,6 +307,10 @@ pub use overlays::select::SelectOption;
 pub use overlays::select::SelectOptionState;
 pub use overlays::select::SelectPhase;
 pub use overlays::select::SelectState;
+pub use overlays::drawer::{
+    Drawer, DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState,
+    drawer_edge_strip_key, drawer_key, drawer_layer_key,
+};
 pub use overlays::sheet::Sheet;
 pub use overlays::sheet::SheetConfig;
 pub use overlays::sheet::SheetDesktopPresentation;

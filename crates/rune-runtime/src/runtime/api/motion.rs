@@ -358,6 +358,19 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_shell_request(&mut self) -> Option<Shell> { self.core_mut().take_shell_request() }
 
+    /// Takes and clears the latest whole-app hide or unhide request queued via
+    /// [`Tx::hide_app`](crate::Tx::hide_app), [`Tx::unhide_app`](crate::Tx::unhide_app),
+    /// `AppHandle::hide_app`, or `AppHandle::unhide_app`.
+    ///
+    /// In headless runs (including `App::headless_runtime` after calling [`Self::frame`]) and
+    /// tests, no OS hide occurs and this returns the latched request (last call wins). Live
+    /// desktop hosts consume the request at the end of the turn (calling `[NSApp hide:nil]` /
+    /// `[NSApp unhide:nil]` on macOS; no-op elsewhere).
+    #[inline(always)]
+    pub fn take_app_hide_request(&mut self) -> Option<crate::AppHideRequest> {
+        self.core_mut().host.take_app_hide_request()
+    }
+
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
@@ -404,6 +417,23 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
+
+    /// Takes the Quick Look preview requests queued by [`Tx::quick_look_path`] that this runtime
+    /// didn't execute natively (all of them in headless runs and tests across every platform, none
+    /// in a live window).
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
+    /// rt.update(|_, tx| { tx.quick_look_path("/tmp/notes.pdf").unwrap(); });
+    /// assert_eq!(rt.take_quick_look_requests(), [PathBuf::from("/tmp/notes.pdf")]);
+    /// ```
+    #[inline(always)]
+    pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        self.core_mut().host.take_quick_look_requests()
+    }
 
     /// Takes the open-with requests queued by [`Tx::open_paths_with`] that this runtime didn't
     /// execute natively (all of them in headless runs and tests, none in a live desktop window).

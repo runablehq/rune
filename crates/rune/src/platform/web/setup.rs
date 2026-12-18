@@ -12,7 +12,8 @@ use crate::{Env, time::Instant};
 
 use super::{
     Browser, Running, Start, Wake, app, cpu_canvas, frame, full_faces, gpu::{self, Draw},
-    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math,
+    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, service_worker,
+    web_math,
     windows,
 };
 
@@ -97,7 +98,7 @@ pub(super) fn error_with_options(
         label.set_text_content(Some(message));
         if embedded
             && let Some(canvas) = target
-            && let Some(parent) = canvas.parent_element()
+            && let Some(parent) = canvas.parent_node()
         {
             label
                 .set_attribute(
@@ -195,7 +196,7 @@ impl Browser {
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
         let rest_after = pending.rest_after;
-        let idle_surface_after = pending.web_idle_surface_reconfigure;
+        let (idle_surface_after, whole_frames) = (pending.web_idle_surface_reconfigure, pending.whole_frames);
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -488,6 +489,9 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
+        let _service_worker_watch = app.has_on_service_worker_update().then(|| {
+            service_worker::ServiceWorkerWatch::start(std::rc::Rc::downgrade(&self.running), window.clone())
+        });
         let mut in_canvas = windows::WebWindows::new(
             &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -530,7 +534,7 @@ impl Browser {
             ),
             rest: crate::window::Rest::default(),
             rest_after,
-            idle_surface_after,
+            idle_surface_after, whole_frames,
             idle_surface_config: Default::default(),
             idle_surface: Default::default(),
             suspended: initial_suspended,
@@ -564,6 +568,7 @@ impl Browser {
             _dev_state,
             _font_watch,
             _location_watch,
+            _service_worker_watch,
             panic_target: target_ref,
             _gpu_panic_cleanup: None,
             _menus: menus,

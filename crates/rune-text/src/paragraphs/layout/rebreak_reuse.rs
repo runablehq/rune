@@ -362,6 +362,7 @@ pub(super) enum RebreakSource<'a> {
     Owned {
         header: Box<ParagraphLayout>,
         old_vec: Vec<Paragraph>,
+        shaped_hint: usize,
         empty: Option<Rc<BrokenParagraph>>,
     },
 }
@@ -373,8 +374,12 @@ impl<'a> RebreakSource<'a> {
     }
 
     #[inline]
-    pub(super) fn owned(header: Box<ParagraphLayout>, old_vec: Vec<Paragraph>) -> Self {
-        Self::Owned { header, old_vec, empty: None }
+    pub(super) fn owned(
+        header: Box<ParagraphLayout>,
+        old_vec: Vec<Paragraph>,
+        shaped_hint: usize,
+    ) -> Self {
+        Self::Owned { header, old_vec, shaped_hint, empty: None }
     }
 
     #[inline]
@@ -390,6 +395,18 @@ impl<'a> RebreakSource<'a> {
         match self {
             Self::Borrowed { prev } => prev.map_or(&[][..], |p| p.paragraphs.as_slice()),
             Self::Owned { old_vec, .. } => old_vec.as_slice(),
+        }
+    }
+
+    /// Pre-transfer O(1) estimate of shaped records in the prior layout.
+    ///
+    /// [`Self::Owned`] replaces `header.paragraphs` with an empty `Vec`, so callers must read the
+    /// hint here rather than calling [`ParagraphLayout::shaped_record_hint`] on [`Self::prev`].
+    #[inline]
+    pub(super) fn shaped_record_hint(&self) -> usize {
+        match self {
+            Self::Borrowed { prev } => prev.map_or(0, ParagraphLayout::shaped_record_hint),
+            Self::Owned { shaped_hint, .. } => *shaped_hint,
         }
     }
 
@@ -455,7 +472,7 @@ impl<'a> RebreakSource<'a> {
         self,
         layouts: &mut Cache<Rc<BrokenParagraph>>,
     ) {
-        if let Self::Owned { header, mut old_vec, empty } = self {
+        if let Self::Owned { header, mut old_vec, empty, .. } = self {
             drop(empty);
             drop(header);
             if old_vec.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
@@ -560,9 +577,10 @@ pub(super) fn take_rebreak_source<'a>(
         }
         match Rc::try_unwrap(p_rc) {
             Ok(mut pl) => {
+                let shaped_hint = pl.shaped_record_hint();
                 let old_paragraphs = std::mem::replace(&mut pl.paragraphs, Rc::new(Vec::new()));
                 match Rc::try_unwrap(old_paragraphs) {
-                    Ok(old_vec) => return (RebreakSource::owned(Box::new(pl), old_vec), was_promoted),
+                    Ok(old_vec) => return (RebreakSource::owned(Box::new(pl), old_vec, shaped_hint), was_promoted),
                     Err(rc) => {
                         pl.paragraphs = rc;
                         *prev_rc = Some(Rc::new(pl));
@@ -610,7 +628,7 @@ pub(super) struct LayoutLazyCtx<'a, 'b> {
 
 /// Snaps a verified byte-level edit `raw_lo..raw_hi` (inside `at..old_t`) outward to enclosing line
 /// boundaries so `FixedWrapCache` preserves unaffected cached rows when a whole packed run rekeys.
-fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
+pub(in crate::paragraphs) fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
     const MAX_SCAN: usize = 16 * 1024;
     let Some(raw_new_hi) = raw_hi.checked_add_signed(delta) else { return (at, old_t, new_t); };
     if raw_lo < at || raw_hi > old_t || raw_lo > raw_hi || raw_new_hi > new_t || (raw_lo == raw_hi && delta == 0) {

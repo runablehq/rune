@@ -54,6 +54,7 @@ use super::runtime_start::drain_runtime_updates_checked;
     #[doc(hidden)] pub keep_awake: bool,
     #[doc(hidden)] pub inhibit_shortcuts: bool,
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub on_ready: Option<OnWindow>,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -132,6 +133,7 @@ use super::runtime_start::drain_runtime_updates_checked;
 
 trait ErasedWebAppLauncherTrait {
     fn check(&mut self) -> Result<(), String>;
+    fn pending_shared_island_targets(&self) -> Vec<String>;
     fn fail_pending_islands(&mut self, err: &str);
     fn into_start(
         self: Box<Self>,
@@ -146,10 +148,12 @@ trait ErasedWebAppLauncherTrait {
 struct TypedWebAppLauncher<S: 'static>(App<S>);
 
 impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
-    fn check(&mut self) -> Result<(), String> {
-        check_pending_web_app(&mut self.0)
+    fn check(&mut self) -> Result<(), String> { check_pending_web_app(&mut self.0) }
+    fn pending_shared_island_targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.0.web_islands.iter().map(|(i, _)| i.canvas_id.clone()).collect();
+        out.extend(self.0.shared.web_island_canvas_ids());
+        out
     }
-
     fn fail_pending_islands(&mut self, err: &str) {
         fail_pending_web_islands(&mut self.0, err);
     }
@@ -178,6 +182,7 @@ impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
 #[doc(hidden)] pub struct WebAppLauncher(Box<dyn ErasedWebAppLauncherTrait>);
 
 impl WebAppLauncher {
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.0.fail_pending_islands(err); }
     #[doc(hidden)] pub fn into_start(
         self,
         window_key: Option<String>,
@@ -220,6 +225,7 @@ impl WebAppLauncher {
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub gpu_loss_policy: crate::GpuLossPolicy,
     #[doc(hidden)] pub font_urls: Vec<String>,
@@ -275,6 +281,7 @@ impl ErasedWebApp {
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
         let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
+        let whole_frames = app.window_options.is_whole_frames();
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -309,6 +316,7 @@ impl ErasedWebApp {
             unfocused_period,
             rest_after,
             web_idle_surface_reconfigure,
+            whole_frames,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -334,9 +342,8 @@ impl ErasedWebApp {
         self.launcher.0.check()
     }
 
-    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) {
-        self.launcher.0.fail_pending_islands(err);
-    }
+    #[doc(hidden)] pub fn pending_shared_island_targets(&self) -> Vec<String> { self.launcher.0.pending_shared_island_targets() }
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.launcher.0.fail_pending_islands(err); }
 }
 
 fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'static [&'static [u8]] {
@@ -390,6 +397,7 @@ fn build_start<S: 'static>(
     );
     let cpu_first = app.cpu_first;
     let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
+    let whole_frames = app.window_options.is_whole_frames();
     let test_id_attribute = app.runtime.test_id_attribute.clone();
     let on_quit_request = app.on_quit_request;
     let on_quit = app.on_quit;
@@ -434,6 +442,7 @@ fn build_start<S: 'static>(
                 inhibit_shortcuts,
                 cpu_first,
                 web_idle_surface_reconfigure,
+                whole_frames,
                 prewarm_effects,
             };
             let shared_rt = SharedIslandRuntime::from_primary(
@@ -488,7 +497,9 @@ fn queued_from_shared<S: 'static>(
 ) -> QueuedWebIsland {
     let (state, defaults) = parent.sibling_blueprint();
     let shared_typed = parent.shared_handle();
-    let canvas_id = island.canvas_id.clone();
+    let display_id = island.canvas_id().to_owned();
+    let canvas_id = std::mem::replace(&mut island.canvas_id, display_id);
+    crate::app::web_island::rebind_direct_canvas_to_island(&canvas_id, handle.inner.id());
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
@@ -500,6 +511,7 @@ fn queued_from_shared<S: 'static>(
     let inhibit_shortcuts = defaults.inhibit_shortcuts;
     let web_idle_surface_reconfigure =
         island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
+    let whole_frames = defaults.whole_frames;
     let cpu_first = island.cpu_first.unwrap_or(defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
@@ -549,6 +561,7 @@ fn queued_from_shared<S: 'static>(
         keep_awake,
         inhibit_shortcuts,
         web_idle_surface_reconfigure,
+        whole_frames,
         cpu_first,
         on_ready,
         on_frame_encoded,
