@@ -111,23 +111,36 @@ export function watchServiceWorkerUpdate(onUpdate) {
         attachInstalling(reg.installing);
     };
 
+    const attachRegistration = (found) => {
+        if (disposed || !found || reg) return;
+        reg = found;
+        if (typeof reg.addEventListener === 'function') {
+            try {
+                reg.addEventListener('updatefound', onUpdateFound);
+            } catch {
+                // Ignore listener errors.
+            }
+        }
+        if (reg.waiting) {
+            notify(reg.waiting);
+        } else if (reg.installing && sw.controller) {
+            attachInstalling(reg.installing);
+        }
+    };
+
     try {
         Promise.resolve(sw.getRegistration())
             .then(
                 (found) => {
-                    if (disposed || !found) return;
-                    reg = found;
-                    if (typeof reg.addEventListener === 'function') {
-                        try {
-                            reg.addEventListener('updatefound', onUpdateFound);
-                        } catch {
-                            // Ignore listener errors.
-                        }
+                    if (disposed) return;
+                    if (found) {
+                        attachRegistration(found);
+                        return;
                     }
-                    if (reg.waiting) {
-                        notify(reg.waiting);
-                    } else if (reg.installing && sw.controller) {
-                        attachInstalling(reg.installing);
+                    if (sw.ready && typeof sw.ready.then === 'function') {
+                        Promise.resolve(sw.ready)
+                            .then(attachRegistration, () => {})
+                            .catch(() => {});
                     }
                 },
                 () => {},
