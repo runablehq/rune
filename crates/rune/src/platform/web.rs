@@ -425,6 +425,7 @@ struct Running {
     proxy: EventLoopProxy<Wake>,
     resize_redraw: frame::ResizeRedraw,
     clock: crate::frame::clock::FrameClock,
+    event_starts: Vec<crate::TrackId>,
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
     rest_after: std::time::Duration,

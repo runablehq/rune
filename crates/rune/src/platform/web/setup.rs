@@ -522,6 +522,7 @@ impl Browser {
             frame_capture,
             in_canvas,
             clock: crate::frame::clock::FrameClock::new(now),
+            event_starts: Vec::new(),
             frame_cap: rune_present::pacing::frame_cap::FrameCap::new(
                 ambient_period,
                 unfocused_period,
