@@ -379,19 +379,33 @@ fn show_on_main_thread(path_str: &str, is_dir: bool) -> Result<(), &'static str>
     }
     .ok_or("QLPreviewPanel.sharedPreviewPanel returned nil")?;
     let url = build_macos_file_url(path_str, is_dir);
-    // Stage the retained URL before calling `updateController` so `acceptsPreviewPanelControl:`
-    // returns `YES` when AppKit walks the responder chain.
+    // Stage the retained URL before triggering controller negotiation so
+    // `acceptsPreviewPanelControl:` returns `YES` when AppKit walks the responder chain.
     CURRENT_URL.with(|slot| {
         *slot.borrow_mut() = Some(url);
     });
     let panel_ptr = panel.as_ptr();
     // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread.
+    // `QLPreviewPanel.updateController` is a no-op while the panel is hidden (`isVisible == NO`);
+    // AppKit only negotiates `acceptsPreviewPanelControl:` / `beginPreviewPanelControl:` when
+    // ordering the panel front (`makeKeyAndOrderFront:`) or updating an already-visible panel.
+    let was_visible = from_objc_bool(unsafe { msg_send![panel_ptr, isVisible] });
+    // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread.
     let cur_ds: *mut AnyObject = unsafe {
-        let (): () = msg_send![panel_ptr, updateController];
+        if was_visible {
+            let (): () = msg_send![panel_ptr, updateController];
+        } else {
+            let (): () = msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        }
         msg_send![panel_ptr, dataSource]
     };
     let accepted = CONTROLLED_PANEL.with(|slot| slot.get()) == panel_ptr;
     if cur_ds != ds_ptr || !accepted {
+        if !was_visible {
+            // SAFETY: We just ordered a previously hidden panel front and Rune was not accepted
+            // as controller; hide it again without touching any foreign controller's visible panel.
+            let (): () = unsafe { msg_send![panel_ptr, orderOut: ptr::null_mut::<AnyObject>()] };
+        }
         CURRENT_URL.with(|slot| {
             *slot.borrow_mut() = None;
         });
@@ -407,7 +421,9 @@ fn show_on_main_thread(path_str: &str, is_dir: bool) -> Result<(), &'static str>
     unsafe {
         let (): () = msg_send![panel_ptr, reloadData];
         let (): () = msg_send![panel_ptr, setCurrentPreviewItemIndex: zero];
-        let (): () = msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        if was_visible {
+            let (): () = msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        }
     }
     Ok(())
 }
