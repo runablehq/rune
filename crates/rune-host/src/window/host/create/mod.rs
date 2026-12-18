@@ -187,7 +187,7 @@ impl Host {
         if visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
-            if open_as.full_screens() || self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
+            if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
             window.set_visible(true);
             chrome::open_as(&window, open_as);
             if open_as != crate::windows::OpenAs::Normal {
@@ -613,6 +613,8 @@ impl Host {
             launch_drawables,
             demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            hidden_drawable_drain: Default::default(),
+            system_cover_shrink_at: None,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             metal_alpha: crate::window::MetalAlpha::Opaque,
             slot_wake,

@@ -22,9 +22,10 @@ use rune_win32::Win32::{
     },
     UI::{
         Accessibility::{
-            NotificationKind, NotificationProcessing, UIA_E_ELEMENTNOTAVAILABLE,
-            UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EVENT_ID,
-            UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue, UiaGetReservedNotSupportedValue,
+            NotificationKind, NotificationProcessing, StructureChangeType,
+            UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION,
+            UIA_E_NOTSUPPORTED, UIA_EVENT_ID, UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue,
+            UiaGetReservedNotSupportedValue,
         },
         WindowsAndMessaging::{DefWindowProcW, WM_GETTEXT, WM_GETTEXTLENGTH},
     },
@@ -35,6 +36,7 @@ use crate::{A11yTree, Point};
 
 use super::com::IRawElementProviderSimple;
 use super::context::WindowHandle;
+use super::node::RUNTIME_ID_SIZE;
 
 thread_local! {
     static STRING_SCRATCH: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
@@ -401,6 +403,12 @@ pub(crate) enum QueuedEvent {
         display_string: BStr,
         activity_id: BStr,
     },
+    StructureChanged {
+        element: ComPtr<IRawElementProviderSimple>,
+        change_type: StructureChangeType,
+        /// Child runtime ID for `ChildAdded` / `ChildRemoved`; `None` for `ChildrenInvalidated`.
+        runtime_id: Option<[i32; RUNTIME_ID_SIZE]>,
+    },
 }
 
 #[inline]
@@ -539,4 +547,45 @@ impl<W: Write> AriaProperties<W> {
     pub(crate) fn has_properties(&self) -> bool {
         self.need_separator
     }
+}
+
+/// Experimental opt-in (`RUNE_UIA_CHROME_DOCUMENT`, default off) reporting `FrameworkId = "Chrome"`
+/// on `Role::Document` / `Role::RootWebArea` subtrees for NVDA `ChromiumUIADocument` browse-mode
+/// verification without changing default `"Rune"` reporting.
+pub(crate) fn chrome_document_framework_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").is_some_and(|v| {
+            v.to_str()
+                .is_some_and(|s| !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"))
+        })
+    })
+}
+
+pub(crate) fn framework_id_for<'a>(
+    node: &crate::NodeRef<'_>,
+    toolkit: &'a str,
+    chrome_doc: bool,
+) -> &'a str {
+    if chrome_doc && in_chrome_document_subtree(node) {
+        "Chrome"
+    } else {
+        toolkit
+    }
+}
+
+fn in_chrome_document_subtree(node: &crate::NodeRef<'_>) -> bool {
+    const MAX_DEPTH: usize = 4096;
+    let mut cur = Some(*node);
+    for _ in 0..MAX_DEPTH {
+        let Some(n) = cur else {
+            return false;
+        };
+        match n.role() {
+            crate::Role::Terminal => return false,
+            crate::Role::Document | crate::Role::RootWebArea => return true,
+            _ => cur = n.parent(),
+        }
+    }
+    false
 }

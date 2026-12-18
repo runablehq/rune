@@ -244,12 +244,18 @@ impl<S: 'static> Shared<S> {
 
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
     #[doc(hidden)] pub fn push_web_island(self: &Arc<Self>, island: WebIsland<S>, handle: IslandHandle) {
-        if self.core.is_closed() { return; }
+        if self.core.is_closed() {
+            #[cfg(target_arch = "wasm32")]
+            super::super::web_island::release_direct_canvas(&island.canvas_id);
+            return;
+        }
         self.bind_web_island(&handle);
         {
             let mut islands = crate::sync::lock_unpoisoned(&self.web_islands);
             if self.core.is_closed() {
                 drop(islands);
+                #[cfg(target_arch = "wasm32")]
+                super::super::web_island::release_direct_canvas(&island.canvas_id);
                 drop((island, handle));
                 return;
             }
@@ -342,6 +348,15 @@ impl<S: 'static> Shared<S> {
         !crate::sync::lock_unpoisoned(&self.web_islands).is_empty()
     }
 
+    /// Clones raw canvas targets for queued shared-state web islands without draining them.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub fn web_island_canvas_ids(&self) -> Vec<String> {
+        crate::sync::lock_unpoisoned(&self.web_islands)
+            .iter()
+            .map(|(island, _)| island.canvas_id.clone())
+            .collect()
+    }
+
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {
@@ -411,6 +426,34 @@ impl<S: 'static> Shared<S> {
                 drop(spec);
             }
         }
+    }
+}
+
+impl WindowRequests {
+    /// Asks something of the window itself: show, hide or close it, focus or minimize it, or
+    /// move it. A request added here reaches both `only_updates` and `Shared::window_pending`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn asks_window(&self) -> bool {
+        self.window.is_some()
+            || self.activation.is_some()
+            || self.position.is_some()
+            || self.logical_position.is_some()
+            || self.place.is_some()
+            || self.app_hide.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn latch_app_hide(&self, rt: &mut crate::runtime::RuntimeCore) {
+        if let Some((order, req)) = self.app_hide {
+            rt.host.latch_app_hide(order, req);
+        }
+    }
+}
+
+impl SharedCore {
+    #[doc(hidden)] pub fn set_app_hide(&self, req: crate::AppHideRequest) {
+        self.request(|q| q.app_hide = Some((window_request_order(), req)));
     }
 }
 

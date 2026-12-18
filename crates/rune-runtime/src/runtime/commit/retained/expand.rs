@@ -143,11 +143,14 @@ impl Measurement<'_> {
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;
+            let menubar = self.has_native_menubar;
             let ((mut child, child_cx), region_replayed) =
                 crate::memo::in_retained_region_reads(spec.id, || {
                     crate::runtime::with_provided(spec.provided.as_ref(), || {
                         input::focus::access_keys::with_keyboard_cues(cues, || {
-                            (spec.builder)(state, sub_cx)
+                            input::focus::access_keys::with_native_menubar(menubar, || {
+                                (spec.builder)(state, sub_cx)
+                            })
                         })
                     })
                 });
@@ -167,7 +170,9 @@ impl Measurement<'_> {
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
-                crate::memo::print_el(&child, "", &mut out);
+                if crate::memo::verify::region_verify_enabled() {
+                    crate::memo::print_el(&child, "", &mut out);
+                }
                 out
             };
             if child_cx.caption_color.is_some() {

@@ -22,7 +22,7 @@ pub(crate) use removal::{ActivationGate, TrackedToast};
 pub(crate) use removal::{EventToken, PostedTracker};
 
 use super::{
-    Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
+    Action, Click, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
     Urgency,
 };
 
@@ -37,8 +37,7 @@ pub(crate) const TOAST_KEY_MAX: usize = 64;
 /// Maximum unhashed UTF-16 code-unit (`WCHAR`) length for a caller-supplied group key once
 /// prefixed with [`USER_GROUP_PREFIX`].
 const USER_GROUP_MAX: usize = TOAST_KEY_MAX - USER_GROUP_PREFIX.len();
-/// The host of a protocol-activated notification link.
-pub(crate) const LINK_HOST: &str = "notification";
+pub(crate) use crate::protocol::{LINK_HOST, decode_args, parse_protocol_click};
 /// The user-info key a button's arguments carry the notification's id under.
 pub(crate) const ARG_ID: &str = "rune.id";
 
@@ -533,6 +532,89 @@ pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
     }
 }
 
+
+/// Parses `INotificationActivationCallback::Activate` arguments and appends user-input values.
+///
+/// Any `args` in `<scheme>://...` URL form (no `=` or `&` before `"://"`) is parsed strictly via
+/// [`parse_protocol_click`] against the caller's adopted `expected_scheme` (encoded query
+/// arguments produced by [`encode_args_into`] percent-encode `:` and `/`, so they never match).
+/// Returns `None` when a protocol link arrives without an adopted `expected_scheme`, with a
+/// mismatched or disallowed scheme, or with an invalid notification path.
+pub(crate) fn parse_activation_args(
+    args: &str,
+    expected_scheme: Option<&str>,
+    inputs: Vec<(String, String)>,
+) -> Option<Click> {
+    let mut click = if args
+        .trim()
+        .split_once("://")
+        .is_some_and(|(head, _)| !head.contains(['=', '&']))
+    {
+        parse_protocol_click(args, expected_scheme?)?
+    } else {
+        let info = decode_args(args);
+        let id = info
+            .iter()
+            .find(|(k, _)| k == ARG_ID)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Click { id, info }
+    };
+    click.info.extend(inputs);
+    Some(click)
+}
+
+/// Win32 foreground-activation primitives exercised by [`raise_window`].
+pub(crate) trait ForegroundOps {
+    fn restore_or_show(&mut self);
+    fn set_foreground(&mut self) -> bool;
+    fn bring_to_top(&mut self);
+    fn pulse_topmost(&mut self);
+    fn current_thread(&self) -> u32;
+    fn owner_thread(&self) -> u32;
+    fn foreground_thread(&self) -> u32;
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+}
+
+/// Restores and brings a Windows app window to the foreground, falling back to
+/// `AttachThreadInput` and a `HWND_TOPMOST`/`HWND_NOTOPMOST` Z-order pulse when Windows
+/// rejects `SetForegroundWindow` (for example when the foreground window is null during toast
+/// dismissal, elevated, or the protocol launcher lacked `AllowSetForegroundWindow`).
+pub(crate) fn raise_window<O: ForegroundOps>(ops: &mut O) -> bool {
+    ops.restore_or_show();
+    if ops.set_foreground() {
+        return true;
+    }
+    let them = ops.foreground_thread();
+    if them != 0 {
+        let us = ops.current_thread();
+        let owner = ops.owner_thread();
+        let attached_us = us != 0 && us != them && ops.attach_thread_input(us, them, true);
+        let attached_owner =
+            owner != 0 && owner != them && owner != us && ops.attach_thread_input(owner, them, true);
+        let ok = if attached_us || attached_owner {
+            ops.bring_to_top();
+            ops.set_foreground()
+        } else {
+            false
+        };
+        if attached_owner {
+            ops.attach_thread_input(owner, them, false);
+        }
+        if attached_us {
+            ops.attach_thread_input(us, them, false);
+        }
+        if ok {
+            return true;
+        }
+    }
+    ops.pulse_topmost();
+    ops.bring_to_top();
+    ops.set_foreground()
+}
+
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;

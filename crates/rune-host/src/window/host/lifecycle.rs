@@ -22,6 +22,8 @@ use crate::window::state::{
     Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
     RestEvent, Reveal, RevealEffect, found_for_window, hold, rest,
 };
+#[cfg(target_os = "macos")]
+use crate::window::surface::hidden_drawable::should_shrink_on_system_cover;
 use crate::window::surface::{BackoffEvent, Win};
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
@@ -422,6 +424,15 @@ impl Host {
         self.app.rt().has_pending_input() || self.app.rt().drag_ends_pending()
     }
 
+    fn apply_pending_app_hide(&mut self, exiting: bool) {
+        let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
+        if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
+            #[cfg(target_os = "macos")]
+            self.revoke_metal_pose_lease();
+            crate::platform::reopen::dispatch_app_hide_ordered(order, req);
+        }
+    }
+
     /// Carries out what a handler or update asked with `Tx::close_window` / `Tx::quit`, then
     /// opens the pop-up menu it asked for, if the window is still there to open it over.
     #[doc(hidden)] pub fn shell(&mut self, event_loop: &ActiveEventLoop) {
@@ -495,6 +506,7 @@ impl Host {
                 return;
             }
             if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
+                self.apply_pending_app_hide(event_loop.exiting());
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -502,11 +514,13 @@ impl Host {
                 if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
                 return;
             }
+            self.apply_pending_app_hide(false);
             if self.gpu_loss_failed() {
                 if self.app.rt().shell_request.is_none()
                     && !self.app.rt().has_quit_consent()
                     && !self.app.rt().has_user_close_request()
                     && !self.app.rt().host.minimize.field()
+                    && !self.app.rt().host.has_app_hide_request()
                 {
                     return;
                 }
@@ -541,6 +555,7 @@ impl Host {
                 && !self.app.rt().has_quit_consent()
                 && !self.app.rt().has_user_close_request()
                 && !self.app.rt().host.minimize.field()
+                && !self.app.rt().host.has_app_hide_request()
             {
                 return;
             }
@@ -571,12 +586,29 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             #[cfg(target_os = "macos")]
-            {
+            let prev_rest = {
                 self.sync_metal_surface_host_occluded(true);
                 self.revoke_metal_pose_lease();
-            }
+                self.rest
+            };
             self.rest_step(RestEvent::Unseen);
-            if !self.launcher() && !rune_image::gpu_budget_active() {
+            #[cfg(target_os = "macos")]
+            if should_shrink_on_system_cover(was, prev_rest, self.is_minimized_now()) {
+                self.shrink_macos_unseen_drawable();
+            } else if !self.launcher()
+                && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
+                && let Some(l) = self.win.as_mut()
+                && l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Full
+            {
+                l.native.system_cover_shrink_at =
+                    crate::window::surface::hidden_drawable::arm_system_cover_shrink(
+                        l.native.system_cover_shrink_at,
+                        crate::time::now(),
+                        self.rest_after,
+                    );
+            }
+            if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
+            {
                 self.app.rt_mut().drop_images();
             }
             return;
@@ -588,13 +620,25 @@ impl Host {
         self.sync_metal_surface_host_occluded(!live);
         self.app.set_live_visible(live);
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "macos")]
+        {
+            l.native.system_cover_shrink_at = None;
+        }
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
         // Rebuild on uncover even when CGDirectDisplayID/NSView* are unchanged; create if missing.
         #[cfg(target_os = "macos")]
         if !l.native.mode.cpu_draws() {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
-        if was {
+        #[cfg(target_os = "macos")]
+        let restored = if crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) {
+            l.restore_hidden_drawable_internal()
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let restored = false;
+        if was || restored {
             self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
             l.request_redraw(); self.reset_frame_hold();
@@ -606,11 +650,12 @@ impl Host {
 
     #[doc(hidden)] pub fn rest_step(&mut self, event: RestEvent) {
         #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+        let rest_before = self.rest;
         for effect in rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),
-                RestEffect::GiveBackAll => self.give_back(true),
+                RestEffect::GiveBackAll => self.give_back_core(true, false, rest_before),
             }
         }
     }
@@ -618,7 +663,9 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     #[doc(hidden)] pub fn retire_due(&mut self, now: crate::time::Instant) {
-        if !self.retire.poll_due(now) { return; }
+        let retired = self.retire.poll_due(now);
+        #[cfg(target_os = "macos")] self.poll_macos_hidden_drawable_drain(now, retired);
+        if !retired { return; }
         #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
         if self.rest == crate::window::Rest::Rested {
             if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }
@@ -655,6 +702,15 @@ impl Host {
     fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
 
     #[doc(hidden)] pub fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
+        self.give_back_core(all, memory_warning, self.rest);
+    }
+
+    fn give_back_core(
+        &mut self,
+        all: bool,
+        memory_warning: bool,
+        rest_before: crate::window::Rest,
+    ) {
         #[cfg(target_os = "macos")]
         self.revoke_metal_pose_lease();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
@@ -686,7 +742,43 @@ impl Host {
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
         #[cfg(target_os = "macos")]
-        if !memory_warning { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+        if !memory_warning {
+            self.on_macos_drawable_rest_from(all, rest_before);
+            crate::platform::macos::launch::on_window_rest(self.slot as u64);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = rest_before;
         crate::window::rest::maybe_trim_heap();
+    }
+
+    /// Clears a stale `Cover::System` on macOS (for example after a missed or delayed
+    /// `windowDidChangeOcclusionState:` on Space return or lid wake) when AppKit reports the
+    /// window is neither occluded nor minimized, restores hidden `CAMetalLayer` drawables, and
+    /// schedules a full redraw with a fresh swap generation.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn recover_stale_macos_system_cover(&mut self) -> bool {
+        if self.launcher() {
+            return false;
+        }
+        let Some(l) = self.win.as_ref() else { return false };
+        if !super::events::window::geometry::should_clear_stale_system_cover(
+            self.life,
+            l.natively_occluded(),
+            l.is_minimized_native(),
+        ) {
+            return false;
+        }
+        self.life.cover(Cover::Surface, false);
+        self.set_cover(Cover::System, false);
+        if self.life.uncovered()
+            && let Some(l) = self.win.as_mut()
+        {
+            let _ = l.restore_hidden_drawable_internal();
+            l.damage.reset();
+            l.bump_swap_generation();
+            l.request_redraw();
+            let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
+        }
+        true
     }
 }

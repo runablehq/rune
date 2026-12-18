@@ -5,6 +5,7 @@
 #![allow(non_upper_case_globals)]
 
 use core::ffi::c_void;
+use core::fmt::Write as _;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -23,7 +24,7 @@ use crate::long_text::{
 };
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
-    A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, ScrollHint, TextSelection,
+    A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, Role, ScrollHint, TextSelection,
 };
 
 use super::com::{
@@ -41,7 +42,6 @@ use super::util::{
     AnnotationTypes, StringBuffer, Variant, WideString, bstr_from_str_max_utf16,
     element_not_available, element_not_enabled, invalid_arg, invalid_operation,
     locale_lcid_variant, range_culture_variant, reserved_not_supported_value,
-    safe_array_from_f64_slice,
 };
 
 pub(crate) struct PlatformRange {
@@ -174,7 +174,7 @@ impl PlatformRange {
             let tree = context.read_tree();
             let (node_id, start, end) = match *self.read_state() {
                 State::Long { node, start, end } => (node, start, end),
-                State::Runs(_) => return Err(invalid_arg()),
+                State::Runs(_) | State::Mixed { .. } => return Err(invalid_arg()),
             };
             let node = tree.node_by_id(node_id).ok_or_else(element_not_available)?;
             let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
@@ -208,7 +208,7 @@ impl PlatformRange {
     fn long_endpoints(&self) -> Option<(NodeId, usize, usize)> {
         match *self.read_state() {
             State::Long { node, start, end } => Some((node, start, end)),
-            State::Runs(_) => None,
+            State::Runs(_) | State::Mixed { .. } => None,
         }
     }
 
@@ -311,6 +311,7 @@ impl PlatformRange {
     }
 
     fn get_attribute_value(&self, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
+        if let Some(res) = self.mixed_attribute_value(id) { return res; }
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
@@ -349,7 +350,12 @@ impl PlatformRange {
                 Ok(val.into_raw())
             });
         }
-        self.read(|range| {
+        self.read(|range| attribute_value_for_range(&range, id))
+    }
+}
+
+pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
+    {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
                 UIA_StyleIdAttributeId => Variant::from(style_id_for_range(&range)),
@@ -393,44 +399,25 @@ impl PlatformRange {
                 _ => reserved_not_supported_value()?.into(),
             };
             Ok(val.into_raw())
-        })
     }
+}
 
+impl PlatformRange {
     fn get_bounding_rectangles(&self) -> ComResult<*mut SAFEARRAY> {
-        let pack = |rects: Vec<crate::Rect>, context: &Context| -> ComResult<*mut SAFEARRAY> {
-            if rects.is_empty() {
-                return Ok(ptr::null_mut());
-            }
-            let origin = context.client_top_left()?;
-            let mut out = Vec::<f64>::with_capacity(rects.len() * 4);
-            for rect in rects {
-                let (left, top) = (rect.x0 + origin.x, rect.y0 + origin.y);
-                let (width, height) = (rect.width(), rect.height());
-                if left.is_finite()
-                    && top.is_finite()
-                    && width.is_finite()
-                    && height.is_finite()
-                    && width >= 0.0
-                    && height >= 0.0
-                {
-                    out.extend_from_slice(&[left, top, width, height]);
-                }
-            }
-            if out.is_empty() {
-                return Ok(ptr::null_mut());
-            }
-            safe_array_from_f64_slice(&out)
-        };
+        if let Some(res) = self.mixed_bounding_rects() { return res; }
         if self.is_long() {
             return self.long_read(|text, node, context, start, end| {
-                pack(bounding_boxes(&node, text, start, end), context)
+                super::embedded::pack_bounding_rects(bounding_boxes(&node, text, start, end), context)
             });
         }
-        self.read_with_context(|range, context| pack(range.bounding_boxes(), context))
+        self.read_with_context(|range, context| {
+            super::embedded::pack_bounding_rects(range.bounding_boxes(), context)
+        })
     }
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
         if max_length < -1 { return Err(invalid_arg()); }
+        if let Some(res) = self.mixed_get_text(max_length) { return res; }
         let mask_to_bstr = |count: usize| -> ComResult<BStr> {
             let cap = if max_length == -1 { count } else { count.min(max_length as usize) };
             let mut buffer = StringBuffer::acquire();
@@ -468,7 +455,7 @@ impl PlatformRange {
             }
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
-            range.write_text(&mut result).unwrap();
+            write_range_text(&range, &mut result);
             result.to_bstr_max(max_length)
         })
     }
@@ -480,6 +467,7 @@ impl PlatformRange {
         other_endpoint: TextPatternRangeEndpoint,
     ) -> ComResult<()> {
         self.require_same_context(other)?;
+        if let Some(res) = self.mixed_move_endpoint_by_range(endpoint, other, other_endpoint) { return res; }
         if self.is_long() || other.is_long() {
             let mine_ctx = self.upgrade_context()?;
             let their_ctx = other.upgrade_context()?;
@@ -527,6 +515,7 @@ impl PlatformRange {
     }
 
     fn select(&self) -> ComResult<()> {
+        if let Some(res) = self.mixed_select() { return res; }
         if self.is_long() {
             return self.long_action(Action::SetTextSelection, |node, start, end| {
                 let (id, _) = node.locate();
@@ -549,6 +538,7 @@ impl PlatformRange {
     }
 
     fn scroll_into_view(&self, align_to_top: bool) -> ComResult<()> {
+        if let Some(res) = self.mixed_scroll_into_view(align_to_top) { return res; }
         if self.is_long() {
             return self.long_action(Action::ScrollIntoView, |_, _, _| None);
         }
@@ -712,6 +702,33 @@ unsafe extern "system" fn range_get_enclosing_element(
 ) -> HResult {
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
     unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.get_enclosing_element()?.into_raw())) }
+}
+
+pub(super) fn write_range_text(range: &Range<'_>, result: &mut WideString<'_>) {
+    let root_id = range.node().id();
+    let owner_of = |run: &NodeRef<'_>| {
+        use Role::*;
+        core::iter::successors(run.parent(), NodeRef::parent).try_fold(None, |c, n| {
+            let (id, r) = (n.id(), n.role());
+            if id == root_id || !matches!(r, Link | TextRun | Code) {
+                let h = matches!(r, Label | Paragraph | Heading | ListItem | Cell | GridCell)
+                    || matches!(r, ColumnHeader | RowHeader | Definition | Term | Link);
+                return Err(c.filter(|_| !h).unwrap_or(id));
+            }
+            Ok(if r == Code { c.or(Some(id)) } else { c }.filter(|_| r != Link))
+        })
+    };
+    let (mut prev_owner, mut prev_id, mut prev_next, mut ended_nl) = (None, None, None, false);
+    range.traverse_text(|run, s| {
+        if s.is_empty() { return None; }
+        let id = run.id();
+        let owner = owner_of(run).map_or_else(core::convert::identity, |c| c.unwrap_or(root_id));
+        let same_line = prev_id.is_some_and(|p| prev_next == Some(id) || run.data().previous_on_line() == Some(p));
+        if !same_line && prev_owner.is_some_and(|po| po != owner) && !ended_nl { result.write_char('\n').unwrap(); }
+        result.write_str(s).unwrap();
+        (prev_owner, prev_id, prev_next, ended_nl) = (Some(owner), Some(id), run.data().next_on_line(), s.ends_with(['\n', '\r']));
+        None::<()>
+    });
 }
 
 unsafe extern "system" fn range_get_text(this: *mut c_void, max_length: i32, ret_val: *mut BSTR) -> HResult {

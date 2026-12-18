@@ -10,8 +10,10 @@ use crate::model::{NodeId, TreeId};
 use crate::roles::{Action, ActionData, ActionRequest};
 use crate::tree::{A11yTree, NodeRef};
 
+use super::collection::{self, MatchRule, SortOrder, TreeTraversalType};
 use super::context::{AdapterContext, AppContext};
-use super::table::{TableHeaderAxis, cell_row_index, enclosing_table, table_cell_headers};
+use super::hypertext;
+use super::table::{self, TableHeaderAxis, cell_row_index, enclosing_table, is_table_role, table_cell_headers};
 use super::wire::{
     AtspiAction, AtspiRect, AtspiRole, CacheNode, CoordType, Error, Interface, InterfaceSet, Layer,
     NodeIdOrRoot, RelationType, Result, ScrollType, State, StateSet,
@@ -146,6 +148,77 @@ impl PlatformNode {
 
     pub(crate) fn table_cell_row_header_cells(&self) -> Result<Vec<NodeId>> {
         self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
+    }
+
+    fn resolve_for_table_with_context<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, context| {
+            if is_table_role(node.role()) {
+                f(node, tree, context)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    fn resolve_for_table<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if is_table_role(node.role()) {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn table_n_rows(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).0)) }
+    pub(crate) fn table_n_columns(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).1)) }
+    pub(crate) fn table_caption(&self) -> Result<Option<NodeId>> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_caption(n, t))) }
+    pub(crate) fn table_summary(&self) -> Result<Option<NodeId>> { self.resolve_for_table(|_| Ok(None)) }
+    pub(crate) fn table_accessible_at(&self, row: i32, col: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_accessible_at(n, row, col))) }
+    pub(crate) fn table_index_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_index_at(n, row, col))) }
+    pub(crate) fn table_row_at_index(&self, index: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_row_at_index(n, index))) }
+    pub(crate) fn table_column_at_index(&self, index: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_column_at_index(n, index))) }
+    pub(crate) fn table_row_description(&self, row: i32) -> Result<String> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_row_description(n, t, row))) }
+    pub(crate) fn table_column_description(&self, col: i32) -> Result<String> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_column_description(n, t, col))) }
+    pub(crate) fn table_row_extent_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_row_extent_at(n, row, col))) }
+    pub(crate) fn table_column_extent_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_column_extent_at(n, row, col))) }
+    pub(crate) fn table_row_header(&self, row: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_row_header(n, row))) }
+    pub(crate) fn table_column_header(&self, col: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_column_header(n, col))) }
+    pub(crate) fn table_selected_rows(&self) -> Result<Vec<i32>> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_selected_rows(n, t))) }
+    pub(crate) fn table_n_selected_rows(&self) -> Result<i32> { self.table_selected_rows().map(|r| i32::try_from(r.len()).unwrap_or(i32::MAX)) }
+    pub(crate) fn table_selected_columns(&self) -> Result<Vec<i32>> { self.resolve_for_table(|_| Ok(Vec::new())) }
+    pub(crate) fn table_n_selected_columns(&self) -> Result<i32> { self.resolve_for_table(|_| Ok(0)) }
+    pub(crate) fn table_is_row_selected(&self, row: i32) -> Result<bool> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_is_row_selected(n, t, row))) }
+    pub(crate) fn table_is_column_selected(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_is_selected(&self, row: i32, col: i32) -> Result<bool> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_is_selected(n, t, row, col))) }
+    pub(crate) fn table_add_row_selection(&self, row: i32) -> Result<bool> { self.set_table_row_selected(row, true) }
+    pub(crate) fn table_remove_row_selection(&self, row: i32) -> Result<bool> { self.set_table_row_selected(row, false) }
+    pub(crate) fn table_add_column_selection(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_remove_column_selection(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_row_column_extents_at_index(&self, index: i32) -> Result<(bool, i32, i32, i32, i32, bool)> {
+        self.resolve_for_table_with_context(|n, t, _| Ok(table::table_row_column_extents_at_index(n, t, index)))
+    }
+
+    fn set_table_row_selected(&self, row: i32, want: bool) -> Result<bool> {
+        self.resolve_for_table_with_context(|node, tree, context| {
+            let Some(row_id) = table::table_row_node(node, row) else { return Ok(false); };
+            let Some(row_node) = tree.node_by_id(row_id) else { return Ok(false); };
+            if row_node.is_selected() == Some(want) {
+                Ok(true)
+            } else if row_node.is_selectable() && row_node.is_clickable(&filter) {
+                let (target_node, target_tree) = tree.locate_node(row_id).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
     }
 
     pub(crate) fn child_at_index(&self, index: usize) -> Result<Option<NodeId>> {
@@ -306,14 +379,160 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn n_anchors(&self) -> Result<i16> { self.resolve(|n| Ok(i16::from(n.url().is_some()))) }
-    pub(crate) fn hyperlink_start_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
-    pub(crate) fn hyperlink_end_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
-    pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> { self.resolve(|_| Ok((index == 0).then_some(self.id))) }
-    pub(crate) fn uri(&self, index: i32) -> Result<String> {
-        self.resolve(|n| Ok(if index == 0 { n.url().map(str::to_string).unwrap_or_default() } else { String::new() }))
+    fn resolve_for_hypertext<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if NodeWrapper(&node).supports_hypertext() {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
     }
-    pub(crate) fn hyperlink_is_valid(&self) -> Result<bool> { self.resolve(|n| Ok(n.url().is_some())) }
+
+    pub(crate) fn hypertext_n_links(&self) -> Result<i32> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::n_links(n)))
+    }
+    pub(crate) fn hypertext_link(&self, index: i32) -> Result<Option<NodeId>> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::link_at(n, index)))
+    }
+    pub(crate) fn hypertext_link_index(&self, character_offset: i32) -> Result<i32> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::link_index_at(n, character_offset)))
+    }
+
+    fn resolve_for_collection<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, _| {
+            if NodeWrapper(&node).supports_collection() {
+                f(node, tree)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn collection_version(&self) -> Result<u32> {
+        self.resolve_for_collection(|_, _| Ok(collection::COLLECTION_VERSION))
+    }
+
+    pub(crate) fn collection_matches(
+        &self,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Vec<NodeId>> {
+        self.resolve_for_collection(|node, tree| {
+            Ok(collection::get_matches(
+                node,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                count,
+                traverse,
+            ))
+        })
+    }
+
+    pub(crate) fn collection_matches_from(
+        &self,
+        current: NodeId,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        tree_limit: TreeTraversalType,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
+        self.resolve_for_collection(|node, tree| {
+            let Some(cur) = tree.node_by_id(current) else {
+                return Ok(None);
+            };
+            Ok(Some(collection::get_matches_from(
+                node,
+                cur,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                tree_limit,
+                count,
+                traverse,
+            )))
+        })
+    }
+
+    pub(crate) fn collection_matches_to(
+        &self,
+        current: NodeId,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        tree_limit: TreeTraversalType,
+        limit_scope: bool,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
+        self.resolve_for_collection(|node, tree| {
+            let Some(cur) = tree.node_by_id(current) else {
+                return Ok(None);
+            };
+            Ok(Some(collection::get_matches_to(
+                node,
+                cur,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                tree_limit,
+                limit_scope,
+                count,
+                traverse,
+            )))
+        })
+    }
+
+    pub(crate) fn collection_active_descendant(&self) -> Result<Option<NodeId>> {
+        self.resolve_for_collection(|node, tree| Ok(collection::active_descendant(node, tree)))
+    }
+
+    fn resolve_for_hyperlink<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if NodeWrapper(&node).supports_hyperlink() {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn n_anchors(&self) -> Result<i16> {
+        self.resolve_for_hyperlink(|_| Ok(1))
+    }
+    pub(crate) fn hyperlink_start_index(&self) -> Result<i32> {
+        self.resolve_for_hyperlink(|n| Ok(hypertext::hyperlink_span(n).map_or(-1, |(s, _)| s)))
+    }
+    pub(crate) fn hyperlink_end_index(&self) -> Result<i32> {
+        self.resolve_for_hyperlink(|n| Ok(hypertext::hyperlink_span(n).map_or(-1, |(_, e)| e)))
+    }
+    pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> {
+        self.resolve_for_hyperlink(|_| Ok((index == 0).then_some(self.id)))
+    }
+    pub(crate) fn uri(&self, index: i32) -> Result<String> {
+        self.resolve_for_hyperlink(|n| {
+            Ok(if index == 0 {
+                n.url().map(str::to_string).unwrap_or_default()
+            } else {
+                String::new()
+            })
+        })
+    }
+    pub(crate) fn hyperlink_is_valid(&self) -> Result<bool> {
+        self.resolve_for_hyperlink(|n| Ok(n.url().is_some() || n.is_clickable(&filter)))
+    }
 
     pub(crate) fn image_description(&self) -> Result<String> { self.description() }
     pub(crate) fn image_extents(&self, coord_type: CoordType) -> Result<AtspiRect> { self.extents(coord_type) }

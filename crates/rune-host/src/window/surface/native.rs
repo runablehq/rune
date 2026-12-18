@@ -53,6 +53,9 @@ use std::sync::Arc;
     #[doc(hidden)] pub demote_expose: super::launch_drawables::DemoteExpose,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     #[doc(hidden)] pub hidden_drawable: super::HiddenDrawable,
+    pub(crate) hidden_drawable_drain: super::hidden_drawable::HiddenDrawableDrain,
+    /// Deferred `1×1` shrink deadline for a shown, non-minimized window under transient `Cover::System`.
+    pub(crate) system_cover_shrink_at: Option<crate::time::Instant>,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     #[doc(hidden)] pub copy_src: super::MetalCopySrc,
     /// Dynamic `CompositeAlphaMode::PostMultiplied` state for `El::native_view_under` on opaque windows.

@@ -8,11 +8,12 @@ use std::rc::Rc;
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
 use super::fit::FitTarget;
+use super::resize::KEYBOARD_RESIZE_STEP;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
-use super::{Cell, CellContent, SortDir, TableColumn, TableState, TableStyle, Width};
-use crate::Kit;
+use super::{Cell, CellContent, ColumnResizeMode, SortDir, TableColumn, TableState, TableStyle, Width};
+use crate::{FocusRingMetrics, Kit};
 
 pub(super) type HeaderCellFn<S> = Rc<dyn Fn(&S, &str, &Kit) -> Option<El>>;
 pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
@@ -294,12 +295,15 @@ fn spanned_cell_el(c: &TableColumn, mut cell: Cell, stretch: bool, spec: &RowSpe
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn header_row(
     k: &Kit,
     state: &TableState,
     layout: &Layout,
     plan: &ColumnPlan,
     style: &TableStyle,
+    resize_mode: ColumnResizeMode,
+    keyboard_resize: bool,
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
@@ -383,7 +387,12 @@ pub(super) fn header_row(
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
         if c.resizable && bind.can_mutate_state() {
-            let next_idx = columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1);
+            let next_idx = match resize_mode {
+                ColumnResizeMode::Pair => {
+                    columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1)
+                }
+                ColumnResizeMode::Single => None,
+            };
             let fit_target = FitTarget {
                 style: *style,
                 sort_chevron_w: sort_tokens.chevron_size.ceil(),
@@ -392,7 +401,18 @@ pub(super) fn header_row(
                 rows_path: rows_path.cloned(),
                 overscan,
             };
-            cell = cell.child(resize_handle(Rc::clone(columns), j, next_idx, fit_target, style.rule, j == last, bind));
+            cell = cell.child(resize_handle(
+                k,
+                state,
+                Rc::clone(columns),
+                j,
+                next_idx,
+                fit_target,
+                style.rule,
+                j == last,
+                keyboard_resize,
+                bind,
+            ));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -402,24 +422,54 @@ pub(super) fn header_row(
 }
 
 /// The drag target on a header cell's right edge: a hairline that trades width between this
-/// column and its resizable right neighbour (or resizes this column alone when trailing or beside
-/// a non-resizable column), clamped to each column's bounds. A double click puts them back.
+/// column and its resizable right neighbour in [`ColumnResizeMode::Pair`] (or resizes this column
+/// alone in [`ColumnResizeMode::Single`], when trailing, or beside a non-resizable column), clamped
+/// to each column's bounds. A double click resets the affected column(s) unless a fit hook handles
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn resize_handle(
+    k: &Kit,
+    state: &TableState,
     columns: Rc<[TableColumn]>,
     left_idx: usize,
     right_idx: Option<usize>,
     fit_target: FitTarget,
     rule: Color,
     last: bool,
+    keyboard_resize: bool,
     bind: &dyn TableBind,
 ) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
-    let handle = rune_headless::table::aria_resize_handle(row().key("resize"), columns[left_idx].accessible_label())
-        .pin(None, Some(6.0), Some(-4.0), Some(6.0))
-        .w(9.0)
-        .justify_center()
-        .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, columns, left_idx, right_idx, fit_target).child(line)
+    let (current, min, max) =
+        state.resize_range(&columns[left_idx], right_idx.map(|ri| &columns[ri]));
+    let mut handle = rune_headless::table::aria_resize_handle(
+        row().key("resize"),
+        columns[left_idx].accessible_label(),
+    )
+    .range_value(f64::from(current), f64::from(min), f64::from(max))
+    .range_step(f64::from(KEYBOARD_RESIZE_STEP))
+    .pin(None, Some(6.0), Some(-4.0), Some(6.0))
+    .w(9.0)
+    .justify_center()
+    .cursor(Cursor::ResizeColumn);
+    if keyboard_resize {
+        let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+        handle = handle
+            .description(rune::labels::label(rune::Label::ResizeColumnHint))
+            .focusable(true)
+            .focus_ring(fr.width, fr.offset, k.c.border_focus);
+    } else {
+        handle = handle.focusable(false);
+    }
+    bind.bind_resize(
+        handle,
+        columns,
+        left_idx,
+        right_idx,
+        fit_target,
+        keyboard_resize,
+    )
+    .child(line)
 }
 
 impl<S: 'static> Table<S> {

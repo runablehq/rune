@@ -199,6 +199,8 @@ use presentation::FitHold;
     open_with_pending: crate::open_path::OpenWithPending,
     /// Pending headless trash requests and in-flight trash callbacks (`Tx::trash_paths`).
     #[doc(hidden)] pub trash: crate::open_path::TrashQueue,
+    /// Local paths handlers asked to preview in Quick Look (`Runtime::take_quick_look_requests`).
+    quick_look_requests: Vec<std::path::PathBuf>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -371,8 +373,10 @@ use presentation::FitHold;
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     #[doc(hidden)] pub pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    app_hide: fit::AppHideSlot,
     /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
     #[doc(hidden)] pub foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
+    #[doc(hidden)] pub pointer_obs: Option<Box<crate::runtime::input::pointer::observe::PointerObservability>>,
 }
 
 impl HostState {
@@ -474,6 +478,7 @@ impl HostState {
             open_with_requests: Vec::new(),
             open_with_pending: Default::default(),
             trash: Default::default(),
+            quick_look_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),
@@ -551,7 +556,9 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
+            pointer_obs: None,
         }
     }
 
@@ -561,19 +568,6 @@ impl HostState {
         if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
             self.pending_focus_window = Some((order, key));
         }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn window_origin(&self) -> (f32, f32) {
-        self.window_origin
-    }
-
-    /// Updates the cached global screen origin; returns true when it changed.
-    #[inline]
-    #[doc(hidden)] pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
-        self.window_origin = origin;
-        true
     }
 
     /// Takes the links handlers asked to open that this runtime didn't open: all of them in a
@@ -704,6 +698,18 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
         self.open_with_requests.push(request);
+    }
+
+    /// Takes the Quick Look preview requests (`Tx::quick_look_path`) that this runtime didn't
+    /// execute natively: all of them in a headless run or test, none in a window.
+    #[inline]
+    #[doc(hidden)] pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.quick_look_requests)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_quick_look_request(&mut self, path: std::path::PathBuf) {
+        self.quick_look_requests.push(path);
     }
 
     #[inline]

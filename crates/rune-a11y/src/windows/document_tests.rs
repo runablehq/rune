@@ -274,7 +274,7 @@ fn enclosing_element_and_children_respect_hierarchy_and_boundaries() {
     let tp = text_provider_of(&ctx, NodeId(1));
     // SAFETY: in-process COM call in unit test.
     let doc_r = unsafe { test_client::document_range(&tp) }.unwrap();
-    assert_eq!(range_text(&doc_r), "HiHello worlditem");
+    assert_eq!(range_text(&doc_r), "Hi\nHello world\nitem");
     assert_eq!(enclosing_id(&doc_r), "doc");
     // Direct included children only: `GenericContainer` skipped; nested input/doc internals excluded.
     assert_eq!(child_ids(&doc_r), vec!["h", "p1", "img", "list", "nested-in", "nested-doc"]);
@@ -345,22 +345,37 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
     let other_ctx = rich_doc_context();
     let tp = text_provider_of(&ctx, NodeId(1));
 
-    // Textless embedded image -> degenerate range anchored at the start of following `list` text.
+    // Textless embedded image -> non-collapsed 1-cell `U+FFFC` range strictly before `list` text.
     let r_img = range_from_child_raw(&tp, simple_of(&ctx, NodeId(9)).as_raw()).unwrap();
     let r_list = range_from_child_raw(&tp, simple_of(&ctx, NodeId(10)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_img), "");
-    // SAFETY: in-process COM call in unit test.
+    assert_eq!(range_text(&r_img), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_img), "img");
+    assert!(child_ids(&r_img).is_empty());
+    // SAFETY: in-process COM calls in unit test.
     assert_eq!(
         unsafe {
             test_client::range_compare_endpoints(
                 &r_img,
                 TextPatternRangeEndpoint_Start,
+                &r_img,
+                TextPatternRangeEndpoint_End,
+            )
+        }
+        .unwrap(),
+        -1
+    );
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(
+        unsafe {
+            test_client::range_compare_endpoints(
+                &r_img,
+                TextPatternRangeEndpoint_End,
                 &r_list,
                 TextPatternRangeEndpoint_Start,
             )
         }
         .unwrap(),
-        0
+        -1
     );
 
     // Embedded `TextInput` boundary -> degenerate range (does not include `"edit"`).
@@ -600,14 +615,14 @@ fn get_children_includes_partially_overlapping_children_and_excludes_enclosing()
     let mid = unsafe { test_client::document_range(&tp) }.unwrap();
     assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_Start, 2), 2);
     assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_End, -2), -2);
-    assert_eq!(range_text(&mid), "lloMidWor");
+    assert_eq!(range_text(&mid), "llo\nMid\nWor");
     assert_eq!(enclosing_id(&mid), "doc");
     assert_eq!(child_ids(&mid), vec!["p1", "p2", "p3"]);
 
     // Non-overlapping trailing paragraph `p3` is excluded when ending midway through `p2`.
     let partial_12 = clone_range(&mid);
     assert_eq!(move_ep(&partial_12, TextPatternRangeEndpoint_End, -4), -4);
-    assert_eq!(range_text(&partial_12), "lloMi");
+    assert_eq!(range_text(&partial_12), "llo\nMi");
     assert_eq!(enclosing_id(&partial_12), "doc");
     assert_eq!(child_ids(&partial_12), vec!["p1", "p2"]);
 
@@ -738,4 +753,87 @@ fn text_changed_bubbles_through_hidden_intermediate_paragraph_and_stops_at_input
     let ids_in = text_changed_ids(&ev_in);
     assert!(ids_in.iter().any(|s| s == "in"));
     assert!(!ids_in.iter().any(|s| s == "doc"));
+}
+
+#[test]
+fn empty_document_exposes_text_pattern_and_single_selection() {
+    use super::com::ITextProvider2;
+    use super::util::element_not_available;
+
+    let supported_sel = |tp: &ComPtr<ITextProvider>| -> SupportedTextSelection {
+        let mut out = SupportedTextSelection_None;
+        // SAFETY: in-process COM call in unit test.
+        unsafe { (tp.vtbl().SupportedTextSelection)(tp.as_raw(), &mut out) }.ok().unwrap();
+        out
+    };
+
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1), NodeId(3), NodeId(4)], None)),
+        (NodeId(1), container(Role::Document, "empty", vec![NodeId(2)], None)),
+        (NodeId(2), container(Role::Button, "btn", vec![], None)),
+        (NodeId(3), container(Role::TextInput, "empty-in", vec![], None)),
+        (NodeId(4), container(Role::Label, "sib", vec![NodeId(5)], None)),
+        (NodeId(5), text_run("out", None)),
+    ]);
+
+    let doc_simple = simple_of(&ctx, NodeId(1));
+    // SAFETY: in-process COM provider call in unit test.
+    assert!(unsafe { test_client::get_pattern_provider(&doc_simple, UIA_TextPattern2Id) }.unwrap().is_some());
+    // SAFETY: in-process COM provider call in unit test.
+    assert!(unsafe { test_client::get_pattern_provider(&simple_of(&ctx, NodeId(3)), UIA_TextPatternId) }.unwrap().is_none());
+
+    let tp = text_provider_of(&ctx, NodeId(1));
+    assert_eq!(supported_sel(&tp), SupportedTextSelection_Single);
+    assert_eq!(supported_sel(&text_provider_of(&ctx, NodeId(4))), SupportedTextSelection_None);
+
+    // SAFETY: in-process COM provider call in unit test.
+    let r = unsafe { test_client::document_range(&tp) }.unwrap();
+    assert_eq!(range_text(&r), "");
+    assert_eq!(enclosing_id(&r), "empty");
+    assert!(child_ids(&r).is_empty());
+    assert!(visible_texts(&tp).is_empty());
+    let cloned = clone_range(&r);
+    // SAFETY: in-process COM provider call in unit test.
+    assert!(unsafe { test_client::range_compare(&r, &cloned) }.unwrap());
+    let mut moved = -1;
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().Move)(r.as_raw(), TextUnit_Character, 1, &mut moved) }.ok().unwrap();
+    assert_eq!(moved, 0);
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Character) }.unwrap();
+    let r_btn = range_from_child_raw(&tp, simple_of(&ctx, NodeId(2)).as_raw()).unwrap();
+    assert_eq!(range_text(&r_btn), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_btn), "btn");
+
+    let mut sel_sa = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (tp.vtbl().GetSelection)(tp.as_raw(), &mut sel_sa) }.ok().unwrap();
+    assert!(sel_sa.is_null());
+    let tp2: ComPtr<ITextProvider2> = doc_simple.cast().unwrap();
+    let (mut active, mut caret_raw) = (0, ptr::null_mut());
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (tp2.vtbl().GetCaretRange)(tp2.as_raw(), &mut active, &mut caret_raw) }.ok().unwrap();
+    // SAFETY: `GetCaretRange` returned an owned `ITextRangeProvider`.
+    let caret = unsafe { ComPtr::<ITextRangeProvider>::from_raw(caret_raw) }.unwrap();
+    assert_eq!(range_text(&caret), "");
+
+    apply_update(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(1), container(Role::Document, "empty", vec![NodeId(2), NodeId(6)], None)),
+                (NodeId(6), text_run("hi", None)),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    // SAFETY: in-process COM provider call in unit test.
+    assert_eq!(unsafe { test_client::range_get_text(&r, -1) }.map(|_| ()), Err(element_not_available()));
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
+    assert_eq!(range_text(&r), "hi");
+    assert_eq!(supported_sel(&tp), SupportedTextSelection_Single);
 }

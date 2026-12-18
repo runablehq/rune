@@ -170,11 +170,11 @@ pub use rune_image::{
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    Easing, Edge, Effect, FlingRule, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
     MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
     Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
-    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
-    rubber_band_clamp, rubber_band_with,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, deceleration,
+    fling_commits, project, rubber_band, rubber_band_clamp, rubber_band_with,
 };
 pub use rune_paint::{
     MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
@@ -199,7 +199,7 @@ pub use rune_core::keys::KeyPlatform;
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, FontSmoothing, Icon, IconSource,
     InlineAlign, InlineBox, LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link,
-    LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon, PositionedText, ScriptTag, Span, SpanBox,
+    LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon, PositionedText, ScriptTag, Span, SpanBox,
     SpanFamily, SpanStyle, SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };
 pub use shape::{Area, FillRule, LineCap, LineJoin, Path, PathCommand, Shape, StrokeStyle};
@@ -221,7 +221,7 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autocapitalize, Autofill,
+    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AutoComplete, Autocapitalize, Autofill,
     BackGestureHandler, BackdropBlur, BoolHandler, ButtonHandler, CaretStyle, Current, Cursor,
     CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag, DragAutoScroll, DragEndHandler,
     DragHandler, DragPayloadHandler, DragPreviewHandler, DropDescription, DropDescriptionKind,
@@ -233,15 +233,15 @@ pub use el::{
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
-    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
-    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
-    PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
-    PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler, PointerMetrics,
-    PointerPress, PressActivation, RadialRadius, RevealUnit, RotateHandler, ScaleMode, ScreenScale,
-    ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide, ScrollSnapAlign,
-    ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens,
-    SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SelectionStyle,
-    ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
+    MagicTapHandler, MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget,
+    OverscrollBehavior, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
+    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
+    PillPressHandler, PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler,
+    PointerMetrics, PointerPress, PressActivation, RadialRadius, RevealUnit, RotateHandler,
+    ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec,
+    SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler,
+    SelectionStyle, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
@@ -302,7 +302,7 @@ pub use runtime::{
     Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom,
     ElementInfo, Env, HelpLook, HighlightAnchor, HighlightLayout, HighlightLayoutBatch,
-    HighlightLayoutQuery, ImageMenu, KeyboardCurve, Pick, Picked, Provided, RawPointerInput,
+    HighlightLayoutQuery, ImageMenu, KeyboardCurve, LayoutNode, Pick, Picked, Provided, RawPointerInput,
     ResolvedTextStyle, SelectedText, SelectionChange, StaticHtmlError, StaticHtmlOptions,
     StaticHtmlSnapshot, TextHit, TextLine, TextMark, TextSelection, TouchHandleAnchor, TouchPhase,
     TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot, VirtualDocumentCopyRange,

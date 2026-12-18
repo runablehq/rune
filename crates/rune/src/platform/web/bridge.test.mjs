@@ -56,6 +56,20 @@ class FakeNode {
     hasAttribute(name) { return this._attrs.has(name); }
 
     get firstElementChild() { return this.children[0] ?? null; }
+    replaceChild(newChild, oldChild) {
+        const i = this.children.indexOf(oldChild);
+        if (i < 0) throw new Error('The node to be replaced is not a child of this node.');
+        if (newChild === oldChild) return oldChild;
+        if (newChild.parentElement) newChild.remove();
+        const idx = this.children.indexOf(oldChild);
+        this.children[idx] = newChild;
+        newChild.parentElement = this;
+        oldChild.parentElement = null;
+        if (globalThis.document?.activeElement && oldChild.contains(globalThis.document.activeElement)) {
+            globalThis.document.activeElement = globalThis.document.body;
+        }
+        return oldChild;
+    }
     get previousElementSibling() {
         if (!this.parentElement) return null;
         const i = this.parentElement.children.indexOf(this);
@@ -9418,6 +9432,245 @@ function syncNv(h, items, { scale = 1, prune = false } = {}) {
     const [nums, clips] = packNvUpdates(items);
     bridge.syncNativeViews(h, scale, prune, nums, clips);
 }
+test('syncNativeViews mounts under-layer with isolated stacking context, routes pointer/wheel via clip-path hit-shield, and supports embedded/page/degrade modes (#8628)', () => {
+    const makeSlot = (doc, id) => {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', String(id));
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        clipEl.insertBefore(containerEl, null);
+        return { clipEl, containerEl };
+    };
+
+    // 1. Viewport mode: under-layer before canvas (z-index -1), isolation: isolate on body,
+    //    hit-shield before a11y, canvas pointer-events: none, pointer/wheel forwarding, and cleanup.
+    {
+        const { h, doc, body, canvas } = setup();
+        try {
+            canvas.style.pointerEvents = 'auto';
+            canvas.style.cursor = 'pointer';
+            const slot = makeSlot(doc, 1);
+            bridge.attachNativeView(h, '1', slot.clipEl, slot.containerEl, true);
+            assert.ok(h.nativeViewsUnder, 'under-layer must be created');
+            assert.equal(h.nativeViews, null, 'above-layer must stay lazy');
+            assert.equal(slot.clipEl.parentElement, h.nativeViewsUnder);
+            assert.equal(body.style.isolation, 'isolate');
+            assert.ok(body.children.indexOf(h.nativeViewsUnder) < body.children.indexOf(canvas));
+            assert.ok(h.nativeViewsUnder.style.cssText.includes('z-index:-1'));
+
+            const shieldCp = "path(evenodd, 'M0 0H800V844H0Z M20 40H320V240H20Z M20 40H320V76H20Z')";
+            const [nums, clips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], z: 1 },
+            ]);
+            nums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, shieldCp);
+
+            assert.ok(h.nativeViewsShield, 'hit-shield must be created');
+            assert.ok(body.children.indexOf(h.nativeViewsShield) < body.children.indexOf(h.a11y));
+            assert.equal(h.nativeViewsShield.style.display, 'block');
+            assert.equal(h.nativeViewsShield.style.pointerEvents, 'auto');
+            assert.equal(h.nativeViewsShield.style.clipPath, shieldCp);
+            assert.equal(h.nativeViewsShield.style.cursor, 'pointer');
+            assert.equal(canvas.style.pointerEvents, 'none');
+            assert.equal(slot.clipEl.style.visibility, 'visible');
+            assert.equal(slot.clipEl.style.clipPath ?? '', '');
+
+            // Pointer and wheel events on the shield forward to the canvas.
+            const seen = [];
+            canvas.addEventListener('pointerdown', e => seen.push(`down:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('pointermove', e => seen.push(`move:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('pointerup', e => seen.push(`up:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('wheel', e => {
+                seen.push(`wheel:${e.deltaY}`);
+                e.preventDefault();
+            });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointerdown', clientX: 50, clientY: 50, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {} });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointermove', clientX: 60, clientY: 55, pointerId: 3, pointerType: 'mouse', button: -1, buttons: 1 });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointerup', clientX: 60, clientY: 55, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 0 });
+            let wheelPrevented = false;
+            h.nativeViewsShield.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 24, clientX: 50, clientY: 50, preventDefault() { wheelPrevented = true; } });
+            assert.deepEqual(seen, ['down:50,50', 'move:60,55', 'up:60,55', 'wheel:24']);
+            assert.equal(wheelPrevented, true);
+
+            // Shield-only update (empty slot updates) updates clip-path without touching slot.
+            const movedCp = "path(evenodd, 'M0 0H800V844H0Z M20 40H320V240H20Z M20 80H320V116H20Z')";
+            bridge.syncNativeViews(h, 1, false, new Float64Array(0), '', true, movedCp);
+            assert.equal(h.nativeViewsShield.style.clipPath, movedCp);
+
+            // Fully occluded under-slot stays visible (so translucent scrims show it) and disables
+            // interactivity; clearing shield restores canvas pointer-events.
+            const [occNums, occClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], occ: true, z: 1 },
+            ]);
+            occNums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, occNums, occClips, true, '');
+            assert.equal(slot.clipEl.style.visibility, 'visible');
+            assert.equal(slot.clipEl.style.pointerEvents, 'none');
+            assert.equal(slot.clipEl.inert, true);
+            assert.equal(h.nativeViewsShield.style.display, 'none');
+            assert.equal(h.nativeViewsShield.style.pointerEvents, 'none');
+            assert.equal(canvas.style.pointerEvents, 'auto');
+
+            // Transitioning from Under -> Above moves the slot to nativeViews and applies clip-path.
+            const aboveCp = "path(evenodd, 'M0 0H300V200H0Z M0 0H300V36H0Z')";
+            const [abNums, abClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: aboveCp, z: 1 },
+            ]);
+            bridge.syncNativeViews(h, 1, false, abNums, abClips, false, '');
+            assert.equal(slot.clipEl.parentElement, h.nativeViews);
+            assert.equal(slot.clipEl.style.clipPath, aboveCp);
+
+            // Detach removes under/above/shield layers and restores container isolation & pointerEvents.
+            bridge.detachNativeViews(h);
+            assert.equal(h.nativeViewsUnder, null);
+            assert.equal(h.nativeViewsShield, null);
+            assert.equal(body.style.isolation, '');
+            assert.equal(canvas.style.pointerEvents, 'auto');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Embedded mode: preserves underlay CpuCanvas as canvas.previousElementSibling and isolates wrapper.
+    {
+        const { h: outerH, doc, body } = setup();
+        bridge.destroy(outerH);
+        const host = doc.createElement('div');
+        const cpu = doc.createElement('canvas');
+        cpu.setAttribute('data-rune-cpu', '');
+        const canvas = doc.createElement('canvas');
+        canvas.offsetWidth = 320;
+        canvas.offsetHeight = 180;
+        canvas.offsetLeft = 4;
+        canvas.offsetTop = 6;
+        host.append(cpu, canvas);
+        body.append(host);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            const slot = makeSlot(doc, 2);
+            bridge.attachNativeView(h, '2', slot.clipEl, slot.containerEl, true);
+            assert.equal(host.style.isolation, 'isolate');
+            assert.equal(canvas.previousElementSibling, cpu);
+            assert.ok(host.children.indexOf(h.nativeViewsUnder) < host.children.indexOf(cpu));
+            assert.equal(h.nativeViewsUnder.style.width, '320px');
+            assert.equal(h.nativeViewsUnder.style.height, '180px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Page (web_document) mode: under-layer inserts before band and syncPage updates both heights.
+    {
+        const { h, doc, body } = setup({ page: true });
+        try {
+            const slot = makeSlot(doc, 3);
+            bridge.attachNativeView(h, '3', slot.clipEl, slot.containerEl, true);
+            const [nums, clips] = packNvUpdates([
+                { id: '3', c: [0, 120, 300, 160], i: [0, 0, 300, 160], z: 1 },
+            ]);
+            nums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, "path(evenodd, 'M0 0H800V2400H0Z M0 120H300V280H0Z')");
+            assert.ok(body.children.indexOf(h.nativeViewsUnder) < body.children.indexOf(h.band));
+            bridge.syncPage(h, 2400, false);
+            assert.equal(h.nativeViewsUnder.style.height, '2400px');
+            assert.equal(h.nativeViewsShield.style.height, '2400px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 4. Direct ShadowRoot child: canvas.parentElement is null, so under-layer, shield, and
+    //    above-layer stay inside the ShadowRoot (never falling back to document.body, never
+    //    calling getBoundingClientRect or getComputedStyle on the ShadowRoot), while isolation
+    //    applies to shadowRoot.host and restores on detach.
+    {
+        const { h: outerH, doc, body } = setup();
+        bridge.destroy(outerH);
+        const origGcsDesc = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+        const origGcs = globalThis.getComputedStyle;
+        const host = doc.createElement('div');
+        body.append(host);
+        const shadowChildren = [];
+        const shadowRoot = {
+            nodeType: 11,
+            host,
+            children: shadowChildren,
+            get firstElementChild() { return shadowChildren[0] ?? null; },
+            getBoundingClientRect() { throw new Error('must not call getBoundingClientRect on ShadowRoot'); },
+            insertBefore(node, ref) {
+                const prevIdx = shadowChildren.indexOf(node);
+                if (prevIdx >= 0) shadowChildren.splice(prevIdx, 1);
+                node.parentElement = null;
+                node.parentNode = shadowRoot;
+                node.getRootNode = () => shadowRoot;
+                Object.defineProperty(node, 'previousElementSibling', {
+                    configurable: true,
+                    get() { const i = shadowChildren.indexOf(node); return i > 0 ? shadowChildren[i - 1] : null; },
+                });
+                Object.defineProperty(node, 'nextElementSibling', {
+                    configurable: true,
+                    get() { const i = shadowChildren.indexOf(node); return i >= 0 ? (shadowChildren[i + 1] ?? null) : null; },
+                });
+                node.remove = () => {
+                    const i = shadowChildren.indexOf(node);
+                    if (i >= 0) shadowChildren.splice(i, 1);
+                    node.parentNode = null;
+                };
+                const i = ref ? shadowChildren.indexOf(ref) : -1;
+                if (i >= 0) shadowChildren.splice(i, 0, node);
+                else shadowChildren.push(node);
+                return node;
+            },
+            append(...nodes) { for (const n of nodes) this.insertBefore(n, null); },
+        };
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            configurable: true,
+            value: el => {
+                if (el === shadowRoot) throw new TypeError('getComputedStyle called on ShadowRoot');
+                return origGcs(el);
+            },
+        });
+        const canvas = doc.createElement('canvas');
+        canvas.offsetWidth = 300;
+        canvas.offsetHeight = 150;
+        canvas.offsetLeft = 8;
+        canvas.offsetTop = 10;
+        shadowRoot.append(canvas);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            const slot = makeSlot(doc, 4);
+            bridge.attachNativeView(h, '4', slot.clipEl, slot.containerEl, true);
+            const shieldCp = "path(evenodd, 'M0 0H300V150H0Z M10 10H290V140H10Z')";
+            const [nums, clips] = packNvUpdates([
+                { id: '4', c: [10, 10, 280, 130], i: [0, 0, 280, 130], z: 1 },
+            ]);
+            nums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, shieldCp);
+
+            assert.ok(shadowChildren.includes(h.nativeViewsUnder), 'under-layer must mount in ShadowRoot');
+            assert.ok(shadowChildren.includes(h.nativeViewsShield), 'shield must mount in ShadowRoot');
+            assert.ok(!body.children.includes(h.nativeViewsUnder), 'under-layer must not mount in body');
+            assert.ok(!body.children.includes(h.nativeViewsShield), 'shield must not mount in body');
+            assert.ok(shadowChildren.indexOf(h.nativeViewsUnder) < shadowChildren.indexOf(canvas));
+            assert.ok(shadowChildren.indexOf(h.nativeViewsShield) > shadowChildren.indexOf(canvas));
+            assert.ok(h.nativeViewsUnder.style.cssText.includes('position:absolute'));
+            assert.equal(h.nativeViewsUnder.style.width, '300px');
+            assert.equal(h.nativeViewsUnder.style.height, '150px');
+            assert.equal(h.nativeViewsShield.style.width, '300px');
+            assert.equal(h.nativeViewsShield.style.height, '150px');
+            assert.equal(host.style.isolation, 'isolate');
+            assert.equal(shadowRoot.style, undefined);
+
+            bridge.detachNativeViews(h);
+            assert.ok(!shadowChildren.some(n => n.hasAttribute?.('data-rune-native-views-under')));
+            assert.ok(!shadowChildren.some(n => n.hasAttribute?.('data-rune-native-views-shield')));
+            assert.equal(host.style.isolation, '');
+        } finally {
+            if (origGcsDesc) Object.defineProperty(globalThis, 'getComputedStyle', origGcsDesc);
+            bridge.destroy(h);
+        }
+    }
+});
 
 test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
     const { h, doc } = setup();
@@ -14668,6 +14921,1104 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
             assert.equal(h.clamped, false);
             assert.equal(applyClamped(full, ev, true, false, 0, 20_000).length, 512);
         }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+test('embedded canvas inside a ShadowRoot mounts mirror/fields/layers/styles into the shadow root, syncs ResizeObserver box, fullscreens host, and cleans up (#6517)', () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origGetComputedStyleDesc = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+    const observers = [];
+    class FakeResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+            this.disconnected = false;
+            observers.push(this);
+        }
+        observe(el) { this.observed.push(el); }
+        disconnect() { this.disconnected = true; }
+        trigger() { this.cb(); }
+    }
+    const makeShadowRoot = host => {
+        const sr = {
+            nodeType: 11,
+            host,
+            children: [],
+            fullscreenElement: null,
+            activeElement: null,
+            append(...nodes) {
+                for (const node of nodes) {
+                    if (node.parentNode) node.remove();
+                    node.parentElement = null;
+                    node.parentNode = sr;
+                    node.getRootNode = () => sr;
+                    node.remove = () => {
+                        const i = sr.children.indexOf(node);
+                        if (i >= 0) sr.children.splice(i, 1);
+                        node.parentNode = null;
+                        node.parentElement = null;
+                    };
+                    Object.defineProperty(node, 'nextSibling', {
+                        configurable: true,
+                        get() {
+                            const i = sr.children.indexOf(node);
+                            return i >= 0 ? (sr.children[i + 1] ?? null) : null;
+                        },
+                    });
+                    Object.defineProperty(node, 'nextElementSibling', {
+                        configurable: true,
+                        get() {
+                            const i = sr.children.indexOf(node);
+                            return i >= 0 ? (sr.children[i + 1] ?? null) : null;
+                        },
+                    });
+                    sr.children.push(node);
+                }
+            },
+            insertBefore(node, ref) {
+                if (node.parentNode) node.remove();
+                sr.append(node);
+                const cur = sr.children.indexOf(node);
+                if (cur >= 0) sr.children.splice(cur, 1);
+                const i = ref ? sr.children.indexOf(ref) : -1;
+                if (i >= 0) sr.children.splice(i, 0, node);
+                else sr.children.push(node);
+                return node;
+            },
+            contains(node) {
+                if (sr.children.includes(node)) return true;
+                return sr.children.some(c => typeof c.contains === 'function' && c.contains(node));
+            },
+        };
+        return sr;
+    };
+
+    try {
+        globalThis.ResizeObserver = FakeResizeObserver;
+        const { doc, body } = installDom({ platform: 'Linux x86_64' });
+        const head = doc.head;
+        const host = doc.createElement('div');
+        body.append(host);
+        const shadowRoot = makeShadowRoot(host);
+        host.shadowRoot = shadowRoot;
+
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            configurable: true,
+            value: el => {
+                if (el === shadowRoot || el?.nodeType === 11) {
+                    throw new TypeError('getComputedStyle cannot be called on a ShadowRoot');
+                }
+                return { position: el.style?.position || 'static' };
+            },
+        });
+
+        // 1. Direct child of ShadowRoot (canvas.parentElement === null, parentNode === shadowRoot).
+        const canvas = doc.createElement('canvas');
+        canvas.id = 'island';
+        canvas.offsetLeft = 10;
+        canvas.offsetTop = 12;
+        canvas.offsetWidth = 300;
+        canvas.offsetHeight = 160;
+        shadowRoot.append(canvas);
+        assert.equal(canvas.parentElement, null);
+        assert.equal(canvas.parentNode, shadowRoot);
+
+        const fsCalls = [];
+        doc.fullscreenEnabled = true;
+        doc.fullscreenElement = null;
+        doc.documentElement.requestFullscreen = () => { fsCalls.push('doc'); };
+        host.requestFullscreen = () => { fsCalls.push('host'); return Promise.resolve(); };
+
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+        try {
+            assert.equal(host.style.position, 'relative', 'shadow host becomes positioned containing block');
+            assert.ok(shadowRoot.children.includes(h.a11y), 'a11y mirror mounts inside shadow root');
+            assert.ok(shadowRoot.children.includes(h.textarea), 'hidden textarea mounts inside shadow root');
+            assert.ok(shadowRoot.children.includes(h.form), 'hidden form mounts inside shadow root');
+            assert.equal(body.children.includes(h.a11y), false);
+            assert.equal(body.children.includes(h.textarea), false);
+            assert.equal(body.children.includes(h.form), false);
+            assert.ok(h.a11y.style.cssText.includes('position:absolute'));
+
+            // ResizeObserver observes the canvas and syncEmbeddedMirrorBox updates overlay dimensions.
+            assert.equal(observers.length, 1);
+            assert.deepEqual(observers[0].observed, [canvas]);
+            assert.equal(h.a11y.style.width, '300px');
+            assert.equal(h.a11y.style.height, '160px');
+            canvas.offsetWidth = 420;
+            canvas.offsetHeight = 200;
+            observers[0].trigger();
+            assert.equal(h.a11y.style.width, '420px');
+            assert.equal(h.a11y.style.height, '200px');
+
+            // focusContainer, webImages, nativeViews, and nativeViewStyle mount inside shadowRoot.
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Ok', r: [0, 0, 40, 20] }));
+            assert.ok(shadowRoot.children.includes(h.focusContainer));
+            assert.equal(h.focusContainer.style.width, '420px');
+
+            bridge.syncWebImages(h, JSON.stringify([
+                { id: '1', u: 'https://cdn.example.com/a.png', r: [0, 0, 20, 20] },
+            ]));
+            assert.ok(shadowRoot.children.includes(h.webImages));
+            assert.ok(shadowRoot.children.indexOf(h.webImages) < shadowRoot.children.indexOf(h.a11y));
+
+            bridge.attachNativeView(h, 'nv1', doc.createElement('div'), doc.createElement('div'));
+            assert.ok(shadowRoot.children.includes(h.nativeViews));
+            assert.ok(shadowRoot.children.includes(h.nativeViewStyle));
+            assert.equal(head.children.includes(h.nativeViewStyle), false);
+
+            // Fullscreen targets shadow host (not ShadowRoot) and detects host or inner shadow fullscreen.
+            bridge.setFullScreen(h, true);
+            assert.deepEqual(fsCalls, ['host']);
+            doc.fullscreenElement = host;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), [{ kind: 'fullscreen', active: true }]);
+
+            events.length = 0;
+            doc.fullscreenElement = host;
+            shadowRoot.fullscreenElement = canvas;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), []);
+
+            doc.fullscreenElement = null;
+            shadowRoot.fullscreenElement = null;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), [{ kind: 'fullscreen', active: false }]);
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(observers[0].disconnected, true);
+        assert.deepEqual(shadowRoot.children, [canvas], 'destroy removes all bridge nodes from shadow root');
+
+        // 2. Canvas inside a wrapper element inside a ShadowRoot: wrapper is styled/fullscreened,
+        //    while hidden fields stay in the shadow root.
+        const wrapper = doc.createElement('div');
+        wrapper.requestFullscreen = () => { fsCalls.push('wrapper'); return Promise.resolve(); };
+        shadowRoot.append(wrapper);
+        const nested = doc.createElement('canvas');
+        nested.getRootNode = () => shadowRoot;
+        wrapper.append(nested);
+        fsCalls.length = 0;
+        const hNested = bridge.mount(nested, () => {}, true, false, false);
+        try {
+            assert.equal(wrapper.style.position, 'relative');
+            assert.equal(hNested.a11y.parentElement, wrapper);
+            assert.ok(shadowRoot.children.includes(hNested.textarea));
+            bridge.setFullScreen(hNested, true);
+            assert.deepEqual(fsCalls, ['wrapper']);
+        } finally {
+            bridge.destroy(hNested);
+        }
+
+        // 3. Detached canvas (getRootNode() === canvas) still falls back to position:fixed on body.
+        const detached = doc.createElement('canvas');
+        detached.getRootNode = () => detached;
+        const hDet = bridge.mount(detached, () => {}, true, false, false);
+        try {
+            assert.ok(hDet.a11y.style.cssText.includes('position:fixed'));
+            assert.ok(body.children.includes(hDet.a11y));
+        } finally {
+            bridge.destroy(hDet);
+        }
+    } finally {
+        globalThis.ResizeObserver = origResizeObserver;
+        if (origGetComputedStyleDesc) Object.defineProperty(globalThis, 'getComputedStyle', origGetComputedStyleDesc);
+        else delete globalThis.getComputedStyle;
+    }
+});
+
+test('shadow DOM activeElement resolves across select, copy, sync mirror focus, and auto-textbox handoff', () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const host = doc.createElement('div');
+    body.append(host);
+    const shadowRoot = {
+        nodeType: 11,
+        host,
+        children: [],
+        activeElement: null,
+        fullscreenElement: null,
+        append(...nodes) {
+            for (const node of nodes) {
+                if (node.parentNode) node.remove();
+                node.parentElement = null;
+                node.parentNode = shadowRoot;
+                node.getRootNode = () => shadowRoot;
+                const origFocus = node.focus?.bind(node);
+                node.focus = opts => {
+                    origFocus?.(opts);
+                    doc.activeElement = host;
+                    shadowRoot.activeElement = node;
+                };
+                node.remove = () => {
+                    const i = shadowRoot.children.indexOf(node);
+                    if (i >= 0) shadowRoot.children.splice(i, 1);
+                    node.parentNode = null;
+                };
+                shadowRoot.children.push(node);
+            }
+        },
+        insertBefore(node, ref) {
+            shadowRoot.append(node);
+            const cur = shadowRoot.children.indexOf(node);
+            if (cur >= 0) shadowRoot.children.splice(cur, 1);
+            const i = ref ? shadowRoot.children.indexOf(ref) : -1;
+            if (i >= 0) shadowRoot.children.splice(i, 0, node);
+            else shadowRoot.children.push(node);
+            return node;
+        },
+        contains(node) {
+            return shadowRoot.children.includes(node)
+                || shadowRoot.children.some(c => typeof c.contains === 'function' && c.contains(node));
+        },
+    };
+    host.shadowRoot = shadowRoot;
+
+    const canvas = doc.createElement('canvas');
+    shadowRoot.append(canvas);
+    const events = [];
+    const h = bridge.mount(canvas, json => events.push(JSON.parse(json)), true, false, false, 'data-testid', true);
+    try {
+        // 1. Copy event sees canvas focused inside ShadowRoot while document.activeElement is host.
+        bridge.syncCopy(h, 'shadow-secret');
+        doc.activeElement = host;
+        shadowRoot.activeElement = canvas;
+        let copied = null;
+        let prevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            target: host,
+            clipboardData: { setData: (t, v) => { if (t === 'text/plain') copied = v; } },
+            preventDefault: () => { prevented = true; },
+        });
+        assert.equal(copied, 'shadow-secret');
+        assert.equal(prevented, true);
+
+        // 2. Select event on hidden textarea inside ShadowRoot emits selection while doc.activeElement is host.
+        h.key = 'name';
+        h.field = h.textarea;
+        h.base = 0;
+        h.value = 'hello';
+        h.textarea.value = 'hello';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 4;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'select', target: h.textarea });
+        const sel = events.find(e => e.kind === 'select' || e.kind === 'selection');
+        assert.ok(sel, `expected selection event, got ${JSON.stringify(events)}`);
+
+        // 3. Automation mirror field focus inside ShadowRoot sets h.domFocused during sync & handoff.
+        const mirror = doc.createElement('input');
+        mirror.getRootNode = () => shadowRoot;
+        mirror.focus = () => {
+            doc.activeElement = host;
+            shadowRoot.activeElement = mirror;
+        };
+        mirror._autoTextbox = true;
+        h.a11yByPath.set('name', mirror);
+        h.a11y.append(mirror);
+        h.domFocused = false;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        bridge.sync(h, 'name', 'hello', 0, 0, 5, false, true);
+        assert.equal(shadowRoot.activeElement, mirror);
+        assert.equal(h.domFocused, true);
+
+        // 4. syncA11y auto-textbox handoff transfers focus from hidden textarea inside ShadowRoot.
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        h.key = 'name2';
+        h.a11yByPath.clear();
+        bridge.syncA11y(h, JSON.stringify([{ k: 'textbox', g: 'input', p: 'name2', o: 'textbox', t: 'Name', v: '', r: [0, 0, 100, 24] }]));
+        const created = h.a11yByPath.get('name2');
+        assert.ok(created && created._autoTextbox);
+        assert.equal(doc.activeElement === created || shadowRoot.activeElement === created, true);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText when moving to proxy controls', () => {
+    const { h } = setup();
+    try {
+        const staleAttrs = [
+            'aria-description',
+            'aria-roledescription',
+            'aria-disabled',
+            'aria-readonly',
+            'aria-invalid',
+            'aria-required',
+            'aria-placeholder',
+            'aria-current',
+            'aria-keyshortcuts',
+            'aria-multiline',
+            'data-testid',
+        ];
+        const richTextbox = {
+            o: 'textbox',
+            t: 'Email',
+            d: 'Enter a valid email address',
+            rd: 'email input',
+            dis: true,
+            ro: true,
+            inv: true,
+            rq: true,
+            ph: 'ada@example.com',
+            ac: 'both',
+            cu: 'true',
+            ks: 'Control+E',
+            ml: true,
+            ti: 'email-field',
+        };
+
+        // 1. Textarea -> editable combobox option (activeText stays focused and owns aria-activedescendant).
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        for (const attr of staleAttrs) {
+            assert.notEqual(h.textarea.getAttribute(attr), null, `expected ${attr} on focused textarea`);
+        }
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'both');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list', te: true }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Search fruit');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'list');
+        for (const attr of staleAttrs) {
+            assert.equal(h.textarea.getAttribute(attr), null, `stale ${attr} leaked onto textarea`);
+        }
+
+        // 2. Textarea -> plain canvas button (also clears f.fti and aria-autocomplete, resets label).
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Submit' }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), null);
+        for (const attr of staleAttrs) {
+            assert.equal(h.textarea.getAttribute(attr), null, `stale ${attr} leaked onto textarea on button focus`);
+        }
+
+        // 3. Single-line <input> -> editable searchbox proxy (preserves fti/fac overrides when supplied).
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ ...richTextbox, ml: false }));
+        assert.equal(h.input.getAttribute('aria-invalid'), 'true');
+        assert.equal(h.input.getAttribute('aria-required'), 'true');
+        bridge.focusA11y(h, JSON.stringify({ o: 'searchbox', t: 'Filter', f: 'Filter', te: true, fti: 'filter-box' }));
+        assert.equal(h.input.getAttribute('aria-label'), 'Filter');
+        assert.equal(h.input.getAttribute('data-testid'), 'filter-box');
+        assert.equal(h.input.getAttribute('aria-autocomplete'), null);
+        for (const attr of staleAttrs) {
+            if (attr === 'data-testid') continue;
+            assert.equal(h.input.getAttribute(attr), null, `stale ${attr} leaked onto input`);
+        }
+
+        // 4. Unchanged arrow-key navigation across combobox options keeps fti/aria-autocomplete without churning.
+        h.field = h.textarea;
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Alpha', f: 'Commands', fac: 'list', fti: 'cmd', te: true }));
+        let acWrites = 0;
+        let tiWrites = 0;
+        const origSet = h.textarea.setAttribute.bind(h.textarea);
+        const origRemove = h.textarea.removeAttribute.bind(h.textarea);
+        h.textarea.setAttribute = (k, v) => { if (k === 'aria-autocomplete') acWrites++; if (k === 'data-testid') tiWrites++; return origSet(k, v); };
+        h.textarea.removeAttribute = k => { if (k === 'aria-autocomplete') acWrites++; if (k === 'data-testid') tiWrites++; return origRemove(k); };
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Beta', f: 'Commands', fac: 'list', fti: 'cmd', te: true }));
+        assert.equal(acWrites, 0, 'unchanged aria-autocomplete must not churn DOM');
+        assert.equal(tiWrites, 0, 'unchanged data-testid must not churn DOM');
+
+        // 5. Same-owner textbox highlighting its own suggestion preserves aria-required, aria-invalid,
+        //    and description attributes (while clearing aria-keyshortcuts), then clears once focus
+        //    moves to a different field key or non-editable control.
+        h.textarea.setAttribute = origSet;
+        h.textarea.removeAttribute = origRemove;
+        bridge.sync(h, '#0/email', 'ada', 0, 3, 3, false);
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        h.textarea.setAttribute('aria-describedby', 'email-err');
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'ada@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true', 'same owner must keep aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), 'true', 'same owner must keep aria-invalid');
+        assert.equal(h.textarea.getAttribute('aria-description'), 'Enter a valid email address', 'same owner must keep aria-description');
+        assert.equal(h.textarea.getAttribute('aria-describedby'), 'email-err', 'same owner must keep aria-describedby');
+        assert.equal(h.textarea.getAttribute('aria-placeholder'), 'ada@example.com', 'same owner must keep aria-placeholder');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'list');
+        assert.equal(h.textarea.getAttribute('data-testid'), 'email-field');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null, 'active descendant clears aria-keyshortcuts');
+
+        // Navigating to a second suggestion of the same owner continues preserving its semantics.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'grace@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-description'), 'Enter a valid email address');
+
+        // Geometry-only update on the same field key and payload hits the early return without flipping focusTurn.
+        const turnBeforeScroll = h.focusTurn;
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'grace@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+            r: [0, 12, 120, 20],
+        }));
+        assert.equal(h.focusTurn, turnBeforeScroll, 'same-owner geometry update must not flip focusTurn');
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+
+        // Moving to a different field key with the exact same proxy payload and DOM owner (h.textarea)
+        // must not early-return and must clear the prior field's stale ARIA attributes.
+        const sharedOptionPayload = JSON.stringify({
+            o: 'option',
+            t: 'grace@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+            r: [0, 12, 120, 20],
+        });
+        bridge.sync(h, '#0/other-email', '', 0, 0, 0, false);
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), null, 'different owner with identical payload must clear aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), null, 'different owner with identical payload must clear aria-invalid');
+        assert.equal(h.textarea.getAttribute('aria-description'), null, 'different owner with identical payload must clear aria-description');
+
+        // Even when h.key changes without an intermediate sync(), focusFieldKey still prevents skipping cleanup.
+        bridge.sync(h, '#0/email-a', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+        h.key = '#0/email-b';
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), null, 'direct key change with identical payload must clear aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), null);
+        assert.equal(h.textarea.getAttribute('aria-description'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('applyA11yItem clears stale textContent/_sig, textbox listeners/tabIndex on noContent transitions, and stale main tabindex', () => {
+    const { h, events: sent } = setup();
+    const installDomTextContent = node => {
+        const initial = node.textContent;
+        delete node.textContent;
+        const readText = cur => {
+            if (cur.tagName === '#TEXT') return String(cur.textContent ?? '');
+            if (cur !== node && Object.prototype.hasOwnProperty.call(cur, 'textContent')) {
+                return String(cur.textContent ?? '') + cur.children.map(readText).join('');
+            }
+            return cur.children.map(readText).join('');
+        };
+        Object.defineProperty(node, 'textContent', {
+            configurable: true,
+            get() { return readText(node); },
+            set(value) {
+                const str = value == null ? '' : String(value);
+                node.replaceChildren(...(str ? [document.createTextNode(str)] : []));
+            },
+        });
+        if (initial !== undefined) node.textContent = initial;
+    };
+    try {
+        // 1. Reused div transitioning from non-automation textbox to image/group/progressbar clears
+        //    old text, _sig, textbox click/focus listeners, and tabIndex.
+        h.page = true;
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' },
+        ]));
+        const slot = h.a11yNodes.get('div:#0/slot');
+        installDomTextContent(slot);
+        assert.equal(slot.textContent, 'draft value');
+        assert.equal(slot._textboxBound, true);
+        assert.equal(slot.tabIndex, 0);
+
+        sent.length = 0;
+        let prevented = false;
+        slot.dispatchEvent({ type: 'click', preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [{ kind: 'a11y_press', path: '#0/slot' }]);
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'image', p: '#0/slot', r: [0, 0, 120, 24], t: 'Preview' }],
+        }));
+        assert.equal(h.a11yNodes.get('div:#0/slot'), slot);
+        assert.equal(slot.getAttribute('role'), 'img');
+        assert.equal(slot.getAttribute('aria-label'), 'Preview');
+        assert.equal(slot.textContent, '', 'stale textbox text must be cleared on image transition');
+        assert.equal(slot._textboxBound, false, 'image transition must clear _textboxBound');
+        assert.equal(slot.getAttribute('tabindex'), null, 'image transition must remove tabindex attribute');
+        assert.equal(slot.tabIndex, -1, 'image transition must reset tabIndex to -1');
+        assert.equal(slot.listeners.get('click')?.length ?? 0, 0, 'image transition must remove textbox click listener');
+        assert.equal(slot.listeners.get('focus')?.length ?? 0, 0, 'image transition must remove textbox focus listener');
+
+        sent.length = 0;
+        prevented = false;
+        slot.dispatchEvent({ type: 'click', preventDefault() { prevented = true; } });
+        slot.dispatchEvent({ type: 'focus' });
+        assert.equal(prevented, false, 'former textbox click handler must not preventDefault');
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [], 'former textbox handlers must not fire on image');
+
+        // Reverting back to textbox with the identical value must repopulate textContent and rebind listeners.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' }],
+        }));
+        assert.equal(slot.textContent, 'draft value');
+        assert.equal(slot._textboxBound, true);
+        assert.equal(slot.tabIndex, 0);
+        sent.length = 0;
+        slot.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [{ kind: 'a11y_press', path: '#0/slot' }]);
+
+        // Transitioning from textbox to a scrolled group clears stale direct text and listeners
+        // without dropping _scrollContent; real DOM textContent reflects only the descendant 'Child'.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/slot', r: [0, 0, 120, 80], sc: [0, 12] },
+                { k: 'text', p: '#0/slot/0', r: [0, 0, 100, 20], t: 'Child' },
+            ],
+            o: { 'div:#0/slot': ['p:#0/slot/0'] },
+        }));
+        assert.ok(slot._scrollContent, 'scroll content wrapper must survive textbox -> group transition');
+        assert.deepEqual(slot.children, [slot._scrollContent], 'group host must drop stale direct text node and keep only _scrollContent');
+        assert.equal(slot.textContent, 'Child', 'real DOM textContent must contain only descendant text');
+        assert.equal(slot._scrollContent.firstElementChild?.textContent, 'Child');
+        assert.equal(slot._textboxBound, false);
+        assert.equal(slot.getAttribute('tabindex'), null);
+        assert.equal(slot.tabIndex, -1);
+        sent.length = 0;
+        prevented = false;
+        slot.dispatchEvent({ type: 'click', target: slot._scrollContent.firstElementChild, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false, 'bubbled child click must not trigger former textbox handler');
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), []);
+
+        // Transitioning from textbox -> progressbar also clears textbox listeners and tabIndex.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'x' }],
+        }));
+        assert.equal(slot._textboxBound, true);
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'progressbar', p: '#0/slot', r: [0, 0, 120, 8], t: 'Loading', rg: [0, 100, 50] }],
+        }));
+        assert.equal(slot._textboxBound, false);
+        assert.equal(slot.getAttribute('tabindex'), null);
+        assert.equal(slot.tabIndex, -1);
+        assert.equal(slot.listeners.get('click')?.length ?? 0, 0);
+        assert.equal(slot.listeners.get('focus')?.length ?? 0, 0);
+
+        // 2. Div losing role="main" while keeping its id clears the tabindex="-1" added for skip links.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/pane', r: [0, 0, 300, 200], o: 'main', i: 'primary' },
+        ]));
+        const pane = h.a11yNodes.get('div:#0/pane');
+        assert.equal(pane.getAttribute('tabindex'), '-1');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', p: '#0/pane', r: [0, 0, 300, 200], o: 'region', i: 'primary' }],
+        }));
+        assert.equal(pane.getAttribute('role'), 'region');
+        assert.equal(pane.getAttribute('id'), 'primary');
+        assert.equal(pane.getAttribute('tabindex'), null, 'stale tabindex="-1" must clear when leaving role=main');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('focusA11y syncs and clears aria-busy, aria-haspopup, aria-controls, and aria-owns on focused text fields', () => {
+    const { h } = setup();
+    try {
+        // 1. Plain focused textarea receives b/hp/ct/ow and clears them when omitted.
+        bridge.sync(h, '#0/search', 'ru', 0, 2, 2, false);
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'textbox',
+            t: 'Search',
+            b: true,
+            hp: 'listbox',
+            ct: 'results-list',
+            ow: 'results-list helper-tip',
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), 'listbox');
+        assert.equal(h.textarea.getAttribute('aria-controls'), 'results-list');
+        assert.equal(h.textarea.getAttribute('aria-owns'), 'results-list helper-tip');
+
+        // 2. Same-owner suggestion highlighting preserves b/hp/ct and merges focusContainer id into aria-owns.
+        const cid = h.focusContainer.id;
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Rune',
+            f: 'Search',
+            fac: 'list',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), 'listbox');
+        assert.equal(h.textarea.getAttribute('aria-controls'), 'results-list');
+        assert.equal(h.textarea.getAttribute('aria-owns'), `results-list helper-tip ${cid}`);
+
+        // 3. Returning to plain textbox removes focusContainer id while keeping f.ow tokens.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'textbox',
+            t: 'Search',
+            hp: 'listbox',
+            ct: 'results-list',
+            ow: 'results-list helper-tip',
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), 'results-list helper-tip');
+
+        // 4. Switching to a different field's editable option clears prior f.ow/hp/ct while keeping focusContainer id.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Rune',
+            f: 'Search',
+            fac: 'list',
+            te: true,
+        }));
+        bridge.sync(h, '#0/other', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Other',
+            f: 'Other',
+            fac: 'list',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), null);
+        assert.equal(h.textarea.getAttribute('aria-controls'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), cid);
+
+        // 5. Moving to a canvas button removes focusContainer id from textarea too.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Close' }));
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+
+        // 6. Single-line input and password field also sync and clear b/hp/ct/ow.
+        bridge.sync(h, '#0/email', '', 0, 0, 0, false, true, 'email');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Email', b: true, hp: 'menu', ct: 'm1', ow: 'm1' }));
+        assert.equal(h.input.getAttribute('aria-busy'), 'true');
+        assert.equal(h.input.getAttribute('aria-haspopup'), 'menu');
+        assert.equal(h.input.getAttribute('aria-controls'), 'm1');
+        assert.equal(h.input.getAttribute('aria-owns'), 'm1');
+
+        bridge.sync(h, '#0/pw', '', 0, 0, 0, true);
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Password', sec: true, b: true, ct: 'pw-rules', ow: 'pw-rules' }));
+        assert.equal(h.input.getAttribute('aria-busy'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.password.getAttribute('aria-busy'), 'true');
+        assert.equal(h.password.getAttribute('aria-controls'), 'pw-rules');
+        assert.equal(h.password.getAttribute('aria-owns'), 'pw-rules');
+
+        bridge.focusA11y(h, '');
+        assert.equal(h.password.getAttribute('aria-busy'), null);
+        assert.equal(h.password.getAttribute('aria-controls'), null);
+        assert.equal(h.password.getAttribute('aria-owns'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('ensureA11yNode replaces mismatched tag in place without detaching and preserves focus only when active', () => {
+    const { doc, canvas, events, h } = setup();
+    bridge.destroy(h);
+    const ha = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', true);
+    try {
+        // Automation mode with omitted item.g: key is div:#0/field, domTag flips input <-> textarea via item.ml.
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'text', p: '#0/before', r: [0, 0, 80, 20], t: 'Before' },
+            { k: 'textbox', p: '#0/field', r: [0, 24, 160, 24], o: 'textbox', t: 'Bio', v: 'hi' },
+            { k: 'text', p: '#0/after', r: [0, 52, 80, 20], t: 'After' },
+        ]));
+        const beforeEl = ha.a11yNodes.get('p:#0/before');
+        const inputEl = ha.a11yNodes.get('div:#0/field');
+        const afterEl = ha.a11yNodes.get('p:#0/after');
+        assert.equal(inputEl.tagName, 'INPUT');
+        const parent = inputEl.parentElement;
+        const idx0 = parent.children.indexOf(inputEl);
+        assert.equal(parent.children[idx0 - 1], beforeEl);
+        assert.equal(parent.children[idx0 + 1], afterEl);
+
+        // Focus the input, then flip ml: true in a patch WITHOUT patch.o.
+        bridge.sync(ha, '#0/field', 'hi', 0, 2, 2, false);
+        inputEl.focus();
+        assert.equal(doc.activeElement, inputEl);
+        events.length = 0;
+
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/field', r: [0, 24, 160, 60], o: 'textbox', t: 'Bio', v: 'hi', ml: true }],
+        }));
+        const textareaEl = ha.a11yNodes.get('div:#0/field');
+        assert.equal(textareaEl.tagName, 'TEXTAREA');
+        assert.notEqual(textareaEl, inputEl);
+        assert.equal(inputEl.parentElement, null, 'old input must be detached');
+        assert.equal(textareaEl.parentElement, parent, 'replacement textarea must stay mounted without patch.o');
+        assert.equal(parent.children.indexOf(textareaEl), idx0, 'replacement must keep exact sibling index');
+        assert.equal(doc.activeElement, textareaEl, 'focus must transfer from replaced active input');
+        assert.equal(ha.a11yByPath.get('#0/field'), textareaEl);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
+
+        // When NOT focused, flipping textarea -> input keeps sibling index and does not steal focus.
+        canvas.focus();
+        assert.equal(doc.activeElement, canvas);
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/field', r: [0, 24, 160, 24], o: 'textbox', t: 'Bio', v: 'hi' }],
+        }));
+        const input2 = ha.a11yNodes.get('div:#0/field');
+        assert.equal(input2.tagName, 'INPUT');
+        assert.equal(parent.children.indexOf(input2), idx0);
+        assert.equal(doc.activeElement, canvas, 'unfocused tag replacement must not steal focus');
+
+        // Explicit item.g ('input' -> 'textarea' -> 'input') changes the cache key (input:#0/gfield
+        // vs textarea:#0/gfield); replace in place and transfer focus under h.syncing with both patch.d
+        // (no patch.o) and full-snapshot cursor replacement (with strict DOM insertBefore check).
+        const origInsertBefore = ha.a11y.insertBefore.bind(ha.a11y);
+        ha.a11y.insertBefore = (node, ref) => {
+            if (ref && (ref.parentNode ?? ref.parentElement ?? null) !== ha.a11y) {
+                const err = new Error('NotFoundError: reference node is not a child of this node');
+                err.name = 'NotFoundError';
+                throw err;
+            }
+            return origInsertBefore(node, ref);
+        };
+
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'text', p: '#0/head', r: [0, 0, 80, 20], t: 'Head' },
+            { k: 'textbox', g: 'input', p: '#0/gfield', r: [0, 24, 160, 24], o: 'textbox', t: 'Note', v: 'abc' },
+            { k: 'text', p: '#0/tail', r: [0, 52, 80, 20], t: 'Tail' },
+        ]));
+        const gInput = ha.a11yNodes.get('input:#0/gfield');
+        assert.equal(gInput.tagName, 'INPUT');
+        const gIdx = ha.a11y.children.indexOf(gInput);
+        bridge.sync(ha, '#0/gfield', 'abc', 0, 3, 3, false);
+        gInput.focus();
+        assert.equal(doc.activeElement, gInput);
+        events.length = 0;
+
+        // Patch with patch.d deleting old key and patch.u inserting new key (omitting patch.o).
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            d: ['input:#0/gfield'],
+            u: [{ k: 'textbox', g: 'textarea', p: '#0/gfield', r: [0, 24, 160, 60], o: 'textbox', t: 'Note', v: 'abc', ml: true }],
+        }));
+        const gTextarea = ha.a11yNodes.get('textarea:#0/gfield');
+        assert.equal(ha.a11yNodes.has('input:#0/gfield'), false);
+        assert.equal(gTextarea.tagName, 'TEXTAREA');
+        assert.equal(gInput.parentElement, null);
+        assert.equal(ha.a11y.children.indexOf(gTextarea), gIdx, 'explicit item.g patch must preserve sibling index without patch.o');
+        assert.equal(doc.activeElement, gTextarea, 'explicit item.g patch must transfer focus to textarea');
+        assert.equal(ha.a11yByPath.get('#0/gfield'), gTextarea);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
+
+        // Full snapshot replacing the exact node held as the insertion cursor must update cursor (no NotFoundError)
+        // and preserve order and focus (both explicit item.g textarea -> input and same-key div -> input).
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/gfield', r: [0, 0, 160, 24], o: 'textbox', t: 'Note', v: 'abc' },
+            { k: 'text', p: '#0/tail', r: [0, 28, 80, 20], t: 'Tail' },
+        ]));
+        const gInput2 = ha.a11yNodes.get('input:#0/gfield');
+        const tailEl = ha.a11yNodes.get('p:#0/tail');
+        assert.equal(gInput2.tagName, 'INPUT');
+        assert.equal(doc.activeElement, gInput2, 'full snapshot cross-key replacement must preserve focus');
+        const gIdx2 = ha.a11y.children.indexOf(gInput2);
+        assert.equal(ha.a11y.children[gIdx2 + 1], tailEl, 'replaced cursor node must stay before tail');
+
+        // Full snapshot with omitted item.g where firstItem(h.a11y) is the replaced node itself (same key).
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', p: '#0/lead', r: [0, 0, 160, 24], o: 'textbox', t: 'Lead', v: '1' },
+            { k: 'text', p: '#0/follow', r: [0, 28, 80, 20], t: 'Follow' },
+        ]));
+        const leadIn = ha.a11yNodes.get('div:#0/lead');
+        const followEl = ha.a11yNodes.get('p:#0/follow');
+        assert.equal(leadIn.tagName, 'INPUT');
+        bridge.sync(ha, '#0/lead', '1', 0, 1, 1, false);
+        leadIn.focus();
+        events.length = 0;
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', p: '#0/lead', r: [0, 0, 160, 60], o: 'textbox', t: 'Lead', v: '1', ml: true },
+            { k: 'text', p: '#0/follow', r: [0, 64, 80, 20], t: 'Follow' },
+        ]));
+        const leadTa = ha.a11yNodes.get('div:#0/lead');
+        assert.equal(leadTa.tagName, 'TEXTAREA');
+        assert.equal(ha.a11y.children[ha.a11y.children.indexOf(leadTa) + 1], followEl);
+        assert.equal(doc.activeElement, leadTa);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
+    } finally {
+        bridge.destroy(ha);
+    }
+});
+
+test('applyA11yItem mirrors and clears aria-selected, aria-checked, and aria-pressed on non-button nodes', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/grid', r: [0, 0, 200, 80], o: 'grid' },
+            { k: 'group', p: '#0/row0', a: 0, r: [0, 0, 200, 24], o: 'row', se: true },
+            { k: 'text', p: '#0/cell0', a: 1, r: [0, 0, 100, 24], o: 'gridcell', t: 'A1', se: false },
+            { k: 'group', p: '#0/ti0', r: [0, 30, 200, 24], o: 'treeitem', se: true, c: 'mixed' },
+            { k: 'group', p: '#0/tb0', r: [0, 60, 80, 24], o: 'button', pr: 'true', t: 'Pin' },
+        ]));
+        const rowEl = h.a11yNodes.get('div:#0/row0');
+        const cellEl = h.a11yNodes.get('p:#0/cell0');
+        const tiEl = h.a11yNodes.get('div:#0/ti0');
+        const tbEl = h.a11yNodes.get('div:#0/tb0');
+        assert.equal(rowEl.getAttribute('aria-selected'), 'true');
+        assert.equal(cellEl.getAttribute('aria-selected'), 'false');
+        assert.equal(tiEl.getAttribute('aria-selected'), 'true');
+        assert.equal(tiEl.getAttribute('aria-checked'), 'mixed');
+        assert.equal(tbEl.getAttribute('aria-pressed'), 'true');
+
+        // Updating and clearing removes stale attributes on non-button nodes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/row0', r: [0, 0, 200, 24], o: 'row', se: false },
+                { k: 'text', p: '#0/cell0', r: [0, 0, 100, 24], o: 'gridcell', t: 'A1' },
+                { k: 'group', p: '#0/ti0', r: [0, 30, 200, 24], o: 'group', t: 'Plain' },
+                { k: 'group', p: '#0/tb0', r: [0, 60, 80, 24], o: 'group', t: 'Plain' },
+            ],
+        }));
+        assert.equal(rowEl.getAttribute('aria-selected'), 'false');
+        assert.equal(cellEl.getAttribute('aria-selected'), null);
+        assert.equal(tiEl.getAttribute('aria-selected'), null);
+        assert.equal(tiEl.getAttribute('aria-checked'), null);
+        assert.equal(tbEl.getAttribute('aria-pressed'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+test('syncA11y renders semantic container roles with expected tags, roles, and non-void nesting', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/doc', r: [0, 0, 320, 400], g: 'div', o: 'document' },
+            { k: 'group', p: '#0/code', a: 0, r: [0, 0, 300, 40], g: 'div', o: 'code' },
+            { k: 'text', p: '#0/code-line', a: 1, r: [0, 0, 300, 20], t: 'let x = 1;' },
+            { k: 'text', p: '#0/code-leaf', a: 0, r: [0, 44, 120, 20], o: 'code', t: 'fn()' },
+            { k: 'group', p: '#0/quote', a: 0, r: [0, 70, 300, 30], g: 'blockquote' },
+            { k: 'text', p: '#0/quote-line', a: 4, r: [0, 70, 300, 20], t: 'Quoted' },
+            { k: 'group', p: '#0/sep', a: 0, r: [0, 108, 300, 1], g: 'div', o: 'separator', t: 'Break', or: 'horizontal' },
+            { k: 'text', p: '#0/sep-child', a: 6, r: [0, 108, 40, 1], t: '' },
+            { k: 'group', p: '#0/note', a: 0, r: [0, 120, 300, 24], g: 'div', o: 'note', t: 'Heads up' },
+            { k: 'group', p: '#0/list', a: 0, r: [0, 150, 200, 40], g: 'ul', t: 'Sections' },
+            { k: 'group', p: '#0/item', a: 9, r: [0, 150, 200, 20], g: 'li' },
+        ]));
+
+        const docEl = h.a11yNodes.get('div:#0/doc');
+        const codeEl = h.a11yNodes.get('div:#0/code');
+        const codeLine = h.a11yNodes.get('p:#0/code-line');
+        const codeLeaf = h.a11yNodes.get('p:#0/code-leaf');
+        const quoteEl = h.a11yNodes.get('blockquote:#0/quote');
+        const quoteLine = h.a11yNodes.get('p:#0/quote-line');
+        const sepEl = h.a11yNodes.get('div:#0/sep');
+        const sepChild = h.a11yNodes.get('p:#0/sep-child');
+        const noteEl = h.a11yNodes.get('div:#0/note');
+        const listEl = h.a11yNodes.get('ul:#0/list');
+        const itemEl = h.a11yNodes.get('li:#0/item');
+
+        assert.equal(docEl.tagName, 'DIV');
+        assert.equal(docEl.getAttribute('role'), 'document');
+        assert.equal(codeEl.tagName, 'DIV');
+        assert.equal(codeEl.getAttribute('role'), 'code');
+        assert.equal(codeLine.parentElement, codeEl);
+        assert.equal(codeLeaf.tagName, 'P');
+        assert.equal(codeLeaf.getAttribute('role'), 'code');
+        assert.equal(quoteEl.tagName, 'BLOCKQUOTE');
+        assert.equal(quoteEl.getAttribute('role'), null);
+        assert.equal(quoteLine.parentElement, quoteEl);
+        assert.equal(sepEl.tagName, 'DIV');
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-label'), 'Break');
+        assert.equal(sepEl.getAttribute('aria-orientation'), 'horizontal');
+        assert.equal(sepChild.parentElement, sepEl);
+        assert.equal(noteEl.tagName, 'DIV');
+        assert.equal(noteEl.getAttribute('role'), 'note');
+        assert.equal(noteEl.getAttribute('aria-label'), 'Heads up');
+        assert.equal(listEl.tagName, 'UL');
+        assert.equal(listEl.getAttribute('role'), null);
+        assert.equal(listEl.getAttribute('aria-label'), 'Sections');
+        assert.equal(itemEl.parentElement, listEl);
+
+        // Incremental patch clears orientation on separator and updates quote child text cleanly.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/sep', r: [0, 108, 300, 1], g: 'div', o: 'separator' },
+                { k: 'text', p: '#0/quote-line', r: [0, 70, 300, 20], t: 'Updated' },
+            ],
+        }));
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-orientation'), null);
+        assert.equal(sepEl.getAttribute('aria-label'), null);
+        assert.equal(quoteLine.textContent, 'Updated');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y puts ul/ol on _scrollContent inside a role=none viewport for scrollable lists and toggles cleanly', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 24], t: 'Sections', i: 'nav-list', ti: 'sidebar' },
+            { k: 'group', g: 'li', p: '#0/list/i0', a: 0, r: [0, 0, 220, 24] },
+            { k: 'text', p: '#0/list/i0/t', a: 1, r: [0, 0, 220, 24], t: 'First' },
+            { k: 'group', g: 'ol', p: '#0/ord', r: [0, 140, 220, 80], sc: [0, 10], st: 3, t: 'Steps' },
+            { k: 'group', g: 'li', p: '#0/ord/i0', a: 3, r: [0, 140, 220, 24] },
+            { k: 'text', p: '#0/qleaf', r: [0, 240, 120, 20], o: 'blockquote', t: 'Quoted' },
+        ]));
+
+        const outer = h.a11yNodes.get('ul:#0/list');
+        assert.equal(outer.tagName, 'DIV');
+        assert.equal(outer.getAttribute('role'), 'none');
+        assert.equal(outer.getAttribute('aria-label'), null);
+        assert.equal(outer.getAttribute('id'), null);
+        assert.equal(outer.getAttribute('data-testid'), 'sidebar');
+
+        const inner = outer._scrollContent;
+        assert.ok(inner);
+        assert.equal(inner.tagName, 'UL');
+        assert.equal(inner.getAttribute('role'), null);
+        assert.equal(inner.getAttribute('aria-label'), 'Sections');
+        assert.equal(inner.id, 'nav-list');
+        assert.equal(inner.getAttribute('data-rune-scroll-content'), '');
+        assert.equal(inner.style.transform, 'translate3d(0px,-24px,0)');
+        assert.ok(inner.style.cssText.includes('list-style:none'));
+        const li0 = h.a11yNodes.get('li:#0/list/i0');
+        assert.equal(li0.parentElement, inner);
+        assert.ok(inner.children.every(c => c.tagName === 'LI'));
+
+        const ordOuter = h.a11yNodes.get('ol:#0/ord');
+        assert.equal(ordOuter.tagName, 'DIV');
+        assert.equal(ordOuter.getAttribute('role'), 'none');
+        assert.equal(ordOuter._scrollContent.tagName, 'OL');
+        assert.equal(ordOuter._scrollContent.getAttribute('start'), '3');
+        assert.equal(ordOuter._scrollContent.getAttribute('aria-label'), 'Steps');
+        assert.ok(!ordOuter._scrollContent.style.cssText.includes('list-style:none'));
+
+        const qleaf = h.a11yNodes.get('p:#0/qleaf');
+        assert.equal(qleaf.tagName, 'P');
+        assert.equal(qleaf.getAttribute('role'), 'blockquote');
+        assert.equal(qleaf.textContent, 'Quoted');
+
+        // Incremental scroll + label update keeps outer/inner nodes and updates transform/label only.
+        let liCssWrites = 0;
+        let liCss = li0.style.cssText;
+        Object.defineProperty(li0.style, 'cssText', { get() { return liCss; }, set(v) { liCssWrites++; liCss = v; }, configurable: true });
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 60], t: 'Topics', i: 'nav-list' }],
+        }));
+        assert.equal(h.a11yNodes.get('ul:#0/list'), outer);
+        assert.equal(outer._scrollContent, inner);
+        assert.equal(inner.style.transform, 'translate3d(0px,-60px,0)');
+        assert.equal(inner.getAttribute('aria-label'), 'Topics');
+        assert.equal(liCssWrites, 0);
+
+        // Toggling scroll off via patch (without patch.o) replaces div->ul and preserves li children.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], t: 'Topics', i: 'nav-list' }],
+        }));
+        const plainUl = h.a11yNodes.get('ul:#0/list');
+        assert.equal(plainUl.tagName, 'UL');
+        assert.equal(plainUl.getAttribute('role'), null);
+        assert.equal(plainUl.getAttribute('aria-label'), 'Topics');
+        assert.equal(plainUl.id, 'nav-list');
+        assert.equal(li0.parentElement, plainUl);
+
+        // Toggling scroll back on via patch (without patch.o) restores div[role=none]>ul and keeps li children.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 12], t: 'Topics' }],
+        }));
+        const backOuter = h.a11yNodes.get('ul:#0/list');
+        assert.equal(backOuter.tagName, 'DIV');
+        assert.equal(backOuter.getAttribute('role'), 'none');
+        assert.equal(backOuter._scrollContent.tagName, 'UL');
+        assert.equal(li0.parentElement, backOuter._scrollContent);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y wraps role=separator inside ul/ol in presentational li, unwraps on reparent, and removes cleanly', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 240, 100], sc: [0, 0], t: 'Messages' },
+            { k: 'group', g: 'li', p: '#0/list/m1', a: 0, r: [0, 0, 240, 24] },
+            { k: 'group', g: 'div', p: '#0/list/sep', a: 0, r: [0, 28, 240, 1], o: 'separator', t: 'Today', or: 'horizontal' },
+            { k: 'group', g: 'li', p: '#0/list/m2', a: 0, r: [0, 34, 240, 24] },
+            { k: 'group', g: 'ol', p: '#0/ord', r: [0, 110, 240, 60] },
+            { k: 'group', g: 'div', p: '#0/ord/sep', a: 4, r: [0, 130, 240, 1], o: 'separator' },
+            { k: 'group', g: 'div', p: '#0/box', r: [0, 180, 240, 40], o: 'document' },
+        ]));
+
+        const ul = h.a11yNodes.get('ul:#0/list')._scrollContent;
+        const m1 = h.a11yNodes.get('li:#0/list/m1');
+        const sep = h.a11yNodes.get('div:#0/list/sep');
+        const m2 = h.a11yNodes.get('li:#0/list/m2');
+        const ol = h.a11yNodes.get('ol:#0/ord');
+        const ordSep = h.a11yNodes.get('div:#0/ord/sep');
+        const box = h.a11yNodes.get('div:#0/box');
+
+        assert.ok(ul.children.every(c => c.tagName === 'LI'), 'ul must only contain direct li children');
+        const wrap = ul.children[1];
+        assert.equal(wrap.tagName, 'LI');
+        assert.equal(wrap.getAttribute('role'), 'none');
+        assert.ok(wrap.style.cssText.includes('counter-increment:none'));
+        assert.deepEqual(wrap.children, [sep]);
+        assert.equal(sep.tagName, 'DIV');
+        assert.equal(sep.getAttribute('role'), 'separator');
+        assert.equal(sep.getAttribute('aria-label'), 'Today');
+        assert.equal(sep.getAttribute('aria-orientation'), 'horizontal');
+        assert.deepEqual(ul.children, [m1, wrap, m2]);
+
+        assert.ok(ol.children.every(c => c.tagName === 'LI'), 'ol must only contain direct li children');
+        assert.equal(ol.children[0].getAttribute('role'), 'none');
+        assert.deepEqual(ol.children[0].children, [ordSep]);
+
+        // Reordering via patch keeps the same wrapper in the new slot.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            o: { 'ul:#0/list': ['li:#0/list/m2', 'div:#0/list/sep', 'li:#0/list/m1'] },
+        }));
+        assert.deepEqual(ul.children, [m2, wrap, m1]);
+
+        // Reparenting separator out of ul into a div removes the wrapper li.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            o: {
+                'ul:#0/list': ['li:#0/list/m2', 'li:#0/list/m1'],
+                'div:#0/box': ['div:#0/list/sep'],
+            },
+        }));
+        assert.deepEqual(ul.children, [m2, m1]);
+        assert.deepEqual(box.children, [sep]);
+        assert.equal(sep._listWrap, null);
+        assert.equal(wrap.parentElement, null);
+
+        // Deleting separator inside ol via patch removes its wrapper li too.
+        bridge.syncA11y(h, JSON.stringify({ p: 1, d: ['div:#0/ord/sep'] }));
+        assert.deepEqual(ol.children, []);
+        assert.equal(h.a11yNodes.get('div:#0/ord/sep'), undefined);
     } finally {
         bridge.destroy(h);
     }

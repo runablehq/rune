@@ -29,13 +29,14 @@ use super::context::Context;
 use super::patterns;
 use super::util::{
     StrWrapper, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, safe_array_from_i32_slice, toolkit_description, window_title,
+    chrome_document_framework_enabled, framework_id_for, not_implemented,
+    safe_array_from_i32_slice, toolkit_description, window_title,
 };
 use super::wrapper::NodeWrapper;
 
-const RUNTIME_ID_SIZE: usize = 4;
+pub(crate) const RUNTIME_ID_SIZE: usize = 4;
 
-fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
+pub(crate) fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
     [
         UiaAppendRuntimeId as i32,
         tree_id.0.cast_signed(),
@@ -544,10 +545,20 @@ unsafe extern "system" fn simple_get_property_value(
                 match property_id {
                     UIA_FrameworkIdPropertyId => {
                         let toolkit = tree.tree_info().toolkit_name.unwrap_or("");
-                        result = StrWrapper::new(toolkit, &mut buffer).into();
+                        let fw =
+                            framework_id_for(&node, toolkit, chrome_document_framework_enabled());
+                        result = StrWrapper::new(fw, &mut buffer).into();
                     }
                     UIA_ProviderDescriptionPropertyId => {
                         result = toolkit_description(tree, &mut buffer).into();
+                    }
+                    UIA_LabeledByPropertyId => {
+                        if let Some(target_id) = super::wrapper::labeled_by_id(&node) {
+                            result = context
+                                .get_or_create_platform_node(target_id)?
+                                .into_unknown()
+                                .into();
+                        }
                     }
                     UIA_ControllerForPropertyId => {
                         let mut controlled = Vec::new();

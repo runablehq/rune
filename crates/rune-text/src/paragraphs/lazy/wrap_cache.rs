@@ -18,6 +18,9 @@ mod groups_tests;
 mod mutate;
 #[cfg(test)]
 mod mutate_tests;
+#[cfg(test)]
+mod prefix_preflight_tests;
+#[cfg(test)] mod wrap_anywhere_tests;
 mod rebreak;
 mod rows;
 mod stage;
@@ -34,6 +37,8 @@ pub(in crate::paragraphs) use rebreak::{
     take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
     take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
+#[cfg(test)]
+pub(in crate::paragraphs) use rows::take_row_chunk_allocs;
 #[cfg(test)]
 use stage::take_wrap_cache_merge_peak_bytes;
 
