@@ -27,12 +27,15 @@ jobs:
         run: |
           python3 scripts/gen-api-index.test.py -v
           python3 scripts/gen-api-index.py --check
+      - name: Verify docs/kit-api-index.md drift check
+        run: python3 scripts/gen-api-index.py --kit --check
       - name: Check Win32 lParam pointer convention
         run: node scripts/check-win32-lparam-casts.mjs
       - name: Check motion-audit tests and shell script syntax
         run: |
           python3 scripts/motion-audit/test_analyze.py
           python3 scripts/motion-audit/test_retargets.py
+          python3 scripts/motion-audit/test_run.py
           for s in scripts/app-audit scripts/motion-audit/gate scripts/motion-audit/run.sh; do
             bash -n "$s"
           done

@@ -20,13 +20,14 @@ use super::aspect::{
 use super::root::clear_hidden_subtree;
 use super::{LayoutSolver, StepOutcome};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum BlockXAlign {
+    #[default]
     Center,
     End,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeferredAlignChild {
     pub(crate) slot_idx: u32,
     pub(crate) align: BlockXAlign,
@@ -87,8 +88,8 @@ pub(crate) struct BlockResumeState {
     pub(crate) all_collapsed_through: bool,
     pub(crate) overflow_rect: Rect<f32>,
     pub(crate) oof_candidates: OofCandidates,
-    pub(crate) deferred_align: Vec<DeferredAlignChild>,
-    pub(crate) direct_oof_indices: Vec<u32>,
+    pub(crate) deferred_base: u32,
+    pub(crate) oof_idx_base: u32,
 }
 
 pub(crate) fn enter_block(
@@ -202,8 +203,8 @@ pub(crate) fn enter_block(
         all_collapsed_through: true,
         overflow_rect: Rect::ZERO,
         oof_candidates: OofCandidates::new(),
-        deferred_align: Vec::new(),
-        direct_oof_indices: Vec::new(),
+        deferred_base: solver.store.scratch.block_deferred_align.len() as u32,
+        oof_idx_base: solver.store.scratch.block_oof_indices.len() as u32,
     };
     match step_block(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
@@ -235,7 +236,7 @@ pub(crate) fn step_block(
                 let x = s.content_inset.left;
                 let y = finite_or_zero(s.y + finite_or_zero(s.active_margin.resolve()));
                 if s.inner_w.is_none() {
-                    s.direct_oof_indices.push(s.oof_candidates.len() as u32);
+                    solver.store.scratch.block_oof_indices.push(s.oof_candidates.len() as u32);
                 }
                 s.oof_candidates.push(OofCandidate {
                     node: child.to_node(),
@@ -424,7 +425,7 @@ pub(crate) fn step_block(
                 },
             );
             if s.inner_w.is_none() && let Some(align) = align {
-                s.deferred_align.push(DeferredAlignChild {
+                solver.store.scratch.block_deferred_align.push(DeferredAlignChild {
                     slot_idx: child.0,
                     align,
                     child_outer_w,
@@ -481,19 +482,26 @@ pub(crate) fn step_block(
         .unwrap_or_else(|| finite_non_neg(content_h + inset_h))
         .maybe_clamp(s.min_size.height, s.max_size.height)
         .max(s.pb_sum.height);
+    let deferred_base = s.deferred_base as usize;
+    let oof_base = s.oof_idx_base as usize;
+    let deferred_len = solver.store.scratch.block_deferred_align.len();
+    let oof_len = solver.store.scratch.block_oof_indices.len();
+    debug_assert!(deferred_len >= deferred_base);
+    debug_assert!(oof_len >= oof_base);
     if s.inner_w.is_none()
         && s.input.run_mode == RunMode::PerformLayout
-        && (!s.direct_oof_indices.is_empty() || !s.deferred_align.is_empty())
+        && (oof_len > oof_base || deferred_len > deferred_base)
     {
         let final_inner_w = (outer_w - inset_w).max(0.0);
-        if !s.direct_oof_indices.is_empty() {
+        if oof_len > oof_base {
             let end_x = finite_or_zero(s.content_inset.left + final_inner_w);
             let cands = s.oof_candidates.as_mut_slice();
-            for &oi in &s.direct_oof_indices {
+            for &oi in &solver.store.scratch.block_oof_indices[oof_base..oof_len] {
                 cands[oi as usize].static_position.x.area.end = end_x;
             }
         }
-        for &rec in &s.deferred_align {
+        for i in deferred_base..deferred_len {
+            let rec = solver.store.scratch.block_deferred_align[i];
             let ci = rec.slot_idx as usize;
             let final_free_x = finite_non_neg(final_inner_w - rec.child_outer_w);
             let target_extra_x = match rec.align {
@@ -535,6 +543,11 @@ pub(crate) fn step_block(
             s.overflow_rect = s.overflow_rect.union(contrib);
         }
     }
+    if deferred_len > deferred_base || oof_len > oof_base {
+        solver.store.scratch.note_block_peaks();
+        solver.store.scratch.block_deferred_align.truncate(deferred_base);
+        solver.store.scratch.block_oof_indices.truncate(oof_base);
+    }
     let size = Size { width: outer_w, height: outer_h };
     let mut out = LayoutOutput::from_sizes_and_baselines(
         size,
@@ -555,3 +568,7 @@ pub(crate) fn step_block(
     });
     StepOutcome::Done(out)
 }
+
+#[cfg(test)]
+#[path = "block_tests.rs"]
+mod tests;

@@ -15,7 +15,7 @@ use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::text;
 use super::tree::{self, Walk, WalkFlags, element_id, mix, rect};
-use crate::el::Checked;
+use crate::el::{A11yMore, Checked};
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 use crate::{AutoComplete, Current, HasPopup, Orientation};
@@ -231,14 +231,16 @@ fn role_with_text(
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
         view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref() {
+    if let Some(m) = n.a11y.more.as_deref()
+        && *m != A11yMore::default()
+    {
         (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
-            m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
+            m.proxy.actions, m.proxy.text_actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
         if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
         [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
         m.labelled_by
@@ -290,6 +292,7 @@ fn role_with_text(
         (
             t.redacted,
             t.selectable,
+            text::emits_text_runs(view, i),
             t.flags.has(crate::el::TextFlags::NO_LINK_MENU),
             t.cold.on_link.is_some(),
             t.cold.on_link_secondary.is_some(),
@@ -334,7 +337,7 @@ fn role_with_text(
     }
     let handlers = n.handlers.get();
     (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-        handlers.is_some_and(|h| h.modal.is_some()), view.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+        handlers.is_some_and(|h| h.modal.is_some()), view.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary()), handlers.and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())).hash(&mut h);
     if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
         actions.len().hash(&mut h);
         for action in actions {
@@ -451,11 +454,15 @@ fn role_with_text(
     let secure = n.is_secure();
     secure.hash(&mut h);
     n.label.hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref() {
-        m.value.hash(&mut h);
-        m.labelled_by.as_deref().and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j)).hash(&mut h);
-        if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
-    }
+    let more = n.a11y.more.as_deref();
+    more.and_then(|m| m.value.as_deref()).hash(&mut h);
+    more.and_then(|m| m.labelled_by.as_deref())
+        .and_then(|k| rels.keyed(view, i, k))
+        .map(|j| words(view, j))
+        .hash(&mut h);
+    more.and_then(|m| m.range)
+        .map(|r| r.value.to_bits())
+        .hash(&mut h);
     if !secure {
         if let Some(input) = n.input.as_deref() {
             crate::runtime::hooks::a11y_hash_input_text(input, &mut h);
@@ -673,12 +680,20 @@ fn role_with_text(
     }
     if let Some(j) = rels.active_descendant(view, i) { node.set_active_descendant(element_id(nodes[j].id)); }
     if let Some(input) = input {
+        if !input.single_line && !secure { node.set_multiline(); }
         text::input_props(view, i, input, &mut node);
     } else if view.is_caret_browsing_node(n) {
         node.set_read_only();
         if !secure && let Some(sel) = text::caret_selection(view, i) {
             node.set_text_selection(sel);
         }
+    }
+    if !secure
+        && n.role() != "list-marker"
+        && !view.a11y_expand_static_text_runs()
+        && text_spec.is_some_and(|t| t.selectable)
+    {
+        node.set_text_runs_suppressed();
     }
     // `El::a11y_actions` replaces every default action; `El::a11y_action` custom actions stay.
     if let Some(bits) = more.and_then(|m| m.proxy.actions) {
@@ -689,6 +704,7 @@ fn role_with_text(
                 }
             }
             super::actions::push_custom_actions(handlers, &mut node);
+            super::actions::push_text_actions(view, i, &mut node);
         }
         return node;
     }
@@ -697,7 +713,7 @@ fn role_with_text(
     if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
     // What a pointer or keyboard user can do to it, routed to the same handlers.
     if actionable {
-        if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
+        if handlers.is_some_and(|h| h.on_press.is_some()) || (input.is_some() && !n.is_delegated_text_provider()) || (w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
         if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
         super::actions::push_custom_actions(handlers, &mut node);
         if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
@@ -717,6 +733,8 @@ fn role_with_text(
                 node.add_action(Ak::ReplaceSelectedText);
             }
             if !secure { node.add_action(Ak::SetTextSelection); }
+        } else if input.is_some() {
+            super::actions::push_text_actions(view, i, &mut node);
         } else if view.is_caret_browsing_node(n) && !secure {
             node.add_action(Ak::SetTextSelection);
         }

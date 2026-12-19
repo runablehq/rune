@@ -10,6 +10,7 @@
 pub use semantic::SemanticRevision;
 pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 pub use roles::intern_role;
+pub use rune_el::a11y::A11yTextAction;
 #[doc(hidden)]
 pub use rune_runtime::a11y::announcement;
 #[doc(hidden)]
@@ -64,7 +65,11 @@ pub use rune_runtime::runtime::semantic::throttle;
     use crate::runtime::semantic::{SemanticHost, SemanticView};
 
     #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
-    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
+    #[doc(hidden)] pub const MAX_DELEGATED_TEXT_BYTES: usize = 1024 * 1024;
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
+    #[inline(always)] pub(crate) fn delegates_text_edit(_view: SemanticView<'_>, _i: usize) -> bool { false }
+    #[inline(always)] #[doc(hidden)] pub fn push_text_actions(_view: SemanticView<'_>, _i: usize, _node: &mut super::Node) {}
+    #[inline(always)] #[doc(hidden)] pub fn queue_delegate_text_value(_host: &mut SemanticHost<'_>, _i: usize, _value: &str) -> bool { false }
 
     #[inline(always)] #[doc(hidden)] pub fn resolve_custom_action_ids(actions: &[crate::el::CustomA11yAction]) -> Vec<i32> { vec![0; actions.len()] }
     #[inline(always)] #[doc(hidden)] pub fn verify_queued_fence(_view: SemanticView<'_>, _queued: QueuedActionFence) -> bool { false }
@@ -128,6 +133,10 @@ pub use rune_runtime::runtime::semantic::throttle;
 
         #[inline(always)] #[doc(hidden)] pub fn lines(_layout: crate::text::TextFlow<'_>, _content: &str, _pills: &[crate::text::PillChip], _s: f32, _origin: [f32; 2]) -> Vec<Line> { Vec::new() }
         #[inline(always)] #[doc(hidden)] pub fn geometry_lines(_g: &[crate::el::TextGeometryLine], _content: &str, _origin: [f32; 2], _z: f32) -> Vec<Line> { Vec::new() }
+        #[doc(hidden)] pub mod slice {
+            #[doc(hidden)] pub const HAS_TEXT_PIECE_LINES: bool = false;
+            #[inline(always)] #[doc(hidden)] pub fn plain_piece_lines(_pl: &crate::text::ParagraphLayout, _p: crate::text::Piece<'_>, _content: &str, _s: f32, _origin: [f32; 2], _row_range: Option<std::ops::Range<usize>>, _has_prior_output: bool) -> (Vec<super::Line>, bool) { (Vec::new(), false) }
+        }
     }
 
     #[inline(always)] #[doc(hidden)] pub fn grid_rows(_view: SemanticView<'_>, _i: usize, _g: &crate::el::grid::Grid, _w: &Walk, _out: &mut Vec<(AkId, AkNode)>) {}

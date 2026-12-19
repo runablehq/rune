@@ -12,6 +12,8 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
+pub(crate) use geometry::all_instance_floats_finite;
+pub(super) use geometry::patched_slot_preserves_unoccluded_empty;
 use geometry::{collect_slot0_occluders, find_occluder, insert_occluder, record_backdrop_blur};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
@@ -106,9 +108,11 @@ pub struct Occlusion {
     /// Conservative flag: `false` proves zero `Kind::Layer` records in the last valid build had
     /// occlusion-disabling flags (`PlusLighter`, non-normal blend mode, shader/mask/blur/shadow).
     any_disable_layer: bool,
-    /// Conservative flag: `false` proves zero qualifying opaque occluders existed in the last
-    /// valid build.
+    /// `false` proves zero qualifying opaque occluders (`i > 0`) existed in the last valid build.
     any_occluder: bool,
+    /// When `true` (discrete GPUs), `ensure` and `sync_surfaces` return immediately with an empty
+    /// `occluded_by` map so draw callers skip CPU occlusion culling and draw all instances.
+    disabled: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub rebuilds: u64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -118,6 +122,22 @@ pub struct Occlusion {
 }
 
 impl Occlusion {
+    /// Returns `true` when CPU occlusion culling is disabled for the attached adapter.
+    #[inline]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Enables or disables CPU occlusion culling, dropping any cached `occluded_by` entries and
+    /// scratch buffers when disabled so adapter switches never expose stale culling state.
+    #[inline]
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.give_back();
+        }
+    }
+
     /// Returns `true` when zero instances are currently marked occluded.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -130,8 +150,7 @@ impl Occlusion {
         matches!(self.state, OcclusionState::Valid)
     }
 
-    /// Returns `true` when the cached occlusion map is valid for `prev_len` and has zero culled
-    /// instances (`occluded_by` empty).
+    /// Returns `true` when the cached map is valid for `prev_len` with zero culled instances.
     #[inline]
     pub fn is_valid_empty_for(&self, prev_len: usize) -> bool {
         matches!(self.state, OcclusionState::Valid)
@@ -141,22 +160,21 @@ impl Occlusion {
             && prev_len < VISIBLE as usize
     }
 
-    /// Updates `built_len` after the caller proved that `[0..first_changed)` is unchanged and
-    /// neither `prev[first_changed..]` nor `instances[first_changed..]` breaks empty occlusion.
+    /// Returns `true` when valid, empty for `len`, and free of occluders or disabling layers.
+    #[inline]
+    pub(super) fn can_keep_unoccluded_empty(&self, len: usize) -> bool {
+        self.is_valid_empty_for(len) && !self.any_occluder && !self.any_disable_layer
+    }
+
+    /// Updates `built_len` after proving `[0..first_changed)` unchanged and the tail stays empty.
     #[inline]
     pub fn keep_empty_for(&mut self, new_len: usize) {
-        debug_assert!(
-            matches!(self.state, OcclusionState::Valid)
-                && self.culled_count == 0
-                && self.occluded_by.is_empty()
-        );
+        debug_assert!(self.is_valid() && self.culled_count == 0 && self.occluded_by.is_empty());
         self.built_len = new_len;
     }
 
-    /// Fast-path for streaming tail changes when `self` is a valid empty occlusion map for
-    /// `prev.len()`: keeps `occluded_by` empty in `O(|tail|)` if no removed, modified, or
-    /// appended instance in `prev[first_changed..]` or `new_instances[first_changed..]` can
-    /// introduce an opaque occluder or alter layer-scope closing. Returns `true` when kept.
+    /// Keeps a valid empty map in `O(|tail|)` when `[0..first_changed)` is unchanged and neither
+    /// `prev[first_changed..]` nor `new_instances[first_changed..]` can break empty occlusion.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn try_keep_empty_tail(
         &mut self,
@@ -172,9 +190,7 @@ impl Occlusion {
         }
         debug_assert!(super::same(&prev[..first_changed], &new_instances[..first_changed]));
         if prev[first_changed..].iter().any(tail_breaks_empty_occlusion)
-            || new_instances[first_changed..]
-                .iter()
-                .any(tail_breaks_empty_occlusion)
+            || new_instances[first_changed..].iter().any(tail_breaks_empty_occlusion)
         {
             return false;
         }
@@ -286,6 +302,9 @@ impl Occlusion {
         &mut self,
         surfaces: Option<&dyn crate::surface_hooks::SurfaceRendererBackend>,
     ) {
+        if self.disabled {
+            return;
+        }
         let Some(s) = surfaces else {
             if !self.surface_fences.is_empty() {
                 self.surface_fences.clear();
@@ -321,6 +340,9 @@ impl Occlusion {
 
     #[inline]
     fn ensure_inner(&mut self, instances: &[Instance]) {
+        if self.disabled {
+            return;
+        }
         match self.state {
             OcclusionState::Valid => return,
             OcclusionState::DirtyFrom { first_changed, prev_len, slot0_dirty } => {
@@ -458,7 +480,7 @@ impl Occlusion {
         }
 
         let inst = &instances[i];
-        match inst.kind() {
+        let kind = match inst.kind() {
             Some(Kind::LayerEnd) => {
                 st.occ_len = 0;
                 st.blur_len = 0;
@@ -506,7 +528,7 @@ impl Occlusion {
             }
             None => return false,
             Some(
-                Kind::Rect
+                k @ (Kind::Rect
                 | Kind::Shadow
                 | Kind::Glyph
                 | Kind::Inset
@@ -515,9 +537,9 @@ impl Occlusion {
                 | Kind::Triangle
                 | Kind::Image
                 | Kind::Dashed
-                | Kind::Radial,
-            ) => {}
-        }
+                | Kind::Radial),
+            ) => k,
+        };
 
         if st.occ_len > 0
             && let Some(bounds) = candidate_bounds(inst)
@@ -531,7 +553,9 @@ impl Occlusion {
             self.culled_count += 1;
         }
 
-        if let Some(opaque) = occluder_opaque_box_max_area(inst) {
+        if kind == Kind::Rect
+            && let Some(opaque) = occluder_opaque_box_max_area(inst)
+        {
             if i > 0 {
                 st.any_occ = true;
             }
@@ -763,6 +787,8 @@ pub fn is_pure_inline_layer_marker(inst: &Instance) -> bool {
         && inst.layer_blend() == Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
         && !inst.layer_isolated()
+        && inst.layer_filter().is_linear()
+        && !inst.layer_mips()
         && rune_paint::layer_blur_sigma(inst.params[2]) == 0.0
         && inst.params[3] == 0.0
         && inst.fade == [0; 4]

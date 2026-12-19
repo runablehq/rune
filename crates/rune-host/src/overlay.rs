@@ -464,6 +464,12 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
+    /// Last `SyncKey` whose `DropInterest` was synced to this overlay's Wayland layer surface.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub layer_drop_sync: Option<crate::platform::wayland::drop::binding::SyncKey>,
     #[doc(hidden)] pub surface: surface::Surface,
     /// `OverlaySpec::release_gpu_when_hidden` or `release_gpu_after`.
     #[doc(hidden)] pub release: Release,
@@ -499,6 +505,9 @@ impl Backing {
     #[doc(hidden)] pub hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     #[doc(hidden)] pub app_woken: Option<crate::window::WakeGate>,
+    /// Set when the live accessibility adapter's waker fires so `a11y_turn` probes
+    /// `system_screen_reader_active()` only after an actual accessibility wake or attach.
+    #[doc(hidden)] pub a11y_woken: Option<Arc<AtomicBool>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[doc(hidden)] pub frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).

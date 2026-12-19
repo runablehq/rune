@@ -23,7 +23,7 @@ use self::selectable::{TextSelection, VirtualDocumentCopyRange};
 use super::blink::CaretFingerprint;
 use super::caret::PendingClipboardRequests;
 use super::click::Hit;
-use super::field_lines::{FieldLine, TextLine};
+use super::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines, TextLine};
 use super::host::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
@@ -139,6 +139,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        crate::runtime::api::clipboard::memory::register();
         self.edit.set_clipboard(clipboard.clone());
     }
 
@@ -257,6 +258,9 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn find_highlight_box(&self, _key: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn find_link(&self, _id: &str) -> Option<(f32, f32)> = None;
         #[doc(hidden)] pub fn focused_field_lines(&self) -> Option<Vec<FieldLine>> = None;
+        #[doc(hidden)] pub fn focused_field_lines_with_reuse(&self, _prev: Option<(FieldLinesStamp, &[u8])>) -> FocusedFieldLines = FocusedFieldLines::None;
+        #[doc(hidden)] pub fn focused_field_lines_with_reuse_or_lazy(&self, _prev: Option<(FieldLinesStamp, &[u8], bool)>) -> super::field_lines_lazy::FocusedFieldLinesOrLazy = super::field_lines_lazy::FocusedFieldLinesOrLazy::None;
+        #[doc(hidden)] pub fn focused_field_lines_weak_for(&self, _stamp: FieldLinesStamp, _bytes: &[u8]) -> Option<std::rc::Weak<crate::text::ParagraphLayout>> = None;
         #[doc(hidden)] pub fn focused_input_visual_for(&self, _live: Option<&crate::edit::TextEdit>) -> Option<Rc<InputVisualSnapshot>> = None;
         #[doc(hidden)] pub fn focused_link_default_menu(&mut self, _a: &mut dyn AppDriver, _i: usize) -> bool = false;
         #[doc(hidden)] pub fn focused_link_menu(&mut self, _a: &mut dyn AppDriver, _i: usize, _tx: &mut Tx) -> bool = false;
@@ -277,6 +281,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn input_pill_at(&self, _i: usize, _x: f32, _y: f32) -> Option<String> = None;
         #[doc(hidden)] pub fn input_pointer_cursor(&self, _i: usize, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn input_selection_drag_cursor(&self, _i: usize, _x: f32, _y: f32) -> Option<Cursor> = None;
+        #[doc(hidden)] pub fn selectable_selection_drag_cursor(&self, _i: usize, _x: f32, _y: f32) -> Option<Cursor> = None;
         #[doc(hidden)] pub fn input_text_point(&self, _i: usize, _x: f32, _y: f32) -> Option<[f32; 2]> = None;
         #[doc(hidden)] pub fn input_visual_line(&self, _key: &str) -> Option<(usize, usize)> = None;
         #[doc(hidden)] pub fn is_caret_browsing_node(&self, _n: &Node) -> bool = false;

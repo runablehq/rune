@@ -65,8 +65,14 @@ pub mod announcement {
 
 #[doc(hidden)]
 pub use announcement::Announcement;
+#[cfg(any(feature = "a11y-tree", test))]
+#[doc(hidden)]
+pub mod batch;
 #[doc(hidden)]
 pub mod covered;
+
+pub use rune_el::a11y::A11yTextAction;
+#[doc(hidden)] pub use rune_el::a11y::A11yTextActions;
 
 #[cfg(any(feature = "a11y-tree", test))]
 #[allow(unused_imports)]

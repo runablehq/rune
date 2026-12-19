@@ -154,6 +154,24 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
     unsafe { Retained::retain_raw(view) }
 }
 
+pub(super) unsafe fn query_writing_tools_enabled(view: &Retained<AnyObject>) -> bool {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return false;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let Ok(guard) = (unsafe { (*cell).inner.try_borrow() }) else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|inner| {
+        inner.text_sessions.active().is_some_and(|s| {
+            s.traits.writing_tools_enabled()
+                && s.doc.kind() == crate::platform::ios::text::doc::DocKind::PlainField
+        })
+    })
+}
+
 pub(super) unsafe fn query_text_session<R>(
     view: &Retained<AnyObject>,
     id: SessionId,
@@ -167,7 +185,11 @@ pub(super) unsafe fn query_text_session<R>(
     // SAFETY: `cell` stays alive while `view` is retained on the main thread.
     let guard = unsafe { (*cell).inner.try_borrow().ok()? };
     let inner = guard.as_ref()?;
-    inner.text_sessions.active_for(id).map(f)
+    let session = inner.text_sessions.active_for(id)?;
+    if session.needs_layout_rebind() {
+        inner.app.rebind_text_session(&inner.text_sessions, id);
+    }
+    Some(f(session))
 }
 
 pub(super) unsafe fn mutate_text_session(
@@ -181,7 +203,7 @@ pub(super) unsafe fn mutate_text_session(
         return;
     }
     let mut pending_ui = selection::PendingSelectionUi::default();
-    let (needs_wake, reload_traits) = {
+    let (needs_wake, notify_document_changed, reload_traits, stale_wt_rev) = {
         // SAFETY: `cell` stays alive while `view` is retained on the main thread.
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
@@ -189,9 +211,17 @@ pub(super) unsafe fn mutate_text_session(
         let Some(inner) = guard.as_mut() else {
             return;
         };
+        let prev_rev = inner
+            .text_sessions
+            .active_for(id)
+            .map(|s| s.doc.text_revision());
         let Some(outcome) = inner.text_sessions.mutate(id, f) else {
             return;
         };
+        let next_rev = inner
+            .text_sessions
+            .active_for(id)
+            .map(|s| s.doc.text_revision());
         let has_edits = !outcome.edits.is_empty();
         if has_edits {
             selection::hide_edit_menu(inner, &mut pending_ui);
@@ -199,7 +229,12 @@ pub(super) unsafe fn mutate_text_session(
         for edit in outcome.edits {
             inner.app.queue_keyboard_edit(outcome.target.clone(), edit);
         }
-        (has_edits, outcome.reload_traits)
+        (
+            has_edits,
+            outcome.notify_document_changed,
+            outcome.reload_traits,
+            (prev_rev != next_rev).then_some(next_rev),
+        )
     };
     if !pending_ui.is_empty() {
         // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
@@ -213,19 +248,32 @@ pub(super) unsafe fn mutate_text_session(
             );
         }
     }
-    if let Some((reload_id, traits)) = reload_traits {
+    if notify_document_changed || reload_traits.is_some() {
+        let mut effects = Vec::with_capacity(2);
+        if notify_document_changed {
+            effects.push(SessionEffect::NotifyDocumentChanged { id });
+        }
+        if let Some((reload_id, traits)) = reload_traits {
+            effects.push(SessionEffect::ReloadTraits {
+                id: reload_id,
+                traits,
+            });
+        }
         // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
         unsafe {
             text_input_host::apply_effects(
                 &(*cell).text_host,
                 &**view,
                 &(*cell).slot,
-                vec![SessionEffect::ReloadTraits {
-                    id: reload_id,
-                    traits,
-                }],
+                effects,
                 (*cell).slot.is_alive(),
             );
+        }
+    }
+    if let Some(rev) = stale_wt_rev {
+        // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
+        unsafe {
+            text_input_host::invalidate_stale_writing_tools(&(*cell).text_host, id, rev);
         }
     }
     if needs_wake {

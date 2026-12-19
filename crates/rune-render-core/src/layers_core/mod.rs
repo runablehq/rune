@@ -86,6 +86,8 @@ pub struct LayersCore {
     pub explicit_formats: Vec<rune_gpu::TextureFormat>,
     pub secondary_hdr: bool,
     pub hazards: crate::hash_bits::LayerHazards,
+    /// Monotonic frame sequence fed by hosts/runtime so resize-flight tracking observes skipped frames.
+    pub frame_seq: u64,
     pub top_scopes: Vec<(u32, u32)>,
     pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
     pub element_shaders: Option<crate::element_shader::Cache>,
@@ -123,6 +125,7 @@ impl Default for LayersCore {
             explicit_formats: Vec::new(),
             secondary_hdr: false,
             hazards: crate::hash_bits::LayerHazards::default(),
+            frame_seq: 0,
             top_scopes: Vec::new(),
             additive: None,
             element_shaders: None,
@@ -246,6 +249,9 @@ impl LayersCore {
 
     #[inline]
     pub(crate) fn set_blur_cohort(&mut self, cohort: &[rune_paint::BlurCohortSlot]) {
+        if self.blur_cohort.as_slice() == cohort {
+            return;
+        }
         self.blur_cohort.clear();
         self.blur_cohort.extend_from_slice(cohort);
     }

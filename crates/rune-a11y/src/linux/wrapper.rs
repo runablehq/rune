@@ -1,6 +1,6 @@
 //! Node-level AT-SPI2 role, state, attribute, interface, bounds, and change-diff mapping.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
@@ -296,10 +296,13 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(placeholder) = self.0.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
+        }
+        if let Some(value_text) = self.value_text() {
+            attributes.insert("valuetext", value_text.to_string());
         }
         if let Some(position_in_set) = self.position_in_set() {
             attributes.insert("posinset", position_in_set);
@@ -487,8 +490,8 @@ impl NodeWrapper<'_> {
         })
     }
 
-    pub(crate) fn document_attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn document_attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(title) = self.0.label() {
             attributes.insert("Title", title);
         }
@@ -507,6 +510,16 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn current_value(&self) -> Option<f64> {
         self.0.numeric_value().filter(|v| v.is_finite())
+    }
+
+    /// Human-readable value text (`valuetext` / `Value.Text`) for nodes exposing `Value`.
+    /// Excludes password inputs (never leak raw values) and label-from-value nodes, and reads
+    /// `raw_value()` directly so controls without an explicit value string do not echo text runs.
+    pub(crate) fn value_text(&self) -> Option<&str> {
+        if !self.supports_value() || self.0.is_password_input() || self.0.label_comes_from_value() {
+            return None;
+        }
+        self.0.raw_value().filter(|v| !v.is_empty())
     }
 
     pub(crate) fn notify_changes(
@@ -574,7 +587,7 @@ impl NodeWrapper<'_> {
             adapter.emit_object_event(self.id(), ObjectEvent::PropertyChanged(Property::Role(role)));
         }
         if let Some(value) = self.current_value()
-            && Some(value) != old.current_value()
+            && (Some(value) != old.current_value() || self.value_text() != old.value_text())
         {
             adapter.emit_object_event(
                 self.id(),

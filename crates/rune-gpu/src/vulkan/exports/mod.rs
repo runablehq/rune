@@ -4,6 +4,7 @@
 pub mod command;
 pub mod descriptors;
 pub mod resources;
+pub(crate) mod scratch;
 pub mod surface;
 
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
@@ -12,6 +13,8 @@ use core::fmt;
 use core::future::{Ready, ready};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+use rune_alloc::SmallBuf;
 
 use super::vk_ffi as vk;
 
@@ -33,6 +36,7 @@ use super::device::VulkanDevice;
 use super::instance::{VulkanAdapter, VulkanInstance};
 use super::pipeline::{ColorTargetDesc, ComputePipelineDesc, RenderPipelineDesc, VertexBufferDesc};
 use super::VulkanError;
+use self::scratch::ExportsScratchPool;
 
 pub use command::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource, BufferBinding,
@@ -247,14 +251,14 @@ impl Adapter {
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
         match self.0.open(desc) {
-            Ok((dev, queue)) => ready(Ok((Device(dev), Queue(queue)))),
+            Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
     }
 }
 
 #[derive(Clone)]
-pub struct Device(pub(crate) VulkanDevice);
+pub struct Device(pub(crate) VulkanDevice, Arc<ExportsScratchPool>);
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -303,7 +307,7 @@ impl Device {
     ) {
         self.0.set_device_lost_callback(Box::new(cb));
     }
-    pub fn destroy(&self) { self.0.destroy(); }
+    pub fn destroy(&self) { self.0.destroy(); self.1.clear(); }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
     #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
 
@@ -317,7 +321,7 @@ impl Device {
     ) -> Texture {
         // SAFETY: caller upholds `raw_image` validity and lifetime through `drop_callback`.
         let raw = unsafe { self.0.texture_from_raw(raw_image, desc, drop_callback) };
-        Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
+        Texture::valid(raw)
     }
 
     /// Wraps an external `VkImage` with explicit component swizzle and initial `VkImageLayout`.
@@ -343,7 +347,7 @@ impl Device {
                 initial_layout,
             )
         };
-        Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
+        Texture::valid(raw)
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -363,10 +367,10 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        let hub = Arc::clone(&self.0.shared.error_hub);
         match self.0.create_buffer(desc) {
-            Ok(b) => Buffer::valid(b, hub),
+            Ok(b) => Buffer::valid(b),
             Err(err) => {
+                let hub = Arc::clone(&self.0.shared.error_hub);
                 resources::report_vk_error(&hub, &err);
                 Buffer::invalid(hub, desc.size, desc.usage)
             }
@@ -375,10 +379,10 @@ impl Device {
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        let hub = Arc::clone(&self.0.shared.error_hub);
         match self.0.create_texture(desc) {
-            Ok(t) => Texture::valid(t, hub),
+            Ok(t) => Texture::valid(t),
             Err(err) => {
+                let hub = Arc::clone(&self.0.shared.error_hub);
                 resources::report_vk_error(&hub, &err);
                 Texture::invalid(hub, desc)
             }
@@ -412,8 +416,12 @@ impl Device {
         let Some(layout) = &desc.layout.raw else {
             return BindGroup { raw: None };
         };
-        let mut raw_entries = Vec::with_capacity(desc.entries.len());
-        let mut view_arrays: Vec<Vec<&super::descriptors::VulkanTextureView>> = Vec::new();
+        // Declared before `raw_entries` so LIFO drops `raw_entries` (which borrows `view_arrays`)
+        // strictly before `view_arrays`, including on early `None` returns.
+        let mut view_arrays: SmallBuf<Vec<&super::descriptors::VulkanTextureView>, 4> =
+            SmallBuf::new();
+        let mut raw_entries: SmallBuf<VulkanBindGroupEntry<'_>, INLINE_BIND_GROUP_ENTRIES> =
+            SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
             if let BindingResource::TextureViewArray(arr) = entry.resource {
                 let mut v = Vec::with_capacity(arr.len());
@@ -427,7 +435,7 @@ impl Device {
         let mut array_cursor = 0usize;
         for entry in desc.entries {
             let resource = match &entry.resource {
-                BindingResource::Buffer(b) => match &b.buffer.raw {
+                BindingResource::Buffer(b) => match b.buffer.raw_vulkan() {
                     Some(buf) => VulkanBindResource::Buffer {
                         buffer: buf,
                         offset: b.offset,
@@ -462,7 +470,7 @@ impl Device {
             };
             raw_entries.push(VulkanBindGroupEntry { binding: entry.binding, resource });
         }
-        match self.0.create_bind_group(layout, &raw_entries) {
+        match raw_entries.with_slice(|entries| self.0.create_bind_group(layout, entries)) {
             Ok(bg) => BindGroup { raw: Some(bg) },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -473,30 +481,28 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.cloned())
             .collect();
-        let mut layouts = Vec::with_capacity(desc.bind_group_layouts.len());
+        let mut layouts =
+            SmallBuf::<_, INLINE_PIPELINE_LAYOUTS>::with_capacity(desc.bind_group_layouts.len());
         for l in desc.bind_group_layouts.iter().flatten() {
             let Some(raw) = &l.raw else {
                 return PipelineLayout { raw: None, layouts: saved_layouts };
             };
             layouts.push(raw);
         }
-        let push = if desc.immediate_size > 0 {
-            vec![vk::PushConstantRange {
-                stage_flags: vk::ShaderStageFlags::VERTEX
-                    | vk::ShaderStageFlags::FRAGMENT
-                    | vk::ShaderStageFlags::COMPUTE,
-                offset: 0,
-                size: desc.immediate_size,
-            }]
-        } else {
-            Vec::new()
-        };
-        match self.0.create_pipeline_layout(&layouts, &push) {
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: desc.immediate_size,
+        }];
+        let push_slice = &push[..usize::from(desc.immediate_size > 0)];
+        match layouts.with_slice(|ls| self.0.create_pipeline_layout(ls, push_slice)) {
             Ok(pl) => PipelineLayout { raw: Some(pl), layouts: saved_layouts },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -570,7 +576,7 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
@@ -653,7 +659,7 @@ impl Device {
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
@@ -734,11 +740,12 @@ impl Device {
     pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.shared.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        let pool = Arc::clone(&self.1);
         match self.0.create_command_encoder() {
-            Ok(enc) => CommandEncoder::new(id, Some(enc), hub),
+            Ok(enc) => CommandEncoder::new(id, Some(enc), pool, hub),
             Err(err) => {
                 resources::report_vk_error(&hub, &err);
-                CommandEncoder::new(id, None, hub)
+                CommandEncoder::new(id, None, pool, hub)
             }
         }
     }
@@ -751,8 +758,12 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+const INLINE_BIND_GROUP_ENTRIES: usize = 12;
+const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod resources_tests;
 #[cfg(test)]
 mod tests;

@@ -2,10 +2,11 @@
 
 pub(crate) mod input;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{
     self as x11, Event as XrbEvent, sync,
     xproto::{self, EventMask},
@@ -50,9 +51,9 @@ pub(crate) struct X11EventProcessor {
     pub(crate) ime_rx: Receiver<ImeRequest>,
     pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
-    pub(crate) composing_windows: HashSet<u32>,
-    pub(crate) ime_generations: HashMap<u32, u64>,
-    pub(crate) pressed_keys: HashSet<u32>,
+    pub(crate) composing_windows: FxHashSet<u32>,
+    pub(crate) ime_generations: FxHashMap<u32, u64>,
+    pub(crate) pressed_keys: FxHashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
@@ -78,9 +79,9 @@ impl X11EventProcessor {
             ime_rx,
             pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
-            composing_windows: HashSet::new(),
-            ime_generations: HashMap::new(),
-            pressed_keys: HashSet::new(),
+            composing_windows: FxHashSet::default(),
+            ime_generations: FxHashMap::default(),
+            pressed_keys: FxHashSet::default(),
             active_window: None,
             device_events: DeviceEvents::default(),
             events_sink: EventSink::new(),
@@ -174,7 +175,7 @@ impl X11EventProcessor {
     /// immediately suppresses later buffered preedit/commit events.
     pub(crate) fn drain_ime_with(
         &mut self,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
         mut emit: impl FnMut(WindowId, WindowEvent),
     ) {
         self.process_ime_requests();
@@ -246,12 +247,12 @@ impl X11EventProcessor {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
-                XimDrainedEvent::ReplayedKey { window, keycode, pressed } => {
-                    if windows.contains_key(&window) && !self.composing_windows.contains(&window) {
-                        if let Some(ev) = self.build_xkb_key_event(keycode, pressed) {
-                            emit(make_window_id(window), ev);
-                        }
-                    }
+                XimDrainedEvent::ReplayedKey { window, keycode, pressed, state } => {
+                    dispatch_xim_replayed_key(
+                        &mut self.xkb, &mut self.pressed_keys, &self.composing_windows,
+                        self.active_window, windows.contains_key(&window), window, keycode,
+                        pressed, state, &mut emit,
+                    );
                 }
             }
         }
@@ -261,7 +262,7 @@ impl X11EventProcessor {
     pub(crate) fn process_event(
         &mut self,
         event: XrbEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.process_ime_requests();
         match event {
@@ -426,7 +427,7 @@ impl X11EventProcessor {
     fn on_client_message(
         &mut self,
         ev: &xproto::ClientMessageEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         let data = ev.data.as_data32();
@@ -554,7 +555,7 @@ impl X11EventProcessor {
     fn on_selection_notify(
         &mut self,
         ev: &xproto::SelectionNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         if ev.selection != atoms.XdndSelection
@@ -595,7 +596,7 @@ impl X11EventProcessor {
     fn on_configure_notify(
         &mut self,
         ev: &xproto::ConfigureNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
             return;
@@ -624,7 +625,7 @@ impl X11EventProcessor {
     fn on_reparent_notify(
         &mut self,
         ev: &xproto::ReparentNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
             let has_focus = apply_reparent_notify_state(&win.state, ev);
@@ -636,7 +637,7 @@ impl X11EventProcessor {
     fn on_property_notify(
         &mut self,
         ev: &xproto::PropertyNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         if ev.atom == atoms.RESOURCE_MANAGER || ev.atom == atoms._XSETTINGS_SETTINGS {
@@ -656,7 +657,7 @@ impl X11EventProcessor {
         }
     }
 
-    fn process_dpi_change(&mut self, windows: &HashMap<u32, Weak<X11WindowInner>>) {
+    fn process_dpi_change(&mut self, windows: &FxHashMap<u32, Weak<X11WindowInner>>) {
         self.xconn.invalidate_monitor_cache();
         let new_scale = self.xconn.primary_monitor().map_or(1.0, |m| m.scale_factor());
         for (&xwin, weak) in windows {
@@ -764,6 +765,21 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
         XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
         XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
         _ => false,
+    }
+}
+
+/// Emits a non-zero XIM-replayed key event using its own captured X11 modifier `state` (matching
+/// `on_key_event`) so late async replays (e.g. XTest chords under IBus after modifier release)
+/// retain their original modifiers and restore XKB state immediately afterward.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_xim_replayed_key(
+    xkb: &mut xkb::KeyboardContext, pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &FxHashSet<u32>, active_window: Option<u32>, has_window: bool,
+    window: u32, keycode: u32, pressed: bool, state: u16,
+    emit: impl FnMut(WindowId, WindowEvent),
+) {
+    if has_window && keycode != 0 && !composing_windows.contains(&window) {
+        input::emit_xkb_key_event_with_state(xkb, pressed_keys, active_window, window, keycode, pressed, state, emit);
     }
 }
 

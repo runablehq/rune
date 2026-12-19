@@ -50,9 +50,7 @@ impl Renderer<'_> {
             return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
         }
         if top_level
-            && self.streaming
             && keys.is_empty()
-            && blocks.len() > super::LEAF_SIZE
             && let (Some(pre), Some(chunks)) = (pre, chunks)
             && pre.len() == blocks.len()
         {
@@ -129,7 +127,7 @@ impl Renderer<'_> {
             .size(t.size, t.size)
             .ml(ml)
             .mr(mr)
-            .mt(t.top.unwrap_or(((self.s.body.line_height - t.size) * 0.5).max(0.0)))
+            .mt(t.top.unwrap_or(((self.s.list_body().line_height - t.size) * 0.5).max(0.0)))
             .center()
             .radius(t.radius)
             .fill(fill)
@@ -186,13 +184,14 @@ impl Renderer<'_> {
 
     fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
+        let body = s.list_body();
         if start.is_none() && s.list_outside {
-            el().w(indent).h(s.body.line_px()).child(el().outside_list_disc(s.body).fill(s.muted))
+            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(s.muted))
         } else {
             let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
-            let font = if start.is_some() { TextStyle { features: table::with_tnum(s.body.features), ..s.body } } else { s.body };
+            let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
             let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
             if s.list_outside {
                 let sp = *space.get_or_insert_with(|| s.list_marker_space());
@@ -228,18 +227,29 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text)),
-            Block::Heading(l, inl) => self
-                .para(
-                    InlineBlockKind::Heading(*l),
-                    inl,
-                    inl_map,
-                    s.headings[(*l as usize).clamp(1, 6) - 1],
-                    s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
-                    super::inline::ParaJustify::Ragged,
-                )
-                .role("heading")
-                .level(u32::from(l.saturating_add(self.heading_level_offset).min(6))),
+            Block::Para(inl) => {
+                let flow = self.flow.get();
+                let font = if flow.lists > 0 { s.list_body() } else { s.body };
+                self.para(InlineBlockKind::Paragraph, inl, inl_map, font, flow.ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text))
+            }
+            Block::Heading(l, inl) => {
+                let idx = (*l as usize).clamp(1, 6) - 1;
+                let mut h = self
+                    .para(
+                        InlineBlockKind::Heading(*l),
+                        inl,
+                        inl_map,
+                        s.headings[idx],
+                        s.heading_ink(*l),
+                        super::inline::ParaJustify::Ragged,
+                    )
+                    .role("heading")
+                    .level(u32::from(l.saturating_add(self.heading_level_offset).min(6)));
+                if let Some((color, pad)) = s.heading_rule[idx] {
+                    h = h.pb(pad).border_sides([0.0, 0.0, 1.0, 0.0], color).border_layout();
+                }
+                h
+            }
             Block::Code(code) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
@@ -292,16 +302,19 @@ impl Renderer<'_> {
                     }
                 }
                 let wrapped = self.wraps_code(n, code);
+                // Cache only the unkeyed, unwrapped card; `"card"` and any outer language group
+                // attach outside `memo::cached`, and `inline_lang` separates the `scroll_wide`
+                // inline-group card from a bare framed card.
+                let cached_card = |inline_lang: bool| match self.settled_code_card_digest(code, source, code_map, wrapped, inline_lang) {
+                    Some(digest) => rune::memo::cached(digest, || {
+                        memo::note_block_build();
+                        self.code_card(code, source, code_map, wrapped, inline_lang)
+                    }),
+                    None => self.code_card(code, source, code_map, wrapped, inline_lang),
+                };
                 match self.code_frame.as_ref().and_then(|w| w.frame.as_ref()) {
-                    Some(f) => {
-                        let card = match self.settled_code_card_digest(code, source, code_map, wrapped) {
-                            Some(digest) => rune::memo::cached(digest, || {
-                                memo::note_block_build();
-                                self.code(code, source, code_map, wrapped).key("card")
-                            }),
-                            None => self.code(code, source, code_map, wrapped).key("card"),
-                        };
-                        f(card, &CodeFrame {
+                    Some(f) => super::code::wrap_code_lang(
+                        f(cached_card(false).key("card"), &CodeFrame {
                             index: n,
                             source: code,
                             language: source.and_then(|s| s.lang.as_deref()),
@@ -312,15 +325,14 @@ impl Renderer<'_> {
                             text_width: eff_w,
                             inset: self.flow.get().inset,
                             pad_x: self.s.code_block_pad[0],
-                        })
-                    }
-                    None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => match self.settled_code_card_digest(code, source, code_map, wrapped) {
-                        Some(digest) => rune::memo::cached(digest, || {
-                            memo::note_block_build();
-                            self.code(code, source, code_map, wrapped)
                         }),
-                        None => self.code(code, source, code_map, wrapped),
-                    },
+                        source,
+                    ),
+                    None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => {
+                        let inline_lang = self.scroll_wide && super::code::code_lang(source).is_some();
+                        let card = cached_card(inline_lang);
+                        if inline_lang { card } else { super::code::wrap_code_lang(card, source) }
+                    }
                     None => self.code(code, source, code_map, wrapped),
                 }
             }

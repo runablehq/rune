@@ -9,6 +9,8 @@
 //! on the blurred backdrop sample before coverage/tint compositing.
 use std::mem::size_of;
 
+use rune_alloc::SmallBuf;
+
 use super::*;
 
 pub use rune_paint::backdrop_math::{
@@ -21,6 +23,7 @@ pub use rune_paint::backdrop_math::{
 /// pyramid UV sampling, then evaluates the 5×4 straight-sRGB [`ColorMatrix`] in
 /// [`BackdropCompositeUniform`] on the blurred backdrop sample (matching
 /// `rune_core::ColorMatrix::apply_premul`) before multiplying by coverage.
+#[cfg(not(target_arch = "wasm32"))]
 pub const FILTER_COMPOSITE_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -164,6 +167,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return col * cov;
 }
 "#;
+/// Filtered backdrop composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const FILTER_COMPOSITE_WGSL: &str = crate::fx_wgsl::BACKDROP_FILTER_COMPOSITE;
 
 /// Full filtered composite shader: `clip.wgsl` followed by [`FILTER_COMPOSITE_WGSL`].
 pub fn filter_composite_wgsl() -> String {
@@ -346,9 +352,9 @@ impl BackdropFilterGpu {
     ) {
         let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) =
             Self::init_base(device, uber, uber_key);
-        let mut seen: Vec<rune_gpu::TextureFormat> = Vec::with_capacity(formats.len());
+        let mut seen: SmallBuf<rune_gpu::TextureFormat, 4> = SmallBuf::new();
         for &format in formats {
-            if seen.contains(&format) {
+            if seen.iter().any(|f| *f == format) {
                 continue;
             }
             seen.push(format);

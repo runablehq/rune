@@ -29,7 +29,7 @@ use crate::render::{Instance, Kind};
 #[doc(hidden)] pub mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
+    Scratch, add, area_u64, bounds_from_quad, changed_with_edges_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(any(test, feature = "test-hooks"))]
@@ -342,25 +342,21 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn classify_changed_from_inline(
-    last: &[Instance],
-    instances: &[Instance],
-    size: (u32, u32),
-    atlas: GlyphAtlas,
-    prev_rasterized: u64,
-    scratch: &mut Scratch,
-    skip_prefix: usize,
-    most_pct: u32,
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, skip_prefix: usize, most_pct: u32,
+) -> (InlineArea, &'static str, Option<[u32; 4]>) {
+    let edges = trim::trim_common_edges(last, instances, skip_prefix);
+    classify_changed_with_edges_inline(last, instances, size, atlas, prev_rasterized, scratch, edges, most_pct)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_changed_with_edges_inline(
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, edges: (usize, usize), most_pct: u32,
 ) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude_inline(
-        last,
-        instances,
-        size,
-        scratch,
-        !inplace_atlas_overwrite,
-        skip_prefix,
-        most_pct,
-    );
+    let (now, raw_unchanged) =
+        changed_with_edges_inline(last, instances, size, scratch, !inplace_atlas_overwrite, edges, most_pct);
     let seen = match now {
         InlineArea::Rects(r) => r.iter().copied().reduce(join),
         InlineArea::All | InlineArea::Many => None,
@@ -576,7 +572,7 @@ mod dx12_copy_ring {
 /// queued back buffers out of ring order, so partial-damage copy-ring restores must fail closed to
 /// [`crate::render::CopyRingTarget::NonPreserving`].
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", target_os = "linux")), allow(dead_code))]
 #[inline]
 #[doc(hidden)] pub const fn copy_ring_present_mode_eligible(present_mode: rune_gpu::PresentMode) -> bool {
     matches!(
@@ -616,6 +612,43 @@ mod dx12_copy_ring {
             buffer_count,
         },
         _ => crate::render::CopyRingTarget::NonPreserving,
+    }
+}
+
+/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "test-hooks",
+        all(target_os = "linux", not(feature = "test-gpu-noop"))
+    )),
+    allow(dead_code)
+)]
+#[inline]
+#[doc(hidden)] pub const fn copy_ring_target_with_image(
+    image_info: Option<(u8, bool)>,
+    swap_generation: u64,
+    present_mode: rune_gpu::PresentMode,
+    eligible: bool,
+    wayland: bool,
+    surface_presents_rects: bool,
+) -> crate::render::CopyRingTarget {
+    if !eligible
+        || !wayland
+        || !surface_presents_rects
+        || !copy_ring_present_mode_eligible(present_mode)
+        || swap_generation == 0
+    {
+        return crate::render::CopyRingTarget::NonPreserving;
+    }
+    match image_info {
+        Some((image_index, image_preserved)) => crate::render::CopyRingTarget::PreservingIndexed {
+            generation: swap_generation,
+            image_index,
+            image_preserved,
+        },
+        None => crate::render::CopyRingTarget::NonPreserving,
     }
 }
 
@@ -753,4 +786,60 @@ mod dx12_copy_ring {
         return if n == 1.0 { Some(true) } else if n == 0.0 { Some(false) } else { None };
     }
     val.as_string().as_deref().and_then(parse_web_whole_frames_str)
+}
+
+#[cfg(test)]
+mod copy_ring_wayland_tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wayland_copy_ring_target_gates_fail_closed() {
+        use super::copy_ring_target_with_image;
+        use crate::render::CopyRingTarget;
+        use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+        for mode in [AutoVsync, Fifo] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((2, true)), 7, mode, true, true, true),
+                CopyRingTarget::PreservingIndexed {
+                    generation: 7,
+                    image_index: 2,
+                    image_preserved: true,
+                },
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, false)), 7, mode, true, true, true),
+                CopyRingTarget::PreservingIndexed {
+                    generation: 7,
+                    image_index: 0,
+                    image_preserved: false,
+                },
+            );
+        }
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, false, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, true, false),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, false, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 0, Fifo, true, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(None, 7, Fifo, true, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        for mode in [Mailbox, Immediate, AutoNoVsync, FifoRelaxed] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+        }
+    }
 }

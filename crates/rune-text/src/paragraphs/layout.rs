@@ -6,8 +6,8 @@ mod defer_rebreak;
 pub(super) mod rebreak_reuse;
 #[cfg(test)]
 pub(super) use defer_rebreak::{
-    DEFER_SHAPED_REBREAK_MIN, take_match_key_cmps, take_rebreak_run_rescans, take_shaped_rebreaks,
-    take_staged_found_stats,
+    DEFER_SHAPED_REBREAK_MIN, MAX_CACHED_OTHER_SCAN, take_match_key_cmps, take_rebreak_run_rescans,
+    take_shaped_rebreaks, take_staged_found_stats,
 };
 use defer_rebreak::{note_match_key_cmp, note_staged_found};
 
@@ -257,11 +257,9 @@ impl TextSystem {
             }
             _ => (None, TakePrev::None, false),
         };
-        // This text laid out at another width measuring asked for this commit: a paragraph
-        // neither keeps is broken again from it rather than shaped twice.
+        // Reuse this text's last layout at another width (e.g. a second measure this commit).
         let other = self.last_paragraphs.as_ref().filter(|o| {
-            o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block
-                && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o))
+            o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && !same_params(o)
                 && !(matches!(take_prev, TakePrev::Rebreak(_)) && indented.is_none() && prev.as_ref().is_some_and(|p| Rc::ptr_eq(p, o)))
         }).cloned();
         let (mut raw_built, was_promoted) = self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_prev, prev_poisoned, other.as_deref());
@@ -324,6 +322,8 @@ impl TextSystem {
                 splice::SpliceOutcome::Fallback => {}
             }
         }
+        let cached_other = other.is_none().then(|| defer_rebreak::find_cached_other(defer_rebreak::CachedOtherQuery { paragraphs: &self.paragraphs, generation: self.generation, shaped_epoch: self.shaped_epoch, whole, style_key, start_flow, forced, scale, max_width, align, input, no_pills_or_blocks, take_rebreak: matches!(take_prev, TakePrev::Rebreak(_)), prev: prev_rc.as_deref(), spec, layout_spans: &layout_spans, trimmed_ll, keyed_hint })).flatten();
+        let other = other.or(cached_other.as_deref());
         let mut bounds = if reject_two { None } else {
             let prev = prev_rc.as_deref();
             let lazy_source = prev
@@ -382,7 +382,7 @@ impl TextSystem {
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
-        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere).filter(|c| input || !c.proportional)).flatten();
         let pair_cache = lazy::AsciiPairCache::default();
         let mut wrap_stage = lazy::WrapStage::for_existing(
             source.prev()
@@ -393,7 +393,7 @@ impl TextSystem {
         );
         let runs = if let Some(m) = ascii.as_ref().and_then(|a| a.as_deref()) {
             let fw = fw_cfg(m);
-            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: (fw.is_some() && (input || !spec.by_line)).then_some(&mut wrap_stage), wrap_lookup: None })
         } else { None };
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
@@ -411,7 +411,7 @@ impl TextSystem {
                     } else { None };
                     let tail_runs = if let Some(m) = tail_ascii {
                         let fw = fw_cfg(m);
-                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: (fw.is_some() && (input || !spec.by_line)).then_some(&mut wrap_stage), wrap_lookup: None })
                     } else { None };
                     key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), mid_flow, forced, tail_runs, &mut self.line_scan, &mut mid);
                     0
@@ -481,6 +481,11 @@ impl TextSystem {
             let prev_doc_len = source.prev().and_then(|p| p.keyed.as_ref()).map_or(0, |k| k.doc_len);
             let mut wrap_cursor = lazy::WrapCacheCursor::default();
             let prev_shifts = source.shifts_cloned();
+            let mut spans_scratch: Vec<Span> = Vec::new();
+            let mut pills_scratch: Vec<PillChip> = Vec::new();
+            let mut span_boxes_scratch: Vec<SpanBoxRun> = Vec::new();
+            let mut no_wrap_scratch: Vec<(u32, u32)> = Vec::new();
+            let mut span_styles_scratch: Vec<SpanStyle> = Vec::new();
             let mut place_one = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, f: Found, kept_idx: Option<usize>| {
                 let (a, b, flow, key, isolates, run) = f;
                 let k = paragraphs.len();
@@ -607,13 +612,18 @@ impl TextSystem {
                     cached_base_clean = Some(hit.3); (hit.0, hit.1, hit.2)
                 } else {
                     let text = para_text(&isolates);
-                    let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
-                    let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
-                    let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
-                    let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
-                    let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
+                    spans_scratch.clear();
+                    if !layout_spans.is_empty() { spans_scratch.extend(spans_in(&layout_spans, a, b, &isolates, layout_disjoint)); }
+                    pills_scratch.clear();
+                    if !spec.pills.is_empty() { pills_scratch.extend(pills_in(spec.pills, a, b, &isolates)); }
+                    span_boxes_scratch.clear();
+                    if !spec.span_boxes.is_empty() { span_boxes_scratch.extend(span_boxes_in(spec.span_boxes, a, b, &isolates)); }
+                    no_wrap_scratch.clear();
+                    if !spec.no_wrap_ranges.is_empty() { no_wrap_scratch.extend(no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates)); }
+                    span_styles_scratch.clear();
+                    if !spec.span_styles.is_empty() { span_styles_scratch.extend(span_styles_in(spec.span_styles, a, b, &isolates)); }
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills_scratch, span_boxes: &span_boxes_scratch, no_wrap_ranges: &no_wrap_scratch, span_styles: &span_styles_scratch, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &spans_scratch, style) };
                     let prev_hint = if old_len == n && before + 1 + after == n && k == before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
                     let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);

@@ -228,6 +228,7 @@ impl Drop for Win {
         // accessibility adapter, swap-chain waits/tracking, video layers, and GPU surfaces before
         // `native` (which owns the DirectComposition `Handover`) and `window` (`HWND`) drop.
         self.shutdown_cpu_presenter();
+        self.native.tooltip.destroy();
         self.native.native_views.detach_all();
         self.a11y.take();
         self.native.compositor_pace.stop();
@@ -259,6 +260,42 @@ impl Drop for Win {
 }
 
 impl Win {
+    /// Whether this window currently encodes through an offscreen post-pass (`alpha` straight-alpha
+    /// conversion or active Wayland HDR10 BT.2020 PQ encoding).
+    #[inline]
+    #[doc(hidden)] pub fn has_offscreen_pass(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        { self.alpha.is_some() || self.native.wayland_hdr10.is_active() }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        { self.alpha.is_some() }
+    }
+
+    /// Format rendered into before any post-pass (`Rgba16Float` during Wayland HDR10, else the
+    /// swap-chain target from [`blend_target`]).
+    #[inline]
+    #[doc(hidden)] pub fn composition_target_format(&self, srgb_blend: bool) -> rune_gpu::TextureFormat {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        if self.native.wayland_hdr10.is_active() { return super::wayland_hdr10::COMPOSE_FORMAT; }
+        super::blend_target(self.config.format, srgb_blend)
+    }
+
+    /// Effective EDR headroom multiplier forwarded to [`crate::render::Renderer::set_edr_headroom`].
+    #[inline]
+    #[doc(hidden)] pub fn effective_edr_headroom(&self, runtime_current: f32) -> f32 {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        if self.native.wayland_hdr10.is_active() { return super::wayland_hdr10::HDR10_HEADROOM; }
+        runtime_current
+    }
+
+    /// Drops any active Wayland HDR10 pass and restores its saved `srgb_blend` into `rt`.
+    #[inline]
+    #[doc(hidden)] pub fn reset_wayland_hdr10(&mut self, rt: &mut RuntimeCore) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        if let Some(saved) = self.native.wayland_hdr10.reset() { rt.set_srgb_blend(saved); }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let _ = rt;
+    }
+
     /// Drains, detaches the worker-owned memory DC, and joins any active Win32 CPU present worker
     /// strictly before `DestroyWindow` (fast-close `destroy_window_now`, fast-exit
     /// `destroy_own_windows`, and `Win::drop`).
@@ -495,6 +532,8 @@ impl Win {
             if let Some(alpha) = &mut self.alpha {
                 alpha.resize(&gpu.device, (width, height));
             }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+            self.native.wayland_hdr10.resize(&gpu.device, (width, height));
             #[cfg(target_os = "macos")]
             if let Some(shadow) = &self.native.shadow {
                 shadow.redraw();

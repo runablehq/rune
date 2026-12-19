@@ -8,6 +8,7 @@ use rune_motion::{NodeId, Vec2, snap::grid};
 
 #[doc(hidden)] pub mod auto_pose;
 
+use super::{stick_bottom_blocks_pose_at, stick_bottom_eval_y};
 use crate::el::virtual_list::VirtualList;
 
 use crate::present::{
@@ -160,9 +161,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
     }
 
     /// Like [`Self::structural_virtual_list_for_viewport`], evaluating `stick_bottom` distance and
-    /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
-    /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
-    /// `st.offset` validation for actual `PoseOnly` admission.
+    /// offset bounds against `target_offset_y` when provided — or [`stick_bottom_eval_y`] when
+    /// `sc.stick_bottom` is set (so Notch 1 UP's `WheelEase` target is evaluated before `st.offset`
+    /// clears `st.max - AT_BOTTOM`, failing closed on `ends_at_end()` and non-finite targets).
     fn structural_virtual_list_for_viewport_at(
         &self,
         viewport_idx: usize,
@@ -178,7 +179,15 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let Some(sc) = scroll_node.scroll else { return Err(()) };
         if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some() { return Err(()); }
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else { return Err(()) };
-        let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let explicit_y = target_offset_y.map(f64::from);
+        let eval_y = match explicit_y {
+            Some(y) => y,
+            None if sc.stick_bottom => {
+                let Some(y) = stick_bottom_eval_y(st) else { return Err(()) };
+                y
+            }
+            None => st.offset,
+        };
         let live_held = if st.pinned() || st.laid().is_some() {
             st.held
         } else if let Some(p) = self.scene.presented(viewport_id) {
@@ -188,9 +197,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             st.held
         };
         if st.pinned()
-            || (sc.stick_bottom
-                && (st.slack.moving()
-                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+            || (sc.stick_bottom && stick_bottom_blocks_pose_at(st, explicit_y))
             || live_held
             || st.slack.height() != 0.0
             || st.laid().is_some()
@@ -258,9 +265,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             || v.passed()
             || v.layout_origin != 0.0
             || f64::from(v.pad_start()) + v.before_f64 >= 16_777_216.0
-            // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
-            // actively out-of-window `pinned_headers` always fail closed.
-            || !v.pinned_headers.is_empty()
+            // Out-of-window `pinned_headers` are admitted when bounded and mounted as Clamped|Pushed.
+            || !self.virtual_pinned_headers_pose_ok(viewport_idx, list_idx, lp, st, v, eval_y, explicit_y.is_some() || (eval_y - st.offset).abs() > 1e-6)
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
             || !v.selection.pins.texts().is_empty()
@@ -373,7 +379,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some())
         {
-            let lp = list_node.path.as_str();
+            let lp = &list_node.path;
             if v.reported_visible.is_none()
                 || self
                     .frame
@@ -462,9 +468,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         let tb = painted_coverage.threshold_bounds;
 
-        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end)
-            .map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1)))
-            .collect();
+        let Some((pinned_headers, pinned_headers_len)) = super::stationary::pack_pinned_headers(v.pinned_headers.as_slice()) else { block_cert!() };
+        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end).map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1))).collect();
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
@@ -502,6 +507,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             offset_min_inclusive: tb.min_inclusive,
             offset_max_inclusive: tb.max_inclusive,
             mounted_row_bounds,
+            pinned_headers_len,
+            pinned_headers,
         };
 
         let vp_size = cap.base_bounds.size();
@@ -586,6 +593,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
+            || v.pinned_headers.as_slice() != cert.pinned_headers()
             || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()

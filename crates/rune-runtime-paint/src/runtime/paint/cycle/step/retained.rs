@@ -184,12 +184,14 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         // Never return early when `bridge.shifts.entries` is empty while `bridge.contents` is
         // non-empty: an invisible/clipped-out retained layer still drained its captured cycle slots
         // and must mark `retained_conflict = true` so `loop_step` cannot patch unrelated base slots.
-        if bridge.contents.is_empty() && bridge.shifts.entries.is_empty() {
+        if (bridge.contents.is_empty() && bridge.shifts.entries.is_empty())
+            || self.paint.keep.get().is_none_or(|k| !k.cycles.has_any_retained_slot())
+        {
             return;
         }
         // Per-content stationary Direct mapping: `Some((z_slot, comp_start, inst_len, outer_clip))`
         // only when the layer actually spliced a non-empty 1:1 visible slice into `composited`.
-        let cap_meta: Vec<(Option<usize>, bool, Option<(usize, usize, usize, [f32; 4])>)> = bridge
+        let cap_meta: rune_core::SmallBuf<(Option<usize>, bool, Option<(usize, usize, usize, [f32; 4])>), 4> = bridge
             .contents
             .iter()
             .enumerate()
@@ -272,6 +274,9 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         for s in &mut cycles.slots {
             ok &= CyclePaint::map_slot_kind(&mut s.kind, |at| map_for(s.node, at));
         }
+        for s in &mut cycles.sequences {
+            ok &= CyclePaint::map_slot_kind(&mut s.kind, |at| map_for(s.node, at));
+        }
         for s in &mut cycles.dot_cycles {
             ok &= map_for(s.node, &mut s.first_inst);
         }
@@ -293,6 +298,13 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         }
         for ts in &mut cycles.track_slots {
             ok &= CyclePaint::map_slot_kind(&mut ts.kind, |at| map_for(ts.node, at));
+        }
+        for fs in &mut cycles.fill_slots {
+            if owner_capture(fs.node).is_some() {
+                ok = false;
+                break;
+            }
+            ok &= map_for(fs.node, &mut fs.at);
         }
         if let Some(cp) = cycles.caret_pulse.as_mut() {
             for (at, _) in &mut cp.rects {
@@ -350,6 +362,26 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                 }
             }
         }
+        let has_retained_overlays =
+            bridge.contents.iter().any(|c| !c.overlay_local_rects.is_empty());
+        for sl in &mut cycles.offsets {
+            let has_nested_capture = cap_meta
+                .iter()
+                .any(|&(root_idx, _, _)| root_idx.is_some_and(|r| r > sl.node && r < sl.end));
+            if has_nested_capture
+                || owner_capture(sl.node).is_some()
+                || (has_retained_overlays && sl.has_overlay_hits())
+                || !shifts.range_is_contiguous(sl.inst.start, sl.inst.end)
+            {
+                ok = false;
+                break;
+            }
+            let old_start = sl.inst.start;
+            let len = sl.inst.end.saturating_sub(old_start);
+            let new_start = shifts.offset_for(old_start as u32) as usize;
+            sl.inst = new_start..new_start + len;
+            sl.rebase_check(old_start, new_start);
+        }
         if !ok {
             cycles.retained_conflict = true;
         }
@@ -377,8 +409,9 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
             bridge.clear_base_stream();
             return false;
         };
-        let mut dirty_contents = vec![false; bridge.contents.len()];
-        let ranges: Vec<Option<(usize, usize, [f32; 4])>> = bridge
+        let mut dirty_contents: rune_core::SmallBuf<bool, 4> =
+            core::iter::repeat_n(false, bridge.contents.len()).collect();
+        let ranges: rune_core::SmallBuf<Option<(usize, usize, [f32; 4])>, 4> = bridge
             .contents
             .iter()
             .enumerate()
@@ -467,6 +500,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                     content.base_clip,
                     content.base_scroll_offset,
                     &content.instances,
+                    content.stationary_spans(),
                 );
                 content.glyph_pages_mask = crate::present::glyph_pages_mask(&content.instances);
             }

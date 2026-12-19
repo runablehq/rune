@@ -4,11 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use rune_core::HashMap as FxHashMap;
 use rune_font::audit::{Gpos, Gsub, LookupFlag, PairPos, PositionSubtables, SubstitutionSubtables};
 use rune_font::{FontRef, GlyphId};
 
 use super::audit::AuditState;
+use super::bounds_exact::ExactMasks;
 use super::{ASCII_COUNT, ASCII_START, has_byte};
 
 /// Sentinel in `AsciiShapeTable::max_x_advance` indicating no verified bound for that byte.
@@ -34,9 +37,23 @@ pub(crate) struct AdvanceBounds {
     /// Printable ASCII bytes whose reachable glyph set contains a component of any active ligature,
     /// or that are ineligible.
     pub(crate) ligature_mask: u128,
+    /// Lazily computed isolated-glyph and pair advance-invariance masks (zero cost until needed).
+    pub(super) exact_masks: OnceLock<ExactMasks>,
     /// `true` when any active GPOS `PairPos` subtable covering a reachable glyph has a non-empty
     /// `value_format2` (so shaping could advance by two glyphs and affect a following clean byte).
     pub(crate) has_pair_value2: bool,
+}
+
+impl AdvanceBounds {
+    #[inline]
+    pub(crate) fn exact_masks_if_init(&self) -> Option<&ExactMasks> {
+        self.exact_masks.get()
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(self) + self.exact_masks.get().map_or(0, ExactMasks::heap_bytes)
+    }
 }
 
 const MAX_REACHABLE_GLYPHS: usize = 512;
@@ -58,14 +75,14 @@ pub(super) struct BoundsInput<'a, 'f> {
     pub state: &'a AuditState,
 }
 
-struct Reachable {
-    glyphs: Vec<GlyphId>,
-    raw_adv: Vec<i32>,
-    index_of: FxHashMap<GlyphId, usize>,
+pub(super) struct Reachable {
+    pub(super) glyphs: Vec<GlyphId>,
+    pub(super) raw_adv: Vec<i32>,
+    pub(super) index_of: FxHashMap<GlyphId, usize>,
 }
 
 impl Reachable {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             glyphs: Vec::with_capacity(ASCII_COUNT + 32),
             raw_adv: Vec::with_capacity(ASCII_COUNT + 32),
@@ -73,7 +90,7 @@ impl Reachable {
         }
     }
 
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         gid: GlyphId,
         adv_of: &impl Fn(GlyphId) -> Option<u16>,
@@ -171,15 +188,8 @@ pub(super) fn compute_advance_bounds(
     };
     let (gsub_mutable_mask, ligature_mask) = compute_gsub_masks(&g);
     Some(AdvanceBounds {
-        single_min: tighten(1),
-        single_max,
-        lig2_min: tighten(2),
-        lig2_max,
-        min,
-        max,
-        gsub_mutable_mask,
-        ligature_mask,
-        has_pair_value2,
+        single_min: tighten(1), single_max, lig2_min: tighten(2), lig2_max, min, max,
+        gsub_mutable_mask, ligature_mask, exact_masks: OnceLock::new(), has_pair_value2,
     })
 }
 
@@ -445,7 +455,7 @@ fn compute_gsub_masks(g: &RelaxGraph<'_, '_, '_>) -> (u128, u128) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_gsub_closure(
+pub(super) fn collect_gsub_closure(
     gsub: &Gsub<'_>,
     gsub_active: &[u16],
     gsub_nested: &[u16],

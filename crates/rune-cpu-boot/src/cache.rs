@@ -16,7 +16,7 @@
 //! (default [`DEFAULT_CACHE_BUDGET`] = 64 MiB), with idle/periodic eviction via
 //! [`LayerCache::trim_unused`] and [`LayerCache::give_back`].
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use super::bin::{Bins, Layer, Show};
 use super::blend::{self, q};
@@ -531,6 +531,8 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
         || begin.is_affine_layer()
         || begin.is_perspective_layer()
         || begin.border[1] != 0.0
+        || !begin.layer_filter().is_linear()
+        || begin.layer_mips()
     {
         return true;
     }
@@ -546,6 +548,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
+                || ((!inst.layer_filter().is_linear() || inst.layer_mips()) && (inst.border[1] != 0.0 || inst.params[3] == 1.0))
         }
         Some(Kind::Effect) => scene.compositor || scene.cpu_effects,
         _ => false,

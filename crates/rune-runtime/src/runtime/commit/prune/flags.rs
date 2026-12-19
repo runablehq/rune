@@ -36,6 +36,9 @@ use super::*;
 #[doc(hidden)] pub const F_SECURE: u64 = 1 << 31;
 #[doc(hidden)] pub const F_UNMOUNT: u64 = 1 << 32;
 #[doc(hidden)] pub const F_TEXT_HOVER_OFFSET: u64 = 1 << 33;
+#[doc(hidden)] pub const F_ASPECT_OR_ABOVE_FIT: u64 = 1 << 34;
+#[doc(hidden)] pub const F_REDACTED_TEXT: u64 = 1 << 35;
+#[doc(hidden)] pub const F_SETTLE_ANNOUNCE: u64 = 1 << 36;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -52,6 +55,8 @@ use super::*;
     #[doc(hidden)] pub return_to: Vec<usize>,
     #[doc(hidden)] pub key_layers: Vec<usize>,
     #[doc(hidden)] pub above_overlays: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying `El::anchored_backdrop` (`above.backdrop`).
+    #[doc(hidden)] pub above_backdrops: Vec<usize>,
     #[doc(hidden)] pub span_y_nodes: Vec<usize>,
     #[doc(hidden)] pub inputs: Vec<usize>,
     #[doc(hidden)] pub default_buttons: Vec<usize>,
@@ -62,6 +67,10 @@ use super::*;
     #[doc(hidden)] pub portal_roots: Vec<usize>,
     /// Sorted indices in `0..present_len` carrying one or more `El::data` attachments.
     #[doc(hidden)] pub el_data_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying an `El::on_mount` handler.
+    #[doc(hidden)] pub mount_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying an `El::on_unmount` handler.
+    #[doc(hidden)] pub unmount_nodes: Vec<usize>,
 }
 
 impl FlagSummary {
@@ -83,6 +92,7 @@ impl FlagSummary {
         self.return_to.clear();
         self.key_layers.clear();
         self.above_overlays.clear();
+        self.above_backdrops.clear();
         self.span_y_nodes.clear();
         self.inputs.clear();
         self.default_buttons.clear();
@@ -92,6 +102,8 @@ impl FlagSummary {
         self.modal_nodes.clear();
         self.portal_roots.clear();
         self.el_data_nodes.clear();
+        self.mount_nodes.clear();
+        self.unmount_nodes.clear();
     }
 
     #[inline]
@@ -117,6 +129,15 @@ impl FlagSummary {
             self.el_data_nodes.push(node_idx);
         }
         if bits != 0 {
+            if (bits & F_ABOVE) != 0 && self.above_overlays.last().copied() != Some(node_idx) {
+                self.above_backdrops.push(node_idx);
+            }
+            if (bits & F_MOUNT) != 0 {
+                self.mount_nodes.push(node_idx);
+            }
+            if (bits & F_UNMOUNT) != 0 {
+                self.unmount_nodes.push(node_idx);
+            }
             self.flag_nodes.push((node_idx, bits));
             self.flag_bits |= bits;
         }
@@ -172,6 +193,7 @@ impl FlagSummary {
             (&prev.return_to, &mut self.return_to),
             (&prev.key_layers, &mut self.key_layers),
             (&prev.above_overlays, &mut self.above_overlays),
+            (&prev.above_backdrops, &mut self.above_backdrops),
             (&prev.span_y_nodes, &mut self.span_y_nodes),
             (&prev.inputs, &mut self.inputs),
             (&prev.default_buttons, &mut self.default_buttons),
@@ -181,6 +203,8 @@ impl FlagSummary {
             (&prev.modal_nodes, &mut self.modal_nodes),
             (&prev.portal_roots, &mut self.portal_roots),
             (&prev.el_data_nodes, &mut self.el_data_nodes),
+            (&prev.mount_nodes, &mut self.mount_nodes),
+            (&prev.unmount_nodes, &mut self.unmount_nodes),
         ] {
             if src.is_empty() {
                 continue;
@@ -204,6 +228,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.above_backdrops,
             &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
@@ -213,6 +238,8 @@ impl FlagSummary {
             &mut self.modal_nodes,
             &mut self.portal_roots,
             &mut self.el_data_nodes,
+            &mut self.mount_nodes,
+            &mut self.unmount_nodes,
         ] {
             shrink_vec(v, 16);
         }
@@ -228,6 +255,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.above_backdrops,
             &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
@@ -237,6 +265,8 @@ impl FlagSummary {
             &mut self.modal_nodes,
             &mut self.portal_roots,
             &mut self.el_data_nodes,
+            &mut self.mount_nodes,
+            &mut self.unmount_nodes,
         ] {
             shrink_clear(v, 16);
         }
@@ -250,6 +280,7 @@ impl FlagSummary {
                 &self.return_to,
                 &self.key_layers,
                 &self.above_overlays,
+                &self.above_backdrops,
                 &self.span_y_nodes,
                 &self.inputs,
                 &self.default_buttons,
@@ -259,6 +290,8 @@ impl FlagSummary {
                 &self.modal_nodes,
                 &self.portal_roots,
                 &self.el_data_nodes,
+                &self.mount_nodes,
+                &self.unmount_nodes,
             ]
             .into_iter()
             .map(|v| v.capacity() * size_of::<usize>())
@@ -349,6 +382,13 @@ impl FlagSummary {
         if c.a11y.disabled {
             bits |= F_DISABLED;
         }
+        if c.a11y
+            .more
+            .as_deref()
+            .is_some_and(|m| m.settle_announce.is_some())
+        {
+            bits |= F_SETTLE_ANNOUNCE;
+        }
         if let Some(f) = c.focus.get() {
             if f.key_up.is_some() {
                 bits |= F_KEY_UP;
@@ -368,11 +408,17 @@ impl FlagSummary {
             if r.pixel_aspect.is_some() {
                 bits |= F_PIXEL_ASPECT;
             }
+            if r.aspect_fit.is_some() {
+                bits |= F_ASPECT_OR_ABOVE_FIT;
+            }
             if r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge) {
                 bits |= F_STICKY;
             }
             if let Some(a) = r.above.as_ref() {
                 bits |= F_ABOVE;
+                if a.fit {
+                    bits |= F_ASPECT_OR_ABOVE_FIT;
+                }
                 if !a.backdrop {
                     above_overlays.push(node_idx);
                 } else if r.above_boundary.is_some() || a.fit {
@@ -456,28 +502,33 @@ impl FlagSummary {
     {
         bits |= F_HOVER_OR_PRESS;
     }
-    if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
-        if tc.on_link_hover.is_some() {
-            bits |= F_LINK_HOVER;
+    if let Some(t) = n.text_spec() {
+        if t.redacted {
+            bits |= F_REDACTED_TEXT;
         }
-        if tc.on_hover_offset.is_some() {
-            bits |= F_TEXT_HOVER_OFFSET;
-        }
-        if tc.links.iter().any(|l| l.help.is_some()) {
-            bits |= F_LINK_HELP;
-        }
-        if tc
-            .pills
-            .iter()
-            .any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))
-        {
-            bits |= F_ICON_HELP;
-        }
-        if !tc.helps.is_empty() {
-            bits |= F_TEXT_HELP;
-        }
-        if tc.pills.iter().any(crate::text::PillChip::has_image) {
-            bits |= F_LIVE_PIXELS;
+        if let Some(tc) = t.cold.get() {
+            if tc.on_link_hover.is_some() {
+                bits |= F_LINK_HOVER;
+            }
+            if tc.on_hover_offset.is_some() {
+                bits |= F_TEXT_HOVER_OFFSET;
+            }
+            if tc.links.iter().any(|l| l.help.is_some()) {
+                bits |= F_LINK_HELP;
+            }
+            if tc
+                .pills
+                .iter()
+                .any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))
+            {
+                bits |= F_ICON_HELP;
+            }
+            if !tc.helps.is_empty() {
+                bits |= F_TEXT_HELP;
+            }
+            if tc.pills.iter().any(crate::text::PillChip::has_image) {
+                bits |= F_LIVE_PIXELS;
+            }
         }
     }
     if n.vis_flags.raise() {
@@ -524,5 +575,128 @@ impl RuntimeCore {
                 nodes[i].flags.set(types::NodeFlags::IN_SECURE, true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::commit::apply::scan::{TreeScanSummary, scan_new_tree};
+    use crate::runtime::commit::memo_reuse::ReusedSpan;
+
+    fn bare_node(id: u64, parent: Option<usize>) -> Node {
+        Node {
+            id: NodeId(id),
+            path: types::NodePath::empty(),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: Visual::default(),
+            target: [0.0; 4],
+            local: MRect::ZERO,
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(parent),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            inset_idx: types::NodeTables::ZERO_INSET,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    #[test]
+    fn flag_summary_preserves_retained_and_settle_bits_across_reused_spans() {
+        let root = bare_node(1, None);
+        let mut aspect = bare_node(2, Some(0));
+        aspect.cold.rare.aspect_fit = Some(Box::new((16.0 / 9.0, CompactStyle::default())));
+
+        let mut redacted = bare_node(3, Some(0));
+        let mut spec = TextSpec::new(crate::el::TextStr::from_static("secret"));
+        spec.redacted = true;
+        redacted.cold = types::NodeColdSlot::from_parts(
+            Some(types::NodeText::new(crate::cold::SharedBox::new(spec))),
+            crate::cold::Cold::NONE,
+        );
+
+        let mut settle = bare_node(4, Some(0));
+        let mut el = crate::el::el();
+        el.set_settle_announce(1, String::from("ready"), crate::el::LiveRegion::Polite);
+        settle.cold.a11y = std::mem::take(&mut el.cold_mut().a11y);
+
+        let mut fit_anchor = bare_node(5, None);
+        fit_anchor.cold.rare.above = Some(crate::el::Anchor {
+            key: String::new(),
+            rect: None,
+            side: crate::el::Side::Bottom,
+            align: Align::Start,
+            gap: 0.0,
+            margin: crate::el::Anchor::DEFAULT_MARGIN,
+            fit: true,
+            unscaled: false,
+            round: false,
+            backdrop: true,
+            flip: true,
+            flip_align: true,
+            shift: true,
+        });
+
+        let mut non_fit_anchor = bare_node(6, None);
+        non_fit_anchor.cold.rare.above = fit_anchor.cold.rare.above.as_ref().map(|a| {
+            let mut copy = a.clone();
+            copy.fit = false;
+            copy
+        });
+
+        let scene = Scene::new();
+        let mut prev_nodes = vec![root, aspect, redacted, settle, fit_anchor, non_fit_anchor];
+        let mut prev = TreeScanSummary::default();
+        scan_new_tree(&mut prev_nodes, &scene, &[], None, false, &mut prev);
+        prev.mark_valid(1, prev_nodes.len(), prev_nodes.len(), prev_nodes.as_ptr() as usize);
+
+        let all_three = F_ASPECT_OR_ABOVE_FIT | F_REDACTED_TEXT | F_SETTLE_ANNOUNCE;
+        assert_eq!(prev.flags.flag_bits & all_three, all_three);
+
+        let mut plain_prefix = bare_node(10, None);
+        let mut shifted_nodes = vec![
+            plain_prefix.clone(),
+            bare_node(1, Some(0)),
+            bare_node(2, Some(1)),
+            bare_node(3, Some(1)),
+            bare_node(4, Some(1)),
+            prev_nodes[5].clone(),
+        ];
+        let reused = [ReusedSpan {
+            new_start: 1,
+            old_start: 0,
+            len: 4,
+            same_path: true,
+            moved: true,
+        }];
+        let mut next = TreeScanSummary::default();
+        scan_new_tree(&mut shifted_nodes, &scene, &reused, Some(&prev), false, &mut next);
+        assert_eq!(next.flags.flag_bits & all_three, all_three);
+        assert!(next.flags.flag_nodes.contains(&(2, F_ASPECT_OR_ABOVE_FIT)));
+        assert!(next.flags.flag_nodes.iter().any(|&(i, b)| i == 3 && (b & F_REDACTED_TEXT) != 0));
+        assert!(next.flags.flag_nodes.iter().any(|&(i, b)| i == 4 && (b & F_SETTLE_ANNOUNCE) != 0));
+
+        // Dropping the flagged nodes outside the carried span clears the bits.
+        plain_prefix.id = NodeId(11);
+        let mut unflagged = vec![plain_prefix, prev_nodes[5].clone()];
+        let mut cleared = TreeScanSummary::default();
+        scan_new_tree(&mut unflagged, &scene, &[], Some(&prev), false, &mut cleared);
+        assert_eq!(cleared.flags.flag_bits & all_three, 0);
+
+        // A fitted backdrop anchor sets F_ASPECT_OR_ABOVE_FIT even without aspect_fit.
+        let mut fit_only = vec![prev_nodes[4].clone()];
+        let mut fit_summary = TreeScanSummary::default();
+        scan_new_tree(&mut fit_only, &scene, &[], None, false, &mut fit_summary);
+        assert_eq!(fit_summary.flags.flag_bits & all_three, F_ASPECT_OR_ABOVE_FIT);
+        assert_eq!(fit_summary.flags.above_backdrops, vec![0]);
+        assert!(fit_summary.flags.above_overlays.is_empty());
+        assert_eq!(prev.flags.above_backdrops, vec![4, 5]);
     }
 }

@@ -28,6 +28,28 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
     h.finish()
 }
 
+const UNBOUNDED_STICKY_BAND: [f32; 4] =
+    [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+
+/// Folds the parent's sticky viewport band into `base` only when bounded, so nodes outside any
+/// scroll viewport keep the same `inh` key across `TreeState::has_sticky` transitions.
+#[inline]
+fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTable, i: usize) -> u64 {
+    let Some(pr) = nodes[i].parent() else { return base };
+    if sticky_frame.raw_idx(pr) == 0 {
+        return base;
+    }
+    let sf = sticky_frame[pr];
+    let band = [sf[0], sf[1], sf[4], sf[5]];
+    if band == UNBOUNDED_STICKY_BAND {
+        return base;
+    }
+    let mut h = rune_motion::Fx::default();
+    h.write_u64(base);
+    bits(&mut h, &band);
+    h.finish()
+}
+
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
@@ -38,14 +60,7 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
         ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr);
     let mut base = fold_layer_snap(inh_base ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky {
-        let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
-            let sf = sticky_frame[pr];
-            [sf[0], sf[1], sf[4], sf[5]]
-        });
-        let mut h = rune_motion::Fx::default();
-        h.write_u64(base);
-        bits(&mut h, &band);
-        base = h.finish();
+        base = fold_sticky_band(base, nodes, sticky_frame, i);
     }
     base ^= xor_mix;
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
@@ -106,19 +121,6 @@ impl InhBaseKey {
     } else {
         0
     };
-    let fold_sticky = |raw_base: u64| {
-        let band = nodes[i].parent().map_or(
-            [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
-            |pr| {
-                let sf = sticky_frame[pr];
-                [sf[0], sf[1], sf[4], sf[5]]
-            },
-        );
-        let mut h = rune_motion::Fx::default();
-        h.write_u64(raw_base);
-        bits(&mut h, &band);
-        h.finish()
-    };
     let inh_base = if from_table && (!has_sticky || sticky_id != u16::MAX) {
         let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold }, sticky_id);
         match *cache {
@@ -130,7 +132,7 @@ impl InhBaseKey {
                         ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
                 } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
-                let base = (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ xor_mix;
+                let base = (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix;
                 *cache = Some((key, base));
                 base
             }
@@ -141,7 +143,7 @@ impl InhBaseKey {
                 ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
         } else { 0 };
         let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ xor_mix, pixel_snap, pcold.snap_layer);
-        (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ xor_mix
+        (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
@@ -154,7 +156,7 @@ impl InhBaseKey {
 /// touching empty maps, inactive modal scopes or cold `Node` fields.
 #[doc(hidden)] pub struct ScanCtx {
     has_dissolve: bool,
-    has_modal: bool,
+    #[doc(hidden)] pub has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
     has_row_mask: bool,
@@ -171,9 +173,10 @@ impl InhBaseKey {
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
 /// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
-/// retreating shadows, held sticky headers, and fold headers — and builds [`ScanCtx`] for the
-/// remaining per-node checks.
+/// retreating shadows, sparse loops/reveals, held sticky headers, and fold headers — and builds
+/// [`ScanCtx`] for the remaining per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
+    const SPARSE_DYNAMIC_LIMIT: usize = 64;
     let n = rt.tree.nodes.len();
     let collapsed_caret = rt
         .edit
@@ -190,33 +193,30 @@ impl InhBaseKey {
         rt.paint.keep.or_insert().scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
     }
     let node_index = &rt.tree.node_index;
-    let state::PaintState {
-        static_scales,
-        keep,
-        ..
-    } = &mut rt.paint;
-    if let Some(static_scales) = static_scales.get()
-        && !static_scales.is_empty()
-    {
-        let keep = keep.or_insert();
-        for &id in static_scales.keys() {
-            if let Some(&i) = node_index.get(&id)
-                && i < n
-            {
-                keep.scan_flags[i] |= SCAN_DYNAMIC_EXCL;
-            }
-        }
+    let state::PaintState { static_scales, keep, .. } = &mut rt.paint;
+    let mark = |flags: &mut [u8], id: NodeId| {
+        if let Some(&i) = node_index.get(&id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; true } else { false }
+    };
+    if let Some(scales) = static_scales.get() && !scales.is_empty() {
+        let flags = &mut keep.or_insert().scan_flags;
+        for &id in scales.keys() { mark(flags, id); }
     }
     if !rt.motion.retreating_shadows.is_empty() {
-        let node_index = &rt.tree.node_index;
-        let scan_flags = &mut rt.paint.keep.or_insert().scan_flags;
-        for &id in rt.motion.retreating_shadows.keys() {
-            if let Some(&i) = node_index.get(&id)
-                && i < n
-            {
-                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
-            }
-        }
+        let flags = &mut keep.or_insert().scan_flags;
+        for &id in rt.motion.retreating_shadows.keys() { mark(flags, id); }
+    }
+    let (mut has_loops, mut has_reveals, mut marked) = (!rt.motion.loops.is_empty(), !rt.motion.reveals.is_empty(), 0usize);
+    let mut try_mark = |flags: &mut [u8], id: NodeId| {
+        marked += 1;
+        marked <= SPARSE_DYNAMIC_LIMIT && mark(flags, id)
+    };
+    if has_loops && rt.motion.loops.len() <= SPARSE_DYNAMIC_LIMIT {
+        let flags = &mut keep.or_insert().scan_flags;
+        has_loops = rt.motion.loops.keys().any(|&id| !try_mark(flags, id));
+    }
+    if !has_loops && has_reveals && rt.motion.reveals.len() <= SPARSE_DYNAMIC_LIMIT {
+        let flags = &mut keep.or_insert().scan_flags;
+        has_reveals = rt.motion.reveals.iter().any(|(&id, phase)| phase.fading() && !try_mark(flags, id));
     }
     let mut has_unresolved_hold = false;
     if rt.scroll.requests.has_keeps() {
@@ -252,16 +252,12 @@ impl InhBaseKey {
     let has_dissolve = rt.tree.has_dissolve;
     let has_modal = rt.active_modal().is_some();
     let has_versioned_shape = rt.tree.has_versioned_shapes();
-    let has_reveals = !rt.motion.reveals_is_empty();
-    let has_loops = !rt.motion.loops_is_empty();
     let has_active_growth = rt.motion.has_active_growth;
     let has_active_rigid = rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid());
     let has_exits = !rt.scene.exiting().is_empty();
     let has_row_mask = !rt.paint.row_mask.is_empty();
     let plain_own = (!has_dissolve
-        && !has_modal
         && !rt.tree.has_cache
-        && !has_versioned_shape
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty()
         && rt.paint.row_phase_pt.is_empty()
@@ -303,7 +299,7 @@ impl InhBaseKey {
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
     (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
-        && !rt.tree.has_versioned_shapes() && rt.paint.row_dy.is_empty()
+        && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
         && rt.paint.row_mask.is_empty())
         .then(|| {
@@ -365,6 +361,16 @@ impl PaintKeep {
         Some(end as usize)
     }
 
+    /// Returns whether any previously recorded `DotCycle` node index lies in `[lo, hi)`.
+    /// `prev_dot_cycles` is kept in paint order (not sorted by `node` under `tree_order`), so
+    /// scan linearly after the empty check (typically 0–5 active spinners).
+    #[inline]
+    #[doc(hidden)] pub fn has_prev_dot_cycle_in(&self, lo: usize, hi: usize) -> bool {
+        !self.prev_dot_cycles.is_empty()
+            && lo < hi
+            && self.prev_dot_cycles.iter().any(|kd| kd.node >= lo && kd.node < hi)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
 
@@ -399,7 +405,7 @@ impl PaintKeep {
     #[doc(hidden)] pub fn note_same_id_topo(
         &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
         skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
-        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64,
+        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64,
     ) {
         let prev_painted = self.cur_nodes_gen == Some(prev_gen);
         let st = &mut self.same_topo;
@@ -407,23 +413,24 @@ impl PaintKeep {
         else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
         st.clean_spans.clear();
         if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
+        if !records::reused_spans_ordered_disjoint(reused) { return; }
+        debug_assert!(live_nodes.windows(2).all(|w| w[0] < w[1]));
         let mut ri = 0usize;
         for cs in skip_spans {
-            let (cs_start, cs_end) = (cs.new_start, cs.new_start + cs.len);
-            if cs.len == 0 || cs.new_start != cs.old_start || cs_end > len { continue; }
-            while ri < reused.len() && reused[ri].new_start + reused[ri].len <= cs_start { ri += 1; }
-            let Some(rs) = reused.get(ri) else { continue };
-            if !rs.same_path || !rs.moved || rs.new_start != rs.old_start || cs_start < rs.new_start || cs_end > rs.new_start + rs.len { continue; }
-            if !virtual_lists.is_empty() {
-                let lo = virtual_lists.partition_point(|&vi| vi < cs_start);
-                if lo < virtual_lists.len() && virtual_lists[lo] < cs_end { continue; }
+            let cs_start = cs.new_start;
+            let Some(cs_end) = cs_start.checked_add(cs.len) else { continue; };
+            if cs.len == 0 || cs_start != cs.old_start || cs_end > len { continue; }
+            if !records::covered_by_in_place_reused(reused, &mut ri, cs_start, cs_end) { continue; }
+            if !virtual_lists.is_empty() && { let lo = virtual_lists.partition_point(|&vi| vi < cs_start); lo < virtual_lists.len() && virtual_lists[lo] < cs_end } { continue; }
+            let (mut cur, mut li) = (cs_start, if live_nodes.is_empty() { 0 } else { live_nodes.partition_point(|&i| i < cs_start) });
+            while cur < cs_end {
+                let end = live_nodes.get(li).copied().filter(|&i| i < cs_end).map_or(cs_end, |i| { li += 1; i });
+                if cur < end && let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cur { last.1 = end as u32; }
+                else if cur < end { st.clean_spans.push((cur as u32, end as u32)); }
+                cur = end.saturating_add(1);
             }
-            if let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cs_start { last.1 = cs_end as u32; }
-            else { st.clean_spans.push((cs_start as u32, cs_end as u32)); }
         }
-        if !st.clean_spans.is_empty() {
-            (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen);
-        }
+        if !st.clean_spans.is_empty() { (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen); }
     }
 }
 
@@ -433,13 +440,21 @@ impl PaintKeep {
     #[cfg(debug_assertions)]
     for idx in s..e {
         let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
-        let r = &rt.paint.keep.or_init().prev[idx];
+        let k = rt.paint.keep.or_init();
+        let flags = k.scan_flags[idx];
+        let r = &k.prev[idx];
         let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
         debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
-        debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
-        debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
-        debug_assert_eq!(dbg_fit, (rt.paint.keep.or_init().scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
+        if (flags & SCAN_LIFTED_EXCL) == 0 {
+            debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
+            debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
+        }
+        debug_assert_eq!(
+            dbg_fit,
+            (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS,
+            "clean span fit mismatch at node {idx}"
+        );
     }
     #[cfg(not(debug_assertions))]
     let _ = ctx;
@@ -448,7 +463,7 @@ impl PaintKeep {
     for f in &mut k.scan_flags[s..e] {
         let flags = *f;
         let mut next = flags & !SCAN_LAYOUT_CAND;
-        if (flags & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+        if (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
             next |= SCAN_KEEP;
             if (flags & SCAN_LAYOUT_CAND) == 0 {
                 next |= SCAN_LAYOUT_CAND;
@@ -507,7 +522,9 @@ impl PaintKeep {
         };
         if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
         if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
+        if nodes[i].virtual_list() { k.virtual_list_nodes.push(i as u32); }
     };
+    k.virtual_list_nodes.clear();
     if reuse_clean_fits {
         let (mut cur, mut si) = (0usize, 0usize);
         while si < k.same_topo.clean_spans.len() {
@@ -518,6 +535,7 @@ impl PaintKeep {
             for i in cs..ce {
                 debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
                 debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+                debug_assert!(!nodes[i].virtual_list(), "clean span contained virtual_list at node {i}");
             }
             cur = ce;
         }
@@ -527,6 +545,41 @@ impl PaintKeep {
         for i in 0..n { update_node(k, i); }
     }
     k.fits_stamp = Some(stamp);
+}
+
+/// Whether painting node `i` can read `modal_member` or `allowed`: conservative superset of
+/// `RuntimeCore::register_node_hits` (omitting the ancestor `is_text_hidden` walk, which reads
+/// `last_anchor_targets` mutated during paint), plus `dot_cycle`, `native_view`, and `ime_cursor`.
+#[inline]
+fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
+    let n = &rt.tree.nodes[i];
+    n.vis_flags.hit()
+        || n.vis_flags.raise()
+        || n.handlers.get().is_some()
+        || n.input.is_some()
+        || n.ime_cursor()
+        || n.is_portal_surface()
+        || n.role() == "textbox"
+        || n.window_drag() != crate::el::WindowDrag::None
+        || n.focus.get().is_some_and(|f| f.enabled)
+        || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some() || c.dot_cycle.is_some())
+        || n.cold.get().is_some_and(|c| {
+            c.scroll.is_some()
+                || c.above.is_some()
+                || c.sticky.is_some()
+                || c.help.is_some()
+                || c.native_view.is_some()
+        })
+        || rt.is_line_widget_child(i)
+        || n.text().is_some_and(|t| {
+            (t.selectable && !t.redacted)
+                || t.cold.get().is_some_and(|c| {
+                    !c.links.is_empty()
+                        || c.on_hover_offset.is_some()
+                        || (rt.tree.has_text_help && !c.helps.is_empty())
+                        || (rt.tree.has_icon_help && !c.pills.is_empty())
+                })
+        })
 }
 
 #[inline]
@@ -551,7 +604,7 @@ fn own_key_with(
         && rt.tree.nodes[i]
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
-    let modal = !has_modal || rt.modal_member(i);
+    let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let screen_box = rt.tree.nodes[i].vis.screen_box();
     h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
@@ -567,8 +620,17 @@ fn own_key_with(
 #[inline]
 #[doc(hidden)] pub fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
     const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
+    let is_versioned =
+        ctx.has_versioned_shape && rt.tree.versioned_shape_nodes.binary_search(&i).is_ok();
     let own = match ctx.plain_own {
-        Some(default_own) if !rt.tree.nodes[i].virtual_list() && !rt.tree.nodes[i].vis.screen_box() => default_own,
+        Some(default_own)
+            if !is_versioned
+                && !(ctx.has_modal && node_may_read_modal(rt, i))
+                && !rt.tree.nodes[i].virtual_list()
+                && !rt.tree.nodes[i].vis.screen_box() =>
+        {
+            default_own
+        }
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
     let flags = rt.paint.keep.or_init().scan_flags[i];
@@ -795,3 +857,192 @@ impl PaintStateKeepScanExt for state::PaintState {
 
 #[path = "build/upload_prefix.rs"]
 #[doc(hidden)] pub mod upload_prefix;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
+
+    #[test]
+    fn note_same_id_topo_splits_clean_spans_around_live_nodes() {
+        let mut keep = PaintKeep::default();
+        keep.cur_nodes_gen = Some(1);
+        keep.same_topo.text_fill_gen_at_paint = 7;
+
+        let reused = [
+            ReusedSpan { new_start: 0, old_start: 0, len: 10, same_path: true, moved: true },
+            ReusedSpan { new_start: 10, old_start: 10, len: 5, same_path: true, moved: true },
+            ReusedSpan { new_start: 16, old_start: 16, len: 4, same_path: true, moved: true },
+            ReusedSpan { new_start: 21, old_start: 21, len: 1, same_path: true, moved: true },
+        ];
+        let skip = [
+            CleanApplySpan { new_start: 0, old_start: 0, len: 10 },
+            CleanApplySpan { new_start: 10, old_start: 10, len: 5 },
+            CleanApplySpan { new_start: 16, old_start: 16, len: 4 },
+            CleanApplySpan { new_start: 21, old_start: 21, len: 1 },
+        ];
+        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[], &[0, 3, 4, 9, 21], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(1, 3), (5, 9), (10, 15), (16, 20)]);
+
+        // Adjacent spans coalesce when no live node sits on the boundary.
+        keep.note_same_id_topo(1, 2, 24, true, &skip[..2], &reused, &[], &[5], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(0, 5), (6, 15)]);
+
+        // A virtual list inside a span still excludes only that span.
+        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[2], &[18], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(10, 15), (16, 18), (19, 20), (21, 22)]);
+    }
+
+    fn span(start: usize, len: usize) -> ReusedSpan {
+        ReusedSpan { new_start: start, old_start: start, len, same_path: true, moved: true }
+    }
+
+    fn clean(new_start: usize, old_start: usize, len: usize) -> CleanApplySpan {
+        CleanApplySpan { new_start, old_start, len }
+    }
+
+    fn fresh_keep() -> PaintKeep {
+        let mut keep = PaintKeep::default();
+        keep.cur_nodes_gen = Some(1);
+        keep.same_topo.text_fill_gen_at_paint = 7;
+        keep
+    }
+
+    #[test]
+    fn note_same_id_topo_accepts_contiguous_in_place_reuse_spans_and_declines_invalid() {
+        let mut keep = fresh_keep();
+
+        // Split-sibling retained-splice layout: 6 in-place reuse spans around one dirty node (11).
+        let six = [span(0, 1), span(1, 1), span(2, 8), span(10, 1), span(12, 8), span(20, 2)];
+        let both = [clean(0, 0, 11), clean(12, 12, 10)];
+        keep.note_same_id_topo(1, 2, 22, true, &both, &six, &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(0, 11), (12, 22)]);
+
+        // Multiple intervals sharing a single reuse span and crossing into a shared second span.
+        let shared = [span(0, 5), span(5, 15)];
+        keep.note_same_id_topo(1, 2, 20, true, &[clean(2, 2, 6), clean(10, 10, 5)], &shared, &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(2, 8), (10, 15)]);
+        keep.note_same_id_topo(1, 2, 20, true, &[clean(2, 2, 3), clean(10, 10, 5)], &[span(0, 20)], &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(2, 5), (10, 15)]);
+
+        // Zero-length reuse spans between valid adjacent spans are ignored.
+        let with_zero = [
+            span(0, 5),
+            ReusedSpan { new_start: 5, old_start: 99, len: 0, same_path: false, moved: false },
+            span(5, 5),
+        ];
+        keep.note_same_id_topo(1, 2, 12, true, &[clean(0, 0, 10)], &with_zero, &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(0, 10)]);
+
+        // Invalidating only the second reuse span declines the first interval while preserving a
+        // later independent interval.
+        let two_skip = [clean(0, 0, 10), clean(12, 12, 4)];
+        let bad_cases: [(&str, &[ReusedSpan]); 7] = [
+            ("changed-path", &[span(0, 5), ReusedSpan { same_path: false, ..span(5, 5) }, span(12, 4)]),
+            ("not-moved", &[span(0, 5), ReusedSpan { moved: false, ..span(5, 5) }, span(12, 4)]),
+            ("shifted-plus", &[span(0, 5), ReusedSpan { old_start: 6, ..span(5, 5) }, span(12, 4)]),
+            ("shifted-minus", &[span(0, 5), ReusedSpan { old_start: 4, ..span(5, 5) }, span(12, 4)]),
+            ("hole", &[span(0, 5), span(6, 4), span(12, 4)]),
+            ("missing-tail", &[span(0, 5), span(12, 4)]),
+            ("missing-head", &[span(1, 4), span(5, 5), span(12, 4)]),
+        ];
+        for (label, reused) in bad_cases {
+            keep.note_same_id_topo(1, 2, 16, true, &two_skip, reused, &[], &[], 7);
+            assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)], "{label}");
+        }
+
+        // Immediately adjacent independent interval after a rejected interval still survives.
+        let adj_after_bad = [span(0, 5), ReusedSpan { moved: false, ..span(5, 5) }, span(10, 6)];
+        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 10), clean(10, 10, 6)], &adj_after_bad, &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(10, 16)]);
+
+        // Overlapping, unsorted, or overflowing reuse spans fail closed for the whole frame,
+        // including when the first span already covers the requested clean interval.
+        let zero_at_10 = ReusedSpan { new_start: 10, old_start: 99, len: 0, same_path: false, moved: false };
+        let disordered_cases: [(&str, &[CleanApplySpan], &[ReusedSpan]); 8] = [
+            ("overlap-mid", &two_skip, &[span(0, 5), span(4, 6), span(12, 4)]),
+            ("trailing-overlap", &[clean(0, 0, 10)], &[span(0, 10), span(5, 10)]),
+            ("trailing-overlap-prefix", &[clean(0, 0, 5)], &[span(0, 10), span(5, 10)]),
+            ("trailing-overlap-after-zero", &[clean(0, 0, 10)], &[span(0, 10), zero_at_10, span(5, 10)]),
+            ("trailing-unsorted-nonadjacent", &[clean(0, 0, 10)], &[span(0, 10), span(12, 4), span(5, 5)]),
+            ("unsorted-full", &[clean(0, 0, 10)], &[span(5, 5), span(0, 5)]),
+            ("unsorted-trailing", &[clean(5, 5, 5)], &[span(5, 5), span(0, 5)]),
+            ("trailing-overflow", &[clean(0, 0, 10)], &[span(0, 10), span(usize::MAX, 1)]),
+        ];
+        for (label, skip, reused) in disordered_cases {
+            keep.note_same_id_topo(1, 2, 20, true, skip, reused, &[], &[], 7);
+            assert!(keep.same_topo_clean_spans().is_empty(), "{label}");
+        }
+
+        // Shifted clean intervals are declined even when reuse spans share the same nonzero delta,
+        // and mismatched-delta adjacent clean intervals do not merge.
+        let shifted = [
+            ReusedSpan { new_start: 0, old_start: 1, len: 5, same_path: true, moved: true },
+            ReusedSpan { new_start: 5, old_start: 6, len: 5, same_path: true, moved: true },
+        ];
+        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 1, 10)], &shifted, &[], &[], 7);
+        assert!(keep.same_topo_clean_spans().is_empty());
+        let mixed_delta = [span(0, 5), ReusedSpan { old_start: 6, ..span(5, 5) }];
+        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 5), clean(5, 6, 5)], &mixed_delta, &[], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(0, 5)]);
+
+        // Virtual list on the boundary or inside the second span rejects only that interval; live
+        // node on the span boundary splits cleanly without merging across it.
+        let ok = [span(0, 5), span(5, 5), span(12, 4)];
+        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[5], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)]);
+        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[7], &[], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)]);
+        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[], &[5], 7);
+        assert_eq!(keep.same_topo_clean_spans(), &[(0, 5), (6, 10), (12, 16)]);
+
+        // Epoch, text_fill_gen, length, and overflow guards remain intact.
+        keep.note_same_id_topo(1, 2, 16, false, &two_skip, &ok, &[], &[], 7);
+        assert!(keep.same_topo_clean_spans().is_empty());
+        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[], &[], 8);
+        assert!(keep.same_topo_clean_spans().is_empty());
+        keep.note_same_id_topo(1, 2, 9, true, &[clean(0, 0, 10)], &ok, &[], &[], 7);
+        assert!(keep.same_topo_clean_spans().is_empty());
+        let overflow_reused = [span(usize::MAX, 1)];
+        keep.note_same_id_topo(1, 2, 16, true, &[clean(usize::MAX, usize::MAX, 1), clean(0, 0, 5)], &overflow_reused, &[], &[], 7);
+        assert!(keep.same_topo_clean_spans().is_empty());
+    }
+
+    #[test]
+    fn covered_by_in_place_reused_rejects_empty_inverted_and_trailing_overlap() {
+        let valid = [span(0, 10), span(10, 10)];
+        for (start, end) in [(0, 0), (5, 5), (20, 20), (10, 5), (1, 0), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
+            let mut ri = 1usize;
+            assert!(!records::covered_by_in_place_reused(&valid, &mut ri, start, end), "({start}, {end})");
+            assert_eq!(ri, 1, "({start}, {end}) must not advance cursor");
+        }
+
+        let trailing_bad: [(&str, &[ReusedSpan], usize, usize); 6] = [
+            ("overlap-exact", &[span(0, 10), span(5, 10)], 0, 10),
+            ("overlap-prefix", &[span(0, 10), span(5, 10)], 0, 5),
+            ("overlap-duplicate", &[span(0, 10), span(0, 10)], 0, 10),
+            ("unsorted-trailing", &[span(5, 5), span(0, 5)], 5, 10),
+            ("multi-span-trailing-overlap", &[span(0, 5), span(5, 5), span(8, 4)], 0, 10),
+            ("overflow-trailing", &[span(0, 10), span(usize::MAX, 1)], 0, 10),
+        ];
+        for (label, reused, start, end) in trailing_bad {
+            let mut ri = 0usize;
+            assert!(!records::covered_by_in_place_reused(reused, &mut ri, start, end), "{label}");
+        }
+
+        let mut ri = 0usize;
+        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 0, 10));
+        assert_eq!(ri, 0);
+        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 10, 20));
+        assert_eq!(ri, 1);
+
+        // Full-slice ordering helper accepts sorted disjoint spans (ignoring zero-length ones) and
+        // rejects overlapping, unsorted, or overflowing spans.
+        assert!(records::reused_spans_ordered_disjoint(&[]));
+        assert!(records::reused_spans_ordered_disjoint(&[span(0, 5), span(5, 0), span(5, 5), span(12, 3)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(5, 10)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(10, 0), span(5, 10)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(12, 4), span(5, 5)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(usize::MAX, 1)]));
+    }
+}

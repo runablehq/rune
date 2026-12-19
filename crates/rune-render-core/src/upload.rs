@@ -59,6 +59,8 @@ pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]
+mod run_bounds_tests;
+#[cfg(test)]
 mod streaming_tests;
 
 /// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
@@ -133,6 +135,51 @@ pub(crate) fn for_each_excluding_coalesced(
     }
 }
 
+/// Keeps `uploads.run_bounds` synchronized with `(kinds, instances)` across both `Baseline::Shadow`
+/// and `Baseline::Hashes` so draw-time hoisting reads compact `24 B` precomputed boxes instead of
+/// rescanning `128 B` shadow `Instance` slices per draw run. Reuses the unchanged `[0..fc)` prefix
+/// when `uploads.run_bounds` was valid and `first_changed` bounds the earliest differing slot.
+pub(crate) fn sync_run_bounds(
+    uploads: &mut Uploads,
+    kinds: &[draw::RunKind],
+    instances: &[Instance],
+    was_batched: bool,
+    uploaded_any: bool,
+    first_changed: Option<usize>,
+) {
+    let n = kinds.len().min(instances.len());
+    if !was_batched || uploaded_any || !uploads.run_bounds_valid_for(instances.len()) {
+        if was_batched && uploads.run_bounds_trivial && uploads.run_bounds_len == n {
+            return;
+        }
+        if (!was_batched || !uploads.run_bounds_valid)
+            && !draw::runs::hoist::has_multiple_hoist_runs(&kinds[..n])
+        {
+            uploads.run_bounds.clear();
+            uploads.run_bounds_len = n;
+            uploads.run_bounds_valid = false;
+            uploads.run_bounds_trivial = true;
+            return;
+        }
+        if uploads.run_bounds_valid
+            && let Some(fc) = first_changed
+        {
+            draw::runs::hoist::build_run_bounds_from(
+                kinds,
+                instances,
+                fc,
+                uploads.run_bounds_len,
+                &mut uploads.run_bounds,
+            );
+        } else {
+            draw::runs::build_run_bounds(kinds, instances, &mut uploads.run_bounds);
+        }
+        uploads.run_bounds_len = instances.len();
+        uploads.run_bounds_valid = true;
+        uploads.run_bounds_trivial = false;
+    }
+}
+
 impl Renderer {
     /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
     /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
@@ -159,9 +206,10 @@ impl Renderer {
         if flushed_fallback {
             let seq = self.layers.encode_tracker.alloc_seq();
             self.uploads.globals_fallback_sync.on_record(seq);
-            self.layers.encode_tracker.record_encoder(
+            self.layers.encode_tracker.record_encoder_one(
                 encoder,
-                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+                std::sync::Arc::clone(&self.uploads.globals_fallback_sync),
+                seq,
             );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
@@ -340,12 +388,7 @@ impl Renderer {
                     break;
                 }
             }
-            if need_layers && (has_layer || !self.layers.blur_cohort().is_empty()) {
-                layers_core::fx_hooks::register_layer_shader_effects();
-            }
-            if need_bb && has_bb {
-                layers_core::fx_hooks::register_backdrop_blur();
-            }
+            self.apply_direct_prepare_hooks(need_layers, need_bb, has_layer, has_bb);
         }
         if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
             element_shader::register_element_shader_render();
@@ -360,10 +403,9 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
-        self.register_direct_prepare_hooks(instances);
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, false, false, false,
+            device, queue, atlas, instances, viewport, false, false, false, true,
         );
     }
 
@@ -391,7 +433,7 @@ impl Renderer {
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, bytes, true, false,
+            device, queue, atlas, instances, viewport, bytes, true, false, false,
         );
     }
 
@@ -411,7 +453,8 @@ impl Renderer {
                 self.format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
-        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
+        let _ =
+            self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true, false);
     }
 
     pub fn prepare_with_precision(
@@ -423,7 +466,6 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
-        self.register_direct_prepare_hooks(instances);
         self.prepare_inner(
             device,
             queue,
@@ -433,6 +475,7 @@ impl Renderer {
             byte_source,
             false,
             false,
+            true,
         )
     }
 
@@ -462,6 +505,7 @@ impl Renderer {
             false,
             true,
             true,
+            false,
         )
     }
 
@@ -476,6 +520,7 @@ impl Renderer {
         byte_source: bool,
         is_ui: bool,
         retain_cpu: bool,
+        register_hooks: bool,
     ) -> bool {
         self.prepare_inner_impl(
             device,
@@ -488,6 +533,7 @@ impl Renderer {
             retain_cpu,
             false,
             true,
+            register_hooks,
         )
     }
 
@@ -504,6 +550,7 @@ impl Renderer {
         retain_cpu: bool,
         arming_pose: bool,
         allow_lcd_frame: bool,
+        register_hooks: bool,
     ) -> bool {
         self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
@@ -677,18 +724,15 @@ impl Renderer {
                     *effect = instances[*at as usize];
                 }
             }
-            if self.uploads.shadow_instances().is_some() {
-                if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
-                    self.uploads.invalidate_run_bounds();
-                }
-            } else if !was_batched
-                || write_out.uploaded_any
-                || !self.uploads.run_bounds_valid_for(instances.len())
-            {
-                draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
-                self.uploads.run_bounds_len = instances.len();
-                self.uploads.run_bounds_valid = true;
-            }
+            let rb_cap_before = self.uploads.run_bounds.capacity();
+            sync_run_bounds(
+                &mut self.uploads,
+                &self.kinds,
+                instances,
+                was_batched,
+                write_out.uploaded_any,
+                write_out.first_changed,
+            );
             let occ_before = self.uploads.occlusion.heap_bytes();
             #[cfg(feature = "media")]
             self.uploads
@@ -696,12 +740,17 @@ impl Renderer {
                 .ensure(instances, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
             self.uploads.occlusion.ensure(instances);
-            if self.uploads.occlusion.heap_bytes() != occ_before {
+            if self.uploads.occlusion.heap_bytes() != occ_before
+                || self.uploads.run_bounds.capacity() != rb_cap_before
+            {
                 self.uploads.sync_gauge();
             }
         }
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
+            if register_hooks {
+                self.register_direct_prepare_hooks_from_frame(write_out.frame_flags);
+            }
             self.prepare_frame_layers(
                 device,
                 queue,

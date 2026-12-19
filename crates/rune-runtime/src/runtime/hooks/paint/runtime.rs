@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap as StdHashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,11 +17,6 @@ use crate::present::{
     ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
 };
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
-#[cfg(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    any(test, feature = "test-helpers")
-))]
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
 use crate::runtime::input::help::draw::TipRow;
@@ -53,6 +47,7 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn headless_shown_pixels_current(&self) -> bool { super::headless_shown_pixels_current(self) }
     #[inline(always)] #[doc(hidden)] pub fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool { super::step_headless(self, app, dt) }
     #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture(self, key) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture_with(&mut self, key: &str, options: crate::el::SubtreeCaptureOptions) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture_with(self, key, options) }
     #[inline(always)] #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(&mut self, patched: &[u32], pre: (u64, usize)) { super::sync_quiet_idle_upload_prefix(self, patched, pre) }
     #[inline(always)] #[doc(hidden)] pub fn upload_prefix_proof(&self, looped: bool) -> Option<UploadPrefixProof> { super::upload_prefix_proof(self, looped) }
     #[inline(always)] #[doc(hidden)] pub fn has_dirty_active_shape(&self) -> bool { super::has_dirty_active_shape(self) }
@@ -148,6 +143,7 @@ impl RuntimeCore {
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline(always)] #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { super::has_active_retained_layers(&self.paint) }
     #[inline(always)] #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool { super::has_continuous_pose_blocker(self) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_pose_arm_staging(&mut self) -> bool { super::prepare_pose_arm_staging(self) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -164,7 +160,7 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn scale_settling(&self) -> bool { super::scale_settling(self) }
     #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) { super::prune_static_scales(self, scene) }
     #[inline(always)] #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) { super::record_static_scale_target(self, id, target) }
-    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut StdHashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
+    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
     #[inline(always)] #[doc(hidden)] pub fn begin_frame(&mut self) { super::begin_frame(self) }
     #[inline] #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         if self.keep.as_slot().is_none() {

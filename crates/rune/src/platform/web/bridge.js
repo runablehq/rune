@@ -28,6 +28,44 @@ export function isMac(nav = globalThis.navigator) {
     return /^(?:mac|iphone|ipad|ipod|ios)/i.test(raw);
 }
 
+// Measures one browser-default CSS line (`font-size: medium; line-height: normal`) in CSS pixels
+// so `WheelEvent.DOM_DELTA_LINE` (e.g. Firefox's `deltaY = 3` per notch) matches a normal page's
+// scroll distance rather than 40 px/line. `all:initial` isolates the probe from author resets
+// (`font-size: 0`, `62.5%`, padding, zoom, writing-mode) while respecting the user's browser
+// default font size. Never throws: returns `NaN` when layout measurement is unavailable or fails
+// so Rust falls back to 20 CSS px instead of trapping across the wasm-bindgen boundary.
+export function wheelLineHeight(doc) {
+    let root = null;
+    let probe = null;
+    try {
+        const targetDoc = doc === undefined ? globalThis.document : doc;
+        root = targetDoc?.body ?? targetDoc?.documentElement ?? null;
+        if (!root || typeof targetDoc?.createElement !== 'function' || typeof root.appendChild !== 'function') {
+            return Number.NaN;
+        }
+        probe = targetDoc.createElement('div');
+        probe.setAttribute?.('aria-hidden', 'true');
+        probe.style.cssText = 'all:initial;display:block;position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;white-space:pre;font-size:medium;line-height:normal;';
+        probe.textContent = 'Hg';
+        root.appendChild(probe);
+        const rectH = probe.getBoundingClientRect?.()?.height;
+        if (typeof rectH === 'number' && Number.isFinite(rectH) && rectH > 0) return rectH;
+        const offH = probe.offsetHeight;
+        if (typeof offH === 'number' && Number.isFinite(offH) && offH > 0) return offH;
+        return Number.NaN;
+    } catch {
+        return Number.NaN;
+    } finally {
+        if (probe) {
+            try {
+                if (typeof probe.remove === 'function') probe.remove();
+                else if (probe.parentNode && typeof probe.parentNode.removeChild === 'function') probe.parentNode.removeChild(probe);
+                else if (root && typeof root.removeChild === 'function') root.removeChild(probe);
+            } catch {}
+        }
+    }
+}
+
 // Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
 // `navigator.userAgentData.mobile` separated by ASCII Unit Separator (`\x1f`) so Rust's
 // `web_math::web_autoscroll_enabled_from_hint` is the single classifier across JS and Rust.
@@ -621,6 +659,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     a11y.setAttribute('data-rune-a11y', '');
     if (canvas.id) a11y.setAttribute('data-rune-canvas-id', canvas.id);
     a11y.setAttribute('role', 'document');
+    // Prevent browser page translators from rewriting only the transparent DOM mirror (for example
+    // wrapping text in `<font>` elements) while canvas pixels stay in the original language, which
+    // breaks screen-reader parity and hit-mapped selection/copy offsets.
+    a11y.setAttribute('translate', 'no');
+    a11y.setAttribute('class', 'notranslate');
     let band = null;
     if (page) {
         // The canvas is a band of the page, not a window fixed to the screen: clipped to the
@@ -669,6 +712,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null,
         pendingHostTabDir: null, pendingHostTabGen: 0, pendingHostTabTimer: 0,
         tabExiting: false, suppressTabEnter: false, tabExitRestoreTimer: 0, tabExitSavedInert: null };
+    h.live = {
+        polite: createLiveRegion('polite', h.a11y),
+        assertive: createLiveRegion('assertive', h.a11y),
+    };
     if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
         const existingLang = document.documentElement.getAttribute('lang');
         if (!existingLang || !existingLang.trim()) {
@@ -3649,10 +3696,14 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const spec = JSON.parse(json);
     const box = h.canvas.getBoundingClientRect();
     const style = spec.style || {};
+    const overrides = Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]]));
     const colors = Object.assign(dark
         ? { bg: '#2b2b2b', fg: '#f2f2f2', muted: '#8f8f8f', line: '#454545', hover: '#3d3d3d' }
         : { bg: '#ffffff', fg: '#1a1a1a', muted: '#8c8c8c', line: '#e0e0e0', hover: '#ebebeb' },
-        Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]])));
+        overrides);
+    // Default badge foregrounds meet WCAG AA (>= 4.5:1) against both the chip fill (`hover`)
+    // and menu background (`bg`): #616161 (5.20:1 / 6.19:1) light, #b3b3b3 (5.18:1 / 6.75:1) dark.
+    const badgeFg = overrides.muted ?? (dark ? '#b3b3b3' : '#616161');
     const len = (k, fallback) => Number.isFinite(style[k]) && style[k] >= 0 ? style[k] : fallback;
     const pad = len('padding', 4), radius = len('radius', 8), itemRadius = len('itemRadius', 4);
     const menus = [];
@@ -3721,6 +3772,15 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 hint.textContent = sub ? '›' : entry.keyEquivalent.replace(/^mod\+/i, navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+');
                 hint.style.color = colors.muted;
                 row.append(hint);
+            }
+            if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
+                const badge = document.createElement('span');
+                badge.setAttribute('data-rune-menu-badge', '');
+                badge.setAttribute('aria-hidden', 'true');
+                badge.textContent = entry.badge;
+                badge.style.cssText = `font-size:11px;line-height:14px;padding:1px 5px;border-radius:3px;color:${badgeFg};background:${colors.hover};border:1px solid ${colors.line}`;
+                row.setAttribute('aria-description', entry.badge);
+                row.append(badge);
             }
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);
@@ -5963,28 +6023,64 @@ export function focusA11y(h, json) {
     h.focusFieldKey = focusFieldKey;
 }
 
-// `Tx::announce`: two live regions in the mirror, polite and assertive, made the first time
-// something is said (a region must be in the page before its text changes for a reader to say
-// it). The words go in on the next frame, after the region is emptied, so the same words said
-// twice are said twice.
+const LIVE_REGION_STYLE = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
+
+function attachLiveRegion(el, a11y) {
+    if (!a11y || el.parentNode || el.parentElement) return;
+    const parent = a11y.parentNode ?? a11y.parentElement;
+    if (typeof parent?.insertBefore === 'function') parent.insertBefore(el, a11y);
+}
+
+function createLiveRegion(kind, a11y) {
+    const el = document.createElement('div');
+    el.setAttribute('aria-live', kind);
+    el.setAttribute('aria-atomic', 'true');
+    el.setAttribute('aria-relevant', 'additions text');
+    el.setAttribute('role', kind === 'assertive' ? 'alert' : 'status');
+    el.style.cssText = LIVE_REGION_STYLE;
+    el._livePending = [];
+    el._liveScheduled = false;
+    el._liveRaf = 0;
+    el._liveSeq = 0;
+    attachLiveRegion(el, a11y);
+    return el;
+}
+
+// `Tx::announce`: two live regions (polite and assertive) pre-mounted inside `mount()` so screen
+// readers observe the very first announcement. Same-frame calls in the same lane queue and join
+// on a single next-frame flush instead of clobbering earlier messages, while emptying the region
+// before the frame lets identical consecutive announcements re-announce.
 export function announceA11y(h, text, assertive) {
     if (h.disposed) return;
+    // Strip trailing U+200B (appended by Rust's Announcement::words on alternating repeats)
+    // before blank-checking and joining so "Saved.\u200B" + "Copied" yields "Saved. Copied".
+    const trimmed = typeof text === 'string' ? text.replace(/[\s\u200B]+$/, '').trim() : '';
+    if (!trimmed) return;
     h.live ??= {};
     const kind = assertive ? 'assertive' : 'polite';
     let el = h.live[kind];
     if (!el) {
-        el = document.createElement('div');
-        el.setAttribute('aria-live', kind);
-        el.setAttribute('aria-atomic', 'true');
-        el.setAttribute('aria-relevant', 'additions text');
-        el.setAttribute('role', assertive ? 'alert' : 'status');
-        el.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
-        (h.a11y.parentNode ?? h.a11y.parentElement)?.insertBefore(el, h.a11y);
+        el = createLiveRegion(kind, h.a11y);
         h.live[kind] = el;
+    } else {
+        attachLiveRegion(el, h.a11y);
     }
+    const pending = (el._livePending ??= []);
+    pending.push(trimmed);
+    if (el._liveScheduled) return;
+    el._liveScheduled = true;
     const seq = (el._liveSeq = (el._liveSeq || 0) + 1);
     el.textContent = '';
-    requestAnimationFrame(() => { if (!h.disposed && el._liveSeq === seq) el.textContent = text; });
+    el._liveRaf = requestAnimationFrame(() => {
+        el._liveScheduled = false;
+        el._liveRaf = 0;
+        if (h.disposed || el._liveSeq !== seq) return;
+        const items = el._livePending?.splice(0) ?? [];
+        if (items.length === 0) return;
+        el.textContent = items.length === 1
+            ? items[0]
+            : items.map((s, i) => (i + 1 < items.length ? s.replace(/\.+$/, '') : s)).filter(Boolean).join('. ');
+    });
 }
 
 const writeTelemetryOut = (tel, out) => {
@@ -7201,9 +7297,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (cur.pe !== pe) { cur.pe = pe; cs.pointerEvents = pe; }
         if (cur.z !== zStr) { cur.z = zStr; cs.zIndex = zStr; }
         if (cur.o !== oStr) { cur.o = oStr; cs.opacity = oStr; }
-        if (isUnder) {
-            if (cur.cp !== '') { cur.cp = ''; cs.clipPath = ''; }
-        } else if (cpChanged && cur.cp !== nextCp) {
+        if (cpChanged && cur.cp !== nextCp) {
             cur.cp = nextCp;
             cs.clipPath = nextCp;
         }
@@ -7993,8 +8087,15 @@ export function destroy(h) {
     h.canvasObserver?.disconnect();
     h.canvasObserver = null;
     if (h.live) {
-        h.live.polite?.remove();
-        h.live.assertive?.remove();
+        for (const el of [h.live.polite, h.live.assertive]) {
+            if (!el) continue;
+            el._liveSeq = (el._liveSeq || 0) + 1;
+            el._liveScheduled = false;
+            if (el._liveRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(el._liveRaf);
+            el._liveRaf = 0;
+            if (Array.isArray(el._livePending)) el._livePending.length = 0;
+            el.remove();
+        }
         h.live = null;
     }
     if (h.pick) {

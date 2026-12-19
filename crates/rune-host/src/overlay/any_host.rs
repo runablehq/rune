@@ -21,13 +21,26 @@ impl OverlayCore {
         #[cfg(not(target_os = "windows"))]
         let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut());
         let Some(adapter) = adapter else { return false };
-        let queued = adapter.service_core(rt, self.name);
+        let sr_queued = Self::refresh_screen_reader_if_woken(
+            self.presence.shown(),
+            self.a11y_woken.as_deref(),
+            rt,
+            crate::a11y_host::system_screen_reader_active,
+        );
+        let queued = adapter.service_paced_core(rt, self.name) || sr_queued;
         if queued {
             self.dirty = true;
             self.idle = false;
             self.release_frame_hold();
         }
         queued
+    }
+
+    fn a11y_deadline(&self) -> Option<Instant> {
+        let a = self.surface.live().and_then(|l| l.a11y.as_ref());
+        #[cfg(target_os = "windows")]
+        let a = a.or_else(|| self.cpu.as_ref().and_then(|c| c.a11y.as_ref()));
+        a.and_then(crate::a11y_host::Adapter::sync_deadline)
     }
 
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
@@ -117,7 +130,11 @@ impl AnyHost for OverlayHost {
     }
 
     fn wake_deadline(&self) -> Option<Instant> {
-        self.core.wake_deadline(self.app.rt())
+        let base = self.core.wake_deadline(self.app.rt());
+        if self.core.closed || self.core.gpu_loss_failed() {
+            return base;
+        }
+        base.into_iter().chain(self.core.a11y_deadline()).min()
     }
 
     fn wants_display_watch(&self) -> bool {
@@ -617,7 +634,10 @@ impl AnyHost for OverlayHost {
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        core.sync_layer_secure_focus(app.rt());
+        {
+            core.sync_layer_secure_focus(app.rt());
+            core.sync_layer_drop_interest(app.rt());
+        }
         a11y || more || core.after_committed.has_pending_next_turn()
     }
 

@@ -37,6 +37,10 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// Inline capacity for per-frame native-surface scope sorting, output, and layer-stack scratch.
+#[cfg(feature = "media")]
+const INLINE_SURFACE_SCOPES: usize = 16;
+
 /// Computes `(enclosing_layer_scope_sig, all_enclosing_layers_plain_in_place)` for each prepared
 /// surface draw (`0..surface_befores.len()`) in a single pass over `instances`, returning `None`
 /// if `Kind::Layer` / `Kind::LayerEnd` scopes are unbalanced or any `before_instance` is out of
@@ -45,24 +49,26 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
 fn compute_surface_scopes(
     instances: &[Instance],
     surface_befores: &[u32],
-) -> Option<Vec<(u64, bool)>> {
+) -> Option<rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES>> {
     if surface_befores.is_empty() {
-        return Some(Vec::new());
+        return Some(rune_core::SmallVec::new());
     }
     let len_u32 = u32::try_from(instances.len()).ok()?;
     if surface_befores.iter().any(|&b| b > len_u32) {
         return None;
     }
-    let mut order: Vec<(u32, usize)> = surface_befores
+    let mut order: rune_core::SmallVec<(u32, usize), INLINE_SURFACE_SCOPES> = surface_befores
         .iter()
         .copied()
         .enumerate()
         .map(|(i, b)| (b, i))
         .collect();
-    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |a, b| a.0 < b.0);
 
-    let mut out = vec![(0u64, true); surface_befores.len()];
-    let mut stack: Vec<(u64, bool)> = Vec::new();
+    let mut out: rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES> =
+        std::iter::repeat_n((0u64, true), surface_befores.len()).collect();
+    let mut stack: rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES> =
+        rune_core::SmallVec::new();
     let mut cursor = 0usize;
 
     for (idx, inst) in instances.iter().enumerate() {
@@ -156,7 +162,33 @@ fn changed_surfaces_in_plain_scopes(instances: &[Instance], changed_befores: &[u
     true
 }
 
+/// Clamps non-finite or `< 1.0` display EDR headroom multipliers to SDR (`1.0`).
+#[inline]
+pub(crate) fn sanitize_edr_headroom(h: f32) -> f32 {
+    if h.is_finite() && h >= 1.0 { h } else { 1.0 }
+}
+
+/// Effective EDR headroom for `format`: sanitized `h` on linear float targets, else `1.0` (SDR).
+#[cfg(feature = "media")]
+#[inline]
+pub(crate) fn edr_headroom_for_target(format: rune_gpu::TextureFormat, srgb_blend: bool, h: f32) -> f32 {
+    if !srgb_blend && matches!(format, rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float) { sanitize_edr_headroom(h) } else { 1.0 }
+}
+
 impl Renderer {
+    /// Sets the active display EDR headroom (`>= 1.0`; non-finite or `< 1.0` clamps to `1.0`).
+    #[inline]
+    pub fn set_edr_headroom(&mut self, headroom: f32) {
+        let clean = sanitize_edr_headroom(headroom);
+        self.uploads.edr_headroom = clean;
+        #[cfg(feature = "media")]
+        if let Some(s) = &mut self.surfaces { s.set_edr_headroom(clean); }
+    }
+
+    /// Configured display EDR headroom multiplier (`>= 1.0`, default `1.0`).
+    #[inline]
+    pub fn edr_headroom(&self) -> f32 { self.uploads.edr_headroom }
+
     /// Trims idle platform copy pools and standby `ByteFrame` ring slots on native-surface caches.
     pub fn trim_unused_surfaces(&mut self) {
         #[cfg(feature = "media")]
@@ -169,6 +201,42 @@ impl Renderer {
             }
         }
     }
+    /// Enables or disables recording visible `(surface_id, frame_id)` draws for the upcoming
+    /// frame, clearing any previously recorded or uncommitted samples.
+    #[inline]
+    pub fn set_collect_sampled_surfaces(&mut self, enabled: bool) {
+        #[cfg(feature = "media")]
+        {
+            self.uploads.collect_sampled_surfaces = enabled;
+            if let Some(s) = &self.surfaces {
+                s.set_collect_sampled_surfaces(enabled);
+            }
+        }
+        #[cfg(not(feature = "media"))]
+        let _ = enabled;
+    }
+
+    /// Replaces `out` with the deduplicated `(surface_id, frame_id)` pairs actually encoded by
+    /// visible `El::native_surface` draws on the most recently submitted frame, in first-drawn
+    /// order across any intermediate surface preparations.
+    ///
+    /// Callers should invoke this only when an encoded-frame hook or active gated observation
+    /// consumer is subscribed.
+    #[inline]
+    pub fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        #[cfg(feature = "media")]
+        if let Some(s) = &self.surfaces {
+            s.collect_sampled_surfaces(out);
+        } else {
+            out.clear();
+        }
+        #[cfg(not(feature = "media"))]
+        out.clear();
+    }
+
     #[inline]
     pub(crate) fn has_active_surfaces(&self) -> bool {
         #[cfg(feature = "media")]
@@ -296,7 +364,7 @@ impl Renderer {
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
-        self.surfaces.as_mut().is_some_and(|s| s.punch_ready())
+        let format = self.format; self.surfaces.as_mut().is_some_and(|s| { s.set_target_format(format); s.punch_ready() })
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
@@ -323,12 +391,20 @@ impl Renderer {
     #[cfg(feature = "media")]
     #[doc(hidden)]
     pub fn prepare_surfaces_generic<S: rune_image::place::SurfaceRevision>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        draws: &[rune_image::place::SurfaceDraw<S>],
-        viewport: (u32, u32),
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
     ) {
+        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.srgb_blend, self.uploads.edr_headroom);
+    }
+
+    /// Prepares native-surface draws targeting `target_format`, `target_srgb_blend`, and `headroom`.
+    #[cfg(feature = "media")]
+    pub(crate) fn prepare_surfaces_for_format_generic<S: rune_image::place::SurfaceRevision>(
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
+        target_format: rune_gpu::TextureFormat, target_srgb_blend: bool, headroom: f32,
+    ) {
+        let headroom = edr_headroom_for_target(target_format, target_srgb_blend, headroom);
         let built = match &self.surfaces_building {
             Some(building) => building.try_finish(device),
             None => None,
@@ -354,8 +430,11 @@ impl Renderer {
                 if let Some(importer) = self.surface_importer.take() {
                     surfaces.adopt_importer(importer.into_any());
                 }
-                surfaces.set_srgb_blend(self.srgb_blend);
+                surfaces.set_srgb_blend(target_srgb_blend);
+                surfaces.set_target_format(target_format);
+                surfaces.set_edr_headroom(headroom);
                 surfaces.set_staging(self.uploads.staging(device, queue));
+                surfaces.set_collect_sampled_surfaces(self.uploads.collect_sampled_surfaces);
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
                     let mut compiled = u64::from(surfaces.add_format(device, self.format));
@@ -376,7 +455,13 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
-            s.set_srgb_blend(self.srgb_blend);
+            s.set_srgb_blend(target_srgb_blend);
+            s.set_target_format(target_format);
+            s.set_edr_headroom(headroom);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if !draws.is_empty() && s.add_format(device, target_format) { self.uploads.surface_format_compiles += 1; }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            if !draws.is_empty() { s.ensure_format(device, target_format); }
             if self.layers.additive.is_some() {
                 s.add_plus_lighter(device, layer_fmt);
             }
@@ -448,7 +533,8 @@ impl Renderer {
                 return SurfaceDamagePlan::Whole;
             }
             let scope_synced = if let Some(s) = &mut self.surfaces {
-                let befores: Vec<u32> = (0..s.len()).map(|i| s.before_instance(i)).collect();
+                let befores: rune_core::SmallVec<u32, INLINE_SURFACE_SCOPES> =
+                    (0..s.len()).map(|i| s.before_instance(i)).collect();
                 let Some(scopes) = compute_surface_scopes(instances, &befores) else {
                     return SurfaceDamagePlan::Whole;
                 };

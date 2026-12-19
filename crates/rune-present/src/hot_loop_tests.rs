@@ -16,11 +16,13 @@ use crate::content::{
     LayerContentKey, RetainedLayerContent, RetainedLayerSpec, glyph_pages_mask,
     hash_and_scan_retained_content, hash_retained_content,
 };
+use crate::engine::PresenterEngine;
 use crate::pose::PaintedCoverage;
 use crate::{
     DamageReason, DeviceGeneration, HitRegion, InlinePresenter, PresentRect, PresenterConfig,
-    ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration, ScenePatch,
-    SceneSnapshot, StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
+    PresenterFeedback, ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration,
+    ScenePatch, SceneSnapshot, SnapshotReason, StructuralOp, SurfaceGeneration, TargetGeneration,
+    TargetId,
 };
 
 fn rect_inst(x: f32, y: f32, w: f32, h: f32) -> Instance {
@@ -45,7 +47,7 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let insts = vec![inst];
     let (content_hash, pages) =
-        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts);
+        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts, &[]);
     RetainedLayerContent {
         key: LayerContentKey(id),
         layer_id: RetainedLayerId(id),
@@ -73,6 +75,10 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash,
     }
 }
@@ -91,19 +97,23 @@ fn hash_and_scan_retained_content_matches_separate_hash_and_glyph_mask() {
     ];
 
     let (combined_hash, combined_mask) =
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances);
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[]);
     assert_eq!(
         combined_hash,
-        hash_retained_content(2.0, bounds, clip, scroll, &instances)
+        hash_retained_content(2.0, bounds, clip, scroll, &instances, &[])
+    );
+    assert_ne!(
+        combined_hash,
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[[1, 3]]).0
     );
     assert_eq!(combined_mask, glyph_pages_mask(&instances));
     assert_eq!(combined_mask, (1 << 0) | (1 << 5) | (1 << 31));
 
     let (empty_hash, empty_mask) =
-        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[]);
+        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[]);
     assert_eq!(
         empty_hash,
-        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[])
+        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[])
     );
     assert_eq!(empty_mask, 0);
 }
@@ -268,8 +278,8 @@ fn cached_base_fingerprint_skips_resplice_only_when_base_and_frame_match() {
         instances.push(base_b);
         overlay.clear();
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(RetainedLayerSpec::new(id).with_translation(Vec2::new(tx, 0.0))),
-            content: Box::new(make_content(id.0, 1, 0, ret)),
+            spec: RetainedLayerSpec::new(id).with_translation(Vec2::new(tx, 0.0)),
+            content: make_content(id.0, 1, 0, ret),
         });
         let frame = bridge.commit_captures(vp, 1.0, t).unwrap();
         bridge.save_base_and_composite(
@@ -373,8 +383,8 @@ fn gpu_draw_pose_invalidates_saved_composited_so_unchanged_commit_recomputes_scr
     instances.push(base_a);
     instances.push(base_b);
     bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: Box::new(RetainedLayerSpec::new(id).with_scroll(scroll_cfg)),
-        content: Box::new(make_pose_content()),
+        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
+        content: make_pose_content(),
     });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     bridge.save_base_and_composite(
@@ -422,8 +432,8 @@ fn gpu_draw_pose_invalidates_saved_composited_so_unchanged_commit_recomputes_scr
     instances.push(base_b);
     overlay.clear();
     bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: Box::new(RetainedLayerSpec::new(id).with_scroll(scroll_cfg)),
-        content: Box::new(make_pose_content()),
+        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
+        content: make_pose_content(),
     });
     let f3 = bridge.commit_captures(vp, 1.0, 0.032).unwrap();
     assert_eq!(f3.frame_id, f2.frame_id);
@@ -462,8 +472,8 @@ fn post_composition_overlay_append_does_not_accumulate_across_unchanged_frames()
         instances.push(base_b);
         overlay.clear();
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(RetainedLayerSpec::new(id)),
-            content: Box::new(make_content(id.0, 1, 0, ret)),
+            spec: RetainedLayerSpec::new(id),
+            content: make_content(id.0, 1, 0, ret),
         });
         let frame = bridge
             .commit_captures(vp, 1.0, frame_idx as f64 * 0.016)
@@ -518,4 +528,204 @@ fn unsorted_composite_shifts_struct_literal_stays_sound() {
     assert_eq!(unsorted.offset_for(10), 17); // 10 + 4 + 3
     assert_eq!(unsorted.surface_offset_for(0, 2), 2);
     assert_eq!(unsorted.surface_offset_for(1, 2), 6);
+}
+
+#[test]
+fn drain_feedback_and_fences_into_splits_fences_reuses_scratch_and_matches_drain_feedback() {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let make_snap = || {
+        let layer_fences: Arc<[ResourceFence]> =
+            Arc::from([ResourceFence(20), ResourceFence(10)]);
+        let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+            .with_resource_fences(Arc::clone(&layer_fences));
+        SceneSnapshot::new(
+            SceneGeneration(1),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+            1,
+            vp,
+            1.0,
+            vec![desc],
+        )
+    };
+
+    let mut engine = PresenterEngine::new(PresenterConfig::default(), vp, 1.0, false);
+    let mut reference = PresenterEngine::new(PresenterConfig::default(), vp, 1.0, false);
+    let mut feedback = Vec::with_capacity(16);
+    let mut fences = Vec::with_capacity(16);
+    feedback.push(PresenterFeedback::SnapshotRequested {
+        reason: SnapshotReason::Explicit,
+    });
+    fences.push(ResourceFence(999));
+    let (fb_ptr, fb_cap) = (feedback.as_ptr(), feedback.capacity());
+    let (fn_ptr, fn_cap) = (fences.as_ptr(), fences.capacity());
+
+    // Idle drain clears stale caller entries without reallocating either buffer.
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert!(feedback.is_empty());
+    assert!(fences.is_empty());
+    assert_eq!((feedback.as_ptr(), feedback.capacity()), (fb_ptr, fb_cap));
+    assert_eq!((fences.as_ptr(), fences.capacity()), (fn_ptr, fn_cap));
+
+    let _ = engine.apply_snapshot(make_snap(), 0.0).unwrap();
+    engine.handle_channel_overflow();
+    engine.shutdown();
+    let _ = reference.apply_snapshot(make_snap(), 0.0).unwrap();
+    reference.handle_channel_overflow();
+    reference.shutdown();
+
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert_eq!(
+        feedback,
+        vec![PresenterFeedback::SnapshotRequested {
+            reason: SnapshotReason::ChannelOverflow { expected_seq: 1 },
+        }]
+    );
+    assert_eq!(fences, vec![ResourceFence(10), ResourceFence(20)]);
+    assert_eq!(feedback.as_ptr(), fb_ptr);
+    assert_eq!(fences.as_ptr(), fn_ptr);
+
+    let mut expected = feedback.clone();
+    expected.push(PresenterFeedback::ResourcesReleased {
+        fences: fences.clone(),
+    });
+    assert_eq!(reference.drain_feedback(), expected);
+
+    // Subsequent idle drain clears both buffers while retaining their warm allocations.
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert!(feedback.is_empty());
+    assert!(fences.is_empty());
+    assert_eq!(feedback.as_ptr(), fb_ptr);
+    assert_eq!(fences.as_ptr(), fn_ptr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threaded_presenter_publish_scratch_delivers_feedback_and_fences_across_turns() {
+    use crate::{ThreadedPacing, ThreadedPresenter};
+
+    let mut scratch: Vec<u32> = Vec::with_capacity(200);
+    scratch.extend(0..150);
+    crate::worker::reset_publish_scratch(&mut scratch);
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.capacity(), 64);
+
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut threaded = ThreadedPresenter::spawn_with(
+        PresenterConfig::default(),
+        vp,
+        1.0,
+        ThreadedPacing::Manual,
+        None,
+    )
+    .expect("spawn manual threaded presenter");
+
+    let layer_fences: Arc<[ResourceFence]> = Arc::from([ResourceFence(7), ResourceFence(3)]);
+    let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+        .with_resource_fences(Arc::clone(&layer_fences));
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![desc],
+    );
+    threaded.submit_snapshot(snap, 0.0).unwrap();
+    assert!(threaded.sync());
+    assert!(threaded.drain_feedback().is_empty());
+
+    threaded
+        .notify_surface_changed(SurfaceGeneration(2))
+        .unwrap();
+    assert!(threaded.sync());
+    assert_eq!(
+        threaded.drain_feedback(),
+        vec![PresenterFeedback::SnapshotRequested {
+            reason: SnapshotReason::SurfaceChanged {
+                surface_gen: SurfaceGeneration(2),
+            },
+        }]
+    );
+
+    threaded.shutdown();
+    assert_eq!(
+        threaded.drain_released_fences(),
+        vec![ResourceFence(3), ResourceFence(7)]
+    );
+    assert!(threaded.drain_feedback().is_empty());
+}
+
+#[test]
+fn stationary_spans_validation_composite_and_hit_order() {
+    use crate::pose::{POSE_MAX_STATIONARY_SPANS, stationary_spans_valid};
+    assert!(stationary_spans_valid(&[[0; 2]; POSE_MAX_STATIONARY_SPANS], 0, 2, 10));
+    assert!(stationary_spans_valid(&[[2, 4], [4, 7], [9, 10], [0, 0]], 3, 2, 10));
+    assert!(!stationary_spans_valid(&[[3, 3], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
+    assert!(!stationary_spans_valid(&[[2, 5], [4, 7], [0, 0], [0, 0]], 2, 2, 10));
+    assert!(!stationary_spans_valid(&[[6, 8], [2, 4], [0, 0], [0, 0]], 2, 2, 10));
+    assert!(!stationary_spans_valid(&[[1, 4], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
+    assert!(!stationary_spans_valid(&[[2, 11], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
+    assert!(!stationary_spans_valid(&[[2, 3], [3, 4], [4, 5], [5, 6]], 5, 2, 10));
+
+    let vp = PresentRect::new(0.0, 0.0, 200.0, 150.0);
+    let insts = vec![rect_inst(0.0, 100.0, 100.0, 20.0), rect_inst(0.0, 10.0, 100.0, 20.0)];
+    let mut content = make_content(1, 0, 0, insts[0]);
+    content.instances = Arc::new(insts);
+    content.base_bounds = vp;
+    content.base_clip = vp;
+    content.stationary_span_count = 1;
+    content.stationary_spans[0] = [1, 2];
+    content.overlay_local_rects = vec![
+        PresentRect::new(0.0, 60.0, 40.0, 10.0),
+        PresentRect::new(0.0, 5.0, 40.0, 10.0),
+    ];
+    content.stationary_targets.count = 1;
+    content.stationary_targets.overlay[0] = [1, 2];
+
+    let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
+    let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+        .with_scroll(crate::types::ScrollConfig::vertical(
+            crate::geom::PopulatedRange::vertical(0.0, 400.0),
+            50.0,
+        ))
+        .with_hit_region(HitRegion::new(
+            TargetId(10),
+            TargetGeneration(1),
+            PresentRect::new(0.0, 60.0, 100.0, 20.0),
+        ))
+        .with_hit_region(
+            HitRegion::new(
+                TargetId(11),
+                TargetGeneration(1),
+                PresentRect::new(0.0, 0.0, 100.0, 20.0),
+            )
+            .with_stationary(true),
+        );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![desc],
+    );
+    let frame = presenter.apply_snapshot(snap, 0.0).unwrap();
+    let contents = [content];
+    let mut out = Vec::new();
+    let mut shifts = CompositeShifts::default();
+    composite_presented_instances(&[], None, &frame, &contents, &mut out, None, &mut shifts);
+    assert_eq!(out[0].rect[1], 50.0, "scrolling instance shifts by -50");
+    assert_eq!(out[1].rect[1], 10.0, "stationary instance skips scroll translation");
+
+    let mut out_ov = Vec::new();
+    splice_presented_overlay_hits(&[], &frame, &contents, &mut out_ov);
+    assert_eq!(out_ov, vec![[0.0, 10.0, 40.0, 20.0], [0.0, 5.0, 40.0, 15.0]]);
+
+    let stat_hit = frame.hit_order.iter().find(|h| h.target == TargetId(11)).expect("stat hit");
+    let scroll_hit = frame.hit_order.iter().find(|h| h.target == TargetId(10)).expect("scroll hit");
+    assert_eq!(stat_hit.clipped_rect.y, 0.0);
+    assert_eq!(scroll_hit.clipped_rect.y, 10.0);
 }

@@ -2,6 +2,17 @@
 //! [`RuntimeCore`] for one measure pass.
 use super::*;
 
+/// Measurement-local anchored scroll target recorded by a single admitted parked virtual-list
+/// probe this pass, consulted read-only by Pass-1 `measure_virtuals` before `apply` inserts
+/// `ScrollState` and `scroll_to_offsets` lands the jump (never mutating live `scrolls`).
+#[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+#[doc(hidden)] pub struct ParkedScrollSeed {
+    #[doc(hidden)] pub scroll_path: Box<str>,
+    #[doc(hidden)] pub list_path: Box<str>,
+    #[doc(hidden)] pub raw_to: f64,
+    #[doc(hidden)] pub top: f64,
+}
+
 /// Measurement capabilities: text/layout caches and virtual geometry only. In particular this
 /// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
 #[doc(hidden)] pub struct Measurement<'a> {
@@ -32,13 +43,15 @@ use super::*;
     #[doc(hidden)] pub safe_area: [f32; 4],
     #[doc(hidden)] pub keyboard_inset: f32,
     #[doc(hidden)] pub keyboard_inset_target: f32,
-    #[doc(hidden)] pub keyboard_inset_read: Rc<std::cell::Cell<bool>>,
+    #[doc(hidden)] pub keyboard_inset_read: bool,
     #[doc(hidden)] pub popup_fallback_open: Rc<std::cell::Cell<bool>>,
     #[doc(hidden)] pub keymap: Rc<input::keymap::KeymapCxCell>,
     #[doc(hidden)] pub edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     #[doc(hidden)] pub shader_statuses: cx::shader_status::ShaderStatusCell,
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
+    #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>,
+    #[doc(hidden)] pub system_screen_reader: Rc<std::cell::Cell<bool>>,
     #[doc(hidden)] pub clock_generation: Rc<std::cell::Cell<u64>>,
     #[doc(hidden)] pub wall_now_ns: Rc<std::cell::Cell<i128>>,
     #[doc(hidden)] pub display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -88,6 +101,7 @@ use super::*;
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub spare_nodes: &'a mut Vec<Node>,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
+    #[doc(hidden)] pub spare_layout: &'a mut Option<LayoutEngine>,
     #[doc(hidden)] pub node_index: &'a mut NodeIndex,
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
@@ -121,6 +135,9 @@ use super::*;
     #[doc(hidden)] pub windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
     #[doc(hidden)] pub kept_lists: Vec<(String, Vec<bool>)>,
+    /// Read-only Pass-1 scroll coverage seed from at most one parked anchored probe this pass.
+    #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub parked_scroll_seed: Option<Box<ParkedScrollSeed>>,
     /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
     #[doc(hidden)] pub splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
@@ -137,6 +154,8 @@ use super::*;
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
     #[doc(hidden)] pub network_status_read: bool,
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
+    #[doc(hidden)] pub blur_allowed_read: bool,
+    #[doc(hidden)] pub system_screen_reader_read: bool,
     #[doc(hidden)] pub clock_generation_read: bool,
     #[doc(hidden)] pub view_wall_wake: Option<i128>,
     #[doc(hidden)] pub app_drag_pointer: Option<[f32; 2]>,
@@ -146,7 +165,7 @@ use super::*;
     /// thread-local empty snapshot with zero heap allocations).
     #[doc(hidden)] pub layout_seen: layout_read::LayoutRects,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
-    #[doc(hidden)] pub released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    #[doc(hidden)] pub released_layouts: &'a mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
     #[doc(hidden)] pub departing_glides: &'a mut crate::runtime::motion::tracks::DepartingGlides,
     #[doc(hidden)] pub panic: &'a mut panic_recovery::PanicRecovery,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
@@ -191,5 +210,86 @@ impl Measurement<'_> {
             memo.clear_dead_built_ids();
         }
         *self.memo = memo;
+    }
+
+    /// Moves the live layout engine out for committing passes, or reuses (clearing and reserving)
+    /// `spare_layout` for non-committing passes so repeated `content_height` / `measure_content`
+    /// probes avoid allocating a fresh `LayoutEngine` on every call.
+    #[inline]
+    pub(super) fn take_or_alloc_layout(&mut self) -> LayoutEngine {
+        if self.committing {
+            return std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        }
+        let cap = self.nodes.len().max(32);
+        match self.spare_layout.take() {
+            Some(mut spare) => {
+                spare.clear();
+                spare.reserve(cap);
+                spare
+            }
+            None => LayoutEngine::with_capacity(cap),
+        }
+    }
+
+    /// Returns a layout engine taken by [`Self::take_or_alloc_layout`] after an aborted retry pass,
+    /// clearing it before stashing in `spare_layout` so no stale styles or slots stay retained.
+    #[inline]
+    pub(super) fn return_layout(&mut self, mut taffy: LayoutEngine) {
+        if self.committing {
+            *self.layout = taffy;
+        } else {
+            taffy.clear();
+            *self.spare_layout = Some(taffy);
+        }
+    }
+}
+
+impl CommitState {
+    /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
+    /// commit pass re-measures.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn discard_measured(
+        &mut self,
+        old_nodes: &mut [Node],
+        spare_nodes: &mut Vec<Node>,
+        scrolls: &mut HashMap<NodeId, ScrollState>,
+        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
+        mut measured: Measured,
+        retained_reason: crate::memo::retained::RetainedFallbackReason,
+    ) {
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
+        measured.nodes.clear();
+        *spare_nodes = measured.nodes;
+        if let Some(mut pending) = measured.memo_flattened {
+            pending.clear();
+            self.memo_reuse.pending_scratch = pending;
+        }
+        measured.memo_reused.clear();
+        self.memo_reuse.reused_scratch = measured.memo_reused;
+        self.memo_reuse.sync_tables_gauge();
+        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+            checkpoint.rollback(
+                &mut self.virtuals,
+                &mut self.recent_virtuals,
+                &mut self.virtual_items,
+                scrolls,
+                touch_scroll,
+                &mut self.resize_proportions,
+                &mut self.virtual_inputs,
+                &mut self.virtual_culled,
+            );
+        }
+        self.recent_virtuals.rollback_probes(&mut self.virtuals);
+        self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        if measured.kind == relayout::CommitKind::Retained {
+            self.retained.note_fallback(retained_reason);
+        }
+        if measured.owns_layout {
+            self.layout = measured.layout;
+        } else {
+            measured.layout.clear();
+            self.spare_layout = Some(measured.layout);
+        }
     }
 }

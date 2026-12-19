@@ -62,6 +62,14 @@ impl<S: 'static> App<S> {
         /// navigation off it visits only text fields and lists (and Option-Tab every control, with
         /// [`Cx::option_tab`](crate::Cx::option_tab)).
         tab_visits_controls(on: bool) => runtime.tab_visits_controls;
+        /// Built-in text drag-and-drop for `text_input` fields across windows: dragging a selection
+        /// out and dropping plain text in. On by default (`true`); override per window with
+        /// [`WindowOptions::text_drag_and_drop`](crate::WindowOptions::text_drag_and_drop). When
+        /// `false`, text fields neither start selection drags nor accept built-in plain-text drops
+        /// and no longer count as drop targets or drag sources, so Rune binds no Wayland
+        /// `wl_data_device` for them (explicit `on_drop_files`, `on_drop_text`, `on_file_drag`,
+        /// and `drag_out` handlers still apply).
+        text_drag_and_drop(on: bool) => runtime.text_drag_and_drop;
         /// Controls CPU-first startup and GPU handover for this app's window ([`crate::CpuFirst`]).
         ///
         /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and
@@ -261,6 +269,18 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
+        /// Controls when multi-pass blur effects (`El::blur`, `El::live_blur`, `El::backdrop_blur`,
+        /// `Transition::blur`, `Transition::blur_replace`, and `ScrollFade::blur`) are emitted
+        /// (defaults to [`BlurPolicy::Always`](crate::BlurPolicy::Always)).
+        ///
+        /// Pass [`BlurPolicy::Auto`](crate::BlurPolicy::Auto) to disable blur automatically on CPU
+        /// rendering, software GPU tiers, WebGL2/GL, and OS Reduce Transparency while keeping
+        /// native hardware GPU backends and WebGPU enabled, or
+        /// [`BlurPolicy::Disabled`](crate::BlurPolicy::Disabled) to turn blur off unconditionally.
+        /// Override per window with
+        /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), and query the
+        /// resolved state inside views via [`Cx::blur_allowed`](crate::Cx::blur_allowed).
+        blur_policy(policy: crate::BlurPolicy) => runtime.blur_policy = policy;
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
         /// non-positive or non-finite values normalize to `0.0`).

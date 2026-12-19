@@ -9,6 +9,8 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::Ordering;
 
+use rune_alloc::SmallBuf;
+
 use super::super::encode::TargetEncodeSync;
 use super::super::fx_ext::{
     LayersCutoutFxExt as _, LayersDropShadowEncodeFxExt as _, LayersMaskFxExt as _,
@@ -27,7 +29,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         depth: u16,
         first: &mut bool,
         timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
-        recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
+        recorded_targets: &mut SmallBuf<(Arc<TargetEncodeSync>, u64), 8>,
     ) {
         let Some(fx) = self.layers.fx.layers_ref() else {
             return;
@@ -405,12 +407,12 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         } else if let Some(mask_idx) = l.mask {
             self.draw_masked_pass(pass, format, blend_mode, t, mask_idx);
             self.frame_draw_counters.add_draws(1);
-        } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-            if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+        } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if let Some(pipeline) = crate::layers::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite())
                 && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
             {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_bind_group(0, crate::layers::filter::composite_bg(t), &[]);
                 pass.set_vertex_buffer(0, quad);
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);
@@ -444,7 +446,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersBlurAtlasEncodeFxExt {
-    fn encode_blur_atlas_depth(&self, p0: &mut rune_gpu::CommandEncoder, p1: u16, p2: &mut bool, p3: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p4: &mut Vec<(Arc<TargetEncodeSync>, u64)>);
+    fn encode_blur_atlas_depth(&self, p0: &mut rune_gpu::CommandEncoder, p1: u16, p2: &mut bool, p3: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p4: &mut SmallBuf<(Arc<TargetEncodeSync>, u64), 8>);
     fn draw_blur_atlas_run(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: usize, p3: Range<u32>, p4: BlurCompositeSource, p5: Option<usize>);
     fn draw_child_target_into_atlas(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: usize, p3: Blend);
 }

@@ -354,7 +354,13 @@ impl Renderer<'_> {
                         let abs_i = *base_idx + i;
                         let (mt, mb) = collapsed(b, self.s, abs_i, *in_item);
                         let top = match b {
-                            _ if abs_i == 0 => 0.0,
+                            _ if abs_i == 0 => {
+                                if *top_level && self.s.lead_heading_margin && matches!(b, Block::Heading(..)) {
+                                    mt
+                                } else {
+                                    0.0
+                                }
+                            }
                             Block::Heading(..) | Block::Rule | Block::Image { .. } => mt.max(*prev_mb),
                             _ if *after_heading => *prev_mb,
                             _ => mt.max(*prev_mb),
@@ -608,5 +614,22 @@ impl Renderer<'_> {
             }
         }
         ret.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::item_key;
+
+    #[test]
+    fn list_item_keys_match_formatted_strings() {
+        for k in 0..=70 {
+            let got = item_key(k);
+            let expected = format!("i{k}");
+            assert_eq!(&*got, expected);
+            assert_eq!(matches!(got, Cow::Borrowed(_)), k < 64);
+        }
     }
 }

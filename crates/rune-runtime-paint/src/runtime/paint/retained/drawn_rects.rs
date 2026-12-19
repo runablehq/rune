@@ -208,14 +208,24 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
         };
         let align_x = drawn_scroll_offset.x - base_scroll_offset.x;
         let align_y = drawn_scroll_offset.y - base_scroll_offset.y;
-        let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
+        let mut entries = self
+            .paint
+            .keep
+            .get_mut()
+            .map_or_else(Vec::new, |k| k.retained.take_drawn_rect_entries());
+        let start = entries.len();
         for &j in &lists.drawn_rect {
             let in_posed = if j == cap.node_index {
                 !skip_root
             } else {
                 j > cap.node_index && self.is_descendant_of(j, cap.node_index)
             };
-            if !in_posed || self.tree.nodes[j].hidden() || self.subtree_exiting(j) {
+            if !in_posed
+                || self.tree.nodes[j].hidden()
+                || self.subtree_exiting(j)
+                || (cap.stationary.count > 0
+                    && self.node_in_stationary_capture(j, cap.node_index, &cap.stationary))
+            {
                 continue;
             }
             let Some(&base_rect) = self.paint.drawn.get(j) else {
@@ -243,12 +253,12 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                 ));
             }
         }
-        if !entries.is_empty() {
-            self.paint.keep.or_insert().retained.push_drawn_rect_group(
-                cap.spec.id,
-                base_scroll_offset,
-                entries,
-            );
+        if entries.len() > start || entries.capacity() > 0 {
+            self.paint
+                .keep
+                .or_insert()
+                .retained
+                .finish_drawn_rect_entries(cap.spec.id, base_scroll_offset, start, entries);
         }
     }
 
@@ -345,6 +355,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                 crate::runtime::PixelHold::Unseen => None,
                 _ => Some(st.drawn.y()),
             });
+            let mut clamped_count = 0usize;
             for j in (viewport_idx + 1)..self.tree.nodes.len() {
                 if !self.is_descendant_of(j, viewport_idx) {
                     break;
@@ -357,10 +368,25 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                     Ok(crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { y_stick }) => {
                         intersect_hi(y_stick, false);
                     }
+                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::Clamped {
+                        y_min,
+                        min_inclusive,
+                        y_max,
+                        max_inclusive,
+                        ..
+                    }) => {
+                        clamped_count += 1;
+                        if clamped_count > crate::present::POSE_MAX_STATIONARY_SPANS {
+                            return Err(());
+                        }
+                        intersect_lo(y_min, min_inclusive);
+                        intersect_hi(y_max, max_inclusive);
+                    }
                     Ok(crate::runtime::scroll::sticky::StickyTopPhase::Pushed { y_push }) => {
                         intersect_lo(y_push, false);
                     }
-                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::Clamped) | Err(()) => {
+                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::ClampedBoundary)
+                    | Err(()) => {
                         return Err(());
                     }
                 }

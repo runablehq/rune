@@ -62,11 +62,14 @@ use lock::{GestureKind, MOMENTUM_GAP, PHASED_IDLE, WHEEL_IDLE, WheelPhase, Wheel
 }
 
 // Chromium 152: ui/events/event.cc (kWheelDelta on Linux), ui/events/x/events_x_utils.cc
-// (XI2 scroll increments), ui/events/cocoa/cocoa_event_utils.h (kScrollbarPixelsPerCocoaTick)
-// and cc/input/scroll_utils.h (kPixelsPerLineStep for browser line units).
+// (XI2 scroll increments), ui/events/cocoa/cocoa_event_utils.h (kScrollbarPixelsPerCocoaTick),
+// and a default 16 px `line-height: normal` (~19-20 CSS px) fallback on web for `DOM_DELTA_LINE`
+// (e.g. Firefox `deltaY = 3` per notch -> ~60 CSS px instead of Chromium's 40 px/line = 120 px).
 #[cfg(any(not(target_os = "windows"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub const LINE_POINTS: f32 = if cfg!(target_os = "linux") {
     120.0
+} else if cfg!(target_arch = "wasm32") {
+    20.0
 } else {
     40.0
 };
@@ -468,7 +471,7 @@ impl RuntimeCore {
             }
         } else if dy != 0.0 {
             if ev.notch {
-                self.wheel_notch(x, y, dy, ev.mods, phased, start)
+                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture))
             } else {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
@@ -633,7 +636,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(Some((id, true)));
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
-            self.scroll.wheel_curve(),
+            self.wheel_curve_for(gesture),
             f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),

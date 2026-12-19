@@ -55,7 +55,7 @@ pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::{mount_canvas, mount_island};
+pub use islands::{IslandHost, JsIslandHandle, JsMountedIsland, mount_canvas, mount_island, mount_rune_island, register_island, register_json_island, register_value_island, unregister_island};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
@@ -218,6 +218,9 @@ enum Wake {
     GpuCheck,
     /// The empty-queue barrier after `Renderer::try_new` resolved (`HandoverEvent::Built`).
     HandoverBuilt,
+    /// The initial empty-queue WebGL2 barrier timed out after active polling (`HandoverEvent::BuildTimeout`),
+    /// tagged with `Gpu::device_key().as_u64()`.
+    HandoverBuiltTimeout(u64),
     /// The hand-over GPU frame's `onSubmittedWorkDone` resolved (`HandoverEvent::GpuDone`).
     HandoverDone(crate::machine::Attempt),
     /// The hand-over `FINISH_LIMIT` timeout fired (`HandoverEvent::Tick`).

@@ -11,9 +11,9 @@ pub(crate) mod serial;
 pub(crate) mod text_input;
 pub(crate) mod touch;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_seat::{self, Capability, WlSeat};
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
@@ -50,7 +50,7 @@ pub(crate) struct SeatState {
     #[cfg(feature = "wayland-full")]
     pub(crate) pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pub(crate) touch: Option<rune_wayland::protocol::wl_touch::WlTouch>,
-    pub(crate) touch_points: HashMap<i32, TouchPoint>,
+    pub(crate) touch_points: FxHashMap<i32, TouchPoint>,
     #[cfg(feature = "wayland-full")]
     pub(crate) text_input: Option<TextInputState>,
     pub(crate) modifiers: ModifiersState,
@@ -67,7 +67,7 @@ impl SeatState {
             #[cfg(feature = "wayland-full")]
             pinch_gesture: None,
             touch: None,
-            touch_points: HashMap::new(),
+            touch_points: FxHashMap::default(),
             #[cfg(feature = "wayland-full")]
             text_input: None,
             modifiers: ModifiersState::empty(),
@@ -100,8 +100,8 @@ pub(crate) fn teardown_seat_keyboard(
     seat: &mut SeatState,
     seat_id: &ObjectId,
     timer_queue: &mut TimerQueue,
-    repeat_timer_seats: &mut HashMap<TimerId, ObjectId>,
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    repeat_timer_seats: &mut FxHashMap<TimerId, ObjectId>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     events_sink: &mut EventSink,
 ) {
     seat.modifiers = ModifiersState::empty();
@@ -125,7 +125,7 @@ pub(crate) fn teardown_seat_keyboard(
 /// pointer and its auxiliary protocol objects.
 pub(crate) fn teardown_seat_pointer(
     seat: &mut SeatState,
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     events_sink: &mut EventSink,
 ) {
     #[cfg(feature = "wayland-full")]
@@ -155,7 +155,7 @@ pub(crate) fn teardown_seat_pointer(
 /// and emits `TouchPhase::Cancelled` for all in-flight touch points on open windows.
 pub(crate) fn teardown_seat_touch(
     seat: &mut SeatState,
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     events_sink: &mut EventSink,
 ) {
     if let Some(touch) = seat.touch.take() {

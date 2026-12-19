@@ -8,10 +8,11 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -268,7 +269,7 @@ impl SamplerDescKey {
 }
 
 struct SamplerHeapState {
-    by_key: HashMap<SamplerDescKey, (u32, u32)>,
+    by_key: FxHashMap<SamplerDescKey, (u32, u32)>,
     free_slots: Vec<u32>,
     next_fresh: u32,
 }
@@ -305,7 +306,7 @@ impl SamplerHeap {
             cpu_start,
             gpu_start,
             state: Mutex::new(SamplerHeapState {
-                by_key: HashMap::new(),
+                by_key: FxHashMap::default(),
                 free_slots: Vec::new(),
                 next_fresh: 0,
             }),
@@ -387,7 +388,7 @@ impl Drop for SamplerIndexBuffer {
 /// `Weak` deduplication cache of shared [`SamplerIndexBuffer`]s.
 #[derive(Default)]
 pub struct SamplerIndexCache {
-    entries: Mutex<HashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
+    entries: Mutex<FxHashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
 }
 
 impl SamplerIndexCache {
@@ -654,26 +655,21 @@ impl DescriptorHeaps {
             return Ok(self.general.at(0, 0));
         }
         let dst = self.general.allocate(count)?;
-        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
-        stage.clear();
-        for &h in src_handles {
-            stage.push(h);
-        }
-        let ones = vec![1u32; src_handles.len()];
         // SAFETY: caller guarantees every handle in `src_handles` is a live CPU-only CBV/SRV/UAV
-        // descriptor; `dst` is an exclusively allocated contiguous slice in `self.general`.
+        // descriptor; `src_handles` is contiguous for `count` single-descriptor ranges (`src_sizes`
+        // is `None` / `NULL`, meaning 1 descriptor per source range per D3D12), and `dst` is an
+        // exclusively allocated contiguous slice of `count` descriptors in `self.general`.
         unsafe {
             device.CopyDescriptors(
                 1,
                 &dst.cpu,
                 Some(&count),
                 count,
-                stage.as_slice().as_ptr(),
-                Some(ones.as_ptr()),
+                src_handles.as_ptr(),
+                None,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
-        stage.clear();
         Ok(dst)
     }
 

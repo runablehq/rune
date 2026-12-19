@@ -25,6 +25,7 @@ impl Host {
             // DX12 surface takes the window's one DirectComposition target
             // (`Dx12SwapchainKind::DxgiFromVisual`), so a replacement can only configure once the
             // old swapchain has let go of it.
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
@@ -282,13 +283,21 @@ impl Host {
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
             Ok((config, renderer))
         };
+        #[cfg(target_os = "macos")]
+        let cpu_first = self.effective_cpu_first();
         let replaced: Result<_, ReattachError> = match mode {
-            crate::gpu::fallback::GpuMode::Hardware => match Gpu::for_surface_setup(
-                features,
-                transparent,
-                make_surface,
-                &setup_surface,
-            ) {
+            crate::gpu::fallback::GpuMode::Hardware => match {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::window::macos::with_intel_deferral(cpu_first, || {
+                        Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                }
+            } {
                 Ok((gpu, surface, (config, renderer))) => {
                     #[cfg(target_os = "windows")]
                     if should_fallback_reattach_to_warp_hwnd(

@@ -1517,6 +1517,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "libc",
+ "rune-alloc",
  "rune-json",
  "rune-motion",
  "rune-time",
@@ -1631,6 +1632,7 @@ dependencies = [
 name = "rune-font"
 version = "0.1.0"
 dependencies = [
+ "rune-alloc",
  "rune-deflate",
  "rune-unicode",
 ]
@@ -1814,6 +1816,7 @@ dependencies = [
  "js-sys",
  "procwatch",
  "rune",
+ "rune-core",
  "rune-deflate",
  "rune-font",
  "rune-headless",
@@ -1821,6 +1824,7 @@ dependencies = [
  "rune-markdown",
  "rune-mermaid",
  "rune-motion",
+ "rune-sha",
  "rune-svg",
  "rune-theme-opencode",
  "rune-unicode",
@@ -1907,6 +1911,7 @@ dependencies = [
  "rune-objc",
  "rune-staging",
  "rune-wgsl",
+ "rune-wgsl-gpu",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -1919,6 +1924,7 @@ dependencies = [
  "js-sys",
  "procwatch",
  "rune",
+ "rune-core",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -1927,6 +1933,7 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 dependencies = [
+ "rune-alloc",
  "serde",
 ]
 
@@ -2055,6 +2062,7 @@ dependencies = [
  "rune-staging",
  "rune-text",
  "rune-wgsl",
+ "rune-wgsl-gpu",
  "rune-win32",
  "web-sys",
 ]
@@ -2065,6 +2073,7 @@ version = "0.0.1"
 dependencies = [
  "bytemuck",
  "procwatch",
+ "rune-alloc",
  "rune-core",
  "rune-gpu",
  "rune-image",
@@ -2210,6 +2219,7 @@ version = "0.0.1"
 name = "rune-staging"
 version = "0.0.1"
 dependencies = [
+ "rune-core",
  "rune-gpu",
 ]
 
@@ -2401,6 +2411,14 @@ version = "0.1.0"
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
+
+[[package]]
+name = "rune-wgsl-gpu"
+version = "0.0.1"
+dependencies = [
+ "rune-gpu",
+ "rune-wgsl",
+]
 
 [[package]]
 name = "rune-win-com"
@@ -2988,6 +3006,14 @@ dependencies = [
 
 [[package]]
 name = "web-hello"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-react-island"
 version = "0.0.1"
 dependencies = [
  "rune",

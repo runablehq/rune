@@ -119,6 +119,21 @@ impl RuntimeCore {
         self.editable_focused_input().is_some()
     }
 
+    /// [`Self::text_focused`], given an already-resolved [`Self::focused_index`] and focus path.
+    #[doc(hidden)] pub fn text_focused_at(&self, focused: Option<usize>, path: &str) -> bool {
+        match focused {
+            Some(i) => !self.is_node_read_only(i)
+                && !self.node_disabled(i)
+                && if !self.subtree_exiting(i) && !self.subtree_unmounted(i) {
+                    self.tree.nodes[i].input.is_some()
+                        || self.commit.virtual_inputs.contains_key(path)
+                } else {
+                    self.input_at(path).is_some()
+                },
+            None => self.commit.virtual_inputs.get(path).is_some_and(|inp| !inp.read_only),
+        }
+    }
+
     /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
     /// else its path's last segment (a field in a virtual row that scrolled out has no node).
     #[doc(hidden)] pub fn focused_key(&self) -> Option<String> {
@@ -430,7 +445,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
     /// an offscreen virtual input).
     #[inline]
-    fn focused_ime_is_secure(&self) -> bool {
+    #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
         self.focused_input()
             .is_some_and(|i| i.edit.is_secure() || i.secure)
             || self
@@ -524,8 +539,8 @@ impl RuntimeCore {
     /// Whether the focused secure field currently contains non-empty text (without revealing it).
     #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn focused_secure_nonempty(&self) -> bool {
-        self.focused_input()
-            .is_some_and(|i| i.edit.is_secure() && !i.edit.text.is_empty())
+        self.focused_ime_is_secure()
+            && self.focused_input().is_some_and(|i| !i.edit.text.is_empty())
     }
 
     /// Editing metadata of the currently focused editable text field (plain or secure), for
@@ -543,7 +558,7 @@ impl RuntimeCore {
         if self.focused_index().is_some_and(|i| !self.can_focus(i)) {
             return None;
         }
-        Some((input.input_mode, input.single_line, input.edit.is_secure()))
+        Some((input.input_mode, input.single_line, input.edit.is_secure() || self.focused_ime_is_secure()))
     }
 
     /// Routes committed soft-keyboard text into the focused secure field as `Key::Text`,

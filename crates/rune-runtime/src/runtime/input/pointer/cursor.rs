@@ -86,7 +86,7 @@ impl RuntimeCore {
         {
             let point = self.pointer_event(top, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[top].path.to_string(),
+                self.tree.nodes[top].path.clone(),
                 point,
             ));
             return;
@@ -108,7 +108,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[i].path.to_string(),
+                self.tree.nodes[i].path.clone(),
                 point,
             ));
         }
@@ -155,7 +155,7 @@ impl RuntimeCore {
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
         let in_vp = self.in_viewport(x, y);
-        if in_vp {
+        if in_vp && was_left {
             self.pointer.set_left(false);
         }
         // Retained hit testing depends on `present_event_time_s()` and presenter frames
@@ -225,7 +225,11 @@ impl RuntimeCore {
             self.step_mouse_long_press_move(x, y);
         }
         let Some(held) = self.pointer.press.held() else {
-            if self.edit.selectable.phase.drag_active() {
+            if self.edit.text_drag.is_engaged() {
+                if drag_move {
+                    self.step_text_drag_move(app, x, y, true);
+                }
+            } else if self.edit.selectable.phase.drag_active() {
                 self.pointer.scroll_drag.clear_pending();
                 self.selection_drag(x, y);
                 self.edge_scroll_moved(x, y);
@@ -248,7 +252,7 @@ impl RuntimeCore {
         }
         if self.edit.text_drag.is_engaged() {
             if drag_move {
-                self.step_text_drag_move(x, y, true);
+                self.step_text_drag_move(app, x, y, true);
             }
             return known_hover_top;
         }
@@ -328,7 +332,7 @@ impl RuntimeCore {
                     self.sync_pressing_observer_bounds(false);
                 }
                 if drag_move
-                    && let Some(path) = self.pointer.press.path().map(str::to_owned)
+                    && let Some(path) = self.pointer.press.path().map(types::NodePath::from)
                 {
                     let (dx, dy) = (x - at.0, y - at.1);
                     let [lx, ly] = [d.start_x + dx, d.start_y + dy];
@@ -379,10 +383,8 @@ impl RuntimeCore {
             }
             self.sync_pressing_observer_bounds(inside);
         }
-        if has_drag
-            && drag_move
-            && let Some(path) = self.pointer.press.path().map(str::to_owned)
-        {
+        if has_drag && drag_move && self.pointer.press.is_held() {
+            let path = self.tree.nodes[i].path.clone();
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag {
@@ -482,7 +484,7 @@ impl RuntimeCore {
     /// waits for the release.
     #[inline]
     #[doc(hidden)] pub fn pointer_captured(&self) -> bool {
-        self.pointer.captured() || self.edit.selectable.phase.drag_active()
+        self.pointer.captured() || self.edit.selectable.phase.drag_active() || self.edit.text_drag.is_engaged()
     }
 
     /// The host's window content top-left in desktop pixels; `None` where it has none.

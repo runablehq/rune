@@ -120,6 +120,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
+    #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
@@ -358,6 +359,34 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
             r.aspect_fit.is_some() || r.above.as_ref().is_some_and(|a| a.fit)
         })
+    }
+
+    /// Declared delegated accessibility text-action bitmask (`El::a11y_text_actions`).
+    #[inline]
+    #[doc(hidden)] pub fn a11y_text_actions(&self) -> crate::a11y::A11yTextActions {
+        self.cold.get().and_then(|c| c.a11y.more.as_deref()).map_or(crate::a11y::A11yTextActions::EMPTY, |m| m.proxy.text_actions)
+    }
+
+    /// Whether this node attaches a per-element `El::on_a11y_text_action` handler.
+    #[inline]
+    #[doc(hidden)] pub fn has_a11y_text_action(&self) -> bool {
+        self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())
+    }
+
+    /// Whether this node is an unbound `text_input` opted into delegated accessibility text actions.
+    #[inline]
+    #[doc(hidden)] pub fn is_delegated_text_provider(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && (self.a11y_text_actions().is_set() || self.has_a11y_text_action())
+    }
+
+    /// Whether this unbound `text_input` delegates at least one editing action (`ReplaceSelectedText`
+    /// or `SetValue`) to `El::on_a11y_text_action`, clearing implicit read-only state.
+    #[inline]
+    #[doc(hidden)] pub fn delegates_a11y_text_edit(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && self.a11y_text_actions().allows_edit()
+            && self.has_a11y_text_action()
     }
 
     /// Whether its text is a secret: marked secure, redacted, or a secure field.

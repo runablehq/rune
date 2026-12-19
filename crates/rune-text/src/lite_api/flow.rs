@@ -141,12 +141,14 @@ impl<'a> Piece<'a> {
         }
     }
     pub fn pills<'s>(&self, pills: &'s [PillChip]) -> Cow<'s, [PillChip]> { Cow::Borrowed(pills) }
+    pub fn pills_into<'s>(&self, pills: &'s [PillChip], _scratch: &'s mut Vec<PillChip>) -> &'s [PillChip] { pills }
     pub fn strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(strikes) }
     pub fn double_underlines<'s>(&self, underlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(underlines) }
     pub fn double_strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(strikes) }
     pub fn overlines<'s>(&self, overlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(overlines) }
     pub fn text_decorations<'s>(&self, decorations: &'s [TextDecoration]) -> Cow<'s, [TextDecoration]> { Cow::Borrowed(decorations) }
     pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> { Cow::Borrowed(span_boxes) }
+    pub fn span_boxes_into<'s>(&self, span_boxes: &'s [SpanBoxRun], _scratch: &'s mut Vec<SpanBoxRun>) -> &'s [SpanBoxRun] { span_boxes }
     pub fn clip(&self, a: usize, b: usize) -> Option<(usize, usize)> {
         let lo = a.max(self.start);
         let hi = b.min(self.end);
@@ -338,7 +340,27 @@ impl<'a> TextFlow<'a> {
     pub fn range_edge_bounds_with_cache(self, _a: usize, _b: usize, _pill_boxes: bool, _cache: Option<&mut Option<Box<RangeBoundsCache>>>) -> Option<RangeEdgeBounds> { None }
     pub fn range_boxes_with_lines(self, _a: usize, _b: usize, _pill_boxes: bool) -> Vec<(BoundingBox, f32, usize)> { Vec::new() }
     pub fn inline_range_boxes(self, _a: usize, _b: usize) -> Vec<BoundingBox> { Vec::new() }
-    pub fn extent(self) -> Option<(f32, f32)> { Some((0.0, self.height())) }
+    /// The horizontal span its lines cover across, from the leftmost line start to the rightmost
+    /// end, or `None` with no lines.
+    pub fn extent(self) -> Option<(f32, f32)> {
+        if let Self::Custom(c) = self {
+            return c.extent();
+        }
+        let (lo, hi) = self
+            .pieces()
+            .flat_map(|p| {
+                let x = p.x;
+                p.line_range().filter_map(move |li| p.layout.get(li)).map(move |l| {
+                    // `lite_api` stores each line's horizontal start in `offset` directly (and
+                    // mirrors it into `inline_min_coord`), matching `emit` and `deco::line_end`.
+                    (x + l.offset(), l.advance())
+                })
+            })
+            .fold((f32::MAX, f32::NEG_INFINITY), |(lo, hi), (start, advance)| {
+                (lo.min(start), hi.max(start + advance))
+            });
+        (lo <= hi).then_some((lo, hi))
+    }
     pub fn line_span(self, _start: usize, _end: usize, _line_px: f32) -> Option<(f32, f32)> { Some((0.0, self.height())) }
     #[doc(hidden)]
     pub fn block_lines(self, _line_px: f32) -> Vec<BlockLine> { Vec::new() }

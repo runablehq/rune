@@ -4,9 +4,12 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::render::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 use super::trim::trim_common_edges;
+#[cfg(any(test, feature = "test-hooks"))]
+use super::trim::{edge_skips, trim_common_edges_with_suffix};
 use super::{
     Area, InlineArea, MANY, MOST_PCT, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES,
     exceeds_most_pct, max_area_px,
@@ -29,12 +32,23 @@ use layers::{
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use layers::middle_union;
 
-#[doc(hidden)] pub type Counts = HashMap<u64, (i32, usize), BuildHasherDefault<Hashed>>;
+/// Per-hash multiset tally across the trimmed `old` and `new` middle slices.
+///
+/// Tracks `seen_old` and `seen_new` independently of `net` because `old` and `new` entries are
+/// inserted interleaved while streaming: a hash present twice in `old` and once in `new` has
+/// `net == 1` with both flags set, keeping `flat_rect::collect_gap_pairs` uniqueness checks `O(1)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)] pub struct CountEntry {
+    pub net: i32,
+    pub seen_old: bool,
+    pub seen_new: bool,
+    pub at: usize,
+}
 
-/// The map's keys are hashes already, mixed once more: FNV's multiply carries only upward, so its
-/// low bits, which pick the bucket, come from the words' low bits alone, and most instances share
-/// those (whole-pixel rects and clips). Unmixed, a scrolled list's thousands of instances fell in
-/// a few long probe chains.
+#[doc(hidden)] pub type Counts = HashMap<u64, CountEntry, BuildHasherDefault<Hashed>>;
+
+/// The map's keys are 4-way Fx hashes already, mixed once more with MurmurHash3's finaliser so
+/// callers passing pre-hashed `u64` keys stay evenly distributed across map buckets.
 #[derive(Default)]
 #[doc(hidden)] pub struct Hashed(u64);
 
@@ -51,11 +65,49 @@ impl Hasher for Hashed {
     }
 }
 
-/// FNV-1a over an instance's 32 words: a few ns, against SipHash's ~100.
+const _: () = assert!(INSTANCE_WORDS == 32);
+
+/// 4-way unrolled Fx-style 64-bit hash over an instance's 32-bit words, zeroing any word whose bit
+/// is set in `skip_mask`. Reads `[u32; INSTANCE_WORDS]` (matching `align_of::<Instance>() == 4`)
+/// and packs adjacent pairs into 16 `u64` lanes across 4 independent accumulators, breaking
+/// FNV-1a's 32-multiply serial dependency chain while keeping every single-bit flip distinct.
+#[inline]
+pub(super) fn hash_words_masked(i: &Instance, skip_mask: u32) -> u64 {
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    let w = bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i);
+    let lane = |pair: usize| -> u64 {
+        let lo_idx = pair * 2;
+        let hi_idx = lo_idx + 1;
+        let lo = if (skip_mask >> lo_idx) & 1 != 0 { 0 } else { w[lo_idx] };
+        let hi = if (skip_mask >> hi_idx) & 1 != 0 { 0 } else { w[hi_idx] };
+        u64::from(lo) | (u64::from(hi) << 32)
+    };
+    let mut h0 = 0x243f_6a88_85a3_08d3u64;
+    let mut h1 = 0x1319_8a2e_0370_7344u64;
+    let mut h2 = 0xa409_3822_299f_31d0u64;
+    let mut h3 = 0x082e_fa98_ec4e_6c89u64;
+    let mut p = 0;
+    while p < INSTANCE_WORDS / 2 {
+        h0 = (h0.rotate_left(5) ^ lane(p)).wrapping_mul(K0);
+        h1 = (h1.rotate_left(5) ^ lane(p + 1)).wrapping_mul(K1);
+        h2 = (h2.rotate_left(5) ^ lane(p + 2)).wrapping_mul(K2);
+        h3 = (h3.rotate_left(5) ^ lane(p + 3)).wrapping_mul(K3);
+        p += 4;
+    }
+    let mut h = (h0 ^ h1.rotate_left(17)).wrapping_mul(K0)
+        ^ (h2.rotate_left(31) ^ h3.rotate_left(47)).wrapping_mul(K1);
+    h = (h ^ (h >> 30)).wrapping_mul(K2);
+    h = (h ^ (h >> 27)).wrapping_mul(K3);
+    h ^ (h >> 31)
+}
+
+/// Fast 4-way unrolled 64-bit hash over all 128 bytes of an instance.
+#[inline]
 #[doc(hidden)] pub fn hash(i: &Instance) -> u64 {
-    bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i)
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3))
+    hash_words_masked(i, 0)
 }
 
 /// Reusable scratch buffers kept by `Damage` and `PresentDamage` across frames.
@@ -76,7 +128,9 @@ impl Hasher for Hashed {
     #[doc(hidden)] pub sym_holes: Vec<[u32; 4]>,
     #[doc(hidden)] pub sym_pairs: Vec<SymPair>,
     #[doc(hidden)] pub small_frames: u8,
+    #[doc(hidden)] pub diff_escalated: bool,
     #[doc(hidden)] pub small_peak: usize,
+    pub(super) clean_spans: UploadCleanSpans,
 }
 
 impl Scratch {
@@ -126,9 +180,9 @@ fn layer_markers_unchanged(
     counts: &Counts,
 ) -> bool {
     old.iter().zip(old_h).all(|(inst, h)| {
-        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].net == 0
     }) && new.iter().zip(new_h).all(|(inst, h)| {
-        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].net == 0
     })
 }
 
@@ -136,14 +190,20 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { *has_layer = true; }
     let h = hash(inst);
     s.old.push(h);
-    let entry = s.counts.entry(h).or_insert((0, idx));
-    if entry.0 < 0 {
+    let entry = s.counts.entry(h).or_insert(CountEntry {
+        net: 0,
+        seen_old: true,
+        seen_new: false,
+        at: idx,
+    });
+    if entry.net < 0 {
         *added -= 1;
         *matched += 1;
-    } else if entry.0 == 0 {
-        entry.1 = idx;
+    } else if entry.net == 0 {
+        entry.at = idx;
     }
-    entry.0 += 1;
+    entry.seen_old = true;
+    entry.net += 1;
 }
 
 /// Zero-allocation variant of `changed_with_occlude` returning inline [`InlineArea`].
@@ -156,6 +216,23 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     skip_prefix: usize,
     most_pct: u32,
 ) -> (InlineArea, bool) {
+    let edges = trim_common_edges(old_full, new_full, skip_prefix);
+    s.clean_spans = UploadCleanSpans::EMPTY;
+    changed_with_edges_inline(old_full, new_full, size, s, allow_suffix_occlude, edges, most_pct)
+}
+
+/// Like [`changed_with_occlude_inline`], reusing precomputed `edges = (start, end)` from
+/// [`trim_common_edges`].
+pub(super) fn changed_with_edges_inline(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    allow_suffix_occlude: bool,
+    edges: (usize, usize),
+    most_pct: u32,
+) -> (InlineArea, bool) {
+    let clean_spans = std::mem::take(&mut s.clean_spans);
     let (area, raw_unchanged, used) = changed_inner_inline(
         old_full,
         new_full,
@@ -163,7 +240,8 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
         s,
         true,
         allow_suffix_occlude,
-        skip_prefix,
+        edges,
+        clean_spans.as_slice(),
         most_pct,
     );
     s.record_usage(used);
@@ -188,6 +266,26 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     changed_with_occlude_inline(old_full, new_full, size, s, true, skip_prefix, MOST_PCT).0.into_area()
 }
 
+/// Test-only entry point exercising edge trimming and the same-length fast path with normalized
+/// certified `clean_spans` (unequal-length slices drop suffix and interior spans).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn changed_with_clean_spans(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    clean_spans: UploadCleanSpans,
+) -> Area {
+    let (skip_prefix, skip_suffix) = edge_skips(&clean_spans, old_full.len(), new_full.len());
+    let edges = trim_common_edges_with_suffix(old_full, new_full, skip_prefix, skip_suffix);
+    s.clean_spans = if old_full.len() == new_full.len() {
+        clean_spans
+    } else {
+        UploadCleanSpans::EMPTY
+    };
+    changed_with_edges_inline(old_full, new_full, size, s, true, edges, MOST_PCT).0.into_area()
+}
+
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -204,7 +302,10 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     s: &mut Scratch,
     most_pct: u32,
 ) -> (InlineArea, bool) {
-    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0, most_pct);
+    let edges = trim_common_edges(old_full, new_full, 0);
+    s.clean_spans = UploadCleanSpans::EMPTY;
+    let (area, raw_unchanged, used) =
+        changed_inner_inline(old_full, new_full, size, s, false, true, edges, &[], most_pct);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -242,7 +343,16 @@ fn narrow_with_suffix_inline(
     if end == 0 || rects.is_empty() {
         return InlineArea::Rects(rects);
     }
-    super::occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
+    let dirty_bbox = rects.iter().copied().reduce(join);
+    super::occlude::collect_suffix_occluders_in(
+        old_full,
+        new_full,
+        start,
+        end,
+        size,
+        dirty_bbox,
+        &mut s.suffix_occluders,
+    );
     if s.suffix_occluders.is_empty() {
         return InlineArea::Rects(rects);
     }
@@ -264,16 +374,19 @@ fn changed_inner_inline(
     s: &mut Scratch,
     allow_fast: bool,
     allow_suffix_occlude: bool,
-    skip_prefix: usize,
+    edges: (usize, usize),
+    clean_spans: &[UploadCleanSpan],
     most_pct: u32,
 ) -> (InlineArea, bool, usize) {
-    let (start, end) = trim_common_edges(old_full, new_full, skip_prefix);
+    s.diff_escalated = false;
+    let (start, end) = edges;
+    debug_assert!(start <= old_full.len().min(new_full.len()) && end <= old_full.len().min(new_full.len()) - start);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
         return (InlineArea::Rects(RectList::new()), true, 0);
     }
     if allow_fast && old.len() == new.len() {
-        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct) {
+        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct, clean_spans) {
             FastDiffOutcome::Done(area, used) => {
                 return match area {
                     InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
@@ -312,17 +425,19 @@ fn changed_inner_inline(
         if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
         let h = hash(inst);
         if let Some(entry) = s.counts.get_mut(&h) {
-            if entry.0 > 0 {
+            if entry.net > 0 {
                 matched += 1;
-                entry.0 -= 1;
+                entry.seen_new = true;
+                entry.net -= 1;
             } else {
                 added += 1;
                 if added > max_added {
                     let used = s.counts.len().max(s.old.len()).max(s.new.len());
                     return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
                 }
-                if entry.0 == 0 { entry.1 = old.len() + i; }
-                entry.0 -= 1;
+                if entry.net == 0 { entry.at = old.len() + i; }
+                entry.seen_new = true;
+                entry.net -= 1;
             }
         } else {
             added += 1;
@@ -330,7 +445,12 @@ fn changed_inner_inline(
                 let used = s.counts.len().max(s.old.len()).max(s.new.len());
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
             }
-            s.counts.insert(h, (-1, old.len() + i));
+            s.counts.insert(h, CountEntry {
+                net: -1,
+                seen_old: false,
+                seen_new: true,
+                at: old.len() + i,
+            });
         }
         s.new.push(h);
     }
@@ -350,7 +470,7 @@ fn changed_inner_inline(
         let mut j = 0;
         let (mut old_gap, mut new_gap) = (0usize, 0usize);
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 != 0 { continue; }
+            if counts[&h].net != 0 { continue; }
             if j < s.new.len() && s.new[j] == h {
                 if old_gap < i
                     && new_gap < j
@@ -366,7 +486,7 @@ fn changed_inner_inline(
                 new_gap = j;
                 continue;
             }
-            while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
+            while j < s.new.len() && counts[&s.new[j]].net != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
             }
@@ -383,7 +503,7 @@ fn changed_inner_inline(
             old_gap = i + 1;
             new_gap = j;
         }
-        if s.new[j..].iter().any(|h| counts[h].0 == 0) {
+        if s.new[j..].iter().any(|h| counts[h].net == 0) {
             return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
         }
         if old_gap < s.old.len()
@@ -402,11 +522,11 @@ fn changed_inner_inline(
         let mut j = 0;
         let (mut old_gap, mut new_gap) = (0usize, 0usize);
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 != 0 {
+            if counts[&h].net != 0 {
                 step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
                 continue;
             }
-            while j < s.new.len() && counts[&s.new[j]].0 != 0 {
+            while j < s.new.len() && counts[&s.new[j]].net != 0 {
                 step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
                 j += 1;
             }
@@ -438,7 +558,7 @@ fn changed_inner_inline(
             new_gap = j;
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
-            if counts[&h].0 == 0 {
+            if counts[&h].net == 0 {
                 let used = hash_used.max(s.each.len());
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, used);
             }
@@ -446,8 +566,8 @@ fn changed_inner_inline(
         }
         if old_base != new_base
             || (s.old_layers != s.new_layers
-                && s.old_layers.iter().all(|h| counts[h].0 == 0)
-                && s.new_layers.iter().all(|h| counts[h].0 == 0))
+                && s.old_layers.iter().all(|h| counts[h].net == 0)
+                && s.new_layers.iter().all(|h| counts[h].net == 0))
         {
             return (InlineArea::All, false, hash_used.max(s.each.len()));
         }
@@ -477,8 +597,8 @@ fn changed_inner_inline(
     }
     // In reading order, so neighbours gather before rectangles run out.
     if s.sym_pairs.is_empty() {
-        s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
-            let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
+        s.each.extend(counts.values().filter(|e| e.net != 0).filter_map(|e| {
+            let inst = if e.at < old.len() { &old[e.at] } else { &new[e.at - old.len()] };
             if inst.kind() == Some(Kind::Layer) { return None; }
             bounds(inst, size)
         }));
@@ -487,7 +607,7 @@ fn changed_inner_inline(
         // collisions or unmatched excess occurrences still emit full bounds.
         let paired = &s.sym_pairs;
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 <= 0 || paired.iter().any(|p| p.old_idx == i) {
+            if counts[&h].net <= 0 || paired.iter().any(|p| p.old_idx == i) {
                 continue;
             }
             if old[i].kind() != Some(Kind::Layer)
@@ -497,7 +617,7 @@ fn changed_inner_inline(
             }
         }
         for (j, &h) in s.new.iter().enumerate() {
-            if counts[&h].0 >= 0 || paired.iter().any(|p| p.new_idx == j) {
+            if counts[&h].net >= 0 || paired.iter().any(|p| p.new_idx == j) {
                 continue;
             }
             if new[j].kind() != Some(Kind::Layer)

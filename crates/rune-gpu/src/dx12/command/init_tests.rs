@@ -158,7 +158,7 @@ fn partial_upload_and_load_pass_zero_dirty_recycled_atlas() {
     )
     .expect("copy icon sub-rect");
     assert!(lazy.has_uninit(), "unsubmitted lazy clear must stay local");
-    assert_eq!(enc.local_lazy_init.len(), 1);
+    assert_eq!(enc.scratch().local_lazy_init.len(), 1);
     {
         let _rp = enc
             .begin_render_pass(&Dx12RenderPassDescriptor {
@@ -894,13 +894,13 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
     e.queue_texture_view(&all_v, dw);
     e.queue_texture_view(&st_v, srv);
-    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_p, dw, srv)]);
+    assert_eq!(e.scratch().pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_p, dw, srv)]);
     queue.submit([e.finish().expect("finish")]).expect("submit");
     assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (dw, srv));
     let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
     e.queue_texture_view(&all_v, dw);
     e.queue_texture_view(&dp_v, srv);
-    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_d, dw, srv)]);
+    assert_eq!(e.scratch().pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_d, dw, srv)]);
     queue.submit([e.finish().expect("finish")]).expect("submit");
     assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (srv, dw));
     let s8_s = mk_tex(8, 8, 1, 1, 1, Tf::Stencil8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
@@ -943,7 +943,7 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
         }).is_err());
     }
     let cmd = enc.finish().expect("finish");
-    assert!(cmd.list.is_none() && cmd.lazy_init_ops.is_empty());
+    assert!(cmd.list.is_none() && cmd.scratch.lazy_init_ops.is_empty());
     queue.submit([cmd]).expect("submit");
     assert!(rt.lazy_init.as_ref().expect("rt lazy").has_uninit());
     assert!(msaa.lazy_init.as_ref().expect("msaa lazy").has_uninit());
@@ -982,7 +982,9 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
             .expect("flush").expect("batch");
         queue.write_buffer(&dst, 8, &[0xBBu8; 8]).expect("b");
     }
-    assert_eq!(queue.sync.upload_ring.staged_buffer_destinations().len(), 3);
+    let mut staged_count = 0usize;
+    queue.sync.upload_ring.try_for_each_staged_buffer_destination(|_| { staged_count += 1; Ok::<(), ()>(()) }).unwrap();
+    assert_eq!(staged_count, 3);
     assert!(tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
     assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
     queue.sync.upload_ring.retire_up_to(u64::MAX);
@@ -995,5 +997,5 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     assert_eq!((&out[0..8], &out[8..12], &out[12..16]), (&[0xAAu8; 8][..], &[0xBBu8; 4][..], &[0xCCu8; 4][..]));
     assert!(readback_buffer(&device, &tex_rb, LEN).iter().all(|&b| b == 0x5A));
     assert!(!tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
-    assert!(queue.sync.upload_ring.staged_buffer_destinations().is_empty());
+    assert!(queue.sync.upload_ring.try_for_each_staged_buffer_destination(|_| Err(())).is_ok());
 }

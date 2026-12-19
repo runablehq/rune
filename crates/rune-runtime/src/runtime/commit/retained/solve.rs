@@ -204,32 +204,99 @@ impl Measurement<'_> {
         }
         self.stats.layout_nodes = total_computed;
 
-        self.node_index.rebuild(nodes.len());
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let id = if n.id != NodeId(0) {
-                debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(n.id));
-                n.id
-            } else {
-                self.node_id(&n.path)
-            };
-            n.id = id;
-            self.node_index.insert(id, i);
-        }
-        for span in reused {
-            for k in 0..span.len {
-                let old = &self.nodes[span.old_start + k];
-                let n = &mut nodes[span.new_start + k];
-                n.local = old.local;
-                n.target = old.target;
-                n.copy_inset_from(old);
-            }
+        self.sync_node_index_after_splice(nodes, plans, reused);
+        #[cfg(debug_assertions)]
+        for plan in plans {
+            let old = &self.nodes[plan.old_idx];
+            let cur = &nodes[plan.new_idx];
+            debug_assert_eq!(
+                [cur.local.x.to_bits(), cur.local.y.to_bits(), cur.local.w.to_bits(), cur.local.h.to_bits()],
+                [old.local.x.to_bits(), old.local.y.to_bits(), old.local.w.to_bits(), old.local.h.to_bits()],
+                "spliced container local must remain preserved",
+            );
+            debug_assert_eq!(
+                cur.target.map(f32::to_bits),
+                old.target.map(f32::to_bits),
+                "spliced container target must remain preserved",
+            );
+            debug_assert!(
+                cur.same_inset_bits(old),
+                "spliced container inset must remain preserved",
+            );
         }
         for plan in plans {
             place_spliced_subtree(taffy, nodes, self.tables, plan.new_idx, plan.new_subtree_end);
         }
+        let mut bumped_reused_epoch = false;
+        let mut plan_span_idx = 0usize;
         for plan in plans {
             for i in (plan.new_idx + 1)..plan.new_subtree_end {
-                layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, false, false, scale);
+                if nodes[i].deferred_offscreen() {
+                    continue;
+                }
+                while plan_span_idx < reused.len()
+                    && reused[plan_span_idx].new_start + reused[plan_span_idx].len <= i
+                {
+                    plan_span_idx += 1;
+                }
+                let reused_span = reused
+                    .get(plan_span_idx)
+                    .filter(|s| i >= s.new_start && i < s.new_start + s.len);
+                let mut is_reused = false;
+                let mut reflow_relaid = false;
+                if let Some(span) = reused_span
+                    && let Some(old) = self.nodes.get(span.old_start + (i - span.new_start))
+                {
+                    let Some(spec) = nodes[i].text_spec() else {
+                        continue;
+                    };
+                    is_reused = true;
+                    let reflow = self
+                        .reflow_widths
+                        .filter(|m| !m.is_empty())
+                        .and_then(|m| m.get(&old.id).copied());
+                    reflow_relaid = reflow.is_some();
+                    let ins = self.tables.node_inset(&nodes[i]);
+                    let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
+                    let epoch_stale = nodes[i].text_epoch() != text.text_epoch();
+                    let keep = if spec.cold.live.is_some() {
+                        text_layout::can_keep_live_text_layout(
+                            &nodes[i], spec, old, self.tables, w, epoch_stale, reflow,
+                        )
+                    } else {
+                        span.same_path
+                            && text_layout::can_keep_reused_text_layout(
+                                &nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow,
+                            )
+                    };
+                    if keep {
+                        let has_inline = text_layout::needs_inline_placement(spec);
+                        if has_inline {
+                            inline::place_inline_children_with_glides(
+                                taffy,
+                                text,
+                                nodes,
+                                self.tables,
+                                i,
+                                scale,
+                                self.departing_glides,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                let bumped = layout_spliced_node_text(
+                    taffy,
+                    text,
+                    nodes,
+                    self.tables,
+                    self.departing_glides,
+                    i,
+                    is_reused,
+                    reflow_relaid,
+                    scale,
+                );
+                bumped_reused_epoch |= is_reused && bumped;
             }
         }
         let mut span_idx = 0usize;
@@ -262,7 +329,7 @@ impl Measurement<'_> {
                 }
                 continue;
             }
-            layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow.is_some(), scale);
+            bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow.is_some(), scale);
         }
         if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
             for (&id, r) in rw {
@@ -271,14 +338,123 @@ impl Measurement<'_> {
                     && !plans.iter().any(|p| i > p.new_idx && i < p.new_subtree_end)
                     && !scan.relayout_text.contains(&i)
                 {
-                    layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, true, true, scale);
+                    bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, true, true, scale);
                 }
             }
         }
         if text.text_epoch() != text_epoch {
+            self.node_index.rebuild(0);
             return false;
         }
+        self.node_index.set_last_solve_meta(total_computed, bumped_reused_epoch);
         true
+    }
+
+    /// Synchronizes `self.node_index` after a retained splice without rebuilding the entire table
+    /// on the common path:
+    /// 1. Reuses the existing index untouched when lengths and all `NodeId`s match in place.
+    /// 2. Otherwise, when synchronized and the direct-mapped `slots` table still fits, removes
+    ///    every replaced old plan interior first (so an id re-emitted in the same or a later plan
+    ///    is never deleted after insertion), then updates only spliced interiors and exterior runs
+    ///    whose indices shifted (`new_subtree_end != subtree_end`).
+    /// 3. Falls back to a full `rebuild` when unsynchronized or crossing a capacity band.
+    fn sync_node_index_after_splice(
+        &mut self,
+        nodes: &mut [Node],
+        plans: &[SplicePlan],
+        reused: &[memo_reuse::ReusedSpan],
+    ) {
+        fn intern_id(
+            path: &str,
+            path_ids: &mut HashMap<types::NodePath, NodeId>,
+            next_id: &mut u64,
+        ) -> NodeId {
+            if let Some(&id) = path_ids.get(path) {
+                return id;
+            }
+            let id = NodeId(*next_id);
+            *next_id += 1;
+            path_ids.insert(types::NodePath::from(path), id);
+            id
+        }
+
+        fn resolve_id(
+            n: &mut Node,
+            path_ids: &mut HashMap<types::NodePath, NodeId>,
+            next_id: &mut u64,
+        ) -> NodeId {
+            if n.id != NodeId(0) {
+                debug_assert_eq!(path_ids.get(n.path.as_str()).copied(), Some(n.id));
+                n.id
+            } else {
+                let id = intern_id(n.path.as_str(), path_ids, next_id);
+                n.id = id;
+                id
+            }
+        }
+
+        let (node_index, old_nodes, path_ids, next_id) =
+            (&mut *self.node_index, &*self.nodes, &mut *self.path_ids, &mut *self.next_id);
+        if node_index.reuse_if_same_ids(old_nodes, nodes, reused, |path| {
+            intern_id(path, path_ids, next_id)
+        }) {
+            return;
+        }
+        if node_index.is_synced_len(old_nodes.len())
+            && node_index.fits_len(nodes.len())
+            && plans.first().is_some_and(|p| p.old_idx == p.new_idx)
+        {
+            for plan in plans {
+                for old in &old_nodes[(plan.old_idx + 1)..plan.subtree_end] {
+                    node_index.remove(&old.id);
+                }
+            }
+            let mut cur_new = plans[0].new_idx;
+            let mut shifted = false;
+            for plan in plans {
+                if shifted {
+                    for (offset, n) in nodes[cur_new..plan.new_idx].iter_mut().enumerate() {
+                        let id = resolve_id(n, path_ids, next_id);
+                        node_index.insert(id, cur_new + offset);
+                    }
+                    let id = resolve_id(&mut nodes[plan.new_idx], path_ids, next_id);
+                    node_index.insert(id, plan.new_idx);
+                } else {
+                    debug_assert_eq!(plan.new_idx, plan.old_idx);
+                    debug_assert_eq!(nodes[plan.new_idx].id, old_nodes[plan.old_idx].id);
+                }
+                let body_start = plan.new_idx + 1;
+                for (offset, n) in nodes[body_start..plan.new_subtree_end].iter_mut().enumerate() {
+                    let id = resolve_id(n, path_ids, next_id);
+                    node_index.insert(id, body_start + offset);
+                }
+                cur_new = plan.new_subtree_end;
+                shifted = plan.new_subtree_end != plan.subtree_end;
+            }
+            if shifted {
+                for (offset, n) in nodes[cur_new..].iter_mut().enumerate() {
+                    let id = resolve_id(n, path_ids, next_id);
+                    node_index.insert(id, cur_new + offset);
+                }
+            }
+            #[cfg(debug_assertions)]
+            {
+                for (i, n) in nodes.iter().enumerate() {
+                    debug_assert!(
+                        n.id != NodeId(0) && node_index.get(&n.id).copied() == Some(i),
+                        "incremental node_index mismatch at node {i} (id={:?})",
+                        n.id,
+                    );
+                }
+                debug_assert_eq!(node_index.len(), nodes.len(), "incremental node_index len mismatch");
+            }
+            return;
+        }
+        node_index.rebuild(nodes.len());
+        for (i, n) in nodes.iter_mut().enumerate() {
+            let id = resolve_id(n, path_ids, next_id);
+            node_index.insert(id, i);
+        }
     }
 }
 
@@ -316,7 +492,8 @@ fn place_spliced_subtree(
 }
 
 /// Lays out text and inline children for one node on the subtree-layout splice path, matching
-/// `relayout::solve`.
+/// `relayout::solve`. Returns `true` when this node's (or an inline descendant's) paint epoch was
+/// bumped.
 #[allow(clippy::too_many_arguments)]
 fn layout_spliced_node_text(
     taffy: &mut LayoutEngine,
@@ -328,13 +505,21 @@ fn layout_spliced_node_text(
     is_reused: bool,
     reflow_relaid: bool,
     scale: f32,
-) {
+) -> bool {
     let Some(spec) = nodes[i].text_spec() else {
-        return;
+        return false;
     };
     let ins = tables.node_inset(&nodes[i]);
     let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
     let prev_text_epoch = nodes[i].text_epoch();
+    let had_waiting = matches!(
+        nodes[i].text_layout(),
+        Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()
+    );
+    let prev_para_id = match nodes[i].text_layout() {
+        Some(crate::text::TextLayout::Paragraphs(p)) if !p.waiting() => Some(p.id()),
+        _ => None,
+    };
     let mut epoch_bumped = false;
     let has_inline = text_layout::needs_inline_placement(spec);
     let is_live = spec.cold.live.is_some();
@@ -348,7 +533,7 @@ fn layout_spliced_node_text(
                     inline::bump_inline_descendant_epochs(nodes, i);
                 }
             }
-            return;
+            return true;
         }
         if is_reused {
             nodes[i].epoch = crate::runtime::paint::state::next_epoch();
@@ -359,15 +544,96 @@ fn layout_spliced_node_text(
         text_layout::release_non_paragraph_layout(&mut nodes[i]);
     }
     relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
-    if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
+    let para_id_changed = (is_reused || prev_para_id.is_some())
+        && matches!(
+            nodes[i].text_layout(),
+            Some(crate::text::TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id
+        );
+    if !epoch_bumped
+        && (reflow_relaid
+            || had_waiting
+            || para_id_changed
+            || nodes[i].text_epoch() != prev_text_epoch)
+    {
         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
+        epoch_bumped = true;
     }
     if has_inline {
         inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
         if reflow_relaid {
             inline::bump_inline_descendant_epochs(nodes, i);
+            epoch_bumped = true;
         }
     }
+    epoch_bumped
+}
+
+/// Returns whether any deferred strictly-exterior `above` (target or boundary) or `span_y_of`
+/// node references a key present in any dirty plan's old or new interior, requiring full root
+/// layout placement instead of subtree-only solving.
+#[doc(hidden)] pub fn external_deps_touch_plans<'a>(
+    external_dep_nodes: &[usize],
+    old_nodes: &[Node],
+    nodes: &'a [Node],
+    plans: &[SplicePlan],
+) -> bool {
+    let mut small: [&'a str; 8] = [""; 8];
+    let mut small_len = 0usize;
+    let mut large: Option<HashSet<&'a str>> = None;
+    let mut push_key = |k: &'a str| {
+        if let Some(set) = large.as_mut() {
+            set.insert(k);
+        } else if !small[..small_len].iter().any(|&s| s == k) {
+            if small_len < small.len() {
+                small[small_len] = k;
+                small_len += 1;
+            } else {
+                let mut set =
+                    HashSet::with_capacity_and_hasher(small.len() * 2, Default::default());
+                for &prev in &small {
+                    set.insert(prev);
+                }
+                set.insert(k);
+                large = Some(set);
+            }
+        }
+    };
+    for &ni in external_dep_nodes {
+        let Some(rare) = nodes[ni].cold.get().and_then(|c| c.rare.get()) else {
+            continue;
+        };
+        if let Some(a) = rare.above.as_ref() {
+            if a.rect.is_none() && !a.key.is_empty() {
+                push_key(a.key.as_str());
+            }
+            if let Some(b) = rare.above_boundary.as_deref()
+                && !b.is_empty()
+            {
+                push_key(b);
+            }
+        }
+        if let Some(s) = rare.span_y_of.as_deref()
+            && !s.is_empty()
+        {
+            push_key(s);
+        }
+    }
+    if small_len == 0 && large.is_none() {
+        return false;
+    }
+    let matches = |n: &Node| -> bool {
+        let Some(k) = n.key.as_deref() else {
+            return false;
+        };
+        match &large {
+            Some(set) => set.contains(k),
+            None => small[..small_len].iter().any(|&s| s == k),
+        }
+    };
+    plans.iter().any(|plan| {
+        old_nodes[(plan.old_idx + 1)..plan.subtree_end].iter().any(matches)
+            || nodes[(plan.new_idx + 1)..plan.new_subtree_end].iter().any(matches)
+    })
 }
 
 /// Tracks tree-wide layout blockers and untouched text nodes discovered while moving unchanged
@@ -376,6 +642,9 @@ fn layout_spliced_node_text(
     text_epoch: u64,
     scale_bits: u32,
     #[doc(hidden)] pub has_external_dep: bool,
+    /// New indices of strictly exterior nodes carrying `above` or `span_y_of`, checked against
+    /// dirty plan interiors after flattening so unrelated exterior anchors keep subtree layout.
+    #[doc(hidden)] pub external_dep_nodes: Vec<usize>,
     #[doc(hidden)] pub relayout_text: Vec<usize>,
 }
 
@@ -385,38 +654,58 @@ impl UntouchedScan {
             text_epoch,
             scale_bits,
             has_external_dep: false,
+            external_dep_nodes: Vec::new(),
             relayout_text: Vec::new(),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)] pub fn record(&mut self, n: &Node, new_idx: usize) {
-        if node_has_external_layout_dep(n) {
-            self.has_external_dep = true;
+        if self.has_external_dep {
+            return;
+        }
+        let Some(extra) = n.cold.extra() else {
+            return;
+        };
+        let cold = extra.cold.get();
+        let rare = cold.and_then(|c| c.rare.get());
+        if let Some(r) = rare {
+            if r.aspect_fit.is_some() {
+                self.has_external_dep = true;
+                return;
+            }
+            if r.above.is_some() || r.span_y_of.is_some() {
+                self.external_dep_nodes.push(new_idx);
+            }
         }
         if n.deferred_offscreen() {
             return;
         }
-        if let Some(spec) = n.text_spec() {
-            if n.text_epoch() != self.text_epoch {
-                self.has_external_dep = true;
-            } else {
-                let can_keep = if spec.cold.live.is_some() {
-                    n.text_layout().is_some()
-                } else {
-                    n.text_layout().is_some()
-                        // Inputs defer to `can_keep_reused_text_layout` in `try_solve_retained_subtrees`
-                        // once `tables`, box width, and `reflow_widths` are available.
-                        && n.input.is_none()
-                        && !spec.redacted
-                        && !n.is_secure()
-                        && spec.cold.advance_in.is_none()
-                        && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)
-                };
-                if !can_keep {
-                    self.relayout_text.push(new_idx);
-                }
-            }
+        let Some(nt) = extra.text.as_ref() else {
+            return;
+        };
+        if nt.epoch != self.text_epoch {
+            self.has_external_dep = true;
+            return;
+        }
+        if nt.layout.is_none() {
+            self.relayout_text.push(new_idx);
+            return;
+        }
+        let spec = &*nt.spec;
+        let text_rare = spec.cold.get().and_then(|c| c.rare.get());
+        if text_rare.is_some_and(|r| r.live.is_some()) {
+            return;
+        }
+        // Inputs defer to `can_keep_reused_text_layout` in `try_solve_retained_subtrees`
+        // once `tables`, box width, and `reflow_widths` are available.
+        let can_keep = rare.is_none_or(|r| r.input.is_none())
+            && !spec.redacted
+            && cold.is_none_or(|c| !c.a11y.secure)
+            && text_rare.is_none_or(|r| r.advance_in.is_none())
+            && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits);
+        if !can_keep {
+            self.relayout_text.push(new_idx);
         }
     }
 }

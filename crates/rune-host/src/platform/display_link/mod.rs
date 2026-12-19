@@ -119,6 +119,21 @@ fn clear_failure() {
     crate::sync::lock_unpoisoned(&LAST_FAILURE).map(|(status, _)| status)
 }
 
+/// Whether `window`'s current screen reports a fixed refresh interval (`minimumRefreshInterval ==
+/// maximumRefreshInterval`, macOS 12+); unknown or variable-refresh screens return `false`.
+fn screen_is_fixed_refresh(window: &Window) -> bool {
+    let Some(screen) = super::macos::ns_window(window).and_then(|win| win.screen()) else {
+        return false;
+    };
+    let (Some(min), Some(max)) = (
+        screen.minimum_refresh_interval(),
+        screen.maximum_refresh_interval(),
+    ) else {
+        return false;
+    };
+    min.is_finite() && max.is_finite() && min > 0.0 && (min - max).abs() <= 1e-9
+}
+
 /// How a surface's frames are paced, from its display link (or the lack of one).
 #[doc(hidden)] pub fn pacing(
     link: Option<&DisplayLink>,
@@ -403,6 +418,7 @@ impl DisplayLink {
             return;
         }
         self.screen_max_hz = screen_max_refresh_hz(window);
+        self.core.set_fixed_refresh(screen_is_fixed_refresh(window));
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
         let previous_display = self.display;
@@ -493,6 +509,19 @@ impl DisplayLink {
 
     #[doc(hidden)] pub fn note_precise_scroll(&mut self, at: Instant, active: bool) {
         self.core.note_precise_scroll(at, active);
+    }
+
+    #[doc(hidden)] pub fn note_unphased_precise_scroll(&mut self, at: Instant) {
+        self.sync_period();
+        self.core.note_unphased_precise_scroll(at);
+    }
+
+    #[doc(hidden)] pub fn clear_unphased_precise_scroll(&mut self) {
+        self.core.clear_unphased_precise_scroll();
+    }
+
+    #[doc(hidden)] pub fn unphased_scroll_hold_deadline(&self, now: Instant) -> Option<Instant> {
+        self.core.unphased_scroll_hold_deadline(now)
     }
 
     #[doc(hidden)] pub fn presented(&mut self, at: Instant) {

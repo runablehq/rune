@@ -74,15 +74,11 @@ fn armed_layer() -> ArmedPoseLayer {
         retained_len: 1,
         total_instances: 2,
         base_scroll_offset: Vec2::ZERO,
-        painted_coverage: PaintedCoverage::proven(
-            PopulatedRange { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 60.0 },
-            PresentRect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 },
-            false,
-            0,
-            false,
-        ),
+        painted_coverage: PaintedCoverage::proven(PopulatedRange { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 60.0 }, PresentRect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }, false, 0, false),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 1,
         binding_epoch: 1,
         last_frame_id: FrameId(1),
@@ -136,7 +132,7 @@ fn make_frame(id: u64, t_s: f64, tx: f32, moving: bool) -> PresentedFrame {
             target_generation: TargetGeneration(1),
             layer_generation: TargetGeneration(1),
             local_idx: 0,
-            hit_test_invisible: false,
+            hit_test_invisible: false, stationary: false,
         }],
         damage: Vec::new(),
         prefetch_hints: Vec::new(),
@@ -984,4 +980,47 @@ fn mixed_drain_preserves_latched_input_post_latch_arrival_and_pending_metadata()
     assert_eq!(frames[5].outcome(), FrameOutcome::Drawn);
     assert_eq!(frames[5].input_to_frame(), Some(Duration::from_millis(12)));
     assert_eq!(*obs_seqs.borrow(), vec![2, 3, 4]);
+}
+
+#[test]
+fn pose_only_encode_ms_excludes_drawable_acquire_wait() {
+    let base = crate::time::now();
+    let ms = |n| base + Duration::from_millis(n);
+    let clock = AtomicU64::new(0);
+    let lease = new_lease(available_lease_permits(0));
+    let frame = make_frame(2, 0.1, 37.0, true);
+    let _ = lease.on_frame(
+        &frame,
+        || ms(clock.load(Ordering::Relaxed)),
+        |()| {
+            clock.fetch_add(11, Ordering::Relaxed);
+            LeaseAcquireResult::Ready(((), Some(11)))
+        },
+        |(), &(), _| {
+            clock.fetch_add(2, Ordering::Relaxed);
+            true
+        },
+        |(), ()| {
+            clock.fetch_add(3, Ordering::Relaxed);
+        },
+    );
+    let frames: Rc<RefCell<Vec<FrameEncoded>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&frames);
+    let mut reports = FrameReports::with_presented_seq(
+        Some(Box::new(move |f| sink.borrow_mut().push(f.clone()))),
+        true,
+        Some("main"),
+    );
+    let mut presented = FramePresentReports::new(None, Some("main"));
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    let frames = frames.borrow();
+    assert_eq!(frames.len(), 1);
+    let f = &frames[0];
+    assert_eq!(f.started(), Some(ms(11)));
+    assert_eq!(f.at(), ms(13));
+    assert_eq!(f.present_returned(), Some(ms(16)));
+    assert_eq!(f.update_ms(), Some(0.0));
+    assert_eq!(f.encode_ms(), Some(2.0));
 }

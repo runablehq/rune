@@ -10,6 +10,7 @@ mod input;
 mod reports;
 
 pub use reports::{FrameReports, SavedAttempt};
+pub use rune_core::hosted_surface::{NativeSurfaceId, SampledSurfaceFrame};
 
 /// `App::on_frame_encoded`'s hook.
 pub type OnFrameEncoded = Box<dyn FnMut(&FrameEncoded)>;
@@ -231,6 +232,7 @@ pub struct FrameEncoded {
     update_ms: Option<f64>,
     encode_ms: Option<f64>,
     input_to_frame: Option<Duration>,
+    retired_input: bool,
     cache_counts: Option<FrameCacheCounts>,
     gpu_stats: Option<super::gpu::FrameGpuStats>,
     urgent_admitted: bool,
@@ -240,6 +242,7 @@ pub struct FrameEncoded {
     present_frame_id: Option<crate::types::FrameId>,
     drawable_seq: Option<u64>,
     presented_translation: Option<rune_motion::Vec2>,
+    sampled_surfaces: Vec<SampledSurfaceFrame>,
 }
 
 /// What a frame came to.
@@ -288,6 +291,16 @@ impl FrameEncoded {
         self.window.as_deref()
     }
 
+    /// Deduplicated `(surface_id, frame_id)` pairs actually sampled by `El::native_surface` draws
+    /// on this `Drawn` frame, in first-drawn order.
+    ///
+    /// Empty when no native surface was sampled, for `Unchanged` and `Skipped` frames, or when no
+    /// encoded-frame hook or active gated observation consumer was subscribed.
+    #[inline]
+    pub fn sampled_surfaces(&self) -> &[SampledSurfaceFrame] {
+        &self.sampled_surfaces
+    }
+
     getters! {
         /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
         /// before it was presented. Otherwise, when the window decided to draw nothing.
@@ -324,6 +337,12 @@ impl FrameEncoded {
         /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
         /// pairs once; `None` when no input preceded this frame or the host does not track it.
         input_to_frame: Option<Duration>;
+        /// Whether this UI-thread `Skipped` attempt cleared pending, latched, or post-latch input
+        /// tracked for [`input_to_frame`](Self::input_to_frame). Always `false` for `Drawn`,
+        /// `Unchanged`, skips with no tracked input, and buffered off-thread skips (such as
+        /// drained pose-lease timeouts, which leave the UI input timer untouched). Pair with
+        /// [`skipped`](Self::skipped) to distinguish `Timeout`, `Surface`, and `Covered`.
+        retired_input: bool;
         /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
         /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
         cache_counts: Option<FrameCacheCounts>;

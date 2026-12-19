@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
@@ -50,7 +51,7 @@ impl Queue {
     }
 
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        let Some(raw) = &buffer.raw else { return };
+        let Some(raw) = buffer.raw_vulkan() else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
             resources::report_vk_error(&self.0.shared.error_hub, &err);
         }
@@ -77,7 +78,7 @@ impl Queue {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        let Some(tex) = &texture.texture.raw else { return };
+        let Some(tex) = texture.texture.raw_vulkan() else { return };
         let start = usize::try_from(layout.offset).unwrap_or(data.len());
         let slice = data.get(start..).unwrap_or(&[]);
         if let Err(err) = self.0.write_texture(
@@ -102,32 +103,34 @@ impl Queue {
         // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
         // `SurfaceTexture::present`.
         let matched_slots = peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
-        if !matched_slots.is_empty() {
-            let mut guards: Vec<_> = matched_slots
-                .iter()
-                .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let mut targets: Vec<&mut super::super::swapchain::VulkanSurfaceTexture> = guards
-                .iter_mut()
-                .filter_map(|g| g.as_mut())
-                .collect();
-            if !targets.is_empty() {
-                let (res, callbacks) = self.0.submit_for_surfaces_with_mode(cbs, &mut targets, false);
-                drop(targets);
-                drop(guards);
-                for callback in callbacks {
-                    callback();
-                }
-                return match res {
-                    Ok(serial) => SubmissionIndex::new(serial),
-                    Err(err) => {
-                        resources::report_vk_error(&self.0.shared.error_hub, &err);
-                        SubmissionIndex::new(0)
-                    }
-                };
+        let res = if matched_slots.is_empty() {
+            self.0.submit(cbs)
+        } else {
+            let mut guards: SmallBuf<_, 2> =
+                matched_slots.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect();
+            let submitted = {
+                let mut it = guards.iter_mut().filter_map(|g| g.as_mut());
+                if let Some(a) = it.next() {
+                    let (mut one, mut two, mut many);
+                    let ts: &mut [&mut VulkanSurfaceTexture] = match it.next() {
+                        None => { one = [a]; &mut one }
+                        Some(b) => match it.next() {
+                            None => { two = [a, b]; &mut two }
+                            Some(c) => { many = vec![a, b, c]; many.extend(it); &mut many }
+                        },
+                    };
+                    let out = self.0.submit_for_surfaces_with_mode(cbs, ts, false);
+                    if out.0.is_err() { for t in ts { t.submit_failed = true; } }
+                    Ok(out)
+                } else { Err(cbs) }
+            };
+            drop(guards);
+            match submitted {
+                Ok((res, callbacks)) => { for cb in callbacks { cb(); } res }
+                Err(cbs) => self.0.submit(cbs),
             }
-        }
-        match self.0.submit(cbs) {
+        };
+        match res {
             Ok(serial) => SubmissionIndex::new(serial),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -243,6 +246,7 @@ pub struct SurfaceTexture {
     pub suboptimal: bool,
     inner: Arc<SurfaceInner>,
     swapchain_gen: u64,
+    image_info: Option<(u8, bool)>,
     device: VulkanDevice,
     hub: Arc<ErrorHub>,
     raw: SharedFrameSlot,
@@ -261,14 +265,12 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 pub(crate) fn peek_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
-) -> Vec<SharedFrameSlot> {
+) -> SmallBuf<SharedFrameSlot, 2> {
     let map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
-    if map.is_empty() {
-        return Vec::new();
-    }
-    let mut matched: Vec<SharedFrameSlot> = Vec::new();
+    if map.is_empty() { return SmallBuf::new(); }
+    let mut matched: SmallBuf<SharedFrameSlot, 2> = SmallBuf::new();
     let mut push_unique = |slot: &SharedFrameSlot| {
         if !matched.iter().any(|existing| Arc::ptr_eq(existing, slot)) {
             matched.push(Arc::clone(slot));
@@ -276,25 +278,26 @@ pub(crate) fn peek_matching_active_surfaces(
     };
     for cb in cbs {
         for &img in &cb.uses.touched_images {
-            if let Some(slot) = map.get(&img) {
-                push_unique(slot);
-            }
+            if let Some(slot) = map.get(&img) { push_unique(slot); }
         }
         for tr in &cb.uses.image_transitions {
-            if let Some(slot) = map.get(&tr.texture.raw()) {
-                push_unique(slot);
-            }
+            if let Some(slot) = map.get(&tr.texture.raw()) { push_unique(slot); }
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut matched, |a, b| {
-        Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
-    });
+    if matched.len() == 2 && Arc::as_ptr(&matched[1]).addr() < Arc::as_ptr(&matched[0]).addr() {
+        let first = matched.remove(0);
+        matched.push(first);
+    } else if matched.len() > 2 {
+        rune_core::sort::small_sort_unstable_by(matched.make_mut_slice(), |a, b| {
+            Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
+        });
+    }
     matched
 }
 
 #[cfg(test)]
 pub(crate) fn take_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
 ) -> Vec<SharedFrameSlot> {
     let mut map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,6 +321,13 @@ pub(crate) fn take_matching_active_surfaces(
 }
 
 impl SurfaceTexture {
+    /// Returns `(image_index, image_preserved)` for an unclipped preserving swapchain image, or
+    /// `None` when the swapchain is non-preserving (`clipped = VK_TRUE`) or its index exceeds `u8::MAX`.
+    #[must_use]
+    pub const fn swapchain_image_info(&self) -> Option<(u8, bool)> {
+        self.image_info
+    }
+
     fn release_frame(&self) -> Option<VulkanSurfaceTexture> {
         self.frame_live.store(false, Ordering::Release);
         self.device
@@ -357,8 +367,9 @@ impl SurfaceTexture {
             return;
         };
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
+        if !st.acquire_consumed && !st.present_signaled { st.submit_failed = true; }
         if !st.present_signaled {
-            if let Some(raw_tex) = &self.texture.raw {
+            if let Some(raw_tex) = self.texture.raw_vulkan() {
                 st.generation.set_image_layout(st.index, raw_tex.committed_layout(0, 0));
             }
             let transition_cb = super::super::command::VulkanCommandEncoder::new(&self.device.shared)
@@ -655,6 +666,7 @@ impl<'window> Surface<'window> {
         st: VulkanSurfaceTexture,
     ) -> CurrentSurfaceTexture {
         let suboptimal = st.is_suboptimal();
+        let image_info = st.generation.allows_preserving.then(|| u8::try_from(st.image_index()).ok().map(|i| (i, st.image_preserved()))).flatten();
         let init_layout = st.generation.image_layout(st.index);
         let raw_image = st.raw_image();
         let format = st.format();
@@ -732,10 +744,11 @@ impl<'window> Surface<'window> {
         drop(prev_live);
         let hub = Arc::clone(&device.shared.error_hub);
         let wrapped = SurfaceTexture {
-            texture: Texture::valid(tex, Arc::clone(&hub)),
+            texture: Texture::valid(tex),
             suboptimal,
             inner: Arc::clone(&self.inner),
             swapchain_gen: generation,
+            image_info,
             device,
             hub,
             raw: shared_st,
@@ -776,7 +789,7 @@ pub mod util {
                 usage: descriptor.usage,
                 mapped_at_creation: true,
             });
-            if buffer.raw.is_none() {
+            if buffer.raw_vulkan().is_none() {
                 return buffer;
             }
             if padded > 0 {

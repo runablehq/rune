@@ -9,9 +9,13 @@
 
 mod audit;
 mod bounds;
+mod bounds_exact;
 mod context;
 mod latin1;
+mod latin1_ctx;
 pub mod segment;
+#[cfg(test)]
+mod ivar_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +29,7 @@ use rune_font::{
 };
 
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
+pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub use segment::SegmentPlan;
@@ -47,6 +52,9 @@ pub(crate) const SLOT_LF: usize = 96;
 pub(crate) const TOTAL_SLOTS: usize = 97;
 pub(crate) const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 pub(crate) const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
+/// Minimum eligible printable ASCII bytes (`0x20..=0x7E`, out of 95) required to cache a table;
+/// sparser tables miss on almost every run and are cached as ineligible instead.
+pub(crate) const MIN_ELIGIBLE_PRINTABLE: u32 = 64;
 pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
 /// Maximum byte distance between any two bytes matched by a single [`AsciiShapeTable::can_shape`]
 /// rejection (`17 - 1 = 16` bytes: `MAX_CTX_BACK + MAX_CTX_REST + MAX_CTX_LOOK`).
@@ -65,6 +73,32 @@ fn next_table_id() -> Option<NonZeroU64> {
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
         .ok()
         .and_then(NonZeroU64::new)
+}
+
+/// Matches `rune_font`'s final `GlyphPosition` rounding (ties away from zero, saturating).
+#[inline]
+const fn round_f32_to_i32(x: f32) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    if x >= 2_147_483_520.0 {
+        return i32::MAX;
+    }
+    if x <= -2_147_483_648.0 {
+        return i32::MIN;
+    }
+    if x >= 8_388_608.0 || x <= -8_388_608.0 {
+        return x as i32;
+    }
+    let trunc = (x as i32) as f32;
+    let frac = x - trunc;
+    if frac >= 0.5 {
+        (trunc + 1.0) as i32
+    } else if frac <= -0.5 {
+        (trunc - 1.0) as i32
+    } else {
+        trunc as i32
+    }
 }
 
 #[inline]
@@ -208,6 +242,16 @@ impl AsciiShapeTable {
         self.advance_bounds.as_deref()
     }
 
+    /// Returns cached exact-advance masks, computing them lazily on first demand using `font` and
+    /// `features` so no extra font reference is held inside `AdvanceBounds`.
+    #[inline]
+    pub(crate) fn exact_masks(&self, font: &FontRef<'_>, features: &[Feature]) -> Option<&ExactMasks> {
+        let bounds = self.advance_bounds.as_deref()?;
+        Some(bounds.exact_masks.get_or_init(|| {
+            bounds_exact::build_exact_masks(font, self, features, bounds.has_pair_value2)
+        }))
+    }
+
     #[inline]
     pub fn has_any_kerning(&self) -> bool {
         self.kern_first_mask != 0 && self.kern_second_mask != 0
@@ -261,7 +305,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.as_deref().map_or(0, std::mem::size_of_val)
+            + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
@@ -336,6 +380,25 @@ impl AsciiShapeTable {
         }
     }
 
+    /// Attaches synthetic static `max_x_advance` bounds to a test-only table (leaving all other
+    /// `AdvanceBounds` fields at conservative defaults).
+    #[cfg(test)]
+    pub(crate) fn with_test_max_x_advance(mut self, max: [i32; ASCII_COUNT]) -> Self {
+        self.advance_bounds = Some(Box::new(AdvanceBounds {
+            single_min: [0; ASCII_COUNT],
+            single_max: max,
+            lig2_min: [0; ASCII_COUNT],
+            lig2_max: max,
+            min: [0; ASCII_COUNT],
+            max,
+            gsub_mutable_mask: 0,
+            ligature_mask: 0,
+            exact_masks: std::sync::OnceLock::new(),
+            has_pair_value2: false,
+        }));
+        self
+    }
+
     /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.
     pub fn build(
         font_data: &[u8],
@@ -379,7 +442,9 @@ fn build_inner(
         return None;
     }
     let has_legacy_kern = audit::check_legacy_kern(&font)?;
-    let mark_cd = Gdef::from_font(&font).ok()?.and_then(|gdef| gdef.glyph_class_def());
+    let gdef = Gdef::from_font(&font).ok()?;
+    let mark_cd = gdef.and_then(|g| g.glyph_class_def());
+    let item_var_store = gdef.and_then(|g| g.item_var_store());
     let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
 
     let charmap = font.cmap().ok();
@@ -437,7 +502,7 @@ fn build_inner(
         }
         *buffer = gbuf.clear();
     }
-    if (st.eligible & PRINTABLE_MASK) == 0 {
+    if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
@@ -456,18 +521,31 @@ fn build_inner(
             &mut st,
         )?;
     }
-    if (st.eligible & PRINTABLE_MASK) == 0 {
+    if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
     let gpos = Gpos::from_font(&font).ok()?;
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
+        // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32`
+        // advances (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
+        let unrounded_gvar_adv = has_nonzero_coords
+            && font.table_record(tags::GVAR).is_some()
+            && font.table_record(tags::GLYF).is_some()
+            && font.table_record(tags::LOCA).is_some()
+            && !font.hvar().is_ok_and(|t| t.is_some());
+        let var = audit::GposVar {
+            has_nonzero_coords,
+            ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
+            coords,
+        };
         audit::audit_gpos(
             gpos_ref,
             &active_tags,
             language.is_some(),
-            has_nonzero_coords,
+            var,
             &slot_gid,
+            &base_x_advance,
             &mut st,
         )?
     } else {
@@ -479,7 +557,7 @@ fn build_inner(
     if active_tags.contains(&tags::KERN) && !has_opt_gpos_kern && has_legacy_kern {
         audit::audit_legacy_kern_pairs(&font, &slot_gid, &mut st)?;
     }
-    if (st.eligible & PRINTABLE_MASK) == 0 {
+    if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
@@ -526,17 +604,21 @@ fn build_inner(
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
     let mut kern_right = Vec::new();
     let mut kern_delta = Vec::new();
-    if let Some(deltas) = st.pair_deltas {
+    if let Some(advances) = st.pair_advances {
         for s1 in 0..ASCII_COUNT {
             kern_offsets[s1] = u16::try_from(kern_right.len()).ok()?;
             let b1 = slot_to_byte(s1);
             if !has_byte(st.eligible, b1) {
                 continue;
             }
+            let base = base_x_advance[s1];
             for s2 in 0..ASCII_COUNT {
                 let b2 = slot_to_byte(s2);
-                let d = deltas[s1 * ASCII_COUNT + s2];
-                if d != 0 && has_byte(st.eligible, b2) {
+                if !has_byte(st.eligible, b2) {
+                    continue;
+                }
+                let d = round_f32_to_i32(advances[s1 * ASCII_COUNT + s2]).checked_sub(base)?;
+                if d != 0 {
                     kern_first_mask |= 1_u128 << b1;
                     kern_second_mask |= 1_u128 << b2;
                     kern_right.push(b2);

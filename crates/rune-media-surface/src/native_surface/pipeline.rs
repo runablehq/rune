@@ -73,6 +73,12 @@ impl SurfaceRenderer {
     pub fn srgb_blend(&self) -> bool {
         match self.0 {}
     }
+    pub fn set_target_format(&mut self, _: rune_gpu::TextureFormat) {
+        match self.0 {}
+    }
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
+        match self.0 {}
+    }
     pub fn set_edr_headroom(&mut self, _: f32) {
         match self.0 {}
     }
@@ -212,6 +218,12 @@ impl SurfaceRenderer {
     pub fn encode_waits(&self, _: &mut rune_gpu::CommandEncoder) {
         match self.0 {}
     }
+    pub fn set_collect_sampled_surfaces(&self, _: bool) {
+        match self.0 {}
+    }
+    pub fn collect_sampled_surfaces(&self, _: &mut Vec<SampledSurfaceFrame>) {
+        match self.0 {}
+    }
     pub fn submit(&self, _: &rune_gpu::Queue, _: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         match self.0 {}
     }
@@ -265,6 +277,10 @@ struct Prepared {
     uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
+    surface_id: NativeSurfaceId,
+    rect: [f32; 4],
+    clip: [f32; 4],
+    visible: std::sync::atomic::AtomicBool,
     /// Sampling filter currently bound in `bind`.
     filter: ImageFilter,
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
@@ -397,6 +413,8 @@ pub struct SurfaceRenderer {
     queries_used: std::sync::atomic::AtomicBool,
     pipeline: rune_gpu::RenderPipeline,
     format: rune_gpu::TextureFormat,
+    /// Active composition target format used for HDR headroom gating and `draw`.
+    target_format: rune_gpu::TextureFormat,
     extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     additive: Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     layout: rune_gpu::BindGroupLayout,
@@ -404,12 +422,14 @@ pub struct SurfaceRenderer {
     sampler_nearest: rune_gpu::Sampler,
     importer: SurfaceImporter,
     draws: Vec<Prepared>,
-    /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
-    /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
+    collect_samples: std::sync::atomic::AtomicBool,
+    sampled_surfaces: std::sync::Mutex<submit::SampledSurfaceLog>,
+    /// Surfaces whose place is punched out (by key), and format-keyed pipelines that do it: the
+    /// video's coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha.
     punched: Vec<usize>,
-    punch: Option<rune_gpu::RenderPipeline>,
+    punch: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     #[cfg(not(target_arch = "wasm32"))]
-    punch_building: Option<std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>>,
+    punch_building: Option<(rune_gpu::TextureFormat, std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>)>,
     srgb_blend: bool,
     /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
@@ -464,6 +484,16 @@ impl SurfaceRenderer {
     /// always tone-map PQ and HLG frames to `1.0`.
     pub fn set_edr_headroom(&mut self, headroom: f32) {
         self.edr_headroom = hdr::sanitize_headroom(headroom);
+    }
+
+    /// Sets the active composition target format used by [`Self::prepare`] and [`Self::draw`].
+    pub fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        self.target_format = format;
+    }
+
+    /// The active composition target format (defaults to the format passed to [`Self::new`]).
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
+        self.target_format
     }
 
     /// The configured Extended Dynamic Range (EDR) headroom multiplier (`>= 1.0`, default `1.0`).
@@ -647,6 +677,7 @@ impl SurfaceRenderer {
     /// Advances the importer's frame generation after a plain submission that bypassed [`Self::submit`].
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) {
+        self.commit_sampled_surfaces();
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }

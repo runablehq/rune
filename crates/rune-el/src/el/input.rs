@@ -3,10 +3,12 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
+mod adaptive_glyph;
 mod types;
 
+pub use adaptive_glyph::AdaptiveGlyph;
 #[doc(hidden)] pub use types::InputModelFlags;
-pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
+pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, WritingTools};
 
 /// Which Option key acts as Alt on macOS and iOS (with a hardware keyboard) while an
 /// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
@@ -91,6 +93,11 @@ pub enum ImePurpose {
 ///     .return_inserts_newline(true)
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
+///
+/// In rich multi-line fields, unmodified `Tab` indents list items and inserts `\t` inside code
+/// blocks by default, and `Shift+Tab` outdents nested list items (releasing at depth `0` and
+/// outside lists). Call [`.indent_with_tab(false)`](El::indent_with_tab) when `Tab` and
+/// `Shift+Tab` should always move focus (WCAG 2.1.2).
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     crate::el::used::mark_edit();
     let model_flags = InputModelFlags::of(edit);
@@ -229,6 +236,19 @@ impl El {
             i.edit.set_return_inserts_newline(on);
             i.return_inserts_newline_override = Some(on);
         };
+        /// Whether unmodified `Tab` indents rich list items (`Block::Bullet` / `Block::Numbered`)
+        /// and inserts `\t` inside `Block::Code`, and `Shift+Tab` outdents nested list items,
+        /// instead of moving focus. On by default (`true`); in plain paragraphs, plain-text fields,
+        /// and single-line fields `Tab` and `Shift+Tab` always move focus, `Shift+Tab` also exits
+        /// backward from `Block::Code` and depth-`0` list items, and `Escape` blurs the field when
+        /// no composition, extra caret, popover, or modal claims it.
+        ///
+        /// Set to `false` so `Tab` and `Shift+Tab` always fall through to focus navigation
+        /// (matching `CodeEditor::indent_with_tab(false)` and avoiding keyboard traps under WCAG
+        /// 2.1.2). Callers can still indent programmatically via [`TextEdit::indent_list`] and
+        /// [`TextEdit::outdent_list`], or intercept `Tab` earlier via [`El::on_key_preview`] or
+        /// [`El::on_input_key`].
+        [input(i)] indent_with_tab(on: bool) => i.indent_with_tab = on;
         /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
         /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
         /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for
@@ -432,6 +452,26 @@ impl El {
         ///     .autocorrect(false);
         /// ```
         [input(i)] autocorrect(on: bool) => i.autocorrect = Some(on);
+        /// Configure system Writing Tools (proofread, rewrite, summarize) for this [`text_input`].
+        ///
+        /// Defaults to [`WritingTools::Default`]. Automatically clamped to [`WritingTools::None`]
+        /// on [`El::secure`] fields (including fields inside a secure subtree) and on non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`). Ignored
+        /// on platforms without system Writing Tools.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, TextStyle, WritingTools, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .writing_tools(WritingTools::None);
+        /// ```
+        [input(i)] writing_tools(mode: WritingTools) => {
+            i.writing_tools = if i.secure || i.edit.is_secure() {
+                WritingTools::None
+            } else {
+                mode
+            };
+        };
         /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
         /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
         /// automatically suppressed on [`El::secure`] password fields and non-prose
@@ -522,6 +562,8 @@ impl El {
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
+            input.writing_tools = WritingTools::None;
+            input.adaptive_glyph = None;
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;
@@ -660,7 +702,7 @@ impl El {
             crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-            pooled.edit = edit;
+            *pooled.edit = edit;
             pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
@@ -727,4 +769,5 @@ impl InputSpec {
     }
 }
 
+mod clone;
 mod pool;

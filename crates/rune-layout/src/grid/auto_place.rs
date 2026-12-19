@@ -5,34 +5,71 @@ use crate::geom::Line;
 use crate::length::{
     AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, MAX_GRID_TRACKS, TrackDef,
 };
-use crate::scratch::{GridItemState, GridTrackState, SolverScratch};
-use crate::solver::LayoutSolver;
+use crate::scratch::{GridItemState, GridTrackState, SolverScratch, sort_by_order_keys};
 use crate::solver::aspect::resolve_grid_child_sizing;
-use crate::store::SlotId;
+use crate::store::{SlotId, SlotMeta};
+use crate::style::LayoutStyle;
 use crate::types::{AlignSelf, BoxGenerationMode, GridAutoFlow};
 
 const MAX_GRID_TRACKS_I32: i32 = MAX_GRID_TRACKS as i32;
 const MAX_OCC_WORDS: usize = (MAX_GRID_TRACKS * MAX_GRID_TRACKS).div_ceil(64);
 
+/// Borrowed or lazily repeated explicit track sequence for one grid axis (zero heap allocation).
+#[derive(Clone, Copy)]
+pub(super) enum ExpandedTracks<'a> {
+    Empty,
+    Slice(&'a [GridTrack]),
+    Repeat { track: GridTrack, len: usize },
+}
+
+impl ExpandedTracks<'_> {
+    #[inline]
+    pub(super) const fn len(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Slice(tracks) => tracks.len(),
+            Self::Repeat { len, .. } => len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(self, index: usize) -> Option<GridTrack> {
+        match self {
+            Self::Empty => None,
+            Self::Slice(tracks) => tracks.get(index).copied(),
+            Self::Repeat { track, len } => (index < len).then_some(track),
+        }
+    }
+
+    #[inline]
+    fn truncate(self, max_len: usize) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Slice(tracks) => Self::Slice(&tracks[..tracks.len().min(max_len)]),
+            Self::Repeat { track, len } => Self::Repeat { track, len: len.min(max_len) },
+        }
+    }
+}
+
 /// Expanded track list summary for one grid axis before implicit track expansion.
-pub(super) struct ExpandedAxis {
-    pub(super) tracks: Vec<GridTrack>,
+pub(super) struct ExpandedAxis<'a> {
+    pub(super) tracks: ExpandedTracks<'a>,
     pub(super) is_auto_fit: bool,
 }
 
 /// Expands a [`TrackDef`] into explicit tracks, computing repeat count for `auto-fit`/`auto-fill`.
 pub(super) fn expand_axis(
-    def: Option<&TrackDef>,
+    def: Option<&'_ TrackDef>,
     inner_size: Option<f32>,
     min_inner: Option<f32>,
     max_inner: Option<f32>,
     gap: f32,
-) -> ExpandedAxis {
+) -> ExpandedAxis<'_> {
     match def {
-        None => ExpandedAxis { tracks: Vec::new(), is_auto_fit: false },
+        None => ExpandedAxis { tracks: ExpandedTracks::Empty, is_auto_fit: false },
         Some(TrackDef::Explicit(tracks)) => {
             let len = tracks.len().min(MAX_GRID_TRACKS);
-            ExpandedAxis { tracks: tracks[..len].to_vec(), is_auto_fit: false }
+            ExpandedAxis { tracks: ExpandedTracks::Slice(&tracks[..len]), is_auto_fit: false }
         }
         Some(TrackDef::AutoRepeat { mode, min_px, share }) => {
             let track_min = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 0.0 };
@@ -55,7 +92,7 @@ pub(super) fn expand_axis(
             };
             let track = GridTrack::from_min_share(track_min, *share);
             ExpandedAxis {
-                tracks: vec![track; count.min(MAX_GRID_TRACKS)],
+                tracks: ExpandedTracks::Repeat { track, len: count.min(MAX_GRID_TRACKS) },
                 is_auto_fit: *mode == AutoRepeatMode::AutoFit,
             }
         }
@@ -140,7 +177,7 @@ fn span_of(p: Line<GridPlacement>) -> usize {
 }
 
 /// Dynamic 2D occupancy grid stored in `scratch.grid_occ` (`primary` = row when row-flow, col when col-flow).
-struct Occupancy<'a> {
+pub(crate) struct Occupancy<'a> {
     bits: &'a mut Vec<u64>,
     stride: usize,
     rows: usize,
@@ -155,7 +192,7 @@ fn reserve_occ_words(bits: &mut Vec<u64>, words: usize) {
 }
 
 impl<'a> Occupancy<'a> {
-    fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
+    pub(crate) fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
         bits.clear();
         let stride = cols.clamp(1, MAX_GRID_TRACKS);
         let rows = rows.min(MAX_GRID_TRACKS);
@@ -168,24 +205,34 @@ impl<'a> Occupancy<'a> {
         Self { bits, stride, rows }
     }
 
-    fn ensure(&mut self, need_cols: usize, need_rows: usize) {
+    pub(crate) fn ensure(&mut self, need_cols: usize, need_rows: usize) {
         let need_cols = need_cols.min(MAX_GRID_TRACKS);
         let need_rows = need_rows.min(MAX_GRID_TRACKS);
         if need_cols > self.stride {
             let new_stride = need_cols.max(self.stride.saturating_mul(2)).min(MAX_GRID_TRACKS);
             let old_stride = self.stride;
-            let new_rows = self.rows.max(need_rows);
-            let mut next = vec![0u64; new_stride.saturating_mul(new_rows).div_ceil(64)];
-            for r in 0..self.rows {
-                for c in 0..old_stride {
+            let old_rows = self.rows;
+            let new_rows = old_rows.max(need_rows);
+            let new_words = new_stride.saturating_mul(new_rows).div_ceil(64);
+            debug_assert!(new_stride > old_stride);
+            if new_words > self.bits.len() {
+                reserve_occ_words(self.bits, new_words);
+                self.bits.resize(new_words, 0);
+            }
+            // Row 0 keeps identical indices; for `r >= 1` and `new_stride > old_stride`,
+            // `r * new_stride + c > r * old_stride + c`, so reverse row-major traversal never
+            // overwrites an unread bit.
+            for r in (1..old_rows).rev() {
+                for c in (0..old_stride).rev() {
                     let oi = r * old_stride + c;
-                    if (self.bits[oi >> 6] & (1u64 << (oi & 63))) != 0 {
+                    let mask = 1u64 << (oi & 63);
+                    if (self.bits[oi >> 6] & mask) != 0 {
+                        self.bits[oi >> 6] &= !mask;
                         let ni = r * new_stride + c;
-                        next[ni >> 6] |= 1u64 << (ni & 63);
+                        self.bits[ni >> 6] |= 1u64 << (ni & 63);
                     }
                 }
             }
-            *self.bits = next;
             self.stride = new_stride;
             self.rows = new_rows;
         } else if need_rows > self.rows {
@@ -199,7 +246,7 @@ impl<'a> Occupancy<'a> {
     }
 
     #[inline]
-    fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
+    pub(crate) fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
         if r1 > self.rows || c1 > self.stride {
             for r in r0..r1.min(self.rows) {
                 for c in c0..c1.min(self.stride) {
@@ -223,7 +270,7 @@ impl<'a> Occupancy<'a> {
     }
 
     #[inline]
-    fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
+    pub(crate) fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
         self.ensure(c1, r1);
         for r in r0..r1 {
             for c in c0..c1 {
@@ -231,6 +278,21 @@ impl<'a> Occupancy<'a> {
                 self.bits[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bits(&self) -> &[u64] {
+        self.bits
     }
 }
 
@@ -246,29 +308,32 @@ pub(super) struct PlacedGridCounts {
 /// Collects in-flow grid items, runs CSS Grid §8.5 auto-placement, and emits alternating
 /// gutter/content track vectors into `scratch.grid_cols` and `scratch.grid_rows`.
 pub(super) fn collect_and_place(
-    solver: &mut LayoutSolver<'_, '_>,
+    meta: &[SlotMeta],
+    styles: &[LayoutStyle],
+    curr_children: &[u32],
+    scratch: &mut SolverScratch,
     node: SlotId,
-    exp_cols: &[GridTrack],
-    exp_rows: &[GridTrack],
+    exp_cols: ExpandedTracks<'_>,
+    exp_rows: ExpandedTracks<'_>,
     auto_cols: &[GridTrack],
     auto_rows: &[GridTrack],
     flow: GridAutoFlow,
     col_gap: LengthPercentage,
     row_gap: LengthPercentage,
 ) -> PlacedGridCounts {
-    let m = solver.store.meta[node.0 as usize];
+    let m = meta[node.0 as usize];
     let c_start = m.child_start as usize;
     let count = m.child_len() as usize;
     let (align_items, justify_items) = {
-        let st = &solver.store.styles[node.0 as usize];
+        let st = &styles[node.0 as usize];
         (st.align_items(), st.justify_items())
     };
-    let item_base = solver.store.scratch.grid_items.len();
-    solver.store.scratch.grid_items.reserve(count);
+    let item_base = scratch.grid_items.len();
+    scratch.grid_items.reserve(count);
     let mut any_order = false;
     for order in 0..count {
-        let child = SlotId(solver.store.curr_children[c_start + order]);
-        let cs = &solver.store.styles[child.0 as usize];
+        let child = SlotId(curr_children[c_start + order]);
+        let cs = &styles[child.0 as usize];
         if cs.position().is_out_of_flow() || cs.box_generation_mode() == BoxGenerationMode::None {
             continue;
         }
@@ -279,7 +344,7 @@ pub(super) fn collect_and_place(
         }
         let justify_self = cs.justify_self().unwrap_or(justify_items);
         let align_self = cs.align_self().unwrap_or(align_items);
-        solver.store.scratch.grid_items.push(GridItemState {
+        scratch.grid_items.push(GridItemState {
             node: child.to_node(),
             order: order as u32,
             css_order,
@@ -311,22 +376,22 @@ pub(super) fn collect_and_place(
             y_position: 0.0,
         });
     }
-    let item_end = solver.store.scratch.grid_items.len();
+    let item_end = scratch.grid_items.len();
     if any_order {
-        let items = &mut solver.store.scratch.grid_items[item_base..item_end];
+        let items = &mut scratch.grid_items[item_base..item_end];
         if !items.is_sorted_by_key(|it| it.css_order) {
-            assert!(items.len() < u32::MAX as usize);
-            let mut keys: Vec<(u64, u32)> = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
-                .collect();
-            sort_grid_items_by_keys(items, &mut keys);
+            sort_by_order_keys(
+                items,
+                &mut scratch.order_keys,
+                &mut scratch.peak_order_keys,
+                |it| u64::from((it.css_order as u32) ^ (1u32 << 31)),
+                sort_grid_items_by_keys,
+            );
         }
     }
 
-    let exp_cols = &exp_cols[..exp_cols.len().min(MAX_GRID_TRACKS)];
-    let exp_rows = &exp_rows[..exp_rows.len().min(MAX_GRID_TRACKS)];
+    let exp_cols = exp_cols.truncate(MAX_GRID_TRACKS);
+    let exp_rows = exp_rows.truncate(MAX_GRID_TRACKS);
     let n_exp_cols = exp_cols.len() as i32;
     let n_exp_rows = exp_rows.len() as i32;
     let mut min_c = 0i32;
@@ -334,9 +399,9 @@ pub(super) fn collect_and_place(
     let mut min_r = 0i32;
     let mut max_r = n_exp_rows.max(0);
 
-    let items = &solver.store.scratch.grid_items[item_base..item_end];
-    let mut def_cols: Vec<Option<(i32, i32)>> = Vec::with_capacity(items.len());
-    let mut def_rows: Vec<Option<(i32, i32)>> = Vec::with_capacity(items.len());
+    let (items, defs) = (&scratch.grid_items[item_base..item_end], &mut scratch.grid_defs);
+    defs.clear();
+    defs.reserve(items.len());
     let mut max_col_span = 1usize;
     let mut max_row_span = 1usize;
     for it in items {
@@ -354,8 +419,7 @@ pub(super) fn collect_and_place(
         } else {
             max_row_span = max_row_span.max(span_of(it.row_place));
         }
-        def_cols.push(dc);
-        def_rows.push(dr);
+        defs.push((dc, dr));
     }
 
     let neg_c = (-i64::from(min_c)).clamp(0, MAX_GRID_TRACKS as i64) as usize;
@@ -373,13 +437,18 @@ pub(super) fn collect_and_place(
 
     let is_row = flow.is_row();
     let is_dense = flow.is_dense();
-    let sc = &mut solver.store.scratch;
-    let (items, occ_bits) = (&mut sc.grid_items[item_base..item_end], &mut sc.grid_occ);
+    let (items, occ_bits, defs, locked_cursors) = (
+        &mut scratch.grid_items[item_base..item_end],
+        &mut scratch.grid_occ,
+        scratch.grid_defs.as_slice(),
+        &mut scratch.grid_cursors,
+    );
+    locked_cursors.clear();
     let mut occ = Occupancy::new(occ_bits, total_cols.max(1), total_rows.max(1));
 
     // Step 1: items with definite position on both axes.
     for k in 0..items.len() {
-        if let (Some((cs, ce)), Some((rs, re))) = (def_cols[k], def_rows[k]) {
+        if let (Some((cs, ce)), Some((rs, re))) = defs[k] {
             let (c0, c1) = clamp_cell_range(cs, ce, min_c);
             let (r0, r1) = clamp_cell_range(rs, re, min_r);
             occ.mark(c0, c1, r0, r1);
@@ -393,13 +462,12 @@ pub(super) fn collect_and_place(
     }
 
     // Step 2: items locked to the primary axis (row in row-flow, col in col-flow).
-    let mut locked_cursors: Vec<usize> = Vec::new();
     for k in 0..items.len() {
         if items[k].col_start != u16::MAX {
             continue;
         }
         if is_row {
-            if let Some((rs, re)) = def_rows[k] {
+            if let Some((rs, re)) = defs[k].1 {
                 let (r0, r1) = clamp_cell_range(rs, re, min_r);
                 let sp = span_of(items[k].col_place);
                 let max_c_pos = MAX_GRID_TRACKS - sp;
@@ -419,7 +487,7 @@ pub(super) fn collect_and_place(
                 total_cols = total_cols.max(c + sp);
                 total_rows = total_rows.max(r1);
             }
-        } else if let Some((cs, ce)) = def_cols[k] {
+        } else if let Some((cs, ce)) = defs[k].0 {
             let (c0, c1) = clamp_cell_range(cs, ce, min_c);
             let sp = span_of(items[k].row_place);
             let max_r_pos = MAX_GRID_TRACKS - sp;
@@ -452,7 +520,7 @@ pub(super) fn collect_and_place(
         if is_row {
             let minor_limit = total_cols.max(sp_c).min(MAX_GRID_TRACKS);
             let max_r_pos = MAX_GRID_TRACKS - sp_r;
-            if let Some((cs, ce)) = def_cols[k] {
+            if let Some((cs, ce)) = defs[k].0 {
                 let (c0, c1) = clamp_cell_range(cs, ce, min_c);
                 if is_dense {
                     cur_r = 0;
@@ -502,7 +570,7 @@ pub(super) fn collect_and_place(
         } else {
             let minor_limit = total_rows.max(sp_r).min(MAX_GRID_TRACKS);
             let max_c_pos = MAX_GRID_TRACKS - sp_c;
-            if let Some((rs, re)) = def_rows[k] {
+            if let Some((rs, re)) = defs[k].1 {
                 let (r0, r1) = clamp_cell_range(rs, re, min_r);
                 if is_dense {
                     cur_c = 0;
@@ -552,8 +620,12 @@ pub(super) fn collect_and_place(
         }
     }
 
-    push_track_vec(&mut solver.store.scratch, true, total_cols, neg_c, exp_cols, auto_cols, col_gap);
-    push_track_vec(&mut solver.store.scratch, false, total_rows, neg_r, exp_rows, auto_rows, row_gap);
+    scratch.peak_grid_defs = scratch.peak_grid_defs.max(scratch.grid_defs.len());
+    scratch.peak_grid_cursors = scratch.peak_grid_cursors.max(scratch.grid_cursors.len());
+    scratch.grid_defs.clear();
+    scratch.grid_cursors.clear();
+    push_track_vec(scratch, true, total_cols, neg_c, exp_cols, auto_cols, col_gap);
+    push_track_vec(scratch, false, total_rows, neg_r, exp_rows, auto_rows, row_gap);
     PlacedGridCounts {
         col_neg_implicit: neg_c as u16,
         col_explicit: exp_cols.len() as u16,
@@ -569,7 +641,7 @@ fn push_track_vec(
     is_col: bool,
     total: usize,
     neg: usize,
-    explicit: &[GridTrack],
+    explicit: ExpandedTracks<'_>,
     auto_tracks: &[GridTrack],
     gap: LengthPercentage,
 ) {
@@ -577,15 +649,18 @@ fn push_track_vec(
     dst.reserve(total * 2 + 1);
     dst.push(GridTrackState::gutter(LengthPercentage::ZERO));
     let auto_len = auto_tracks.len() as isize;
+    let explicit_len = explicit.len() as isize;
     for i in 0..total {
         let signed = i as isize - neg as isize;
-        let def = if signed >= 0 && (signed as usize) < explicit.len() {
-            explicit[signed as usize]
+        let def = if signed >= 0
+            && let Some(track) = explicit.get(signed as usize)
+        {
+            track
         } else if auto_len > 0 {
             let idx = if signed < 0 {
                 signed.rem_euclid(auto_len)
             } else {
-                (signed - explicit.len() as isize).rem_euclid(auto_len)
+                (signed - explicit_len).rem_euclid(auto_len)
             };
             auto_tracks[idx as usize]
         } else {

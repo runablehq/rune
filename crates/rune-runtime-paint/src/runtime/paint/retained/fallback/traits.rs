@@ -7,7 +7,7 @@ use rune_motion::NodeId;
 
 use crate::present::LayerTraits;
 use crate::runtime::RuntimeCore;
-use crate::runtime::paint::retained::RetainedOpenArgs;
+use crate::runtime::paint::retained::{RetainedOpenArgs, stick_bottom_blocks_pose};
 use crate::runtime::paint::retained::virtual_window::{
     has_blocking_viewport_root_observer, has_non_visible_rows_observer,
 };
@@ -23,6 +23,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
     ) -> (LayerTraits, bool) {
         let mut traits = LayerTraits::SUPPORTED_2D;
         let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
+        let mut clamped_sticky_count = 0usize;
         if args.blur > 0.0 {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
         }
@@ -174,12 +175,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
             if j == root_idx
                 && let Some(sc) = node.scroll
                 && self.scroll.scrolls.get(&node.id).is_none_or(|st| {
-                    st.laid().is_some()
-                        || (sc.stick_bottom
-                            && (st.pinned()
-                                || st.slack.height() != 0.0
-                                || st.slack.moving()
-                                || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                    st.laid().is_some() || (sc.stick_bottom && stick_bottom_blocks_pose(st))
                 })
             {
                 pose_blocked = true;
@@ -260,7 +256,15 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                 if c.material.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
                 }
-                if j > root_idx && c.scroll_chrome.is_some() {
+                if j > root_idx
+                    && !pose_blocked
+                    && let Some(driver) = c.rare.get().and_then(|r| r.scroll_chrome.as_ref())
+                    && (node.scroll.is_none()
+                        || inner_scroll_chrome_animating(self, j)
+                        || driver
+                            .post_pose_hold_wake_at(self.clock.min(self.now_clock()))
+                            .is_some())
+                {
                     pose_blocked = true;
                 }
                 if (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
@@ -272,7 +276,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                     if !self.is_phase_a_sticky_top_candidate(root_idx, j) {
                         traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
                     } else if !node.hidden() {
-                        let phase_ok = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).is_some_and(|st| {
+                        let phase = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).map(|st| {
                             let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
                                 self.env.scale
                             } else {
@@ -281,21 +285,30 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                             let exact_f64 = st.offset + f64::from(st.slack.height());
                             let (preview_drawn_y, _) =
                                 st.drawn.draw(exact_f64, st.offset, st.pinned(), scale);
-                            matches!(
-                                self.sticky_top_phase_for_node(
-                                    root_idx,
-                                    j,
-                                    st.offset,
-                                    Some(preview_drawn_y),
-                                ),
-                                Ok(
-                                    crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
-                                        | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. }
-                                )
+                            self.sticky_top_phase_for_node(
+                                root_idx,
+                                j,
+                                st.offset,
+                                Some(preview_drawn_y),
                             )
                         });
-                        if !phase_ok {
-                            pose_blocked = true;
+                        match phase {
+                            Some(Ok(
+                                crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
+                                    | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. },
+                            )) => {}
+                            Some(Ok(
+                                crate::runtime::scroll::sticky::StickyTopPhase::Clamped { .. },
+                            )) => {
+                                clamped_sticky_count += 1;
+                                if clamped_sticky_count > crate::present::POSE_MAX_STATIONARY_SPANS
+                                    || args.isolate
+                                    || self.tree.nodes[root_idx].vis_flags.cache()
+                                {
+                                    pose_blocked = true;
+                                }
+                            }
+                            _ => pose_blocked = true,
                         }
                     }
                 }
@@ -452,6 +465,32 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                 || st.nudge.due().is_some()
         })
     }
+}
+
+/// Returns `true` when any node inside an inner viewport's sibling `"scroll-bar"` or
+/// `"scroll-bar-x"` chrome subtrees currently has an active property animation in `Scene`.
+fn inner_scroll_chrome_animating(rt: &RuntimeCore, viewport_idx: usize) -> bool {
+    let Some(outer_idx) = rt.tree.nodes.get(viewport_idx).and_then(|n| n.parent()) else {
+        return false;
+    };
+    let n_nodes = rt.tree.nodes.len();
+    let store = rt.scene.store();
+    let mut s = outer_idx + 1;
+    while s < n_nodes && rt.is_descendant_of(s, outer_idx) {
+        let end = (rt.tree.subtree_end(s) + 1).min(n_nodes);
+        if matches!(
+            rt.tree.nodes[s].key.as_deref(),
+            Some("scroll-bar" | "scroll-bar-x")
+        ) {
+            for k in s..end {
+                if store.is_node_animating(rt.tree.nodes[k].id) {
+                    return true;
+                }
+            }
+        }
+        s = end;
+    }
+    false
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

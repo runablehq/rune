@@ -36,7 +36,7 @@ accessibility = ["a11y-tree", "rune-a11y?/android", "rune-el/accessibility"]
 dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile"]
+frame-profile = ["rune-el/frame-profile", "rune-render-core/frame-profile"]
 headless = ["rune-el/headless"]
 hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
@@ -91,6 +91,7 @@ rune-json = { workspace = true }
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
+rune-layout = { workspace = true, features = ["css-grid"] }
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 

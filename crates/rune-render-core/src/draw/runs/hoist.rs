@@ -16,6 +16,7 @@
 use std::ops::Range;
 
 use super::{RunKind, RunPipeline};
+use crate::upload::occlude::all_instance_floats_finite;
 use crate::{Instance, Kind, NO_CLIP, shader_consts};
 
 /// Maximum lookahead window (in emitted draw runs) inspected for disjoint same-pipeline hoisting.
@@ -166,7 +167,7 @@ impl ScheduledDraw {
 }
 
 /// Compact precomputed union bounding box for one maximal contiguous hoist-group run
-/// (24 B/run), used only when `Uploads::baseline` is `Baseline::Hashes` (zero shadow copy).
+/// (24 B/run), shared across both `Baseline::Shadow` and `Baseline::Hashes`.
 #[derive(Clone, Copy, Debug)]
 pub struct RunBound {
     pub start: u32,
@@ -197,6 +198,33 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
     }
 }
 
+/// Returns `true` when `kinds` contains at least two maximal contiguous `Rect`/`Glyph`
+/// hoist-group runs (so draw-time hoisting could compare or reorder runs).
+#[inline]
+pub fn has_multiple_hoist_runs(kinds: &[RunKind]) -> bool {
+    let Some((&first, rest)) = kinds.split_first() else {
+        return false;
+    };
+    let Some(diff) = rest.iter().position(|&k| k != first) else {
+        return false;
+    };
+    let mut prev = hoist_group(first);
+    let mut runs = u8::from(prev.is_some());
+    for &kind in &rest[diff..] {
+        let g = hoist_group(kind);
+        if g != prev {
+            prev = g;
+            if g.is_some() {
+                runs += 1;
+                if runs > 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Conservative expanded device-pixel screen bounds `[x0, y0, x1, y1]` enclosing every pixel that
 /// a `Kind::Rect` or `Kind::Glyph` instance may touch (with [`HOIST_AA_APRON_PX`] on all four
 /// sides), or `None` to fail closed on any non-finite, rotated, slanted, negative-size,
@@ -204,16 +232,7 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
 #[inline]
 pub fn hoist_instance_bounds(inst: &Instance) -> Option<[f32; 4]> {
     let kind = inst.kind()?;
-    if !inst.rect.iter().all(|v| v.is_finite())
-        || inst.rect[2] < 0.0
-        || inst.rect[3] < 0.0
-        || !inst.radii.iter().all(|v| v.is_finite())
-        || !inst.fill.iter().all(|v| v.is_finite())
-        || !inst.border.iter().all(|v| v.is_finite())
-        || !inst.params.iter().all(|v| v.is_finite())
-        || !inst.uv.iter().all(|v| v.is_finite())
-        || !inst.clip.iter().all(|v| v.is_finite())
-    {
+    if !all_instance_floats_finite(inst) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0 {
         return None;
     }
     match kind {
@@ -290,29 +309,41 @@ pub fn boxes_strictly_disjoint(a: [f32; 4], b: [f32; 4]) -> bool {
     a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
 }
 
-/// Populates `out` with one [`RunBound`] per maximal contiguous `Rect`/`Glyph` hoist group.
-pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec<RunBound>) {
-    out.clear();
-    let n = kinds.len().min(instances.len());
-    let mut i = 0;
-    while i < n {
+#[inline]
+fn scan_hoist_group(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    i: &mut usize,
+    group: u8,
+    mut acc: [f32; 4],
+    mut valid: bool,
+) -> ([f32; 4], bool) {
+    while *i < kinds.len() && hoist_group(kinds[*i]) == Some(group) {
+        if valid {
+            if let Some(b) = hoist_instance_bounds(&instances[*i]) {
+                acc = union_boxes(acc, b);
+            } else {
+                valid = false;
+            }
+        }
+        *i += 1;
+    }
+    (acc, valid)
+}
+
+fn build_run_bounds_tail(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    mut i: usize,
+    out: &mut Vec<RunBound>,
+) {
+    while i < kinds.len() {
         let Some(g) = hoist_group(kinds[i]) else {
             i += 1;
             continue;
         };
         let start = i;
-        let mut acc = [0.0f32; 4];
-        let mut valid = true;
-        while i < n && hoist_group(kinds[i]) == Some(g) {
-            if valid {
-                if let Some(b) = hoist_instance_bounds(&instances[i]) {
-                    acc = union_boxes(acc, b);
-                } else {
-                    valid = false;
-                }
-            }
-            i += 1;
-        }
+        let (acc, valid) = scan_hoist_group(kinds, instances, &mut i, g, [0.0f32; 4], true);
         out.push(RunBound {
             start: start as u32,
             end: i as u32,
@@ -321,9 +352,67 @@ pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec
     }
 }
 
-/// Read-only bounding-box provider for draw-time hoisting: reads exact `Instance`s directly when
-/// `Baseline::Shadow` is live (`0 B` extra memory), or falls back to compact [`RunBound`]s on
-/// `Baseline::Hashes`.
+/// Populates `out` with one [`RunBound`] per maximal contiguous `Rect`/`Glyph` hoist group.
+pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec<RunBound>) {
+    out.clear();
+    let n = kinds.len().min(instances.len());
+    build_run_bounds_tail(&kinds[..n], &instances[..n], 0, out);
+}
+
+/// Incrementally updates `out` from `first_changed..kinds.len().min(instances.len())`, reusing
+/// maximal [`RunBound`]s covering the unchanged prefix `[0..first_changed)` when `out` matches
+/// `prev_len` prior instances. Falls back to [`build_run_bounds`] when `first_changed == 0` or
+/// bounds cannot be reconciled, and produces the exact same output as [`build_run_bounds`].
+pub fn build_run_bounds_from(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    first_changed: usize,
+    prev_len: usize,
+    out: &mut Vec<RunBound>,
+) {
+    let n = kinds.len().min(instances.len());
+    let Ok(fc) = u32::try_from(first_changed) else {
+        build_run_bounds(kinds, instances, out);
+        return;
+    };
+    if first_changed == 0
+        || first_changed > prev_len
+        || first_changed > n
+        || out.last().is_some_and(|rb| rb.end as usize > prev_len)
+    {
+        build_run_bounds(kinds, instances, out);
+        return;
+    }
+    let (kinds, instances) = (&kinds[..n], &instances[..n]);
+    let keep = out.partition_point(|rb| rb.end <= fc);
+    let mut i = match out.get(keep) {
+        Some(rb) if rb.start < fc => rb.start as usize,
+        _ => first_changed,
+    };
+    out.truncate(keep);
+    if i < n
+        && let Some(prev) = out.last_mut()
+        && prev.end as usize == i
+        && let Some(g) = hoist_group(kinds[i])
+        && hoist_group(kinds[i - 1]) == Some(g)
+    {
+        let (acc, valid) = scan_hoist_group(
+            kinds,
+            instances,
+            &mut i,
+            g,
+            prev.bounds,
+            !prev.bounds[0].is_nan(),
+        );
+        prev.end = i as u32;
+        prev.bounds = if valid { acc } else { [f32::NAN; 4] };
+    }
+    build_run_bounds_tail(kinds, instances, i, out);
+}
+
+/// Read-only bounding-box provider for draw-time hoisting: prefers compact precomputed
+/// [`RunBound`]s whenever valid for the current instances (both `Baseline::Shadow` and
+/// `Baseline::Hashes`), falling back to exact shadow `Instance`s when [`RunBound`]s are absent.
 #[derive(Clone, Copy)]
 pub enum BoundsSource<'a> {
     Instances(&'a [Instance]),
@@ -369,6 +458,16 @@ impl<'a> BoundsSource<'a> {
     }
 }
 
+/// Deferred-resolution state for [`DisjointHoistScheduler::push_lazy`] /
+/// [`DisjointHoistScheduler::finish_lazy`].
+#[derive(Clone, Copy, Debug)]
+enum LazyBuffer {
+    Empty,
+    One(ScheduledDrawPayload),
+    Two(ScheduledDrawPayload, ScheduledDrawPayload),
+    Materialized,
+}
+
 /// Fixed-size stack lookahead scheduler that reorders strictly pairwise-disjoint same-pipeline
 /// `Rect`/`Glyph` runs consecutively within [`HOIST_LOOKAHEAD`] runs, failing closed on any
 /// overlap or barrier.
@@ -377,6 +476,7 @@ pub struct DisjointHoistScheduler {
     len: usize,
     last_key: Option<HoistKey>,
     last_style_block: Option<u32>,
+    lazy: LazyBuffer,
 }
 
 impl Default for DisjointHoistScheduler {
@@ -393,6 +493,7 @@ impl DisjointHoistScheduler {
             len: 0,
             last_key: None,
             last_style_block: None,
+            lazy: LazyBuffer::Empty,
         }
     }
 
@@ -420,6 +521,70 @@ impl DisjointHoistScheduler {
         while self.len > 0 {
             self.emit_one(emit);
         }
+    }
+
+    /// Feeds one painter-order draw into the scheduler while deferring `resolve` (key and bounds
+    /// scanning) until a third draw arrives in the current interval.
+    ///
+    /// Starting from an empty window with `last_key == None`, any 1- or 2-draw sequence emits in
+    /// exact painter order regardless of barrier/hoist pairing, overlap, or `style_block`. On the
+    /// third draw, all three payloads resolve in painter order and replay through [`Self::push`],
+    /// and subsequent draws resolve immediately until [`Self::finish_lazy`].
+    ///
+    /// Do not interleave eager [`Self::push`] or [`Self::finish`] before [`Self::finish_lazy`].
+    /// If the scheduler already holds buffered items or a carried `last_key` from an earlier eager
+    /// call, `push_lazy` materializes and resolves immediately instead of deferring.
+    #[inline]
+    pub fn push_lazy(
+        &mut self,
+        payload: ScheduledDrawPayload,
+        resolve: &mut impl FnMut(ScheduledDrawPayload) -> ScheduledDraw,
+        emit: &mut impl FnMut(ScheduledDrawPayload),
+    ) {
+        match self.lazy {
+            LazyBuffer::Empty if self.len == 0 && self.last_key.is_none() => {
+                self.lazy = LazyBuffer::One(payload);
+            }
+            LazyBuffer::One(first) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                self.lazy = LazyBuffer::Two(first, payload);
+            }
+            LazyBuffer::Two(first, second) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                self.lazy = LazyBuffer::Materialized;
+                self.push(resolve(first), emit);
+                self.push(resolve(second), emit);
+                self.push(resolve(payload), emit);
+            }
+            LazyBuffer::Empty | LazyBuffer::Materialized => {
+                self.lazy = LazyBuffer::Materialized;
+                self.push(resolve(payload), emit);
+            }
+        }
+    }
+
+    /// Emits all remaining draws from a [`Self::push_lazy`] interval and resets the deferred
+    /// buffer and `last_key`/`last_style_block` carry-over for clean scheduler reuse.
+    #[inline]
+    pub fn finish_lazy(&mut self, emit: &mut impl FnMut(ScheduledDrawPayload)) {
+        let lazy = self.lazy;
+        self.lazy = LazyBuffer::Empty;
+        match lazy {
+            LazyBuffer::One(first) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                emit(first);
+            }
+            LazyBuffer::Two(first, second) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                emit(first);
+                emit(second);
+            }
+            LazyBuffer::Empty | LazyBuffer::Materialized => {
+                self.finish(emit);
+            }
+        }
+        self.last_key = None;
+        self.last_style_block = None;
     }
 
     fn emit_one(&mut self, emit: &mut impl FnMut(ScheduledDrawPayload)) {

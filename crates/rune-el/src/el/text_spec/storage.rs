@@ -49,6 +49,9 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
     /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
     /// Rune's static bullet mask; cleared on any content replacement.
     #[doc(hidden)] pub secure_concealed: bool,
+    /// Preserves [`El::drag_selection`](crate::El::drag_selection)`(false)` when a read-only
+    /// selectable `text_input` is demoted to a selectable [`TextSpec`] leaf.
+    #[doc(hidden)] pub no_drag_selection: bool,
     /// Resolved non-secure content language stamped during flatten (`El::lang`).
     #[doc(hidden)] pub lang: Option<crate::text::Language>,
 }
@@ -159,6 +162,7 @@ impl Empty for TextCold {
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
         secure_revealed: false,
         secure_concealed: false,
+        no_drag_selection: false,
         lang: None,
     };
 }
@@ -222,6 +226,7 @@ impl TextRare {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }
         for h in &self.helps { bytes = bytes.saturating_add(h.text.capacity()); }
+        for h in &self.highlights { bytes = bytes.saturating_add(h.key.as_ref().map_or(0, crate::text::HighlightKey::heap_bytes)); }
         for l in &self.links {
             bytes = bytes.saturating_add(l.id.capacity())
                 .saturating_add(l.href.as_ref().map_or(0, String::capacity))

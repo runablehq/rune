@@ -13,6 +13,8 @@ pub mod shelf;
 pub mod sparse;
 #[cfg(test)]
 mod evict_gen_tests;
+#[cfg(test)]
+mod steady_pages_tests;
 #[doc(hidden)]
 pub mod trim;
 
@@ -112,12 +114,18 @@ impl AtlasGlyph {
     }
 }
 
-/// Steady-state shelf pages for grayscale atlases (page 0 + one secondary page).
-#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 2;
-/// Steady-state shelf pages for desktop LCD atlases (3× subpixel mask width: keeps active UI
-/// chrome warm on two surviving pages while recycling the coldest third page).
+/// Steady-state shelf pages for non-`wasm32` grayscale atlases (page 0 + three secondary pages),
+/// keeping hot UI chrome and recent scrolling/code views warm across frames without thrashing.
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = 3;
+#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 4;
+/// Steady-state shelf pages for `wasm32` grayscale atlases (page 0 + one secondary page,
+/// keeping browser VRAM bounded).
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 2;
+/// Steady-state shelf pages for non-`wasm32` LCD atlases (3× subpixel mask width: keeps active UI
+/// chrome and recent views warm on four surviving pages while recycling the coldest fifth page).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = 5;
 /// Steady-state shelf pages for `wasm32` LCD atlases (keeps browser VRAM bounded).
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = MAX_STEADY_PAGES;
@@ -247,9 +255,9 @@ pub struct Atlas {
     dirty_rect: Option<(u32, u32, u32, u32)>,
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
-    pub resident_caches: HashMap<u64, u64>,
+    pub resident_caches: rune_core::HashMap<u64, u64>,
     #[doc(hidden)]
-    pub resident_cache_tiles: HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
+    pub resident_cache_tiles: rune_core::HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
     /// Secondary and overflow shelf pages (`page >= 1` lives at `pages[page - 1]`).
     #[doc(hidden)]
     pub pages: Vec<AtlasPage>,
@@ -296,7 +304,7 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     #[doc(hidden)] pub fills: Vec<Vec<GlyphKey>>,
-    #[doc(hidden)] pub icons: HashMap<IconKey, Option<AtlasGlyph>>,
+    #[doc(hidden)] pub icons: FxHashMap<IconKey, Option<AtlasGlyph>>,
     /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
     #[doc(hidden)] pub outline_epoch: fill::OutlineEpochState,
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
@@ -534,8 +542,8 @@ impl Atlas {
             data: Vec::new(),
             dirty: None,
             dirty_rect: None,
-            resident_caches: HashMap::new(),
-            resident_cache_tiles: HashMap::new(),
+            resident_caches: Default::default(),
+            resident_cache_tiles: Default::default(),
             pages: Vec::new(),
             owner_id: NEXT_ATLAS_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             resets: 0,
@@ -558,7 +566,7 @@ impl Atlas {
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
-            icons: HashMap::new(),
+            icons: FxHashMap::default(),
             outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
             gauge: procwatch::Lease::empty(&ATLAS_GAUGE),

@@ -4,6 +4,7 @@
 pub mod command;
 pub mod descriptors;
 pub mod resources;
+pub(crate) mod scratch;
 pub mod surface;
 
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
@@ -14,6 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
+use rune_alloc::{SmallBuf, SmallVec};
 use rune_win32::Win32::Foundation::{HWND, LUID};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DxWrapper, IDCompositionVisual, IDXGIAdapter1, IDXGIFactory4};
@@ -36,9 +38,10 @@ use super::device::{Dx12Adapter, Dx12Device, Dx12Instance, Dx12Live};
 use super::pipeline::{
     Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12BufferBinding,
     Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipelineDescriptor, Dx12VertexState,
+    Dx12RenderPipelineDescriptor, Dx12VertexState, MAX_BIND_GROUPS,
 };
 use super::swapchain::Dx12Surface;
+use scratch::ExportsScratchPool;
 
 pub use command::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource, BufferBinding,
@@ -66,6 +69,7 @@ pub type CommandEncoderDescriptor<'a> =
     crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
+const INLINE_BIND_GROUP_ENTRIES: usize = 12;
 
 /// Infallible concrete DX12 instance (stores `None` when `d3d12.dll`/`dxgi.dll` cannot load so
 /// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
@@ -282,14 +286,14 @@ impl Adapter {
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
         match self.0.request_device(desc) {
-            Ok((dev, queue)) => ready(Ok((Device(dev), Queue(queue)))),
+            Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
     }
 }
 
 #[derive(Clone)]
-pub struct Device(pub(crate) Dx12Device);
+pub struct Device(pub(crate) Dx12Device, Arc<ExportsScratchPool>);
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -328,7 +332,10 @@ impl Device {
     ) {
         self.0.set_device_lost_callback(Box::new(cb));
     }
-    pub fn destroy(&self) { self.0.destroy(); }
+    pub fn destroy(&self) {
+        self.0.destroy();
+        self.1.clear();
+    }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
     #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
 
@@ -351,7 +358,7 @@ impl Device {
         plane_slice: u32,
     ) -> Texture {
         let raw = self.0.texture_from_raw_plane(resource, desc, initial_state, plane_slice);
-        Texture::valid(raw, Arc::clone(&self.0.error_hub), Arc::clone(&self.0.counters), true)
+        Texture::valid(raw, &self.0.heaps, &self.0.error_hub, &self.0.counters, true)
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -360,25 +367,22 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        let hub = Arc::clone(&self.0.error_hub);
         match self.0.create_buffer(desc) {
-            Ok(b) => Buffer::valid(b, hub, &self.0.counters),
+            Ok(b) => Buffer::valid(b, &self.0.error_hub, &self.0.counters),
             Err(err) => {
-                resources::report_dx12_error(&hub, &err);
-                Buffer::invalid(hub, desc.size, desc.usage)
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Buffer::invalid(Arc::clone(&self.0.error_hub), desc.size, desc.usage)
             }
         }
     }
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        let hub = Arc::clone(&self.0.error_hub);
-        let counters = Arc::clone(&self.0.counters);
         match self.0.create_texture(desc) {
-            Ok(t) => Texture::valid(t, hub, counters, true),
+            Ok(t) => Texture::valid(t, &self.0.heaps, &self.0.error_hub, &self.0.counters, true),
             Err(err) => {
-                resources::report_dx12_error(&hub, &err);
-                Texture::invalid(hub, counters, desc)
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Texture::invalid(Arc::clone(&self.0.error_hub), desc)
             }
         }
     }
@@ -404,15 +408,15 @@ impl Device {
 
     #[must_use]
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> BindGroup {
-        let mut buf_arrays: Vec<Vec<Dx12BufferBinding<'_>>> = Vec::new();
-        let mut view_arrays: Vec<Vec<&super::upload::Dx12TextureView>> = Vec::new();
-        let mut smp_arrays: Vec<Vec<&super::upload::Dx12Sampler>> = Vec::new();
+        let mut buf_arrays: SmallBuf<Vec<Dx12BufferBinding<'_>>, 4> = SmallBuf::new();
+        let mut view_arrays: SmallBuf<Vec<&super::upload::Dx12TextureView>, 4> = SmallBuf::new();
+        let mut smp_arrays: SmallBuf<Vec<&super::upload::Dx12Sampler>, 4> = SmallBuf::new();
         for entry in desc.entries {
             match entry.resource {
                 BindingResource::BufferArray(arr) => {
                     let mut v = Vec::with_capacity(arr.len());
                     for b in arr {
-                        let Some(rb) = &b.buffer.raw else { return BindGroup { raw: None, _live: None }; };
+                        let Some(rb) = b.buffer.raw_dx12() else { return BindGroup { raw: None, _live: None }; };
                         v.push(Dx12BufferBinding { buffer: rb, offset: b.offset, size: b.size.map(BufferSize::get) });
                     }
                     buf_arrays.push(v);
@@ -437,10 +441,11 @@ impl Device {
             }
         }
         let (mut bi, mut vi, mut si) = (0usize, 0usize, 0usize);
-        let mut raw_entries = Vec::with_capacity(desc.entries.len());
+        let mut raw_entries: SmallBuf<Dx12BindGroupEntry<'_>, INLINE_BIND_GROUP_ENTRIES> =
+            SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
             let resource = match &entry.resource {
-                BindingResource::Buffer(b) => match &b.buffer.raw {
+                BindingResource::Buffer(b) => match b.buffer.raw_dx12() {
                     Some(rb) => Dx12BindingResource::Buffer(Dx12BufferBinding {
                         buffer: rb,
                         offset: b.offset,
@@ -481,12 +486,15 @@ impl Device {
             };
             raw_entries.push(Dx12BindGroupEntry { binding: entry.binding, resource });
         }
-        let raw_desc = Dx12BindGroupDescriptor {
-            label: desc.label,
-            layout: &desc.layout.raw,
-            entries: &raw_entries,
-        };
-        match self.0.create_bind_group(&raw_desc) {
+        let created = raw_entries.with_slice(|entries| {
+            let raw_desc = Dx12BindGroupDescriptor {
+                label: desc.label,
+                layout: &desc.layout.raw,
+                entries,
+            };
+            self.0.create_bind_group(&raw_desc)
+        });
+        match created {
             Ok(bg) => BindGroup {
                 raw: Some(bg),
                 _live: Some(Arc::new(Dx12Live::new(&self.0.counters.bind_groups))),
@@ -500,17 +508,14 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let layouts: Vec<Option<&super::pipeline::Dx12BindGroupLayout>> = desc
-            .bind_group_layouts
-            .iter()
-            .map(|slot| slot.map(|l| &l.raw))
-            .collect();
+        let layouts: SmallVec<Option<&super::pipeline::Dx12BindGroupLayout>, MAX_BIND_GROUPS> =
+            desc.bind_group_layouts.iter().map(|slot| slot.map(|l| &l.raw)).collect();
         let raw_desc = Dx12PipelineLayoutDescriptor {
             label: desc.label,
             bind_group_layouts: &layouts,
             immediate_size: desc.immediate_size,
         };
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.cloned())
@@ -552,7 +557,7 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(vs)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
             desc.vertex.module.raw.as_deref(),
@@ -600,7 +605,7 @@ impl Device {
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(module)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
             desc.module.raw.as_deref(),
@@ -608,7 +613,7 @@ impl Device {
             self.0
                 .error_hub
                 .report_validation("ComputePipeline requires explicit layout and valid compute module");
-            return ComputePipeline { raw: None, layouts: saved_layouts };
+            return ComputePipeline::new(None, saved_layouts);
         };
         let raw_desc = Dx12ComputePipelineDescriptor {
             label: desc.label,
@@ -618,10 +623,10 @@ impl Device {
             constants: desc.compilation_options.constants,
         };
         match self.0.create_compute_pipeline(&raw_desc) {
-            Ok(p) => ComputePipeline { raw: Some(p), layouts: saved_layouts },
+            Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                ComputePipeline { raw: None, layouts: saved_layouts }
+                ComputePipeline::new(None, saved_layouts)
             }
         }
     }
@@ -693,11 +698,12 @@ impl Device {
     pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        let pool = Arc::clone(&self.1);
         match self.0.create_command_encoder(desc) {
-            Ok(enc) => CommandEncoder::new(id, Some(enc), hub),
+            Ok(enc) => CommandEncoder::new(id, Some(enc), hub, pool),
             Err(err) => {
                 resources::report_dx12_error(&hub, &err);
-                CommandEncoder::new(id, None, hub)
+                CommandEncoder::new(id, None, hub, pool)
             }
         }
     }
@@ -711,5 +717,7 @@ impl Device {
 }
 
 
+#[cfg(test)]
+mod resources_tests;
 #[cfg(test)]
 mod tests;

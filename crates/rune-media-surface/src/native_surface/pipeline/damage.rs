@@ -77,6 +77,8 @@ impl TrackedSurfaceDraw {
             Format::Nv12Full => 3,
             Format::P010Video => 4,
             Format::P010Full => 5,
+            Format::Rgbx => 6,
+            Format::Bgrx => 7,
         };
         Self {
             key,
@@ -334,7 +336,8 @@ impl SurfaceDamageTracker {
             }
         }
 
-        let mut matched_prev = vec![false; self.committed.len()];
+        let mut matched_prev: rune_core::SmallVec<bool, 16> =
+            std::iter::repeat_n(false, self.committed.len()).collect();
         for (idx, curr) in self.latest.iter().enumerate() {
             let match_idx = if self
                 .committed

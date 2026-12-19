@@ -66,12 +66,25 @@ const _: () = {
 
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
 
+/// Whether `rect` (`[x, y, w, h]`), intersected with `clip` (`[x0, y0, x1, y1]`) and `viewport`
+/// (`[vx, vy, vw, vh]`), covers a non-empty area (`width > 0` and `height > 0`).
 #[inline]
-fn is_float_target(format: rune_gpu::TextureFormat) -> bool {
-    matches!(
-        format,
-        rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float
-    )
+pub(super) fn surface_draw_visible(rect: [f32; 4], clip: [f32; 4], viewport: [f32; 4]) -> bool {
+    if !rect.iter().all(|v| v.is_finite())
+        || !clip.iter().all(|v| v.is_finite())
+        || !viewport.iter().all(|v| v.is_finite())
+        || rect[2] <= 0.0
+        || rect[3] <= 0.0
+        || viewport[2] <= 0.0
+        || viewport[3] <= 0.0
+    {
+        return false;
+    }
+    let x0 = rect[0].max(clip[0]).max(viewport[0]);
+    let y0 = rect[1].max(clip[1]).max(viewport[1]);
+    let x1 = (rect[0] + rect[2]).min(clip[2]).min(viewport[0] + viewport[2]);
+    let y1 = (rect[1] + rect[3]).min(clip[3]).min(viewport[1] + viewport[3]);
+    x1 > x0 && y1 > y0
 }
 
 pub(super) fn color_uniform(
@@ -87,7 +100,7 @@ pub(super) fn color_uniform(
     };
     [
         match format {
-            Format::Bgra | Format::Rgba16Float => 0.0,
+            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => 0.0,
             Format::Nv12Video => 1.0,
             Format::Nv12Full => 2.0,
             Format::P010Video => 3.0,
@@ -203,6 +216,11 @@ impl SurfaceRenderer {
                 self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
             }
         }
+        if !draws.is_empty() {
+            self.ensure_format(device, self.target_format);
+        }
+        let effective_headroom =
+            hdr::effective_headroom(self.target_format, self.srgb_blend, self.edr_headroom);
         self.importer.prepare_retain(draws);
         let extras = self.staging.get_or_insert_with(Default::default);
         extras.byte_rings.retain(|key| {
@@ -287,15 +305,7 @@ impl SurfaceRenderer {
                     if mirrored { 1.0 } else { 0.0 },
                 ],
                 orient: f.orient.0.map(f32::from),
-                hdr: hdr::hdr_uniform(
-                    f.color.transfer,
-                    f.hdr_peak_nits,
-                    if !self.srgb_blend && is_float_target(self.format) {
-                        self.edr_headroom
-                    } else {
-                        1.0
-                    },
-                ),
+                hdr: hdr::hdr_uniform(f.color.transfer, f.hdr_peak_nits, effective_headroom),
                 crop: display.crop_pixel_rect(),
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
@@ -372,6 +382,9 @@ impl SurfaceRenderer {
                         }
                     }
                 }
+                if p.surface.key() != d.surface.key() {
+                    p.surface_id = d.surface.id();
+                }
                 p.imported = imported;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
@@ -396,6 +409,10 @@ impl SurfaceRenderer {
                     )),
                     imported,
                     surface: d.surface.clone(),
+                    surface_id: d.surface.id(),
+                    rect: d.rect,
+                    clip: d.clip,
+                    visible: std::sync::atomic::AtomicBool::new(false),
                     filter,
                     binds: std::collections::VecDeque::new(),
                     punch: false,
@@ -407,10 +424,17 @@ impl SurfaceRenderer {
                     self.draws.push(p);
                 }
             }
+            let punch = self.punch_for(self.target_format).is_some() && self.punched.contains(&key);
             let p = &mut self.draws[count];
-            let punch = self.punch.is_some() && self.punched.contains(&key);
             p.punch = punch;
             *p.isolated.get_mut() = false;
+            p.rect = d.rect;
+            p.clip = d.clip;
+            *p.visible.get_mut() = surface_draw_visible(
+                d.rect,
+                d.clip,
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+            );
             let effective_delta = (imported_revision == revision)
                 .then_some(byte_delta)
                 .flatten();
@@ -453,7 +477,7 @@ impl SurfaceRenderer {
             let ex = self.staging.get_or_insert_with(Default::default);
             let quiet = ex
                 .damage
-                .update(tracked, self.srgb_blend, self.edr_headroom, viewport);
+                .update(tracked, self.srgb_blend, effective_headroom, viewport);
             if quiet && !self.draws.is_empty() {
                 ex.quiet_prepares = ex.quiet_prepares.saturating_add(1);
                 ex.quiet_prepares == 180
@@ -553,11 +577,12 @@ impl SurfaceRenderer {
         format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
-        match (&self.punch, self.draws[index].punch) {
+        match (self.punch_for(format), self.draws[index].punch && format == self.target_format) {
             (Some(punch), true) => {
                 self.draws[index]
                     .drawn
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.record_sampled_surface(index);
                 pass.set_pipeline(punch);
                 pass.set_bind_group(0, &self.draws[index].bind, &[]);
                 pass.draw(0..4, 0..1);
@@ -591,6 +616,10 @@ impl SurfaceRenderer {
         let staging_ref = self.staging_handle();
         let staging_lost = staging_ref.map_or(0, rune_staging::Staging::lost);
         let p = &self.draws[index];
+        p.visible.store(
+            surface_draw_visible(p.rect, p.clip, bounds),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if p.uniform_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -607,7 +636,7 @@ impl SurfaceRenderer {
         }
     }
     pub fn draw(&self, pass: &mut rune_gpu::RenderPass<'_>, index: usize) {
-        self.draw_format(pass, index, self.format);
+        self.draw_format(pass, index, self.target_format);
     }
     #[doc(hidden)]
     pub fn draw_format(
@@ -629,6 +658,7 @@ impl SurfaceRenderer {
         self.draws[index]
             .drawn
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.record_sampled_surface(index);
         pass.set_pipeline(if blend == Blend::PlusLighter {
             let (f, pipeline) = self.additive.as_ref().expect("prepared dissolve surface");
             assert_eq!(*f, format);
@@ -682,7 +712,7 @@ fn bind_group(
     })
 }
 
-#[cfg(all(test, feature = "wgsl-compiler"))]
+#[cfg(all(test, feature = "wgsl-compiler", not(target_arch = "wasm32")))]
 mod abi_tests {
     use super::Uniforms;
 

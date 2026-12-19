@@ -236,10 +236,14 @@ impl RuntimeCore {
         self.pointer.app_drag.fallbacks.push(&source_path, on_start, on_end);
 
         log_event!(self, "drag-out {source_path}");
+        let node_path = live.map_or_else(
+            || source_path.clone(),
+            |i| self.tree.nodes[i].path.clone(),
+        );
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(source_path.clone()));
+        self.frame.queue.push(Action::DragStart(node_path));
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
-            path: source_path,
+            path: String::from(source_path),
             item,
             rect,
             bounds,

@@ -142,16 +142,18 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     #[inline(always)]
     fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
+            let before = sink.instances.len();
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
                 sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
+            if sink.instances.len() != before + 1 { self.invalidate_retained_stationary_after(start); }
         } else if self.retained_drained_after(start) {
             sink.instances.push(Instance::end_layer());
             if let Some(&mark) = sink.marks.get(start) { sink.marks.push(mark); }
-        } else {
-            self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start);
+        } else if self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
+            self.invalidate_retained_stationary_after(start);
         }
     }
 
@@ -196,6 +198,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if layers.is_empty()
             && !self.paint.is_snapshot()
             && self.paint.open_sfb_exempt.is_empty()
+            && !self.retained_stationary_span_active()
             && !self.retained_capture_exits(to_parent)
         {
             return;
@@ -266,7 +269,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
         let pmod = *self.paint.inh_mod_of(pinh);
-        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
+        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && self.host.backdrop_blur_allowed()
             && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
             && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
@@ -315,6 +318,11 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         };
         let n = &self.tree.nodes[i];
         let own_blend_mode = n.vis.blend_mode();
+        let (iso_layer_filter, iso_layer_mips) = if turned_layer_idx.is_none() {
+            (n.vis.layer_filter(), n.vis.layer_mips())
+        } else {
+            (crate::render::LayerFilter::Linear, false)
+        };
         let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
             .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
             .flatten();
@@ -370,11 +378,16 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     vp, paint_state_hash, glyph_count, screen_units, is_screen_box, has_screen_units,
                     had_outer_round, own_round, hit_clip, rounded_isolate, soft_fade_isolate,
                     text_fade_isolate, shader_isolate, blend_mode_isolate, own_blend_mode,
+                    own_layer_filter: iso_layer_filter, own_layer_mips: iso_layer_mips,
                     ds_absorbs_opacity, open_cache,
                 },
                 clip, fade, fade_origin, rounded, &mut layer_round, &mut in_cache, &mut skip_paint,
                 layers, active_cache,
             );
+        } else if !folded_turn && !skip_paint && (!iso_layer_filter.is_linear() || iso_layer_mips)
+            && let Some(outer_idx) = layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx)
+        {
+            self.instances[outer_idx] = self.instances[outer_idx].with_layer_filter(iso_layer_filter).with_layer_mips(iso_layer_mips);
         }
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();

@@ -65,6 +65,7 @@ pub struct HlslEmitRequest<'a> {
     pub resource_map: &'a [((u32, u32), (u32, u32))],
     pub sampler_index_buffers: &'a [(u32, (u32, u32))],
     pub immediates_register: Option<(u32, u32)>,
+    pub special_constants_register: Option<(u32, u32)>,
     pub constants: &'a [(&'a str, f64)],
 }
 
@@ -80,6 +81,7 @@ pub struct SpvEmitRequest<'a> {
     pub source: &'a str,
     pub constants: &'a [(&'a str, f64)],
     pub entry_point: Option<&'a str>,
+    pub shader_f16: bool,
 }
 
 /// Pure-data SPIR-V 1.3 binary words returned by [`WgslHookTable::emit_spv`].

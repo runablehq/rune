@@ -52,16 +52,16 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     }
 
     /// Returns `true` when `AnimSource::LOOP | AnimSource::ICON_ANIM` are paced (not due on this
-    /// frame) or fully offloaded to Core Animation (`host_dot_cycles`).
+    /// frame, or within the bounded active-scroll deferral window) or fully offloaded to Core
+    /// Animation (`host_dot_cycles`).
     #[inline]
-    fn paced_loops_exempt_for_pose_frame(
-        &self,
-        now_clock: f64,
-    ) -> bool {
+    fn paced_loops_exempt_for_pose_frame(&self, now_clock: f64) -> bool {
         self.all_loops_ca_offloaded()
             || (!self.motion.loops_active()
                 && !self.paint.animated_icons()
-                && self.motion.loop_wake().is_none_or(|w| w.0 > now_clock))
+                && self.motion.loop_wake().is_none_or(|w| {
+                    w.0 > now_clock || super::guard::can_defer_ambient_loop_wake(self, now_clock)
+                }))
     }
 
     /// `AnimSource` bitmask permitted during a `PoseOnly` frame at `now_clock`.
@@ -297,6 +297,11 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         !super::super::latch::used() || self.has_continuous_pose_blocker_for(None)
     }
 
+    #[inline]
+    fn prepare_pose_arm_staging(&mut self) -> bool {
+        super::super::latch::used() && super::guard::prepare_pose_arm_staging(self)
+    }
+
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect
     /// disjointness checks against `target_viewport` during pass-through pre-arming.
     #[inline]
@@ -321,11 +326,10 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         }
         let now_clock = self.now_clock();
         let mut exempt_anim = AnimSource::SCROLL | TRANSIENT_POSE_ANIM_SOURCES;
-        if self.all_loops_ca_offloaded()
+        if self.paced_loops_exempt_for_pose_frame(now_clock)
             || (!self.motion.loops_active()
                 && !self.paint.animated_icons()
-                && (self.ambient.is_some()
-                    || self.motion.loop_wake().is_none_or(|w| w.0 > now_clock)))
+                && self.ambient.is_some())
         {
             exempt_anim |= PACED_LOOP_ANIM_SOURCES;
         }
@@ -496,7 +500,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
-        let list_path = self.tree.nodes[list_idx].path.to_string();
+        let list_path = self.tree.nodes[list_idx].path.clone();
 
         let dirty0 = self.commit.dirty;
         let relayout0 = self.commit.relayout;
@@ -746,6 +750,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     fn pose_target_clip_and_span(&self, target_viewport: Option<NodeId>) -> Option<([f32; 4], Option<(usize, usize)>)>;
     fn layer_instance_disjoint_from_retained(&self, layer_inst: u32, retained_span: Option<(usize, usize)>) -> bool;
     fn has_continuous_pose_blocker(&self) -> bool;
+    fn prepare_pose_arm_staging(&mut self) -> bool;
     fn has_continuous_pose_blocker_for(&self, target_viewport: Option<NodeId>) -> bool;
     fn is_transient_paced_loop_wake_tick(&self) -> bool;
     fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool;

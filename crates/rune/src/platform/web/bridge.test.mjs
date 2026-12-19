@@ -2140,6 +2140,59 @@ test('showMenu keeps its defaults without a style and draws with what a style se
     bridge.destroy(h);
 });
 
+test('showMenu renders non-empty badges via textContent and ignores empty badges', () => {
+    const xss = '<img src=x onerror=alert(1)>';
+    const items = [
+        { id: 'plain', title: 'Plain' },
+        { id: 'empty', title: 'Empty', badge: '' },
+        { id: 'host', title: 'prod-db', badge: 'offline' },
+        { id: 'xss', title: 'Literal', badge: xss },
+    ];
+    const { body, h } = setup();
+    bridge.showMenu(h, JSON.stringify({ items }), 10, 10, 160, false);
+    const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.ok(menu, 'popup menu should be mounted');
+    const findBadge = (row) => row.children.find(el => el.getAttribute('data-rune-menu-badge') !== null);
+
+    assert.equal(findBadge(menu.children[0]), undefined);
+    assert.equal(menu.children[0].getAttribute('aria-description'), null);
+    assert.equal(findBadge(menu.children[1]), undefined);
+    assert.equal(menu.children[1].getAttribute('aria-description'), null);
+
+    const hostBadge = findBadge(menu.children[2]);
+    assert.ok(hostBadge, 'non-empty badge mounts a trailing span');
+    assert.equal(hostBadge.tagName, 'SPAN');
+    assert.equal(hostBadge.textContent, 'offline');
+    assert.equal(hostBadge.getAttribute('aria-hidden'), 'true');
+    assert.match(hostBadge.style.cssText, /color:#616161;background:#ebebeb;/);
+    assert.equal(menu.children[2].getAttribute('aria-description'), 'offline');
+
+    const xssBadge = findBadge(menu.children[3]);
+    assert.ok(xssBadge);
+    assert.equal(xssBadge.textContent, xss);
+    assert.equal(xssBadge.innerHTML, undefined);
+    assert.equal(xssBadge.children.length, 0);
+    bridge.hideMenu(h);
+
+    // Dark default badge foreground also meets WCAG AA (>= 4.5:1) on chip fill and menu bg.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }] }), 10, 10, 160, true);
+    const darkMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(darkMenu.children[0]).style.cssText, /color:#b3b3b3;background:#3d3d3d;/);
+    bridge.hideMenu(h);
+
+    // Explicit validated style.muted is honored; invalid values fall back to the AA default.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: '#123456ff' } }), 10, 10, 160, false);
+    const styledMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(styledMenu.children[0]).style.cssText, /color:#123456ff;/);
+    bridge.hideMenu(h);
+
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: 'red;x:y' } }), 10, 10, 160, false);
+    const fallbackMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(fallbackMenu.children[0]).style.cssText, /color:#616161;/);
+    bridge.hideMenu(h);
+    bridge.destroy(h);
+});
+
 test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands coalesced moves, clamps and bounds to 256', () => {
     const { win, canvas, h } = setup();
     const origPerf = globalThis.performance;
@@ -9194,7 +9247,7 @@ test('semantic <main> skip-link target receives programmatic focus in document m
     }
 });
 
-test('announceA11y exposes polite status and assertive alert live regions and drops stale overlapping rAF writes', () => {
+test('announceA11y pre-mounts polite/assertive live regions, coalesces same-frame messages per lane, and re-announces repeats', () => {
     const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
     const rafQueue = [];
     Object.defineProperty(globalThis, 'requestAnimationFrame', {
@@ -9204,12 +9257,11 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
     });
     const { h } = setup();
     try {
-        bridge.announceA11y(h, 'Saving...', false);
-        bridge.announceA11y(h, 'Saved', false);
-        bridge.announceA11y(h, 'Invalid email address', true);
-
-        const polite = h.live.polite;
-        const assertive = h.live.assertive;
+        // Both live regions exist and are mounted immediately after mount(), before any announcement.
+        const polite = h.live?.polite;
+        const assertive = h.live?.assertive;
+        assert.ok(polite && (polite.parentNode || polite.parentElement), 'polite region pre-mounted');
+        assert.ok(assertive && (assertive.parentNode || assertive.parentElement), 'assertive region pre-mounted');
         assert.equal(polite.getAttribute('role'), 'status');
         assert.equal(polite.getAttribute('aria-live'), 'polite');
         assert.equal(polite.getAttribute('aria-atomic'), 'true');
@@ -9219,15 +9271,48 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
         assert.equal(assertive.getAttribute('aria-atomic'), 'true');
         assert.equal(assertive.getAttribute('aria-relevant'), 'additions text');
 
-        // Running the stale first rAF callback must NOT overwrite with 'Saving...'.
-        rafQueue[0]();
-        assert.equal(polite.textContent, '');
-        rafQueue[1]();
-        assert.equal(polite.textContent, 'Saved');
-        rafQueue[2]();
+        // Same-frame calls in the polite lane coalesce on a single rAF; assertive stays isolated.
+        bridge.announceA11y(h, 'First.', false);
+        bridge.announceA11y(h, 'Second', false);
+        bridge.announceA11y(h, 'Invalid email address', true);
+        assert.equal(rafQueue.length, 2);
+
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'First. Second');
+        assert.equal(assertive.textContent, '');
+        rafQueue.shift()();
         assert.equal(assertive.textContent, 'Invalid email address');
-    } finally {
+
+        // Identical consecutive announcements clear before flushing on the next frame.
+        bridge.announceA11y(h, 'Copied', false);
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Copied');
+        bridge.announceA11y(h, 'Copied', false);
+        assert.equal(polite.textContent, '');
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Copied');
+
+        // Trailing U+200B markers are stripped before blank-checking and joining.
+        bridge.announceA11y(h, '\u200B', false);
+        assert.equal(rafQueue.length, 0);
+        assert.equal(polite.textContent, 'Copied');
+        bridge.announceA11y(h, 'Saved.\u200B', false);
+        bridge.announceA11y(h, 'Copied', false);
+        assert.equal(rafQueue.length, 1);
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+        // Alternating U+200B repeat on a later frame still clears and re-announces cleanly.
+        bridge.announceA11y(h, 'Saved. Copied\u200B', false);
+        assert.equal(polite.textContent, '');
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+
         bridge.destroy(h);
+        assert.equal(h.live, null);
+        assert.equal(polite.parentElement, null);
+        assert.equal(assertive.parentElement, null);
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
         if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
         else delete globalThis.requestAnimationFrame;
     }
@@ -9474,6 +9559,21 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             assert.equal(canvas.style.pointerEvents, 'none');
             assert.equal(slot.clipEl.style.visibility, 'visible');
             assert.equal(slot.clipEl.style.clipPath ?? '', '');
+
+            // Under-hosted slots apply and clear encoded rounded ancestor clip-paths.
+            const underCp = 'inset(0px 0px 0px 0px round 12px 12px 12px 12px)';
+            const [rcNums, rcClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: underCp, z: 1 },
+            ]);
+            rcNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, rcNums, rcClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, underCp);
+            const [clrNums, clrClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: '', z: 1 },
+            ]);
+            clrNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, clrNums, clrClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, '');
 
             // Pointer and wheel events on the shield forward to the canvas.
             const seen = [];
@@ -10628,6 +10728,95 @@ test('sync wires enterkeyhint for all 7 variants, InputMode::Search default, sec
         bridge.destroy(h);
     }
 });
+test('wheelLineHeight measures default CSS line height, falls back safely, and cleans up probe', () => {
+    const makeDoc = ({ rectH = 19.2, offsetH = 0, useDocEl = false, throwRect = false } = {}) => {
+        const container = {
+            children: [],
+            appendChild(node) { this.children.push(node); node.parentElement = this; return node; },
+            removeChild(node) { this.children = this.children.filter(c => c !== node); node.parentElement = null; },
+        };
+        let created = null;
+        const doc = {
+            body: useDocEl ? null : container,
+            documentElement: useDocEl ? container : null,
+            createElement(tag) {
+                const attrs = new Map();
+                created = {
+                    tagName: tag.toUpperCase(),
+                    style: { cssText: '' },
+                    textContent: '',
+                    offsetHeight: offsetH,
+                    setAttribute(k, v) { attrs.set(k, v); },
+                    getAttribute(k) { return attrs.get(k); },
+                    getBoundingClientRect() {
+                        if (throwRect) throw new Error('boom');
+                        return { height: rectH };
+                    },
+                    remove() { container.removeChild(this); },
+                };
+                return created;
+            },
+        };
+        return { doc, container, getCreated: () => created };
+    };
+
+    const ok = makeDoc({ rectH: 19.2 });
+    assert.equal(bridge.wheelLineHeight(ok.doc), 19.2);
+    assert.equal(ok.container.children.length, 0, 'probe must be removed after measurement');
+    assert.equal(ok.getCreated().getAttribute('aria-hidden'), 'true');
+    assert.match(ok.getCreated().style.cssText, /all:initial/);
+    assert.match(ok.getCreated().style.cssText, /font-size:medium/);
+    assert.match(ok.getCreated().style.cssText, /line-height:normal/);
+
+    const off = makeDoc({ rectH: 0, offsetH: 21 });
+    assert.equal(bridge.wheelLineHeight(off.doc), 21);
+    assert.equal(off.container.children.length, 0);
+
+    const docEl = makeDoc({ rectH: 18, useDocEl: true });
+    assert.equal(bridge.wheelLineHeight(docEl.doc), 18);
+    assert.equal(docEl.container.children.length, 0);
+
+    for (const bad of [0, -4, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const b = makeDoc({ rectH: bad, offsetH: 0 });
+        assert.ok(Number.isNaN(bridge.wheelLineHeight(b.doc)), `expected NaN for rectH=${bad}`);
+        assert.equal(b.container.children.length, 0);
+    }
+
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(null)));
+    assert.ok(Number.isNaN(bridge.wheelLineHeight({})));
+
+    const boom = makeDoc({ throwRect: true });
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(boom.doc)), 'throwing getBoundingClientRect must return NaN');
+    assert.equal(boom.container.children.length, 0, 'probe must be removed even on throw');
+
+    const badDoc = {
+        body: { appendChild() { throw new Error('append'); } },
+        createElement() { throw new Error('create'); },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(badDoc)), 'throwing createElement must return NaN');
+
+    const throwingGetterDoc = {
+        get body() { throw new Error('getter'); },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(throwingGetterDoc)), 'throwing doc.body getter must return NaN');
+
+    const badAppendDoc = {
+        body: { appendChild() { throw new Error('append'); } },
+        createElement() { return { style: {}, remove() { throw new Error('remove'); } }; },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(badAppendDoc)), 'throwing appendChild/remove must return NaN');
+
+    const badRemove = makeDoc({ rectH: 19 });
+    const origCreate = badRemove.doc.createElement.bind(badRemove.doc);
+    badRemove.doc.createElement = tag => {
+        const el = origCreate(tag);
+        el.remove = () => { throw new Error('remove'); };
+        return el;
+    };
+    badRemove.container.removeChild = () => { throw new Error('removeChild'); };
+    assert.equal(bridge.wheelLineHeight(badRemove.doc), 19, 'throwing cleanup must not mask measured height');
+});
+
 test('isMac matches KeyPlatform::from_browser_platform with userAgentData.platform precedence', () => {
     assert.equal(bridge.isMac({ userAgentData: { platform: 'macOS' }, platform: 'Linux x86_64' }), true);
     assert.equal(bridge.isMac({ userAgentData: { platform: 'iOS' }, platform: 'Linux armv8l' }), true);
@@ -14603,6 +14792,36 @@ test('syncA11yPatch marks masked roots inert and aria-hidden without recreating 
     }
 });
 
+test('syncA11yPatch leaves unmasked modal-exempt siblings interactive while masking background roots', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'button', p: '#0/bg', r: [0, 0, 100, 24], t: 'Background' },
+                { k: 'button', p: '#0/chrome-close', r: [200, 0, 32, 24], t: 'Close' },
+            ],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close'] },
+        }));
+        const bg = h.a11yNodes.get('button:#0/bg');
+        const close = h.a11yNodes.get('button:#0/chrome-close');
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 40, 200, 100], o: 'dialog', t: 'Confirm', mo: true }],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close', 'div:#0/dlg'] },
+            m: ['button:#0/bg'],
+        }));
+        assert.equal(bg.inert, true);
+        assert.equal(h.a11yNodes.get('button:#0/chrome-close'), close);
+        assert.equal(close.inert, false);
+        assert.equal(close.getAttribute('aria-hidden'), null);
+        close.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/chrome-close').length, 1);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11yPatch nested modals mask outer modal on open and keep page background masked until outer closes', () => {
     const { h, events } = setup();
     try {
@@ -16021,5 +16240,41 @@ test('syncA11y wraps role=separator inside ul/ol in presentational li, unwraps o
         assert.equal(h.a11yNodes.get('div:#0/ord/sep'), undefined);
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" without altering host elements (#9860)', () => {
+    for (const [label, embedded, page] of [
+        ['full-window', false, false],
+        ['embedded', true, false],
+        ['document', false, true],
+    ]) {
+        const { doc, body } = installDom();
+        const host = embedded ? doc.createElement('div') : body;
+        if (embedded) body.append(host);
+        const canvas = doc.createElement('canvas');
+        canvas.id = `canvas-${label}`;
+        host.append(canvas);
+        const h = bridge.mount(canvas, () => {}, embedded, false, page);
+        try {
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: [data-rune-a11y] sets translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: [data-rune-a11y] sets class="notranslate"`);
+            assert.equal(doc.documentElement.getAttribute('translate'), null, `${label}: host <html> translate stays untouched`);
+            assert.equal(canvas.getAttribute('translate'), null, `${label}: host <canvas> translate stays untouched`);
+            assert.equal(host.getAttribute('translate'), null, `${label}: host container translate stays untouched`);
+
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'rtl', lang: 'ar-EG' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: syncA11y preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: syncA11y preserves class="notranslate"`);
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: '', lang: '' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: clearing dir/lang preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: clearing dir/lang preserves class="notranslate"`);
+
+            h.a11y.setAttribute('translate', 'yes');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'ltr', lang: 'en' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'yes', `${label}: syncA11y does not overwrite explicit translate override`);
+        } finally {
+            bridge.destroy(h);
+        }
     }
 });

@@ -42,7 +42,7 @@ fn intern_inh_cold_with_parent(
     next_idx
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn remap_kept_inh_cold_with_parent(
     parent_idx: Option<usize>,
@@ -119,7 +119,7 @@ fn remap_kept_inh_cold_with_parent(
     *glyph_count += r.glyphs(&k.prev_rec_extras) as usize;
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn shifted_child_inh_keys(
     nodes: &[Node],
@@ -196,8 +196,7 @@ fn shifted_child_inh_keys(
     } else {
         0
     };
-    let rigid_glide_changed =
-        plan.mode == ShiftMode::Offscreen && plan.growth_bottom_base_xor != expected_gb_xor;
+    let rigid_glide_changed = plan.growth_bottom_base_xor != expected_gb_xor;
     let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
         root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
             let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);
@@ -498,7 +497,7 @@ fn shifted_child_inh_keys(
     let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
-        if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
+        if (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0 {
             for j in i..end { if rt.tree.nodes[j].text().is_some() { rt.text.keep_outline_moving(rt.tree.nodes[j].id.0); } }
             rt.paint.keep.or_insert().has_outlines = true;
         }
@@ -556,7 +555,7 @@ fn shifted_child_inh_keys(
 
 /// Advances a descendant's inherited vertical `(dy, scroll_dy_err)` and
 /// `(rigid[1], scroll_rigid_err)` across a scroll shift, matching `build()` bit-for-bit.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_scroll_y(
     h: &mut Inh,
     scroll_dy_err: &mut f64,
@@ -599,7 +598,7 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, dy: f32, row_h: f32, 
     Some([raw_edges[1], raw_edges[3]])
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_drawn(
     old: [f32; 4],
     h: &Inh,

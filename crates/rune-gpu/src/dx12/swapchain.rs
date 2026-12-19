@@ -18,10 +18,11 @@ use crate::win_com::{
     D3D12_RESOURCE_STATE_PRESENT, DxWrapper, ID3D12Resource, IDCompositionVisual, hr_message,
 };
 
+use super::Dx12Error;
 use super::dcomp::{DCompEvent, DCompState};
 use super::device::Dx12Device;
 use super::sync::{Dx12Queue, Dx12SyncState};
-use super::upload::Dx12Texture;
+use super::upload::{Dx12Texture, Dx12TextureView};
 use crate::types;
 
 use policy::{
@@ -64,6 +65,9 @@ impl std::error::Error for SurfaceError {}
 pub struct ConfiguredSwapchain {
     pub raw: IDXGISwapChain3,
     pub buffers: Vec<Dx12Texture>,
+    /// Cached default view paired 1:1 with `buffers`; cleared before `ResizeBuffers`,
+    /// replacement, `unconfigure`, or drop so RTV/SRV descriptors and backbuffer refs release.
+    default_views: Vec<Dx12TextureView>,
     pub format: types::TextureFormat,
     pub width: u32,
     pub height: u32,
@@ -321,7 +325,10 @@ impl Dx12Surface {
         // (unless replacing a swapchain owned by a different, already-removed device).
         if let SwapchainState::Configured(ref sc) = guard.state {
             if (same_device || !sc.sync.removed.load(Ordering::Acquire))
-                && sc.buffers.iter().any(|b| Arc::strong_count(&b.inner) > 1)
+                && sc.buffers.iter().enumerate().any(|(idx, buf)| match sc.default_views.get(idx) {
+                    Some(view) => buf.has_external_ref_with_cached_view(view),
+                    None => Arc::strong_count(&buf.inner) > 1,
+                })
             {
                 return Err(SurfaceError::Other(
                     "cannot configure swapchain while an acquired backbuffer texture is still held"
@@ -348,9 +355,12 @@ impl Dx12Surface {
             if let SwapchainState::Configured(old) =
                 std::mem::replace(&mut guard.state, SwapchainState::Unconfigured)
             {
-                let ConfiguredSwapchain { mut buffers, raw, waitable, sync, .. } = *old;
+                let ConfiguredSwapchain {
+                    mut buffers, mut default_views, raw, waitable, sync, ..
+                } = *old;
+                default_views.clear();
                 buffers.clear();
-                drop((buffers, raw, waitable));
+                drop((default_views, buffers, raw, waitable));
                 retired_sync = Some(sync);
             }
         }
@@ -364,6 +374,7 @@ impl Dx12Surface {
                 else {
                     unreachable!();
                 };
+                existing.default_views.clear();
                 existing.buffers.clear();
                 // SAFETY: all back buffer references were released and GPU queue is idle.
                 if let Err(err) = unsafe {
@@ -465,6 +476,7 @@ impl Dx12Surface {
             .map_err(|e| SurfaceError::Other(format!("SetColorSpace1: {}", hr_message(e))))?;
 
         let mut buffers = Vec::with_capacity(buffer_count as usize);
+        let mut default_views = Vec::with_capacity(buffer_count as usize);
         let tex_desc = types::TextureDescriptor {
             label: Some("dx12 swapchain backbuffer"),
             size: types::Extent3d {
@@ -483,7 +495,18 @@ impl Dx12Surface {
             // SAFETY: `idx < buffer_count` on live `swapchain3`.
             let res: ID3D12Resource = unsafe { swapchain3.GetBuffer(idx) }
                 .map_err(|e| SurfaceError::Other(format!("GetBuffer({idx}): {}", hr_message(e))))?;
-            buffers.push(device.texture_from_raw(res, &tex_desc, D3D12_RESOURCE_STATE_PRESENT));
+            let mut tex = device.texture_from_raw(res, &tex_desc, D3D12_RESOURCE_STATE_PRESENT);
+            let view = tex.init_default_view_cache().map_err(|e| {
+                if e.is_device_lost() {
+                    SurfaceError::Lost
+                } else if matches!(e, Dx12Error::OutOfMemory(_)) {
+                    SurfaceError::OutOfMemory
+                } else {
+                    SurfaceError::Other(format!("create backbuffer view({idx}): {e}"))
+                }
+            })?;
+            buffers.push(tex);
+            default_views.push(view);
         }
         if effect == SwapchainEffect::CreateFresh {
             match (&self.target, is_composition) {
@@ -504,6 +527,7 @@ impl Dx12Surface {
         guard.state = SwapchainState::Configured(Box::new(ConfiguredSwapchain {
             raw: swapchain3,
             buffers,
+            default_views,
             format: config.format,
             width: config.width,
             height: config.height,
@@ -545,6 +569,7 @@ impl Dx12Surface {
             });
             if drained.is_ok() {
                 if let Some(mut old) = slot {
+                    old.default_views.clear();
                     old.buffers.clear();
                     drop(old);
                 }
@@ -717,30 +742,67 @@ impl Drop for Dx12SurfaceTexture {
     }
 }
 
+/// Failure returned by [`Dx12SurfaceTexture::try_present_if_ready`].
+pub(crate) enum TryPresentError {
+    /// Device is flagged removed, staged `UploadRing` copies remain pending, or the backbuffer
+    /// is not yet in `D3D12_RESOURCE_STATE_PRESENT`; the frame-latency permit and dirty rects
+    /// remain untouched so the caller can submit the fallback transition and call `present`.
+    NeedsTransition(Dx12SurfaceTexture),
+    Surface(SurfaceError),
+}
+
 impl Dx12SurfaceTexture {
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
-    pub fn present(mut self) -> Result<(), SurfaceError> {
+    pub fn present(self) -> Result<(), SurfaceError> {
+        match self.present_inner(false) {
+            Ok(()) => Ok(()),
+            Err(TryPresentError::Surface(err)) => Err(err),
+            Err(TryPresentError::NeedsTransition(_)) => {
+                unreachable!("present_inner(false) never requests fallback")
+            }
+        }
+    }
+
+    /// Atomically verifies under `submit_lock` that the device is live, no staged uploads are
+    /// pending, and the backbuffer is already in `D3D12_RESOURCE_STATE_PRESENT`, then calls
+    /// `Present1` without a second queue submission.
+    pub(crate) fn try_present_if_ready(self) -> Result<(), TryPresentError> {
+        self.present_inner(true)
+    }
+
+    fn present_inner(mut self, allow_fallback: bool) -> Result<(), TryPresentError> {
         // Lock order: `submit_lock` -> `surface.inner` -> `subresource_states`.
         // Never hold `submit_lock` across `WaitForSingleObject` or callback/command-buffer drops.
         let submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if allow_fallback
+            && (self.sync.removed.load(Ordering::Acquire) || self.sync.upload_ring.has_staged())
+        {
+            drop(submit_guard);
+            return Err(TryPresentError::NeedsTransition(self));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let sc = match &mut inner.state {
             SwapchainState::Configured(sc) if sc.generation == self.generation => sc,
             SwapchainState::Configured(_) | SwapchainState::Unconfigured => {
-                return Err(SurfaceError::Outdated);
+                return Err(TryPresentError::Surface(SurfaceError::Outdated));
             }
-            SwapchainState::Lost => return Err(SurfaceError::Lost),
+            SwapchainState::Lost => return Err(TryPresentError::Surface(SurfaceError::Lost)),
         };
         let state = self.texture.committed_subresource_state(0);
         if state != D3D12_RESOURCE_STATE_PRESENT {
-            return Err(SurfaceError::Other(format!(
+            if allow_fallback {
+                drop(guard);
+                drop(submit_guard);
+                return Err(TryPresentError::NeedsTransition(self));
+            }
+            return Err(TryPresentError::Surface(SurfaceError::Other(format!(
                 "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
-            )));
+            ))));
         }
-        let raw_dirty = std::mem::take(&mut inner.dirty_rects);
-        let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
+        let mut dirty = clamp_dirty_rects(&inner.dirty_rects, sc.width, sc.height);
+        inner.dirty_rects.clear();
         let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
         let params = DXGI_PRESENT_PARAMETERS {
             DirtyRectsCount: dirty.len() as u32,
@@ -758,9 +820,11 @@ impl Dx12SurfaceTexture {
             if super::is_dxgi_device_lost_hresult(code) {
                 self.sync.removed.store(true, Ordering::Release);
                 let _ = inner.state.step(SwapchainEvent::SurfaceLost);
-                return Err(SurfaceError::Lost);
+                return Err(TryPresentError::Surface(SurfaceError::Lost));
             }
-            return Err(SurfaceError::Other(format!("Present1 failed: {hr:?}")));
+            return Err(TryPresentError::Surface(SurfaceError::Other(format!(
+                "Present1 failed: {hr:?}"
+            ))));
         }
         Ok(())
     }

@@ -139,6 +139,14 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         self.inner.set_srgb_blend(enabled);
     }
 
+    fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        self.inner.set_target_format(format);
+    }
+
+    fn set_edr_headroom(&mut self, headroom: f32) {
+        self.inner.set_edr_headroom(headroom);
+    }
+
     fn set_staging(&mut self, staging: rune_staging::Staging) {
         self.inner.set_staging(staging);
     }
@@ -247,6 +255,17 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         blend: Blend,
     ) {
         self.inner.draw_isolated(pass, index, format, blend);
+    }
+
+    fn set_collect_sampled_surfaces(&self, enabled: bool) {
+        self.inner.set_collect_sampled_surfaces(enabled);
+    }
+
+    fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        self.inner.collect_sampled_surfaces(out);
     }
 
     fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder) {

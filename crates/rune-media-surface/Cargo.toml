@@ -18,8 +18,8 @@ web-surface = []
 # Off (for example with `default-features = false`), `web-sys` media bindings are omitted (and
 # without `web-surface`, `SurfaceRenderer` stays uninhabited and `video.wgsl` is omitted).
 web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
-# Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).
-wgsl-compiler = ["dep:rune-wgsl", "rune-gpu/wgsl-compiler"]
+# Enable runtime WGSL compilation/validation via `rune-wgsl-gpu` (backed by `rune-wgsl`) and `rune-gpu/wgsl-compiler` (implied by `default`).
+wgsl-compiler = ["dep:rune-wgsl-gpu", "rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 # Internal test hooks consumed by `rune-media-av`'s `[dev-dependencies]` unit tests.
@@ -31,10 +31,13 @@ rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
-rune-wgsl = { workspace = true, optional = true }
+rune-wgsl-gpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-wgsl = { workspace = true, default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

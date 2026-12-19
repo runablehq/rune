@@ -12,6 +12,9 @@ use super::*;
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "plan_isolated_tests.rs"]
+mod plan_isolated_tests;
 
 /// A layer's scope, as the planning walk recorded it.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +34,10 @@ pub struct Layer {
     pub blend_mode: BlendMode,
     /// Explicit offscreen isolation (`Instance::isolated`, CSS `isolation: isolate`).
     pub isolated: bool,
+    /// Composite sampling filter (`El::layer_filter`, default `LayerFilter::Linear`).
+    pub filter: LayerFilter,
+    /// Opt-in mip-chain generation (`El::layer_mips`, default `false`).
+    pub mips: bool,
     pub blur: f32,
     /// True when `plan_blur_atlas` packed this layer into the frame's shared blur atlas.
     pub blur_atlas: bool,
@@ -64,6 +71,18 @@ pub struct Layer {
     /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
     /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
     pub inline_cutout: super::cutout::InlineCutout,
+}
+
+impl Layer {
+    /// True when this layer composites through `FilteredAffinePipelines` instead of the default
+    /// uber or unfiltered affine pipeline.
+    #[inline]
+    pub fn uses_filtered_composite(&self) -> bool {
+        self.drop_shadow.is_none()
+            && self.motion_blur.is_none()
+            && self.mask.is_none()
+            && (!self.filter.is_linear() || self.mips)
+    }
 }
 
 /// What the planning walk knew when it reached a layer, before the frame settles it into a
@@ -131,6 +150,7 @@ pub struct Held {
     pub cache: Option<(u64, u64)>,
     pub last_used: u64,
     pub content: [f32; 2],
+    pub mipped: bool,
 }
 
 impl Held {
@@ -142,6 +162,20 @@ impl Held {
             cache: None,
             last_used: 0,
             content: [0.0; 2],
+            mipped: false,
+        }
+    }
+
+    /// What a mipped target of `size` costs, and holds, before anything draws into it.
+    fn new_mipped(size: [u32; 2], bpp: u64) -> Self {
+        let levels = crate::layer_mip_level_count(size[0], size[1]);
+        Self {
+            size,
+            bytes: crate::mip_chain_bytes(size[0], size[1], levels, 1, bpp),
+            cache: None,
+            last_used: 0,
+            content: [0.0; 2],
+            mipped: levels > 1,
         }
     }
 }
@@ -196,12 +230,12 @@ pub fn isolated_surfaces<S>(
     if draws.is_empty() || instances.is_empty() {
         return out;
     }
-    let mut order: Vec<(u32, usize)> = draws
+    let mut order: rune_alloc::SmallVec<(u32, usize), 8> = draws
         .iter()
         .enumerate()
         .map(|(i, d)| (d.before_instance, i))
         .collect();
-    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |a, b| a.0 < b.0);
 
     // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
     // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
@@ -211,7 +245,7 @@ pub fn isolated_surfaces<S>(
         .any(|i| !i.layer_blend_mode().is_normal())
         .then(|| {
             let mut flags = vec![false; instances.len()];
-            let mut open: Vec<(usize, bool)> = Vec::new();
+            let mut open: rune_alloc::SmallVec<(usize, bool), 16> = rune_alloc::SmallVec::new();
             for (idx, inst) in instances.iter().enumerate() {
                 match inst.kind() {
                     Some(Kind::Layer) => {
@@ -234,7 +268,7 @@ pub fn isolated_surfaces<S>(
             flags
         });
 
-    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut stack: rune_alloc::SmallVec<(bool, bool), 16> = rune_alloc::SmallVec::new();
     let mut isolated_depth = 0usize;
     let mut cursor = 0usize;
 

@@ -83,6 +83,7 @@ impl OverlayCore {
         let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
         self.dark = dark;
         rt.set_system_dark(dark);
+        let _ = Self::take_a11y_woken(self.a11y_woken.as_deref());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;
@@ -208,7 +209,7 @@ impl OverlayCore {
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         if wayland {
-            match self.start_layer(event_loop, showing, app.rt().has_secure_focus()) {
+            match self.start_layer(event_loop, showing, app.rt()) {
                 super::layer_configure::StartLayer::Started => {
                     // An earlier attempt's failure no longer holds while waiting for initial configure.
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();

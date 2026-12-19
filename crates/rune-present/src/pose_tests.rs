@@ -93,6 +93,8 @@ fn armed_layer(painted: PopulatedRange) -> ArmedPoseLayer {
         ),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 10,
         binding_epoch: 20,
         last_frame_id: FrameId(1),
@@ -480,14 +482,15 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         ),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 1,
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();
@@ -650,14 +653,15 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         painted_coverage: short_y,
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 2,
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();
@@ -719,6 +723,7 @@ fn open_capture_note_unpainted_narrows_above_below_overlap_and_straddle_spans() 
         has_pose_blocking_descendants: false,
         early_fallback: None,
         duplicate_id: false,
+        stationary: Default::default(),
     };
 
     // 1. Omitted bands above [0, 90] and below [640, 1000] narrow proven_interval to [90, 640].

@@ -170,6 +170,7 @@ pub struct OpenRetainedCapture {
     pub has_pose_blocking_descendants: bool,
     pub early_fallback: Option<FallbackReason>,
     pub duplicate_id: bool,
+    pub stationary: super::pose::StationaryCapture,
 }
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
@@ -184,10 +185,12 @@ struct PendingHostFrame {
 
 /// One captured layer from the current paint pass awaiting commit into [`PresentBridge`].
 #[derive(Clone, Debug)]
+// Stored inline in `frame_captures` (typically 1-2 reused entries) to avoid per-frame `Box` allocs.
+#[allow(clippy::large_enum_variant)]
 pub enum CapturedLayer {
     Eligible {
-        spec: Box<RetainedLayerSpec>,
-        content: Box<RetainedLayerContent>,
+        spec: RetainedLayerSpec,
+        content: RetainedLayerContent,
     },
     Fallback {
         id: RetainedLayerId,
@@ -342,6 +345,7 @@ pub struct PresentBridge {
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
     chrome_pose_dirty: bool,
+    pub(super) pose_baseline_diverged: bool,
     /// Last `(root_node, logical_scroll_y_bits)` applied to runtime scroll chrome + base stream.
     last_applied_chrome: Option<(NodeId, u32)>,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
@@ -461,6 +465,7 @@ impl PresentBridge {
             arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
+            pose_baseline_diverged: false,
             last_applied_chrome: None,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -524,7 +529,11 @@ impl PresentBridge {
     #[cold]
     #[inline(never)]
     pub(super) fn has_upload_prefix_blocker_cold(&self) -> bool {
-        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
+        if self.manual_active
+            || self.open_capture.is_some()
+            || self.needs_snapshot
+            || self.pose_baseline_diverged
+        {
             return true;
         }
         if self.contents.is_empty() {
@@ -619,6 +628,7 @@ impl PresentBridge {
             return;
         }
         self.saved_composited_valid = false;
+        self.pose_baseline_diverged = true;
         self.saved_composited_lens = None;
         self.last_composited_frame_id = Some(frame_id);
         if let Some(armed) = self.pose_state.armed_mut() {
@@ -738,9 +748,7 @@ impl PresentBridge {
     /// out-of-band mutation to `base_instances` or live `contents`.
     #[inline]
     pub fn invalidate_base_fingerprint(&mut self) {
-        if !used() {
-            return;
-        }
+        if !used() { return; }
         self.saved_base_fingerprint = None;
         self.saved_composited_valid = false;
         self.saved_composited_lens = None;

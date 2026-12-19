@@ -66,6 +66,7 @@ impl Measurement<'_> {
             committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
             viewport: self.viewport, scrollport_ends: HashMap::default(), uniform_grid_hint,
             windowed_pass: self.windowed_pass, hold_windows: self.hold_windows,
+            parked_scroll_seed: self.parked_scroll_seed.as_deref(),
         };
         if virtuals.len() == 1 {
             let Some(path) = virtuals.keys().next() else { return false };
@@ -166,7 +167,7 @@ impl Measurement<'_> {
             for (i, key) in w.renamed {
                 el.children[i].key.set_text(key);
             }
-            if let Some((cols, cell_w)) = w.grid_columns {
+            if (cfg!(feature = "hot") || crate::el::used::virtual_grid_used()) && let Some((cols, cell_w)) = w.grid_columns {
                 let v = self.virtuals.get_mut(&path).expect("windowed");
                 v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
                 let same_grid = (w.same && !v.keys.is_empty() && !v.shown.is_empty())
@@ -523,6 +524,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     uniform_grid_hint: Option<(NodeId, u64, u32)>,
     windowed_pass: bool,
     hold_windows: bool,
+    parked_scroll_seed: Option<&'a ParkedScrollSeed>,
 }
 
 fn measure_one_virtual(
@@ -567,7 +569,7 @@ fn measure_one_virtual(
             && (actual_w - v.grid_avail_w).abs() > 0.5;
         if actual_cols != v.grid_cols || full_row_w_mismatch {
             v.grid_measured_width = Some(actual_w);
-            retry = true;
+            retry = !ctx.pass.forced();
         } else {
             v.grid_measured_width = None;
         }
@@ -617,7 +619,11 @@ fn measure_one_virtual(
         let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
         (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
     } else { 0.0 };
-    let raw_off = ctx.scrolls.get(&scroll.id).map_or(0.0, |s| if horizontal { s.x.offset } else { s.offset });
+    let seeded = (!horizontal && !nested && ctx.pass.trusts_estimates() && ctx.scrolls.get(&scroll.id).is_none())
+        .then_some(ctx.parked_scroll_seed).flatten()
+        .filter(|s| s.list_path.as_ref() == path && s.scroll_path.as_ref() == scroll.path.as_str());
+    let fallback_offset = seeded.map_or(0.0, |s| s.raw_to);
+    let raw_off = ctx.scrolls.get(&scroll.id).map_or(fallback_offset, |s| if horizontal { s.x.offset } else { s.offset });
     let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
     let scroll_ins = ctx.tables.node_inset(scroll);
     let vp_end_inset = if horizontal {
@@ -629,7 +635,7 @@ fn measure_one_virtual(
     let prev_geom = resize_proportion::PreMeasureScrollGeom {
         viewport: v.viewport,
         end_inset: v.viewport_end_inset,
-        top: v.top,
+        top: seeded.map_or(v.top, |s| s.top),
         tail: if v.nested || !v.sole_scroll_child { v.tail } else { 0.0 },
     };
     v.viewport = vp_ext;
@@ -639,7 +645,8 @@ fn measure_one_virtual(
     if !can_anchor { v.anchor = None; v.anchor_offset = None; }
     let sticky = !v.horizontal && scroll_spec.stick_bottom;
     let kept = ctx.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
-    let held = !v.horizontal && sticky && (ctx.pin_bottom || (!kept && ctx.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
+    let held = !v.horizontal && sticky
+        && (ctx.pin_bottom || (!kept && seeded.is_none() && ctx.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
     let owned = ctx.scroll_requests.owns(&v.scroll_path);
     let anchor_owned = ctx.scroll_requests.owns_anchor(&v.scroll_path);
     retry | resize_proportion::finish_measured(
@@ -648,7 +655,7 @@ fn measure_one_virtual(
             committing: ctx.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
             held, owned, anchor_owned, tx: ctx.tx, touch_scroll: *ctx.touch_scroll,
             motion: ctx.motion, first: ctx.commits == 0, reduced_motion: ctx.reduced_motion, viewport: ctx.viewport,
-            windowed_pass: ctx.windowed_pass, hold_windows: ctx.hold_windows, prev_geom,
+            windowed_pass: ctx.windowed_pass, hold_windows: ctx.hold_windows, prev_geom, fallback_offset,
         },
     )
 }
@@ -789,4 +796,49 @@ fn measure_grid_children_fallback<'a>(
     #[cfg(any(test, feature = "test-helpers"))]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use rune_layout::prelude::{Dimension, Size};
+
+    use super::super::Pass;
+    use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el};
+
+    fn oscillating_grid_view(calls: &Cell<usize>, _: &mut Cx<Cell<usize>>) -> El {
+        let n = calls.get();
+        calls.set(n + 1);
+        let pct = if n % 2 == 0 { 0.5 } else { 1.0 };
+        let mut grid = col().key("grid").virtual_grid(
+            4,
+            (100.0, 40.0),
+            |_: &Cell<usize>, i| format!("t{i}").into(),
+            |_: &Cell<usize>, _| el().size(100.0, 40.0),
+        );
+        grid.style.set_size(Size {
+            width: Dimension::percent(pct),
+            height: grid.style.size().height,
+        });
+        col()
+            .key("vp")
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(grid)
+    }
+
+    #[test]
+    fn forced_pass_terminates_oscillating_virtual_grid_retry() {
+        assert_eq!(Pass::of(8), Pass::Retry { n: 8 });
+        assert_eq!(Pass::of(9), Pass::Forced);
+        let mut rt =
+            Runtime::new(Cell::new(0), oscillating_grid_view, (200.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.get(), 9);
+        assert_eq!(rt.core().commit.view_commits(), 1);
+        let grid = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("grid")).unwrap();
+        assert_eq!(grid.rect[2], 100.0);
+        assert_eq!(rt.core().commit.virtuals.values().next().unwrap().grid_measured_width, Some(100.0));
+    }
 }
