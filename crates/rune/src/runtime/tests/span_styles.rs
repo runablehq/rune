@@ -201,7 +201,7 @@ fn span_styles_survive_text_case_isolate_truncate_and_by_line() {
 #[test]
 fn span_script_fallback_on_app_tx_and_runtime_rebuilds_memos() {
     crate::text::clear_script_fonts();
-    thread_local! {
+    rune_core::thread_local! {
         static BUILDS: Cell<u32> = const { Cell::new(0) };
     }
     BUILDS.set(0);
@@ -413,7 +413,7 @@ fn family_features_on_app_tx_and_runtime_scope_to_family_and_rebuild_memos() {
     crate::text::clear_family_features();
     const INTER_FULL: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
     const TEST_FONTS: &[&[u8]] = &[INTER_FULL, PLEX];
-    thread_local! {
+    rune_core::thread_local! {
         static BUILDS: Cell<u32> = const { Cell::new(0) };
     }
     BUILDS.set(0);

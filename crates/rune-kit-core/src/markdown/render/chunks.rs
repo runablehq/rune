@@ -349,7 +349,7 @@ fn summarize_group(leaves: &[ChunkSummary]) -> ChunkSummary {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static MEMO_LOOKUPS: Cell<usize> = const { Cell::new(0) };
 }
 

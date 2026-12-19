@@ -4,7 +4,7 @@
 
 use super::*;
 
-thread_local! {
+rune_core::thread_local! {
     static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

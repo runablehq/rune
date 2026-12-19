@@ -6,7 +6,7 @@ use crate::{ScrollSpec, memo, row, text};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
-thread_local! {
+rune_core::thread_local! {
     static VIEWS: Cell<u32> = const { Cell::new(0) };
     static SIDES: Cell<u32> = const { Cell::new(0) };
     static BUILT_ROWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -215,7 +215,7 @@ fn virtual_remount_preserves_text_selection_across_scrolled_out_rows() {
 
 #[test]
 fn virtual_remount_keeps_view_and_mounted_row_memos_and_evicts_culled_ones() {
-    thread_local! {
+    rune_core::thread_local! {
         static HEADER_BUILDS: Cell<u32> = const { Cell::new(0) };
         static ROW_MEMO_BUILDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }

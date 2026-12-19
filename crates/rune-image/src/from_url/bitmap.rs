@@ -198,7 +198,7 @@ mod web {
     use crate::{IMAGE_CACHES_GAUGE, Mip, mips};
 
     static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
-    thread_local! {
+    rune_core::thread_local! {
         static REALM_ID: u64 = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
     }
 

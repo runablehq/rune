@@ -517,7 +517,7 @@ impl OwnedAxisScrollCtx {
             }
         }
         None => {
-            thread_local! {
+            rune_core::thread_local! {
                 static WARNED: std::cell::RefCell<HashSet<String>> = Default::default();
             }
             if WARNED.with_borrow_mut(|warned| warned.insert(site)) {

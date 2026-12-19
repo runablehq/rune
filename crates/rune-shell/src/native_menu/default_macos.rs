@@ -15,7 +15,7 @@ use rune_objc::{
     register_sel, sel,
 };
 
-thread_local! {
+rune_core::thread_local! {
     /// The empty app menu of a menu bar `App::standard_menus` made, filled when the app
     /// first shows its Dock icon.
     static PENDING: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };

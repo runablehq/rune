@@ -31,7 +31,7 @@ pub(in crate::paragraphs) const ROW_BOUND_MAX_MISSES: u8 = 24;
 pub(in crate::paragraphs) const UNSUPPORTED_BOUND: u32 = u32::MAX;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static ROW_BOUND_BUILDS: Cell<usize> = const { Cell::new(0) };
     static ROW_BOUND_HITS: Cell<usize> = const { Cell::new(0) };
     static ROW_BOUND_MISSES: Cell<usize> = const { Cell::new(0) };

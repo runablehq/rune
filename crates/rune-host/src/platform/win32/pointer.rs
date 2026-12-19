@@ -209,7 +209,7 @@ fn service() -> &'static Mutex<Service> {
     SERVICE.get_or_init(Mutex::default)
 }
 
-thread_local! {
+rune_core::thread_local! {
     static HOOK_CONTEXT: std::cell::RefCell<Option<HookContext>> = const { std::cell::RefCell::new(None) };
 }
 

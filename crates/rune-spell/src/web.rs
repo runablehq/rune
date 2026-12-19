@@ -398,7 +398,7 @@ mod wasm {
         check_waiters: Vec<Weak<rune_core::live::Wake>>,
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static STATE: RefCell<State> = RefCell::default();
     }
 

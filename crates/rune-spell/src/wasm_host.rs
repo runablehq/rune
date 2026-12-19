@@ -95,7 +95,7 @@ pub(super) fn next_instance_gen() -> u64 {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static LOADER: RefCell<ModuleMachine<WebAssembly::Module>> = RefCell::new(ModuleMachine::new());
     static INSTANCE: RefCell<Option<JsInstance>> = const { RefCell::new(None) };
 }

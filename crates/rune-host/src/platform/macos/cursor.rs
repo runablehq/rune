@@ -21,7 +21,7 @@ use crate::cursor::CursorImage;
 use crate::cursor::image::{Decoded, ImageCursors, SOURCE_SCALE};
 use crate::el::Cursor;
 
-thread_local! {
+rune_core::thread_local! {
     static IMAGES: RefCell<ImageCursors<Retained<NSCursor>>> = const { RefCell::new(ImageCursors::new()) };
 }
 
@@ -162,7 +162,7 @@ fn build_ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
 #[cfg(feature = "macos-background-cursor")]
 fn sets_cursor_in_background() {
     use std::ffi::{c_char, c_void};
-    thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
+    rune_core::thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
     if DONE.with(|done| done.replace(true)) {
         return;
     }

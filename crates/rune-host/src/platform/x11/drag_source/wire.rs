@@ -111,7 +111,7 @@ impl Default for UiDragState {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static UI_STATE: RefCell<UiDragState> = RefCell::new(UiDragState::default());
 }
 

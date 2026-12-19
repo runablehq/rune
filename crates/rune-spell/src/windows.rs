@@ -129,7 +129,7 @@ struct Checkers {
     list: Vec<ComPtr<ISpellChecker>>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     // Never released: releasing the checkers' out-of-process provider as the thread exits can
     // wait on it forever, holding the process open. A changed choice makes new ones while the
     // thread runs, where releasing the old ones is safe.

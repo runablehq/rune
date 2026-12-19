@@ -11,7 +11,7 @@ mod has_mark_tests;
 mod normalize;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static BLOCK_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

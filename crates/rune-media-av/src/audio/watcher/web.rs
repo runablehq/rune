@@ -17,7 +17,7 @@ struct WebWatcherEntry {
     shared: Arc<WatcherShared>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     static REGISTRY: RefCell<HashMap<u64, WebWatcherEntry>> = RefCell::new(HashMap::new());
 }

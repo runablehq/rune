@@ -96,7 +96,7 @@ pub(super) struct Cost {
     pub put_px: u64,
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Whether the page asked for each frame's cost, read once.
     static STATS: Cell<Option<bool>> = const { Cell::new(None) };
     /// Whether the host is mobile/tablet (retains the 256-row strip cap), read once.

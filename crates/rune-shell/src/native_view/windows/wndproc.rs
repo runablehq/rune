@@ -78,7 +78,7 @@ impl SlotWndState {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Thread-local map from `clip_hwnd`/`container_hwnd` (`hwnd.addr()`) to weak slot state.
     ///
     /// HWND addresses are trusted OS handles, so Fx skips SipHash; the `const` initializer

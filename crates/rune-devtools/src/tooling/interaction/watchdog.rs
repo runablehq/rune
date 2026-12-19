@@ -358,7 +358,7 @@ impl Caught {
         No,
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         #[doc(hidden)] pub static WATCHED: Cell<Watched> = const { Cell::new(Watched::NotAsked) };
     }
 

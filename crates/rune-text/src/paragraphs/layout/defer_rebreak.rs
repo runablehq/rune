@@ -159,7 +159,7 @@ pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<Paragr
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static REBREAK_RUN_RESCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STAGED_FOUND_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static MATCH_KEY_CMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

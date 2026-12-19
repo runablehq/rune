@@ -109,7 +109,7 @@ use crate::runtime::RuntimeCore;
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// One cached `xdg_wm_base` + `wl_compositor` popup controller per `wl_display` pointer on
     /// the UI thread, torn down in [`shutdown`] strictly before winit closes the display.
     #[doc(hidden)] pub static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> =

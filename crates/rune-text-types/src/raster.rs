@@ -52,7 +52,7 @@ pub fn browser_default(platform: &str, touch_points: u32) -> FontSmoothing {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 fn browser_classic() -> FontSmoothing {
-    thread_local! {
+    rune_core::thread_local! {
         static MODE: FontSmoothing = probe_browser_classic();
     }
     MODE.with(|mode| *mode)

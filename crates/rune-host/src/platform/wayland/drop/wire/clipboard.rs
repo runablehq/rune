@@ -36,7 +36,7 @@ use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::platform::wayland::serial::{self, CapturedSerial};
 use crate::runtime::Waker;
 
-thread_local! {
+rune_core::thread_local! {
     /// Whether each display offers data-control, where the clipboard worker reads on its own connection.
     static DATA_CONTROL: RefCell<FxHashMap<usize, bool>> = RefCell::new(FxHashMap::default());
     /// Displays where `wl_data_device_manager` binding failed, avoiding repeated roundtrips.

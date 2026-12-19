@@ -166,7 +166,7 @@ impl BridgeState {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static BRIDGE: RefCell<BridgeState> = RefCell::new(BridgeState::default());
 }
 

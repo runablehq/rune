@@ -90,7 +90,7 @@ struct Job {
     reset: bool,
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// What each window shows, to skip a call that changes nothing and to send again to a new button.
     static SHOWN: RefCell<FxHashMap<isize, Taskbar>> = RefCell::new(FxHashMap::default());
 }

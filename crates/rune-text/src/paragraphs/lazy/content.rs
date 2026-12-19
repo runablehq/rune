@@ -42,7 +42,7 @@ pub(in crate::paragraphs) struct CompactionStats {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static COMPACTION_STATS: std::cell::Cell<CompactionStats> = const {
         std::cell::Cell::new(CompactionStats {
             whole_count: 0,

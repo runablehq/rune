@@ -147,7 +147,7 @@ fn shrink_vec_hysteresis<T>(vec: &mut Vec<T>, min_cap: usize) {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     pub(super) static MAPPED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

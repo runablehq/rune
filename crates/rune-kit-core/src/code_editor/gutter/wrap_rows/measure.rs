@@ -14,7 +14,7 @@ use super::{CachedLineMetrics, WrapRowsDoc, WrapRowsScratch};
 const BATCH_MEASURE_THRESHOLD: usize = 8;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static MEASURED_LOGICAL_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -19,7 +19,7 @@ use super::super::{Align, Block, Dialect, Inline};
 use super::{PARSES, REPARSED_BLOCKS};
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static TABLE_TAIL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

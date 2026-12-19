@@ -234,7 +234,7 @@ impl<T> Cache<T> {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static SHAPES_RETAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAYOUT_CX_RESETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

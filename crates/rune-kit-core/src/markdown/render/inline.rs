@@ -210,7 +210,7 @@ pub(in crate::markdown) enum ParaJustify {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PARA_JUSTIFY_LOG: RefCell<Option<Vec<(String, ParaJustify)>>> = const { RefCell::new(None) };
 }
 

@@ -94,7 +94,7 @@ pub struct PlacedLineWidget {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static TOP2_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CACHE_COST_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

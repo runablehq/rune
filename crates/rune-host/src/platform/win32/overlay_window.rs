@@ -66,7 +66,7 @@ impl Input {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static INPUTS: RefCell<Vec<Rc<Input>>> = const { RefCell::new(Vec::new()) };
 }
 

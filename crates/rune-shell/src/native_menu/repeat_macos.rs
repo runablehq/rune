@@ -14,7 +14,7 @@ use rune_objc::{AnyObject, BOOL, NSString, RcBlock, Retained, from_objc_bool, ms
 
 #[doc(hidden)] pub type Item = (Retained<NSMenuItem>, Arc<dyn Fn() + Send + Sync>);
 
-thread_local! {
+rune_core::thread_local! {
     // AppKit can nest submenu tracking. currentMode is already nil when sendEvent calls us.
     static TRACKING_DEPTH: Cell<usize> = const { Cell::new(0) };
 }

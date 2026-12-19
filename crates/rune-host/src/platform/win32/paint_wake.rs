@@ -225,7 +225,7 @@ struct WindowWakeEntry {
 }
 
 #[cfg(target_os = "windows")]
-thread_local! {
+rune_core::thread_local! {
     /// Per-HWND wake and OS-expose tracking for windows subclassed by `dpi_drag`.
     static STATES: RefCell<Vec<WindowWakeEntry>> = const { RefCell::new(Vec::new()) };
 }

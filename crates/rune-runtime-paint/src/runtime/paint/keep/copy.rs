@@ -789,7 +789,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! { static SIBLING_BULK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
+rune_core::thread_local! { static SIBLING_BULK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_sibling_bulk_copy(siblings: usize) { SIBLING_BULK.with(|c| { let (n, a) = c.get(); c.set((n.saturating_add(1), a.saturating_add(siblings))); }); }
 #[cfg(any(test, feature = "test-helpers"))]

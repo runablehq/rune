@@ -75,7 +75,7 @@ fn single_line_input_align_y_centres_glyphs_caret_ime_selection_and_hit_test() {
         scaled: TextEdit,
         watch: &'static str,
     }
-    thread_local! {
+    rune_core::thread_local! {
         static SEEN_CARET: RefCell<Option<[f32; 4]>> = const { RefCell::new(None) };
         static SEEN_SEL: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
     }

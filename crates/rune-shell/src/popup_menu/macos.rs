@@ -214,7 +214,7 @@ impl DismissedAnchor {
     decision
 }
 
-thread_local! {
+rune_core::thread_local! {
     #[doc(hidden)] pub static PENDING_DISMISS: Cell<Option<DismissedAnchor>> = const { Cell::new(None) };
     #[doc(hidden)] pub static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
 }

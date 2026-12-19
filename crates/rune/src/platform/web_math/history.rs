@@ -184,7 +184,7 @@ pub(crate) fn resolve_same_origin(base: Option<&str>, target: &str) -> Result<St
     Ok(format!("{scheme}://{authority}{combined}{target_suffix}"))
 }
 
-thread_local! {
+rune_core::thread_local! {
     static LIVE_PAGE_URL_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LIVE_PAGE_URL: std::cell::RefCell<Option<std::rc::Rc<str>>> = const { std::cell::RefCell::new(None) };
 }

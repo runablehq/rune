@@ -594,7 +594,7 @@ pub(super) fn align_line_range(
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static LAST_ISOLATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

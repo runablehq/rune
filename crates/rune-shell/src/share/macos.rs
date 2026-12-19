@@ -183,7 +183,7 @@ struct Showing {
     host: Retained<NSWindow>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static SHOWING: RefCell<Vec<Showing>> = const { RefCell::new(Vec::new()) };
     static ESCAPED: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
     static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };

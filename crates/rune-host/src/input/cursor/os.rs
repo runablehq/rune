@@ -108,7 +108,7 @@ mod clear {
 
     use winit::window::{CustomCursor, Window};
 
-    thread_local! {
+    rune_core::thread_local! {
         static CLEAR: OnceCell<CustomCursor> = const { OnceCell::new() };
     }
 
@@ -162,7 +162,7 @@ use crate::cursor::web as images;
     use crate::cursor::CursorImage;
     use crate::cursor::image::ImageCursors;
 
-    thread_local! {
+    rune_core::thread_local! {
         static CURSORS: RefCell<ImageCursors<CustomCursor>> = const { RefCell::new(ImageCursors::new()) };
     }
 

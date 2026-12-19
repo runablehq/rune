@@ -231,7 +231,7 @@ pub(in crate::video) fn parked_with(shared: &Arc<Shared>) -> Vec<Arc<Shared>> {
     released
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// The parking pass's upgraded owners, kept between passes so a warm redraw allocates nothing.
     static HELD: std::cell::RefCell<Vec<Arc<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -250,7 +250,7 @@ pub(in crate::video) fn on_kept(hook: impl FnOnce() + 'static) {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static KEPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 

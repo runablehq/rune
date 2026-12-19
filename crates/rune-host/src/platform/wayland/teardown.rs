@@ -86,7 +86,7 @@ fn live_displays() -> &'static std::sync::Mutex<LiveDisplayMap> {
 type ReadyDisplay = (usize, std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-thread_local! {
+rune_core::thread_local! {
     /// Ready Wayland `wl_display` pointer on the UI thread after frame 1, paired with its
     /// generation-scoped liveness token so teardown or address reuse invalidates it immediately.
     static READY_DISPLAY: std::cell::RefCell<Option<ReadyDisplay>> =

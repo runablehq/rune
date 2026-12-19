@@ -341,7 +341,7 @@ pub enum ScriptPoint {
 
 #[doc(hidden)] pub static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);
 
-thread_local! {
+rune_core::thread_local! {
     // Active thread-local `headless_run` slot for fallible `try_run*` calls so consecutive and
     // parallel tests never latch or overwrite the process-wide `RUN`.
     static SCOPED_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> = const { std::cell::Cell::new(None) };
@@ -434,7 +434,7 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::thread_local! {
     #[doc(hidden)] pub static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_TURN_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> =
         const { std::cell::Cell::new(None) };

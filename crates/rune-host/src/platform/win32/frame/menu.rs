@@ -29,7 +29,7 @@ const TURN_MS: u32 = 16;
 }
 
 #[cfg(feature = "desktop-shell")]
-thread_local! {
+rune_core::thread_local! {
     static TURN: RefCell<Option<Waker>> = const { RefCell::new(None) };
     static IN_TURN: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };
     static IN_MENU: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };

@@ -404,7 +404,7 @@ pub struct DevicePipelineCache {
 static REGISTRY: Mutex<Vec<(DeviceId, WeakCache)>> = Mutex::new(Vec::new());
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
+rune_core::thread_local! {
     static REGISTRY: RefCell<Vec<(DeviceId, WeakCache)>> = const { RefCell::new(Vec::new()) };
 }
 

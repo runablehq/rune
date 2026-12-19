@@ -190,7 +190,7 @@ use super::TrayEvent;
         on_event: Handler,
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static DROP_TARGETS: RefCell<FxHashMap<usize, DropEntry>> =
             RefCell::new(FxHashMap::default());
         static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };

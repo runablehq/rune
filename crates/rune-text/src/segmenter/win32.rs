@@ -359,7 +359,7 @@ impl IteratorCache {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static CACHE: RefCell<Option<IteratorCache>> = const { RefCell::new(None) };
 }
 

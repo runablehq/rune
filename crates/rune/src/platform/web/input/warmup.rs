@@ -45,7 +45,7 @@ struct StepPlan {
     mark_warmed: bool,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static HOST: RefCell<WarmupHost> = RefCell::new(WarmupHost::default());
 }
 

@@ -344,7 +344,7 @@ impl Drop for ShapeScratchGuard {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
     static WIDTH_CACHE: RefCell<WidthCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };

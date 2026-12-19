@@ -453,7 +453,7 @@ impl PauseOriginTracker {
 }
 
 #[cfg(target_os = "ios")]
-thread_local! {
+rune_core::thread_local! {
     static PAUSE_ORIGINS: std::cell::RefCell<PauseOriginTracker> =
         const { std::cell::RefCell::new(PauseOriginTracker::new()) };
 }

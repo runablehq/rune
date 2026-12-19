@@ -27,7 +27,7 @@ const MAX_FOCUS_SCAN: usize = 256;
 static NEXT_IOS_HOST_ID: AtomicU64 = AtomicU64::new(1);
 type ContainerSlot = (NativeViewId, Rc<RefCell<Option<Weak<FocusInbox>>>>);
 
-thread_local! {
+rune_core::thread_local! {
     static CONTAINERS: RefCell<FxHashMap<usize, ContainerSlot>> =
         RefCell::new(FxHashMap::default());
     static DISPATCHERS: RefCell<FxHashMap<u64, Weak<IosDispatch>>> =

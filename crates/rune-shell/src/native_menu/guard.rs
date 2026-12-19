@@ -43,7 +43,7 @@ impl Drop for Held {
 }
 
 #[cfg(target_os = "macos")]
-thread_local! {
+rune_core::thread_local! {
     static BAR: std::cell::RefCell<Held> = const { std::cell::RefCell::new(Held(Bar::Free)) };
     static NEXT_GUARD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     /// The launch's menu bar while it waits for the first window's first frame.

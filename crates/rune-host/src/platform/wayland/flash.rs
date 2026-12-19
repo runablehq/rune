@@ -334,7 +334,7 @@ mod ui_thread {
 
     use super::{QuitDefer, should_defer_programmatic_quit};
 
-    thread_local! {
+    rune_core::thread_local! {
         static ANY_BLOCKING: Cell<bool> = const { Cell::new(false) };
         static DEFERRED_QUIT_ACTIVE: Cell<bool> = const { Cell::new(false) };
         static QUEUED_QUIT: Cell<QuitDefer> = const { Cell::new(QuitDefer::None) };

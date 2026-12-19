@@ -37,7 +37,7 @@ const WAIT: Duration = Duration::from_secs(3);
 
 type Deliver = Box<dyn Fn(bool) -> bool>;
 
-thread_local! {
+rune_core::thread_local! {
     /// Sends a quit to the loop (`true`: the session ends now); false once the loop is gone.
     static DELIVER: RefCell<Option<Deliver>> = const { RefCell::new(None) };
     static WINDOW: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };

@@ -69,7 +69,7 @@ const _: () = {
     os_detached: bool,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static WINDOWS: RefCell<FxHashMap<usize, Window>> = RefCell::new(FxHashMap::default());
 }
 

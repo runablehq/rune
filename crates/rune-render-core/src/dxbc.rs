@@ -373,7 +373,7 @@ pub fn stale() {
     }
 }
 
-std::thread_local! {
+rune_core::thread_local! {
     static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 

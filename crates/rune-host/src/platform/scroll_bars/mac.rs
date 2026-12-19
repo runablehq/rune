@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static CURRENT: Mutex<Option<SystemScrollBars>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
+rune_core::thread_local! {
     static CACHE: Cell<(u64, SystemScrollBars)> =
         const { Cell::new((0, SystemScrollBars::DEFAULT)) };
 }
@@ -84,7 +84,7 @@ fn read() -> SystemScrollBars {
 }
 
 fn ensure_watched() {
-    thread_local! { static WATCHING: Cell<bool> = const { Cell::new(false) }; }
+    rune_core::thread_local! { static WATCHING: Cell<bool> = const { Cell::new(false) }; }
     if WATCHING.replace(true) {
         return;
     }

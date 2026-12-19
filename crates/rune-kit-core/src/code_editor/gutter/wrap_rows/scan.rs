@@ -26,7 +26,7 @@ pub(super) struct SuperblockCandidate<'a> {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static SUPERBLOCK_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SUPERBLOCK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHIFTED_SUPERBLOCK_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

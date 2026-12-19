@@ -76,7 +76,7 @@ impl Context {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Active Win32 contexts on this event-loop thread that currently have `WH_KEYBOARD_LL`
     /// installed. `WH_KEYBOARD_LL` always dispatches on the installing thread.
     static HOOK_CONTEXTS: RefCell<Vec<*const Context>> = const { RefCell::new(Vec::new()) };

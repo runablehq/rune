@@ -68,7 +68,7 @@ fn register_teardown() {
     );
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
     static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> = RefCell::new(FxHashMap::default());
 }

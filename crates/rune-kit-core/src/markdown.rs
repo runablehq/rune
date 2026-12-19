@@ -281,7 +281,7 @@ pub struct Markdown {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static RENDERS: Cell<usize> = const { Cell::new(0) };
 }
 

@@ -5,7 +5,7 @@ use super::cursor::RangeBoxCache;
 use super::decorations::{IntervalIndex, Visit, count_visit};
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static SPAN_BOX_CLUSTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]

@@ -90,7 +90,7 @@ impl Dest {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// By HWND: drop targets live on the UI thread that registered them, as OLE calls them there.
     #[doc(hidden)] pub static DESTS: RefCell<FxHashMap<isize, Dest>> = RefCell::new(FxHashMap::default());
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };

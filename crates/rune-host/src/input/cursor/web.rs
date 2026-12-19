@@ -84,7 +84,7 @@ impl WebCursorCache {
 }
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
+rune_core::thread_local! {
     static MADE: RefCell<WebCursorCache> = const { RefCell::new(WebCursorCache::new()) };
 }
 

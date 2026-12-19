@@ -15,7 +15,7 @@ use crate::draw::compact_glyph::pipeline::{
 use crate::pipelines::cache::{CompactGlyphBase, UberKey};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-std::thread_local! {
+rune_core::thread_local! {
     static REFUSE_COMPACT_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

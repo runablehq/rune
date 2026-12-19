@@ -24,7 +24,7 @@ use crate::{BrokenParagraph, ParagraphLayout, TextStyle, TextSystem, shape_key};
 const KEPT_TOUCH_DEFER_MAX_COMMITS: u32 = 16;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static KEPT_TOUCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -536,7 +536,7 @@ impl TextSystem {
         before: &std::collections::HashSet<u64, S>,
         budget: usize,
     ) -> usize {
-        thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        rune_core::thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         let pass = PASS.with(|p| {
             let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1);
             p.set(next);

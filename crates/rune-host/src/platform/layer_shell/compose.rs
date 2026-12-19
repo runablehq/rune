@@ -46,7 +46,7 @@ impl ThreadPool {
     fn new() -> Self { Self { pool: ComposePool::new(MAX_LOCALES), compiles: CompileCounter::new() } }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static POOL: RefCell<ThreadPool> = RefCell::new(ThreadPool::new());
 }
 

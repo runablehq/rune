@@ -170,7 +170,7 @@ use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode};
     #[doc(hidden)] pub mod_masks: ResolvedModMasks,
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// One-entry thread-local keymap cache reusing the compiled `xkb_keymap` across popup open /
     /// close cycles (libxkbcommon refcounts are not atomic, so the cache stays UI-thread-local).
     #[doc(hidden)] pub static POPUP_KEYMAP_CACHE: RefCell<KeymapCache<CompiledPopupKeymap>> =

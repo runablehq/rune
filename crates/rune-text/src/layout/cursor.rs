@@ -9,7 +9,7 @@ mod selection;
 pub(crate) use selection::{take_range_box_cluster_visits, take_range_box_line_visits};
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PRIMARY_X_CLUSTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PRIMARY_X_RUN_START_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

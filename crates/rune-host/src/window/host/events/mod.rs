@@ -231,7 +231,7 @@ impl Host {
 /// retained scrolling) to `TouchKind::Other`.
 const SCROLL_HOVER_DEADZONE: f32 = 0.5;
 
-thread_local! {
+rune_core::thread_local! {
     /// Latest subpixel view-space hover point suppressed by [`is_subpixel_scroll_hover_jitter`]
     /// for a given `RuntimeCore::residency_window_id()`, applied before mouse button targeting so
     /// clicks across a 1-px border never use the pre-jitter coordinate.

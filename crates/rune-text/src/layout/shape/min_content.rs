@@ -24,7 +24,7 @@ use super::incremental::{IncrementalConfigKey, MIN_INCR_TEXT_BYTES};
 const MAX_MIN_UPDATE_CLUSTERS: usize = 1_024;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static MIN_WIDTH_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIN_WIDTH_INC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIN_WIDTH_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

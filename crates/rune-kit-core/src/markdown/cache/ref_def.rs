@@ -13,7 +13,7 @@ mod transitions;
 use std::cell::Cell;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     /// Total bytes visited by [`scan_from`] and [`contains_ref_def`] (for complexity tests).
     pub(super) static REF_DEF_SCAN_BYTES: Cell<usize> = const { Cell::new(0) };
 }

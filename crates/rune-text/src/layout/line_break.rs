@@ -12,7 +12,7 @@ use crate::*;
 mod pills;
 
 #[cfg(test)]
-thread_local! { static LINE_BREAK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+rune_core::thread_local! { static LINE_BREAK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 #[inline]
 fn count_line_break_pass() { LINE_BREAK_PASSES.with(|c| c.set(c.get() + 1)); }

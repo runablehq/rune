@@ -29,7 +29,7 @@ struct Page {
     host: Option<ActiveHost>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static PAGE: RefCell<Page> = RefCell::default();
     static URL_SYNC: RefCell<crate::platform::web_history::UrlSyncHub> = RefCell::default();
 }

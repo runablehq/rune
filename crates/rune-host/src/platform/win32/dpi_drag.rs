@@ -298,7 +298,7 @@ struct ScopedPaint {
     ran: bool,
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Per-HWND modal size-move loop and timer state for every subclassed window on this thread.
     static MODAL: RefCell<Vec<ModalEntry>> = const { RefCell::new(Vec::new()) };
     /// Per-HWND state for windows opted into `RUNE_RESIZE_SYNC`. Empty when opt-in is off.

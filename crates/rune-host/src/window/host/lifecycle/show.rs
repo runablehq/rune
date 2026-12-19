@@ -478,7 +478,7 @@ impl Host {
                 }
             }
             UrlCallbackDelivery::CoveredFrame => {
-                std::thread_local! {
+                rune_core::thread_local! {
                     static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
                 }
                 let depth = DEPTH.get();

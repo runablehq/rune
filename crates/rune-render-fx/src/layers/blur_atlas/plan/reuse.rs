@@ -26,7 +26,7 @@ pub(in super::super) const MAX_DUPLICATE_NODE_ID_RUN: usize = 16;
 pub(in super::super) const MAX_ACTIVE_SLOT_SCAN: usize = 64;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static SLOT_TREE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

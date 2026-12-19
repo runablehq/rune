@@ -223,7 +223,7 @@ mod dbus {
     static CHECK: Mutex<Check> = Mutex::new(Check::Unchecked);
 
     #[cfg(any(test, feature = "test-hooks"))]
-    thread_local! {
+    rune_core::thread_local! {
         static TEST_BUS_OVERRIDE: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
     }

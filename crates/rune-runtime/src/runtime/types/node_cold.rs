@@ -206,7 +206,7 @@ impl NodeColdPool {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static NODE_COLD_POOL: std::cell::RefCell<NodeColdPool> =
         const { std::cell::RefCell::new(NodeColdPool::new()) };
 }

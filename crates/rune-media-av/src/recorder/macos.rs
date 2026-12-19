@@ -192,7 +192,7 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAu
     })
 }
 
-thread_local! {
+rune_core::thread_local! {
     static ON_RECORDER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

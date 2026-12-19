@@ -18,7 +18,7 @@ use classify::{
 };
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static TAIL_RECORDS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TAIL_LAYOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MID_SPLICE_FALLBACK_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

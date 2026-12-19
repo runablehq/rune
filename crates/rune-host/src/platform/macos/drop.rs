@@ -54,7 +54,7 @@ use staging::{
     text_accepted: Option<bool>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Each content view's steps since its host last took them, by the view's address (a trusted
     /// internal pointer key, so Fx-hashed).
     #[doc(hidden)] pub static DESTS: RefCell<FxHashMap<usize, Dest>> = RefCell::default();

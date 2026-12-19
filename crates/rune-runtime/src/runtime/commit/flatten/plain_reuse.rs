@@ -62,7 +62,7 @@ fn plain_handlers_match(
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PLAIN_SLOT_COALESCED_MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

@@ -511,7 +511,7 @@ impl Windows {
     #[doc(hidden)] pub fn turn(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         use std::cell::Cell;
         use winit::application::ApplicationHandler;
-        thread_local! {
+        rune_core::thread_local! {
             static RUNNING: Cell<bool> = const { Cell::new(false) };
         }
         struct Reset;

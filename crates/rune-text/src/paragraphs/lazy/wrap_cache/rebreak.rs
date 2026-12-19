@@ -20,7 +20,7 @@ pub(super) const OVERFLOW_MIN_BYTES: usize = 24;
 pub(super) const OVERFLOW_MAX_BYTES: usize = 128;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static WRAP_CACHE_ROW_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_ROW_MISSES: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_GROUP_HITS: Cell<usize> = const { Cell::new(0) };

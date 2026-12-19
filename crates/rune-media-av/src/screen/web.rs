@@ -154,7 +154,7 @@ mod dom {
         }
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         // Keyed by session ID so `WebSessionHandle` stays `Send + Sync` without `unsafe`.
         static SESSIONS: RefCell<HashMap<u64, WebSession>> = RefCell::new(HashMap::default());
     }

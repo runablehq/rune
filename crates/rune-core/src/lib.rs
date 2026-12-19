@@ -8,6 +8,8 @@ pub mod adapter_info;
 pub mod android_ffi;
 #[doc(hidden)]
 pub mod android_jni;
+#[doc(hidden)]
+pub mod android_tls;
 pub mod back_gesture;
 pub mod blake3;
 pub mod blend_mode;

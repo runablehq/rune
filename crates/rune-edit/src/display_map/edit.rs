@@ -13,7 +13,7 @@ use crate::TextEdit;
 mod nav;
 
 #[cfg(test)]
-std::thread_local! {
+rune_core::thread_local! {
     static PREEDIT_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

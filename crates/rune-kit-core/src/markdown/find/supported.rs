@@ -122,7 +122,7 @@ fn rest_supported() {
         .ok();
 }
 
-thread_local! {
+rune_core::thread_local! {
     // Pure font-independent Mermaid support memo shared across windows and keystroke search; rested when all runtimes rest.
     static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
 }
@@ -141,7 +141,7 @@ pub(super) fn mermaid_supported(src: &str) -> bool {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     /// Diagrams parsed through [`mermaid_supported`] (for tests that count a search's cost).
     static SUPPORTED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -35,7 +35,7 @@ struct MemoryRegistry {
 }
 
 #[cfg(feature = "memory-inspect")]
-thread_local! {
+rune_core::thread_local! {
     static MEMORY_REGISTRY: RefCell<MemoryRegistry> = RefCell::default();
 }
 

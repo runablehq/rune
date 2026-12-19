@@ -38,7 +38,7 @@ fn diff_line_key(n: usize) -> std::borrow::Cow<'static, str> {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static DIFF_LINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

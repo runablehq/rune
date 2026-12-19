@@ -39,7 +39,7 @@ const MAX_FOCUS_TREE_DEPTH: usize = 32;
     router: RefCell<X11EventRouter>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static X11_CONN: RefCell<Option<Weak<SharedX11Conn>>> = const { RefCell::new(None) };
 }
 

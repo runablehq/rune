@@ -101,7 +101,7 @@ impl Drop for DetachGuard {
     }
 }
 
-thread_local! {
+crate::thread_local! {
     static TLS_STATE: Cell<u8> = const { Cell::new(STATE_UNATTACHED) };
 }
 
@@ -145,7 +145,7 @@ impl Drop for TlsExitGuard {
 }
 
 #[cfg(not(unix))]
-thread_local! {
+crate::thread_local! {
     static TLS_EXIT_GUARD: RefCell<Option<TlsExitGuard>> = const { RefCell::new(None) };
 }
 

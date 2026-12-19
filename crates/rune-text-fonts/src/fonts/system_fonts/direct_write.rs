@@ -34,7 +34,7 @@ pub struct DirectWrite {
     fallback: ComPtr<IDWriteFontFallback>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     pub static DW: Option<DirectWrite> = make();
 }
 

@@ -45,7 +45,7 @@ const ENC_BOOL_OBJ: &CStr = c"c@:@";
 
 const OWNED_RESPONDER_CLASSES: [&CStr; 2] = [c"RuneApplicationDelegate", c"RuneWindow"];
 
-thread_local! {
+rune_core::thread_local! {
     static CURRENT_URL: RefCell<Option<Retained<NSURL>>> = const { RefCell::new(None) };
     static DATA_SOURCE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static INSTALLED_CLASSES: RefCell<Vec<*const Class>> = const { RefCell::new(Vec::new()) };

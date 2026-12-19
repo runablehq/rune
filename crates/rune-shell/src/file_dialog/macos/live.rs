@@ -36,7 +36,7 @@ use crate::file_dialog::{
 
 static NEXT_PANEL_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
+rune_core::thread_local! {
     /// Active AppKit panels registered on the main thread so dropping a [`MacPanelFuture`]
     /// mid-dialog (for example when an overlay explicitly hides or closes) dismisses the panel
     /// via `NSSavePanel::cancel(None)` without storing a `!Send` AppKit handle inside the future.

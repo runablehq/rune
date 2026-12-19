@@ -46,7 +46,7 @@ pub const NATIVE_METAL_COMPILE_FLAGS: &str =
 pub const NATIVE_MSL_VERSION: (u8, u8) = (3, 0);
 
 #[cfg(target_os = "macos")]
-std::thread_local! {
+rune_core::thread_local! {
     static FORCE_METALLIB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static METALLIB_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

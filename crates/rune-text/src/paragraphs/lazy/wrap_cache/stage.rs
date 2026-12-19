@@ -11,7 +11,7 @@ use super::rows::{CHUNK_MIN_BUDGET, CHUNK_ROWS, row_chunk_box_bytes};
 use super::FixedWrapRow;
 
 #[cfg(test)]
-thread_local! { static MERGE_PEAK_BYTES: Cell<usize> = const { Cell::new(0) }; }
+rune_core::thread_local! { static MERGE_PEAK_BYTES: Cell<usize> = const { Cell::new(0) }; }
 #[cfg(test)]
 pub(super) fn take_wrap_cache_merge_peak_bytes() -> usize { MERGE_PEAK_BYTES.with(|c| c.replace(0)) }
 #[inline]

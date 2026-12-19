@@ -19,7 +19,7 @@ use super::{
 };
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static LAST_REBUILT_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

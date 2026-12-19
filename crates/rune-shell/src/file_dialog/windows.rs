@@ -215,7 +215,7 @@ impl Slot {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Set by `close_thread_window_proc` during a synchronous `EnumThreadWindows` walk so we can
     /// detect whether a visible dialog window received `WM_CLOSE` without any `lParam` pointer cast.
     #[doc(hidden)] pub static POSTED_CLOSE: Cell<bool> = const { Cell::new(false) };

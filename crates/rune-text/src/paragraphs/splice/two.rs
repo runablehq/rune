@@ -18,7 +18,7 @@ use std::rc::Rc;
 use super::SpliceOutcome;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static TWO_SPLICE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

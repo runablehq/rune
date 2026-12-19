@@ -361,7 +361,7 @@ mod canvas_slot {
 
     static NEXT_CANVAS_SLOT: AtomicU64 = AtomicU64::new(1);
 
-    thread_local! {
+    rune_core::thread_local! {
         static CANVAS_SLOTS: RefCell<Vec<(u64, u64, web_sys::HtmlCanvasElement)>> =
             const { RefCell::new(Vec::new()) };
     }

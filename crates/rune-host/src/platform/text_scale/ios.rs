@@ -68,7 +68,7 @@ fn notify_all() {
 }
 
 fn ensure_observer() {
-    std::thread_local! {
+    rune_core::thread_local! {
         static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     if !NSThread::is_main_thread() || WATCHING.with(|c| c.replace(true)) { return; }

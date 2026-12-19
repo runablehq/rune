@@ -20,7 +20,7 @@ use super::stage::{SlabStage, StagedRows, StagedSlab, from_slabs_to_flat, note_m
 use super::{FixedWrapRow, WrapShiftSpan};
 
 #[cfg(test)]
-thread_local! { static ROW_CHUNK_ALLOCS: Cell<usize> = const { Cell::new(0) }; }
+rune_core::thread_local! { static ROW_CHUNK_ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[cfg(test)]
 pub(in crate::paragraphs) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
 

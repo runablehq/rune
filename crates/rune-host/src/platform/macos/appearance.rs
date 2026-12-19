@@ -310,7 +310,7 @@ unsafe extern "C-unwind" fn on_app_effective_appearance_changed(
 }
 
 fn watch_app_effective_appearance() {
-    thread_local! {
+    rune_core::thread_local! {
         static WATCHING_APP_APPEARANCE: Cell<bool> = const { Cell::new(false) };
     }
     if WATCHING_APP_APPEARANCE.get() {
@@ -347,7 +347,7 @@ fn watch_app_effective_appearance() {
 /// when `AppleInterfaceStyle` stays stale) and `AppleInterfaceThemeChangedNotification` via
 /// `NSDistributedNotificationCenter.defaultCenter` once per process on the main thread.
 fn watch_system_dark() {
-    thread_local! {
+    rune_core::thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
     if !NSThread::is_main_thread() {

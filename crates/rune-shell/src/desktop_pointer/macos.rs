@@ -31,7 +31,7 @@ struct PendingInstall {
 static WANTED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PENDING_INSTALL: Mutex<Option<PendingInstall>> = Mutex::new(None);
 
-thread_local! {
+rune_core::thread_local! {
     static MONITORS: RefCell<Option<(u64, MouseMonitors)>> = const { RefCell::new(None) };
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }

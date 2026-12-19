@@ -84,7 +84,7 @@ impl Default for MacAsyncState {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static ASYNC_STATE: RefCell<MacAsyncState> = RefCell::new(MacAsyncState::default());
 }
 

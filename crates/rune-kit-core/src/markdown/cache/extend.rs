@@ -11,7 +11,7 @@ use super::{PARSES, REPARSED_BLOCKS};
 use super::{Meta, Parsed, bytes, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static BLOCK_EXTEND_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

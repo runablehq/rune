@@ -26,7 +26,7 @@ fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, 
 const MAX_DRAG_AMEND_STEPS: usize = 16;
 
 #[cfg(test)]
-std::thread_local! {
+rune_core::thread_local! {
     static MATCHES_LIVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

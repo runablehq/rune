@@ -509,7 +509,7 @@ fn describe(name: &str) {
     use rune_win32::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
     const PREFIX: &str = "rune-task: ";
     const MAX_RETAINED_CAP: usize = 512;
-    thread_local! {
+    crate::thread_local! {
         static WIDE_NAME: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     }
     WIDE_NAME.with(|cell| {

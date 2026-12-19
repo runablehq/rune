@@ -20,7 +20,7 @@ pub(super) use hints::*;
 use settled::settled_paragraph_bounds;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static GROUP_FIRST_HITS: Cell<usize> = const { Cell::new(0) };
 }
 

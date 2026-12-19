@@ -51,7 +51,7 @@ enum PreTrakFault {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PRE_TRAK_STATS: std::cell::Cell<PreTrakStats> = const { std::cell::Cell::new(PreTrakStats::ZERO) };
     static PRE_TRAK_FAULT: std::cell::Cell<PreTrakFault> = const { std::cell::Cell::new(PreTrakFault::None) };
 }

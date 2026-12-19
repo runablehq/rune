@@ -14,7 +14,7 @@ const GROUP_SIZE: usize = 128;
 const MAX_INCREMENTAL_GROW: usize = GROUP_SIZE * 4;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static RANGE_BOUNDS_PARA_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

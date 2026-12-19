@@ -535,7 +535,7 @@ impl Gpu {
             let _ = unlimited_vulkan;
             // With `wgpu/webgl`, wgpu's wasm handles are single-threaded (`!Send + !Sync`), so
             // keep the per-backend instance cache in thread-local storage.
-            thread_local! {
+            rune_core::thread_local! {
                 static MADE: std::cell::RefCell<Vec<(rune_gpu::Backends, rune_gpu::Instance)>> = const { std::cell::RefCell::new(Vec::new()) };
             }
             MADE.with(|made| {
@@ -695,7 +695,7 @@ impl GpuMetaCache {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
         const { std::cell::RefCell::new(GpuMetaCache::new()) };

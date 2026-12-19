@@ -94,7 +94,7 @@ static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
     register_shutdown();
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
     #[doc(hidden)] pub static CONTROLLERS: RefCell<FxHashMap<usize, Controller>> = RefCell::new(FxHashMap::default());
 }

@@ -43,7 +43,7 @@ pub(crate) enum AsciiCert {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static OLD_CERTIFY_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -743,7 +743,7 @@ impl StrikeSpanIndex {
 const INLINE_LAYOUT_SPANS: usize = 64;
 const MAX_LAYOUT_SPAN_SCRATCH: usize = 2048;
 
-thread_local! {
+rune_core::thread_local! {
     static LAYOUT_SPAN_SCRATCH: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
@@ -810,7 +810,7 @@ impl Drop for LayoutSpans<'_> {
 pub(super) enum Visit { DecoRing, StrikeItem, StrikeSpan, HighlightRun, StyledRun, SpanBoxRun }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static VISITS: [std::cell::Cell<usize>; 6] = const { [
         std::cell::Cell::new(0), std::cell::Cell::new(0), std::cell::Cell::new(0),
         std::cell::Cell::new(0), std::cell::Cell::new(0), std::cell::Cell::new(0),

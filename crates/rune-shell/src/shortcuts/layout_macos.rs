@@ -30,7 +30,7 @@ impl Drop for Source {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::thread_local! {
     #[allow(clippy::type_complexity)]
     static FORCED: std::cell::Cell<Option<fn(u32, u32) -> Option<String>>> = const { std::cell::Cell::new(None) };
 }

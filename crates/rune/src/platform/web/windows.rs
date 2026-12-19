@@ -28,7 +28,7 @@ use super::web_math::in_canvas::{
 };
 use super::{Running, Wake, input, web_math};
 
-thread_local! {
+rune_core::thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
 }
 static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();

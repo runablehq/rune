@@ -22,7 +22,7 @@ use super::super::*;
 pub(in crate::paragraphs) const PAIR_TABLE_MIN_BYTES: usize = 32 * 1024;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
     static UNIT_PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
 }

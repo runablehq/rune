@@ -54,7 +54,7 @@ fn register_teardown() {
     );
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Per-display surface/focus bookkeeping for `latest_activation_input` and `SerialGuard`
     /// refcounting (zero Wayland sockets or queues).
     static SURFACES: RefCell<FxHashMap<usize, DisplaySurfaceState>> = RefCell::new(FxHashMap::default());

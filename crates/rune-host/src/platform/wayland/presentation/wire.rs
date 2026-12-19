@@ -26,7 +26,7 @@ use super::machine::{SurfacePresentationState, timespec_to_instant};
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::drop::watch::destroy_globals;
 
-thread_local! {
+rune_core::thread_local! {
     /// One shared Wayland presentation controller per `wl_display` pointer, always touched on the
     /// UI thread and torn down before winit closes the display.
     static CONTROLLERS: RefCell<FxHashMap<usize, DisplayController>> = RefCell::new(FxHashMap::default());

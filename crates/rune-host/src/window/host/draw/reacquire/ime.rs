@@ -10,7 +10,7 @@ use super::super::*;
     Pending,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static WIN32_IME_DISABLED_SYNCED: std::cell::RefCell<std::collections::VecDeque<u64>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }

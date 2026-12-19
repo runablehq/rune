@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::time::Duration;
 
-thread_local! {
+crate::thread_local! {
     static CLOCK: Cell<Monotonic> = const { Cell::new(Monotonic::new()) };
     static TURN_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -285,7 +285,7 @@ mod js {
     type TestClockSource = Box<dyn FnMut() -> f64>;
 
     #[cfg(test)]
-    thread_local! {
+    crate::thread_local! {
         static TEST_SOURCE: RefCell<Option<TestClockSource>> = const { RefCell::new(None) };
     }
 

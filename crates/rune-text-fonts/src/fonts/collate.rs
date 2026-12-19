@@ -44,7 +44,7 @@ fn collate(a: &str, b: &str) -> Ordering {
 
     type CollateState = (u64, Vec<u16>, Vec<u16>, Vec<u16>);
 
-    thread_local! {
+    rune_core::thread_local! {
         /// The locale name (null-terminated UTF-16) for the language epoch it was made in, and
         /// the two strings' buffers, kept so a sort allocates nothing per comparison.
         static STATE: RefCell<CollateState> = const { RefCell::new((u64::MAX, Vec::new(), Vec::new(), Vec::new())) };
@@ -105,7 +105,7 @@ fn collate(a: &str, b: &str) -> Ordering {
         ) -> CFIndex;
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static LOCALE: RefCell<(u64, Option<CfRef<CFType>>)> = const { RefCell::new((u64::MAX, None)) };
     }
     let (x, y) = (CFString::from_str(a), CFString::from_str(b));
@@ -156,7 +156,7 @@ fn collate(a: &str, b: &str) -> Ordering {
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
 
-    thread_local! {
+    rune_core::thread_local! {
         static TAG: RefCell<(u64, Option<String>)> = const { RefCell::new((u64::MAX, None)) };
     }
     TAG.with_borrow_mut(|(epoch, tag)| {

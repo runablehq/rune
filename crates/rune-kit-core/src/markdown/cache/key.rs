@@ -13,7 +13,7 @@ use super::super::Dialect;
 pub(super) const RECENT: usize = 4;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     /// Total source bytes fed into `FxStreamHasher` for cache keys (for stream-cost tests).
     pub(super) static HASHED_SRC_BYTES: Cell<usize> = const { Cell::new(0) };
     /// Total prefix/source bytes compared during cache prefix `starts_with` and key equality checks.

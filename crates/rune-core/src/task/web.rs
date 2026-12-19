@@ -49,7 +49,7 @@ struct Queue {
     fibers: Option<IdleFibers<Waker>>,
 }
 
-thread_local! {
+crate::thread_local! {
     static QUEUE: RefCell<Queue> = RefCell::default();
     /// Work is running on a fiber now (not suspended): only then may it wait.
     #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]

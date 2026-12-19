@@ -218,7 +218,7 @@ enum PaintProvenance {
     UnsolicitedOs,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static PAINT_PROVENANCE: std::cell::Cell<PaintProvenance> =
         const { std::cell::Cell::new(PaintProvenance::Outside) };
 }
@@ -292,7 +292,7 @@ impl<K: Copy + PartialEq> PaintKeyCache<K> {
 #[cfg(any(test, feature = "test-hooks"))]
 type PaintStampCache = PaintKeyCache<u64>;
 
-thread_local! {
+rune_core::thread_local! {
     static SCROLL_BARS_STAMPS: std::cell::RefCell<PaintKeyCache<u64>> =
         const { std::cell::RefCell::new(PaintKeyCache::new()) };
 }
@@ -329,7 +329,7 @@ struct WinChromeKey {
 }
 
 #[cfg(target_os = "windows")]
-thread_local! {
+rune_core::thread_local! {
     static WIN_CHROME_STAMPS: std::cell::RefCell<PaintKeyCache<WinChromeKey>> =
         const { std::cell::RefCell::new(PaintKeyCache::new()) };
 }
@@ -379,7 +379,7 @@ struct WaylandChromeKey {
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-thread_local! {
+rune_core::thread_local! {
     static WAYLAND_CHROME_STAMPS: std::cell::RefCell<PaintKeyCache<WaylandChromeKey>> =
         const { std::cell::RefCell::new(PaintKeyCache::new()) };
 }

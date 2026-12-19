@@ -116,7 +116,7 @@ impl IslandHost {
 
 type IslandRegistry = math::JsIslandRegistry<IslandHost, Box<dyn JsMountedIsland>>;
 
-thread_local! {
+rune_core::thread_local! {
     static REGISTRY: RefCell<IslandRegistry> = RefCell::default();
 }
 

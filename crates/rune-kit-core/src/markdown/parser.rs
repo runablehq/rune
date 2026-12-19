@@ -500,6 +500,6 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     pub(in crate::markdown) static PARSED_BYTES: Cell<usize> = const { Cell::new(0) };
 }

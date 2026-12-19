@@ -7,7 +7,7 @@ use crate::layout::shape_styles::{
 };
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PLAIN_ASCII_FAST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -183,7 +183,7 @@ struct AsciiCmapEntry {
     mask: u128,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static ASCII_CMAP_CACHE: std::cell::RefCell<([AsciiCmapEntry; ASCII_CMAP_CACHE_SLOTS], usize)> =
         const {
             std::cell::RefCell::new((

@@ -20,7 +20,7 @@ use super::view::{
     step_view_retained,
 };
 
-thread_local! {
+rune_core::thread_local! {
     static PASTE_DISPATCHED: Cell<bool> = const { Cell::new(false) };
 }
 

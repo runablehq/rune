@@ -19,7 +19,7 @@ mod web_platform {
 
     /// The browser's platform name and its touch points, read once.
     #[doc(hidden)] pub fn browser_platform() -> Option<(String, u32)> {
-        thread_local! {
+        rune_core::thread_local! {
             static PLATFORM: Option<(String, u32)> = browser_platform_name().map(|name| (name, touch_points()));
         }
         PLATFORM.with(Clone::clone)
@@ -75,7 +75,7 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 #[doc(hidden)] pub fn apple_coverage() -> bool {
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
-        thread_local! { static APPLE: bool = web_platform::browser_platform().is_some_and(|p| apple_platform(&p.0)); }
+        rune_core::thread_local! { static APPLE: bool = web_platform::browser_platform().is_some_and(|p| apple_platform(&p.0)); }
         APPLE.with(|apple| *apple)
     }
     #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
@@ -94,7 +94,7 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 #[doc(hidden)] pub fn windows_gamma() -> bool {
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
-        thread_local! { static WIN: bool = web_platform::browser_platform().is_some_and(|p| p.0.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win"))); }
+        rune_core::thread_local! { static WIN: bool = web_platform::browser_platform().is_some_and(|p| p.0.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win"))); }
         WIN.with(|win| *win)
     }
     #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]

@@ -84,7 +84,7 @@ struct FreshRowSlot {
 }
 
 #[cfg(test)]
-std::thread_local! {
+rune_core::thread_local! {
     static FRESH_ROW_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

@@ -164,7 +164,7 @@ struct Later {
     ready: Option<(bool, Option<String>, Arc<dyn Fn() + Send + Sync>)>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static LATER: RefCell<Later> = RefCell::default();
 }
 

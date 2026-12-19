@@ -206,7 +206,7 @@ mod native {
         }
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         /// Active focused-window `WH_KEYBOARD_LL` contexts on this event-loop thread.
         static ACTIVE_HOOKS: RefCell<Vec<*const HookContext>> = const { RefCell::new(Vec::new()) };
     }

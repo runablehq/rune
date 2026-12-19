@@ -86,7 +86,7 @@ impl WebSplitRuntime {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static RUNTIME: RefCell<Option<WebSplitRuntime>> = const { RefCell::new(None) };
 }
 

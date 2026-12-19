@@ -78,7 +78,7 @@ impl Drop for IconScratchGuard<'_> {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static ICON_SCRATCH: RefCell<IconStrokeScratch> = RefCell::new(IconStrokeScratch::default());
 }
 

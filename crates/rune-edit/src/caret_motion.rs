@@ -29,7 +29,7 @@ impl Column {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static LINE_RUNS_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 #[cfg(test)]

@@ -4,7 +4,7 @@ use crate::{LineView, PositionedItem};
 
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static LINE_END_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

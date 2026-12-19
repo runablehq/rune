@@ -15,7 +15,7 @@ const MAX_FALLBACK_CACHE_BYTES: usize = 16 * 1024;
 const MAX_FALLBACK_CACHE_LINE_BYTES: usize = 512;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static FALLBACK_SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -756,7 +756,7 @@ impl RuntimeCore {
 
 const ACTION_QUEUE_MAX_RETAINED: usize = 64;
 
-thread_local! {
+rune_core::thread_local! {
     static ACTION_QUEUE_SPARE: std::cell::Cell<Vec<Queued>> = const { std::cell::Cell::new(Vec::new()) };
     static ACTION_QUEUE_HOOKS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -776,7 +776,7 @@ fn trim_action_queue_spare() {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::thread_local! {
     /// Runs once inside the next frame, after layout and just before live values latch: a
     /// publication from another thread landing at the worst moment.
     #[doc(hidden)]

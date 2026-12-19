@@ -249,7 +249,7 @@ fn unresolved(raw: &Raw) -> Vec<Frame> {
 /// A sample's frames, innermost first, from this thread's memory of names.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[doc(hidden)] pub fn frames(raw: &Raw) -> Vec<Frame> {
-    thread_local! {
+    rune_core::thread_local! {
         static SYMBOLS: std::cell::RefCell<Symbols> = std::cell::RefCell::default();
     }
     SYMBOLS.with_borrow_mut(|symbols| symbols.frames(raw, mac::generation, mac::name))

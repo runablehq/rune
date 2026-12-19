@@ -64,7 +64,7 @@ pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerE
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 use setup::{error, error_with_options, text_probe, warn_native_window};
 
-thread_local! {
+rune_core::thread_local! {
     static INSETS: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     /// The largest viewport's height in CSS points (`100lvh`): a page's band is sized from it so
     /// a phone's toolbar coming and going never changes the band.

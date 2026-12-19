@@ -190,7 +190,7 @@ mod backend {
         }
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static CACHE: RefCell<Option<TokenizerCache>> = const { RefCell::new(None) };
     }
 
@@ -443,7 +443,7 @@ mod backend {
         }
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static CACHE: RefCell<Option<IteratorCache>> = const { RefCell::new(None) };
     }
 

@@ -15,7 +15,7 @@ extern "C" {
     fn js_compare_names(a: &str, b: &str, language: &str) -> i32;
 }
 
-thread_local! {
+rune_core::thread_local! {
     static STATE: RefCell<(u64, Option<String>)> = const { RefCell::new((u64::MAX, None)) };
 }
 

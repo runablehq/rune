@@ -189,7 +189,7 @@ impl Drop for ResumeTimerGuard {
 /// Marks `promise` as handled using a single process-wide no-op JS closure (no per-call leak and
 /// no `eval` / `new Function`) without altering `promise`'s own settlement for callers.
 fn suppress_unhandled_rejection(promise: &js_sys::Promise) {
-    thread_local! {
+    rune_core::thread_local! {
         static NOOP: Closure<dyn FnMut(JsValue)> = Closure::<dyn FnMut(JsValue)>::new(|_: JsValue| {});
     }
     NOOP.with(|noop| drop(promise.then2(noop, noop)));

@@ -60,7 +60,7 @@ impl Default for FakeScreenCaptureState {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static INSTALLED_FAKE: RefCell<Option<FakeScreenCapture>> = const { RefCell::new(None) };
 }
 

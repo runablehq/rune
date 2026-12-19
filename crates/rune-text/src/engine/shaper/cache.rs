@@ -388,7 +388,7 @@ pub(super) mod test_counters {
         pub(in crate::engine::shaper) metrics: usize,
     }
 
-    thread_local! {
+    rune_core::thread_local! {
         static INSTANCE_OWNED: Cell<usize> = const { Cell::new(0) };
         static PLAN_OWNED: Cell<usize> = const { Cell::new(0) };
         static METRICS_OWNED: Cell<usize> = const { Cell::new(0) };

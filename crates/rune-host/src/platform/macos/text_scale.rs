@@ -134,7 +134,7 @@ impl Drop for TextScaleObserver {
 /// dispatching onto `NSOperationQueue.mainQueue` so `Window::request_redraw` always runs on the
 /// main thread.
 fn watch_text_scale() {
-    thread_local! {
+    rune_core::thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
     if !NSThread::is_main_thread() || WATCHING.replace(true) {

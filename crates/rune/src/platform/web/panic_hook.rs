@@ -45,7 +45,7 @@ struct PanicRegistry {
     cleanups: CleanupRegistry,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static GATE: web_math::panic::PanicGate = const { web_math::panic::PanicGate::new() };
     static TEARDOWN: Cell<PanicTeardownState> = const { Cell::new(PanicTeardownState::Live) };
     static PHASE: Cell<crate::PanicPhase> = const { Cell::new(crate::PanicPhase::Update) };

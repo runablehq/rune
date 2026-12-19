@@ -177,7 +177,7 @@ fn menu_index_of_item(menu: &NSMenu, item: &NSMenuItem) -> NSInteger {
     unsafe { msg_send![menu, indexOfItem: item.as_ptr()] }
 }
 
-thread_local! {
+rune_core::thread_local! {
     static OWNED: Cell<bool> = const { Cell::new(false) };
     static DOCK: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
     /// The jump list's Dock menu (`set_jump_list`), shown when the app's menus put nothing there.

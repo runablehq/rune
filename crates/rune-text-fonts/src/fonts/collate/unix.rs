@@ -409,7 +409,7 @@ fn open_backend(tag: Option<&str>) -> Backend {
     Backend::Fallback
 }
 
-thread_local! {
+rune_core::thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State::empty()) };
 }
 

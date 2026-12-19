@@ -5,7 +5,7 @@ use super::builder::Builder;
 use super::SpanMap;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static BACKWARD_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 

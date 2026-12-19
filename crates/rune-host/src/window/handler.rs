@@ -36,7 +36,7 @@ impl PendingDisplayTicks {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::thread_local! {
     static PENDING_DISPLAY_TICKS: std::cell::RefCell<PendingDisplayTicks> =
         const { std::cell::RefCell::new(PendingDisplayTicks { slots: Vec::new() }) };
 }
@@ -161,7 +161,7 @@ fn clear_pending_display_ticks() {
 type WindowPendingHover = PendingHover<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>;
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::thread_local! {
     static PENDING_HOVER: std::cell::Cell<HoverCoalesceState<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>> =
         const { std::cell::Cell::new(HoverCoalesceState::Idle) };
     #[cfg(any(target_os = "macos", target_os = "windows"))]

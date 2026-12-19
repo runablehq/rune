@@ -15,7 +15,7 @@ pub(crate) enum ReleaseCheck {
 }
 
 struct Counting;
-thread_local! {
+rune_core::thread_local! {
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
     static LIVE: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };

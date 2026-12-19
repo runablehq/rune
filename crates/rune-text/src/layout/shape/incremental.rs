@@ -39,7 +39,7 @@ pub(crate) use budget::{MAX_INCR_TEXT_BYTES, MIN_INCR_TEXT_BYTES, OwnedDefaultSp
 use budget::{INCR_SLOTS, TEXT_GROWTH_HEADROOM};
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static INCR_SHAPE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INCR_SAME_COMMIT_REBREAK_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

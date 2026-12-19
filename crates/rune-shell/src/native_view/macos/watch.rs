@@ -27,7 +27,7 @@ use super::focus::{is_guard_active, is_responder_inside_view, is_tab_stop, recla
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
+rune_core::thread_local! {
     /// Main-thread registry mapping per-window `host_id` to weak [`DispatchState`] so
     /// `main_queue::on_main` closures stay `Send + 'static` without wrapping ObjC pointers.
     static DISPATCHERS: RefCell<FxHashMap<u64, RcWeak<DispatchState>>> =

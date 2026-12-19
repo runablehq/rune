@@ -34,7 +34,7 @@ unsafe extern "C" {
     fn imp_removeBlock(imp: *const c_void) -> BOOL;
 }
 
-thread_local! {
+rune_core::thread_local! {
     /// Each window's spot, by its `NSWindow` pointer (a trusted internal key, so Fx-hashed), for the
     /// layout hook that runs on every titlebar `-layout`.
     static SPOTS: RefCell<FxHashMap<usize, (f64, f64)>> = RefCell::default();

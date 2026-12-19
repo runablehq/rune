@@ -177,7 +177,7 @@ fn host_class() -> Option<&'static Class> {
     })
 }
 
-thread_local! {
+rune_core::thread_local! {
     static IOS_CLIP_MASKS: RefCell<FxHashMap<usize, ClipMask>> =
         const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
 }

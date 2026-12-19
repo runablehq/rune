@@ -23,7 +23,7 @@ const ABOVE_MARK_MIN_EM: f32 = 0.48;
 const BELOW_MARK_MAX_EM: f32 = 0.02;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static GLYPH_BOUNDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -67,7 +67,7 @@ static LAST_APP_HIDE_ORDER: AtomicU64 = AtomicU64::new(0);
 }
 
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(test, feature = "test-hooks")))]
-thread_local! {
+rune_core::thread_local! {
     static APP_HIDE_OBSERVER: std::cell::RefCell<Option<Vec<(std::num::NonZeroU64, crate::AppHideRequest)>>> =
         const { std::cell::RefCell::new(None) };
 }

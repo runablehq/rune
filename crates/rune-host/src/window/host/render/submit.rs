@@ -718,7 +718,7 @@ const DEFAULT_NATIVE_VIEW_CACHE_CAP: usize = 64;
         not(target_os = "android")
     )
 ))]
-thread_local! {
+rune_core::thread_local! {
     static NATIVE_VIEW_EMPTY_CACHE: std::cell::RefCell<
         NativeViewEmptyCache<(winit::window::WindowId, u64)>,
     > = const {

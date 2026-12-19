@@ -37,7 +37,7 @@ const DQTYPE_THREAD_CURRENT: i32 = 2;
 /// `DQTAT_COM_NONE` (UI thread COM apartment is already initialized by winit/OLE).
 const DQTAT_COM_NONE: i32 = 0;
 
-thread_local! {
+rune_core::thread_local! {
     static DISPATCHER_QUEUE: RefCell<Option<ComPtr<IDispatcherQueueController>>> = const { RefCell::new(None) };
 }
 

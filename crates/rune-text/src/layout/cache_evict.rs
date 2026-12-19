@@ -371,7 +371,7 @@ impl ProbTracker {
 }
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static STALE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

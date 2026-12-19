@@ -17,7 +17,7 @@ use std::{cell::Cell, ffi::c_void, mem, sync::{OnceLock, atomic::Ordering}};
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Shown { asked: u64, dark: Option<bool> }
 
-thread_local! {
+rune_core::thread_local! {
     static SHOWN: Cell<Option<Shown>> = const { Cell::new(None) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
 }

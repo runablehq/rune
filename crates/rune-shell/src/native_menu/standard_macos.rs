@@ -18,7 +18,7 @@ use rune_objc::{
     msg_send, objc_bool,
 };
 
-thread_local! {
+rune_core::thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
     /// Whether a window start has looked for winit's default menu yet.
     static CHECKED: Cell<bool> = const { Cell::new(false) };

@@ -35,7 +35,7 @@ pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub use segment::SegmentPlan;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static PAIR_DELTA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

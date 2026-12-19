@@ -138,7 +138,7 @@ impl WebSandbox {
     }
 }
 
-thread_local! {
+rune_core::thread_local! {
     // Process-level wasm32 single-threaded Web Worker client singleton for math rendering.
     static SANDBOX: Rc<RefCell<WebSandbox>> = Rc::new(RefCell::new(WebSandbox::default()));
 }

@@ -137,7 +137,7 @@ impl DockBadgeState {
     use rune_objc::NSString;
     use std::cell::RefCell;
 
-    thread_local! {
+    rune_core::thread_local! {
         /// Main-thread state for Rune's single macOS Dock badge writer.
         static STATE: RefCell<DockBadgeState> = RefCell::new(DockBadgeState::default());
     }

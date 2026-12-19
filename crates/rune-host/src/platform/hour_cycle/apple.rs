@@ -130,7 +130,7 @@ fn register_observer(
 }
 
 fn ensure_observers() {
-    thread_local! {
+    rune_core::thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
     if !NSThread::is_main_thread() || WATCHING.replace(true) {

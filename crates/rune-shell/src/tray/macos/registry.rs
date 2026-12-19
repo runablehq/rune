@@ -22,7 +22,7 @@ use super::{ButtonTarget, Model, StatusItemHost, non_empty};
     #[doc(hidden)] pub model: Arc<Mutex<Model>>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     #[doc(hidden)] pub static ITEMS: RefCell<FxHashMap<u64, LiveItem>> =
         RefCell::new(FxHashMap::default());
 }

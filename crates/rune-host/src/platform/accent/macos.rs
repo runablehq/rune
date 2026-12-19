@@ -19,7 +19,7 @@ static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
 /// steady-state frames read the cached accent via a single atomic load with zero mutex lock.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
+rune_core::thread_local! {
     static CACHE: Cell<(u64, SystemAccent)> = const { Cell::new((0, SystemAccent::DEFAULT)) };
 }
 
@@ -154,7 +154,7 @@ fn resolve_all(appearance: &str, space: *mut AnyObject) -> [Option<Color>; 3] {
 }
 
 fn ensure_watched() {
-    thread_local! {
+    rune_core::thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
     if !NSThread::is_main_thread() || WATCHING.replace(true) {

@@ -28,7 +28,7 @@ use crate::platform::wayland::transient::wire::{
     ForeignQueue, ForeignSlot, noop_wayland_dispatch,
 };
 
-thread_local! {
+rune_core::thread_local! {
     /// One shared `zxdg_exporter_v2` slot per `wl_display` pointer on the UI thread.
     #[doc(hidden)] pub static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayExporter>>> = RefCell::new(FxHashMap::default());
     /// Each Wayland window's export, by its `wl_surface` pointer, on the UI thread.

@@ -16,7 +16,7 @@ struct MemoryApply {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::thread_local! {
     static MEMORY_APPLY: std::cell::RefCell<MemoryApply> = std::cell::RefCell::new(MemoryApply::default());
 }
 

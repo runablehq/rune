@@ -12,7 +12,7 @@ use rune_objc::app_kit::{NSFont, NSFontAttributeName, NSView};
 use rune_objc::foundation::{NSAttributedString, NSDictionary, NSThread};
 use rune_objc::{NSPoint, NSString, Retained, autoreleasepool, msg_send};
 
-thread_local! {
+rune_core::thread_local! {
     /// Pending unhandled `Ctrl+Cmd+D` lookup request for a specific window, consumed once by the
     /// window host on the main thread.
     static KEYBOARD_LOOKUP: Cell<Option<winit::window::WindowId>> = const { Cell::new(None) };

@@ -15,7 +15,7 @@ const SAMPLE_HEAD_ROWS: usize = 24;
 const SAMPLE_TOP_WIDE_PER_COL: usize = 8;
 
 #[cfg(test)]
-thread_local! {
+rune_core::thread_local! {
     static LAST_SAMPLED_BODY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_TAIL_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

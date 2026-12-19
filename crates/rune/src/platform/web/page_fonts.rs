@@ -37,7 +37,7 @@ struct EagerSharedState {
     active: Option<(u64, Vec<(usize, [u8; 32])>)>,
 }
 
-thread_local! {
+rune_core::thread_local! {
     static EAGER_SHARED: RefCell<EagerSharedState> =
         const { RefCell::new(EagerSharedState { next_generation: 0, active: None }) };
 }
