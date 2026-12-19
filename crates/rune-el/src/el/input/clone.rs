@@ -9,7 +9,7 @@
 
 use crate::cold::SharedBox;
 
-use super::InputSpec;
+use super::{InputSpec, WritingTools};
 
 impl InputSpec {
     /// Whether `self.edit`'s backing `SharedBox<TextEdit>` has no other strong or weak owners.
@@ -87,6 +87,7 @@ impl InputSpec {
             selection_change,
             paste,
             copy,
+            adaptive_glyph,
             field_menu,
             field_menu_disabled,
             spellcheck,
@@ -108,12 +109,14 @@ impl InputSpec {
             autofill,
             autocapitalize,
             autocorrect,
+            writing_tools,
             substitutions_override,
             text_replacements,
             geometry,
         } = self;
         let secure = in_secure || *secure;
-        let edit = if secure || edit.is_secure() {
+        let is_secure = secure || edit.is_secure();
+        let edit = if is_secure {
             SharedBox::new((**edit).clone())
         } else {
             edit.clone()
@@ -170,6 +173,11 @@ impl InputSpec {
             selection_change: selection_change.clone(),
             paste: paste.clone(),
             copy: copy.clone(),
+            adaptive_glyph: if is_secure {
+                None
+            } else {
+                adaptive_glyph.clone()
+            },
             field_menu: field_menu.clone(),
             field_menu_disabled: *field_menu_disabled,
             spellcheck: *spellcheck,
@@ -191,6 +199,11 @@ impl InputSpec {
             autofill: *autofill,
             autocapitalize: *autocapitalize,
             autocorrect: *autocorrect,
+            writing_tools: if is_secure {
+                WritingTools::None
+            } else {
+                *writing_tools
+            },
             substitutions_override: substitutions_override.clone(),
             text_replacements: text_replacements.clone(),
             geometry: geometry.clone(),

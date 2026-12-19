@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use rune_a11y::{Affine, NodeId as AkId, Rect as AkRect};
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 use rune_core::fx::{FxHashMap, FxHashSet};
 use rune_runtime::a11y::batch::{
     A11yCommitBatch, BatchNode, DeferredReconcile, DeferredTextPayload, NO_DEFERRED_TEXT,
@@ -13,15 +13,55 @@ use rune_runtime::a11y::batch::{
 
 use super::super::{
     ANNOUNCER, ROOT, Slot, TOOLTIP, WalkView, is_owned_sub_id, is_top_sent_id, line_id,
-    lines_box_id, remove_sent_subtree, split_id, tree_info, walk,
+    lines_box_id, mix, remove_sent_subtree, split_id, tree_info, walk,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 use super::super::{CHECK_SENT, accessibility_tree};
+use crate::a11y::actions::emitted_delegated_text_hash;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::a11y_ext::SemanticViewA11yExt;
-use crate::runtime::HashMap;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::runtime::semantic::SemanticView;
+use crate::runtime::{HashMap, Node};
+
+/// Compact UI-thread snapshot of an emitted top-level element's structural and geometric fields,
+/// used by `fast::suppress_bounds_only_slots` without locking `SharedA11yTree`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SentSlotMeta {
+    pub(crate) role: Role,
+    pub(crate) size_of_set: Option<usize>,
+    pub(crate) has_lbox: bool,
+    pub(crate) elem_kids_print: u64,
+    pub(crate) elem_kids_count: u32,
+    pub(crate) bounds: Option<AkRect>,
+    pub(crate) transform: Option<Affine>,
+}
+
+impl SentSlotMeta {
+    pub(super) fn from_node(id: AkId, node: &AkNode) -> Self {
+        let lbox = lines_box_id(split_id(id).0);
+        let mut has_lbox = false;
+        let mut elem_kids_print = 0u64;
+        let mut elem_kids_count = 0u32;
+        for &c in node.children() {
+            if c == lbox {
+                has_lbox = true;
+            } else if split_id(c).1 == 0 {
+                elem_kids_print = mix(elem_kids_print, c.0);
+                elem_kids_count += 1;
+            }
+        }
+        Self {
+            role: node.role(),
+            size_of_set: node.size_of_set(),
+            has_lbox,
+            elem_kids_print,
+            elem_kids_count,
+            bounds: node.bounds(),
+            transform: node.transform().copied(),
+        }
+    }
+}
 
 pub(super) struct MirrorState {
     pub(super) top_count: usize,
@@ -30,6 +70,8 @@ pub(super) struct MirrorState {
     pub(super) sent_prints: FxHashMap<AkId, u64>,
     pub(super) sent_top_ids: FxHashSet<u64>,
     pub(super) sent_sub_children: FxHashMap<u64, Vec<AkId>>,
+    pub(super) sent_slot_meta: FxHashMap<u64, SentSlotMeta>,
+    pub(super) sent_text_hashes: FxHashMap<u64, u64>,
     pub(super) sticky_geom: FxHashMap<u64, (Option<AkRect>, Option<Affine>)>,
 }
 
@@ -82,6 +124,7 @@ fn is_sticky_elem(found: WalkView<'_>, i: usize) -> bool {
 
 pub(super) fn build_full_batch(
     m: &mut MirrorState,
+    view_nodes: &[Node],
     found: WalkView<'_>,
     nodes: Vec<walk::BuiltNode>,
     deferred_texts: Vec<Option<DeferredTextPayload>>,
@@ -94,6 +137,8 @@ pub(super) fn build_full_batch(
     m.sent_prints.clear();
     m.sent_top_ids.clear();
     m.sent_sub_children.clear();
+    m.sent_slot_meta.clear();
+    m.sent_text_hashes.clear();
     m.sticky_geom.clear();
     for s in found.slots {
         if let Some(sig) = s.live_sig {
@@ -117,11 +162,19 @@ pub(super) fn build_full_batch(
         }
         m.sent_prints.insert(b.id, b.print);
         insert_deferred_run_prints(&mut m.sent_prints, &b);
-        if let Some(i) = b.element
-            && is_sticky_elem(found, i)
-        {
-            m.sticky_geom
-                .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
+        if let Some(i) = b.element {
+            m.sent_slot_meta
+                .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
+            if let Some(hash) = view_nodes
+                .get(i)
+                .and_then(|n| emitted_delegated_text_hash(n, &b.node))
+            {
+                m.sent_text_hashes.insert(b.id.0, hash);
+            }
+            if is_sticky_elem(found, i) {
+                m.sticky_geom
+                    .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
+            }
         }
         batch_nodes.push(BatchNode {
             id: b.id,
@@ -146,6 +199,7 @@ pub(super) fn build_full_batch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_delta_batch(
     m: &mut MirrorState,
+    view_nodes: &[Node],
     found: WalkView<'_>,
     prev_slots: &[Slot],
     root_changed: bool,
@@ -190,6 +244,7 @@ pub(super) fn build_delta_batch(
         if defer_flag {
             had_defer_candidates = true;
             m.sticky_geom.remove(&b.id.0);
+            m.sent_slot_meta.remove(&b.id.0);
         } else {
             if let Some(sig) = b.live_sig {
                 m.live_sigs.insert(b.id.0, sig);
@@ -226,11 +281,21 @@ pub(super) fn build_delta_batch(
             if is_top_sent_id(b.id.0) && m.sent_top_ids.insert(b.id.0) {
                 m.top_count += 1;
             }
-            if let Some(i) = b.element
-                && is_sticky_elem(found, i)
-            {
-                m.sticky_geom
-                    .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
+            if let Some(i) = b.element {
+                m.sent_slot_meta
+                    .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
+                if let Some(hash) = view_nodes
+                    .get(i)
+                    .and_then(|n| emitted_delegated_text_hash(n, &b.node))
+                {
+                    m.sent_text_hashes.insert(b.id.0, hash);
+                } else {
+                    m.sent_text_hashes.remove(&b.id.0);
+                }
+                if is_sticky_elem(found, i) {
+                    m.sticky_geom
+                        .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
+                }
             }
         }
         batch_nodes.push(BatchNode {
@@ -291,6 +356,8 @@ pub(super) fn build_delta_batch(
                 m.sub_prints.remove(&ps.id.0);
                 m.live_sigs.remove(&ps.id.0);
                 m.sticky_geom.remove(&ps.id.0);
+                m.sent_slot_meta.remove(&ps.id.0);
+                m.sent_text_hashes.remove(&ps.id.0);
                 remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, ps.id);
                 removed_top_ids.push(ps.id);
                 remaining -= 1;
@@ -313,6 +380,8 @@ pub(super) fn build_delta_batch(
                     m.sub_prints.remove(&id);
                     m.live_sigs.remove(&id);
                     m.sticky_geom.remove(&id);
+                    m.sent_slot_meta.remove(&id);
+                    m.sent_text_hashes.remove(&id);
                     remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, AkId(id));
                     removed_top_ids.push(AkId(id));
                 }
@@ -373,6 +442,16 @@ pub(super) fn check_sent(view: SemanticView<'_>, suppressed_bounds: bool) {
             panic!("sent_prints contains node {id:?} missing from SharedA11yTree")
         });
         assert_eq!(entry.print, print, "sent_prints print diverged for node {id:?}");
+    }
+    for (&id, &meta) in &tree.sent_slot_meta {
+        let entry = shared.entry(AkId(id)).unwrap_or_else(|| {
+            panic!("sent_slot_meta contains node {id} missing from SharedA11yTree")
+        });
+        assert_eq!(
+            SentSlotMeta::from_node(AkId(id), &entry.node),
+            meta,
+            "sent_slot_meta diverged for node {id}"
+        );
     }
     assert_eq!(
         tree.scroll_rels_heap_bytes,

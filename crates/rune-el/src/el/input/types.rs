@@ -396,6 +396,8 @@ pub struct InputSpec {
     pub selection_change: Option<PressFn>,
     #[doc(hidden)] pub paste: Option<InputPasteFn>,
     pub copy: Option<InputCopyFn>,
+    /// [`El::on_adaptive_glyph`]: inline adaptive image glyph (e.g. iOS 18.0+ Genmoji) callback.
+    #[doc(hidden)] pub adaptive_glyph: Option<InputAdaptiveGlyphFn>,
     #[doc(hidden)] pub field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
     /// [`El::without_field_menu`]: suppress the built-in context menu while keeping secondary-click editing.
     #[doc(hidden)] pub field_menu_disabled: bool,
@@ -439,6 +441,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub autocapitalize: Option<Autocapitalize>,
     /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
     #[doc(hidden)] pub autocorrect: Option<bool>,
+    /// [`El::writing_tools`]: system Writing Tools (proofread, rewrite, summarize) behavior.
+    #[doc(hidden)] pub writing_tools: WritingTools,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
     /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
     /// own `TextEdit::substitutions` untouched, off by default).
@@ -450,6 +454,18 @@ pub struct InputSpec {
 }
 
 impl InputSpec {
+    /// Effective Writing Tools policy after clamping [`El::secure`] fields (including inherited
+    /// secure ancestry) and non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`,
+    /// `Tel`, `None`) to [`WritingTools::None`].
+    #[inline]
+    #[doc(hidden)] pub fn effective_writing_tools(&self) -> WritingTools {
+        if self.secure || self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            WritingTools::None
+        } else {
+            self.writing_tools
+        }
+    }
+
     /// Effective text-substitution flags after enforcing automatic suppression on secure/password
     /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
     #[inline]
@@ -571,9 +587,31 @@ impl From<bool> for MultiCaretClick {
     }
 }
 
+/// System Writing Tools (proofread, rewrite, summarize) behavior for a [`text_input`]
+/// ([`El::writing_tools`]).
+///
+/// Mirrors UIKit's `UIWritingToolsBehavior` and AppKit's `NSWritingToolsBehavior`. Defaults to
+/// [`WritingTools::Default`], letting the platform pick the experience. Automatically clamped to
+/// [`WritingTools::None`] on [`El::secure`] fields (including fields inside a secure subtree) and
+/// on non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+/// Ignored on platforms without system Writing Tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WritingTools {
+    /// Let the platform choose the appropriate Writing Tools experience (the default).
+    #[default]
+    Default,
+    /// Disable Writing Tools for this field (for example code, identifiers, or tokens).
+    None,
+    /// Request the limited overlay-panel Writing Tools experience when available.
+    Limited,
+    /// Request the complete inline Writing Tools experience when available.
+    Complete,
+}
+
 impl InputSpec {
     #[doc(hidden)] pub fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
         crate::el::used::mark_edit();
+        let writing_tools = if edit.is_secure() { WritingTools::None } else { WritingTools::Default };
         Self {
             animate_layout: false,
             edit: crate::cold::SharedBox::new(edit),
@@ -626,6 +664,7 @@ impl InputSpec {
             selection_change: None,
             paste: None,
             copy: None,
+            adaptive_glyph: None,
             field_menu: None,
             field_menu_disabled: false,
             spellcheck: false,
@@ -647,101 +686,11 @@ impl InputSpec {
             autofill: None,
             autocapitalize: None,
             autocorrect: None,
+            writing_tools,
             substitutions_override: None,
             text_replacements: None,
             geometry: None,
         }
-    }
-}
-
-impl InputSpec {
-    /// Resets every non-`edit` field to match [`InputSpec::new`], dropping all closures, vectors,
-    /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
-    /// Returns `false` if `self` is secure or shares its `TextEdit` snapshot with another owner so
-    /// secure specs drop and wipe immediately and shared snapshots are never cloned to recycle.
-    #[doc(hidden)] pub fn reset_for_pool(&mut self) -> bool {
-        if self.secure
-            || self.edit.is_secure()
-            || !self.is_edit_unique()
-            || !self.edit.reset_for_non_secure_pool()
-        {
-            return false;
-        }
-        self.animate_layout = false;
-        self.placeholder = String::new();
-        self.placeholder_color = Color::WHITE.alpha(0.4);
-        self.placeholder_style = None;
-        self.caret = Color::WHITE;
-        self.selection = DEFAULT_SELECTION;
-        self.single_line = false;
-        self.input_budget = None;
-        self.placeholder_inked = false;
-        self.caret_inked = false;
-        self.caret_blink = true;
-        self.caret_style = None;
-        self.selection_inked = false;
-        self.model_flags = InputModelFlags::default();
-        self.revealed_override = None;
-        self.line_home_end_override = None;
-        self.return_inserts_newline_override = None;
-        self.concealed_override = None;
-        self.replacements_override = None;
-        self.byte_order_override = None;
-        self.viewport_text_fill = None;
-        self.decorations = SharedSpans::EMPTY;
-        self.decoration_strikes = Vec::new();
-        self.decoration_double_strikes = Vec::new();
-        self.decoration_double_underlines = Vec::new();
-        self.decoration_overlines = Vec::new();
-        self.decoration_lines = Vec::new();
-        self.highlights = Vec::new();
-        self.line_fills = Vec::new();
-        self.line_widgets = Vec::new();
-        self.line_layouts = Vec::new();
-        self.no_wrap_ranges = Vec::new();
-        self.span_styles = Vec::new();
-        self.rich_style = crate::edit::RichStyle::default();
-        self.code_block_style = crate::edit::CodeBlockStyle::DEFAULT;
-        self.pill_icon = None;
-        self.pill_image = None;
-        self.pill_inline_image = None;
-        self.pill_style = None;
-        self.pill_copy_text = None;
-        self.on_pill_press = None;
-        self.on_pill_secondary = None;
-        self.on_input_press = None;
-        self.access = None;
-        self.submit = None;
-        self.key = None;
-        self.change = None;
-        self.selection_change = None;
-        self.paste = None;
-        self.copy = None;
-        self.field_menu = None;
-        self.field_menu_disabled = false;
-        self.spellcheck = false;
-        self.spellcheck_skip = Vec::new();
-        self.reveal_caret_on_focus = false;
-        self.select_all_on_focus = false;
-        self.drag_selection = true;
-        self.accepts_text_drop = true;
-        self.indent_with_tab = true;
-        self.coalesce_edits = false;
-        self.multi_caret_click = MultiCaretClick::Off;
-        self.read_only = false;
-        self.selectable = false;
-        self.local_only = false;
-        self.secure = false;
-        self.selection_style = None;
-        self.input_mode = InputMode::Text;
-        self.enter_key_hint = None;
-        self.autofill = None;
-        self.autocapitalize = None;
-        self.autocorrect = None;
-        self.substitutions_override = None;
-        self.text_replacements = None;
-        self.geometry = None;
-        true
     }
 }
 

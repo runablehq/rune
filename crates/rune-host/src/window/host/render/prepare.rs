@@ -38,7 +38,7 @@ pub use self::unfocused::{
     let _upload = StageGuard::enter(FrameStage::Upload);
     host.app.rt_mut().frame.clear_default_ui_prepared();
     let (size, has_alpha) = match host.win.as_ref() {
-        Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
+        Some(l) => ((l.config.width, l.config.height), l.has_offscreen_pass()),
         None => unreachable!("window lives across frame"),
     };
     let mut pose_plan = pose_plan;
@@ -49,9 +49,13 @@ pub use self::unfocused::{
         unreachable!("window and gpu live across frame");
     };
     crate::frame::encoded::begin_sampled_surfaces(&host.frame_reports, renderer);
-    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
+    let srgb_blend = host.app.rt().srgb_blend();
+    let swap_format = crate::window::blend_target(l.config.format, srgb_blend);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    l.native.wayland_hdr10.resize(&gpu.device, size);
+    let target_format = l.composition_target_format(srgb_blend);
     let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
-        format: (target_format != l.config.format).then_some(target_format),
+        format: (swap_format != l.config.format).then_some(swap_format),
         ..Default::default()
     });
     // A client-side frame's rounded bottom corners: the content outside them is cleared off
@@ -116,6 +120,7 @@ pub use self::unfocused::{
         let rt = host.app.rt_mut();
         #[cfg(all(target_os = "windows", feature = "media"))]
         let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
+        renderer.set_edr_headroom(l.effective_edr_headroom(rt.edr_headroom().current));
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(all(target_os = "windows", feature = "media"))]
@@ -165,20 +170,52 @@ pub use self::unfocused::{
     let compositor_active = is_compositor_active(host.app.as_ref());
     let (part, whole_why) = {
         let _damage = StageGuard::enter(FrameStage::Damage);
+        let damage_disabled = host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, r)| r.core.retained_damage_policy().is_disabled());
         if pose_arming {
             if let Some(l) = host.win.as_mut() {
-                let rt = host.app.rt();
-                let (clear, atlas, swap) = (
-                    rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                    damage::GlyphAtlas::of(&rt.text.atlas),
-                    l.swap_generation(),
-                );
-                let _ = l
-                    .damage
-                    .plan(None, &rt.instances, size, clear, swap, atlas, rt.fade_stops(), false);
+                if damage_disabled {
+                    l.damage.reset();
+                    l.damage.seen = None;
+                } else {
+                    let rt = host.app.rt();
+                    let (clear, atlas, swap) = (
+                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
+                        damage::GlyphAtlas::of(&rt.text.atlas),
+                        l.swap_generation(),
+                    );
+                    let _ = l.damage.plan(
+                        None,
+                        &rt.instances,
+                        size,
+                        clear,
+                        swap,
+                        atlas,
+                        rt.fade_stops(),
+                        false,
+                    );
+                }
             }
             profile.set_whole_why("retained pose arm");
             (None, Some("retained pose arm"))
+        } else if damage_disabled {
+            let (Some(l), Some((_, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+                unreachable!("window and gpu live across frame");
+            };
+            // Keep native-surface enclosing-scope tracking and layer invalidation up to date when
+            // surfaces exist; returns immediately when no native surfaces are active.
+            let _ = renderer
+                .core
+                .plan_surface_damage(&host.app.rt().instances, size);
+            renderer.arm_for_compositor(false);
+            renderer.set_damage_copy_target(crate::render::CopyRingTarget::NonPreserving);
+            l.damage.reset();
+            l.damage.seen = None;
+            let why = rune_render_core::damaged::RetainedDamagePolicy::Disabled.reject_reason(true);
+            profile.set_whole_why(why);
+            (None, Some(why))
         } else {
             let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
                 unreachable!("window and gpu live across frame");
@@ -194,6 +231,8 @@ pub use self::unfocused::{
             let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
             let whole = if l.alpha.is_some() {
                 Some("alpha")
+            } else if l.has_offscreen_pass() {
+                Some("hdr10")
             } else if dirty_images.is_whole() {
                 Some("image")
             } else if surface_whole {

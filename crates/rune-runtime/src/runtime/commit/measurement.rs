@@ -2,6 +2,17 @@
 //! [`RuntimeCore`] for one measure pass.
 use super::*;
 
+/// Measurement-local anchored scroll target recorded by a single admitted parked virtual-list
+/// probe this pass, consulted read-only by Pass-1 `measure_virtuals` before `apply` inserts
+/// `ScrollState` and `scroll_to_offsets` lands the jump (never mutating live `scrolls`).
+#[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+#[doc(hidden)] pub struct ParkedScrollSeed {
+    #[doc(hidden)] pub scroll_path: Box<str>,
+    #[doc(hidden)] pub list_path: Box<str>,
+    #[doc(hidden)] pub raw_to: f64,
+    #[doc(hidden)] pub top: f64,
+}
+
 /// Measurement capabilities: text/layout caches and virtual geometry only. In particular this
 /// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
 #[doc(hidden)] pub struct Measurement<'a> {
@@ -124,6 +135,9 @@ use super::*;
     #[doc(hidden)] pub windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
     #[doc(hidden)] pub kept_lists: Vec<(String, Vec<bool>)>,
+    /// Read-only Pass-1 scroll coverage seed from at most one parked anchored probe this pass.
+    #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub parked_scroll_seed: Option<Box<ParkedScrollSeed>>,
     /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
     #[doc(hidden)] pub splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
@@ -151,7 +165,7 @@ use super::*;
     /// thread-local empty snapshot with zero heap allocations).
     #[doc(hidden)] pub layout_seen: layout_read::LayoutRects,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
-    #[doc(hidden)] pub released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    #[doc(hidden)] pub released_layouts: &'a mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
     #[doc(hidden)] pub departing_glides: &'a mut crate::runtime::motion::tracks::DepartingGlides,
     #[doc(hidden)] pub panic: &'a mut panic_recovery::PanicRecovery,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,

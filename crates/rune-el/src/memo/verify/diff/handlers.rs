@@ -202,6 +202,8 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.autofill != ib.autofill
         || ia.autocapitalize != ib.autocapitalize
         || ia.autocorrect != ib.autocorrect
+        || ia.writing_tools != ib.writing_tools
+        || ia.adaptive_glyph.is_some() != ib.adaptive_glyph.is_some()
     {
         return Some(diff(path, "input", None));
     }
@@ -318,6 +320,7 @@ fn diff_handlers_rare(
 ) -> Option<MemoDiff> {
     let crate::el::HandlersRare {
         on_a11y_action,
+        on_a11y_text_action,
         custom_a11y_actions,
         on_magic_tap,
         on_paste,
@@ -565,6 +568,7 @@ fn diff_handlers_rare(
         return Some(diff(path, "handler options", Some(detail)));
     }
     let same_presence = a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && a.on_a11y_text_action.is_some() == on_a11y_text_action.is_some()
         && a.on_magic_tap.is_some() == on_magic_tap.is_some()
         && a.on_window_focus.is_some() == on_window_focus.is_some()
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()

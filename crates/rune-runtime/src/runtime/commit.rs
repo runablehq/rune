@@ -66,7 +66,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None,
             $($rest)*
         }
     };
@@ -580,7 +580,7 @@ impl CommitState {
 }
 
 #[doc(hidden)] pub use measure::Measured;
-#[doc(hidden)] pub use measurement::Measurement;
+#[doc(hidden)] pub use measurement::{Measurement, ParkedScrollSeed};
 use fired::Fired;
 
 impl RuntimeCore {
@@ -679,7 +679,11 @@ impl RuntimeCore {
             });
         }
         self.track_focused_rows();
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {
+            self.sync_arena_gauges();
+            self.commit.sync_scene_gauge(&self.scene);
+            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.nodes.len()); }
+        }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
