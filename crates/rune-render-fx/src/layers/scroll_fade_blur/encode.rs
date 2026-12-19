@@ -6,6 +6,8 @@ use crate::layers::fx_ext::LayersCutoutFxExt as _;
 use std::ops::Range;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
+
 use super::super::encode::TargetEncodeSync;
 use super::super::plan::Disposition;
 use super::super::{LayersFxSlotExt as _, Target};
@@ -32,7 +34,7 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         let layer_fmt = self.layer_format();
         let pass1_pipeline = pipelines.get_pass1(layer_fmt);
         let l = fx.plan[layer_index];
-        let mut recorded: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut recorded: SmallBuf<(Arc<TargetEncodeSync>, u64), 4> = SmallBuf::new();
         for (edge, slot) in active.strips.iter().enumerate() {
             let Some(st) = slot else { continue };
             if st.skip_render {
@@ -128,7 +130,7 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
             recorded.push((Arc::clone(&st.src.encode_sync), seq));
         }
         if !recorded.is_empty() {
-            self.layers.encode_tracker.record_encoder(encoder, recorded);
+            self.layers.encode_tracker.record_encoder_buf(encoder, recorded);
         }
     }
 
@@ -304,12 +306,13 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 st.src.slab_slot.index(),
                                 fx.slabs.projection_binding(st.src.slab_slot.index()),
                                 &self.image_sampler,
+                                fx.mip_sampler.as_ref(),
                                 &self.bind_layout,
                             );
                             st.child_composites
                                 .iter()
                                 .find(|e| e.child_idx == child_idx && e.key.matches(&spec))
-                                .map(|entry| (t, &entry.bind_group))
+                                .map(|entry| (t, entry.bind_group_for(t)))
                         });
                         if let Some((t, bg)) = child_bg {
                             let blend_mode = if !l.blend_mode.is_normal() {
@@ -344,8 +347,8 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 pass.set_vertex_buffer(0, quad);
                                 self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
-                            } else if matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_)))
-                                && let Some(p) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                            } else if (l.uses_filtered_composite() || matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_))))
+                                && let Some(p) = crate::layers::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite())
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);

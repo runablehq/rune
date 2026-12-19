@@ -11,7 +11,8 @@ use super::plan::{Disposition, Planned};
 use super::*;
 
 mod cull;
-use cull::{inline_clip_scissor, layer_encode_mask};
+pub(super) mod mip_guard;
+use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
 /// Returns the sorted indices of top-level `plan` entries whose `[begin, end]` scopes lie inside
@@ -227,14 +228,26 @@ impl LayersEncodeFxExt for crate::Renderer {
         #[cfg(any(test, feature = "test-hooks"))]
         fx.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
+        #[cfg(any(test, feature = "test-hooks"))]
+        fx.blur_atlas.reset_encode_counters();
+        if !layers_have_dirty_offscreen_work(fx) {
+            // Keep cached-strip reader tracking registered before the main pass opens.
+            if damage_rects.is_none() && !fx.scroll_fade_blur.active.is_empty() {
+                let mut first = true;
+                for (i, &d) in fx.planner.dispositions.iter().take(fx.plan.len()).enumerate().rev() {
+                    if matches!(d, Disposition::ScrollFadeBlur { .. }) {
+                        self.encode_scroll_fade_blur_layer(encoder, i, &mut first, None);
+                    }
+                }
+            }
+            return false;
+        }
         // Layer passes only carry `beginning_of_pass_write_index`: never pass an empty
         // `RenderPassTimestampWrites { beginning: None, end: None }` on continuation draws.
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
-        let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut recorded_targets: rune_alloc::SmallBuf<(Arc<TargetEncodeSync>, u64), 8> = rune_alloc::SmallBuf::new();
         let mut read_tiled = false;
-        #[cfg(any(test, feature = "test-hooks"))]
-        fx.blur_atlas.reset_encode_counters();
 
         let encode_mask = damage_rects.filter(|_| !fx.plan.is_empty()).map(|rects| {
             layer_encode_mask(
@@ -256,42 +269,8 @@ impl LayersEncodeFxExt for crate::Renderer {
             )
         });
 
-        // Compute offscreen isolation depth across BOTH Render/Tiled/ScrollFadeBlur targets and
-        // BlurAtlas pages so post-order encoding (max_depth -> 0) has zero dependency cycles.
-        let plan_len = fx.plan.len();
-        let mut node_depth = vec![0u16; plan_len];
-        let mut max_depth = 0u16;
-        for (i, l) in fx.plan.iter().enumerate() {
-            let mut d = match l.parent {
-                Some(p) => {
-                    let pd = node_depth[p];
-                    let p_off = matches!(
-                        fx.planner.dispositions.get(p),
-                        Some(
-                            Disposition::Render { .. }
-                                | Disposition::Cached { .. }
-                                | Disposition::Tiled { .. }
-                                | Disposition::ScrollFadeBlur { .. }
-                                | Disposition::BlurAtlas { .. }
-                        )
-                    );
-                    pd.saturating_add(u16::from(p_off))
-                }
-                None => 0,
-            };
-            if matches!(fx.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
-                && let Some((page_idx, _)) = fx.blur_atlas.lookup(i)
-                && let Some(page) = fx.blur_atlas.active_pages().get(page_idx)
-            {
-                d = d.max(page.depth);
-            }
-            node_depth[i] = d;
-            max_depth = max_depth.max(d);
-        }
-        for page in fx.blur_atlas.active_pages() {
-            max_depth = max_depth.max(page.depth);
-        }
-
+        let (node_depth, max_depth) = compute_node_depths(fx);
+        let mut mip_degraded = mip_guard::MipDegradedSet::new(fx.plan.len());
         for depth in (0..=max_depth).rev() {
         for (index, l) in fx.plan.iter().enumerate().rev() {
             if node_depth[index] != depth { continue; }
@@ -299,6 +278,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 if encode_mask.as_ref().is_none_or(|m| m[index]) {
                     self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
+                    mip_degraded.invalidate_sfb_if_degraded(fx, index);
                 }
                 continue;
             }
@@ -327,16 +307,14 @@ impl LayersEncodeFxExt for crate::Renderer {
                         &tile.visible_runs,
                         [tile.rect[0], tile.rect[1]], [tile.rect[2] as u32, tile.rect[3] as u32], None,
                     );
-                    let seq = self.layers.encode_tracker.alloc_seq();
-                    tile.target.encode_sync.on_record(seq);
-                    recorded_targets.push((Arc::clone(&tile.target.encode_sync), seq));
+                    if mip_degraded.finish_descendant_only(index, &tile.target) {
+                        mip_guard::record_target_sync(&self.layers.encode_tracker, &tile.target.encode_sync, &mut recorded_targets);
+                    }
                 }
+                if mip_degraded.is_degraded(index) && al.tiles.iter().any(|t| t.needs_render) { mip_degraded.mark_enclosing(&fx.plan, &fx.planner.dispositions, index); }
                 continue;
             }
-            if !matches!(disposition, Disposition::Render { .. }) { continue; }
-            if encode_mask.as_ref().is_some_and(|m| !m[index]) { continue; }
-            let Some(target) = &fx.targets[index] else { continue };
-            if target.skip_render { continue; }
+            let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -388,14 +366,15 @@ impl LayersEncodeFxExt for crate::Renderer {
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }
-            let seq = self.layers.encode_tracker.alloc_seq();
-            target.encode_sync.on_record(seq);
-            recorded_targets.push((Arc::clone(&target.encode_sync), seq));
+            if mip_guard::finalize_layer_mip_encode(fx, encoder, index, target, l.mips, &mut mip_degraded) {
+                mip_guard::record_target_sync(&self.layers.encode_tracker, &target.encode_sync, &mut recorded_targets);
+            }
         }
         self.encode_blur_atlas_depth(encoder, depth, &mut first, begin_ts, &mut recorded_targets);
+        mip_degraded.finish_blur_atlas_depth(fx, depth);
         }
         if !recorded_targets.is_empty() {
-            self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
+            self.layers.encode_tracker.record_encoder_buf(encoder, recorded_targets);
         }
         if read_tiled {
             self.record_tiled_layer_reads(encoder);
@@ -470,11 +449,11 @@ impl LayersEncodeFxExt for crate::Renderer {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
                 } else if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
-                } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-                    if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
+                } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                    if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite()) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
-                            pass.set_bind_group(0, &t.composite, &[]);
+                            pass.set_bind_group(0, super::filter::composite_bg(t), &[]);
                             pass.set_vertex_buffer(0, quad);
                             self.frame_draw_counters.add_draws(1);
                             pass.draw(0..4, 0..1);
@@ -614,7 +593,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
             }
-            if l.mask.is_some() || l.motion_blur.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if l.mask.is_some() || l.motion_blur.is_some() || l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                 continue;
             }
             mode_bits |= 1u16 << l.blend_mode.as_u8();
@@ -814,7 +793,6 @@ impl LayersEncodePrivFxExt for crate::Renderer {
 trait LayersEncodePrivFxExt {
     fn ensure_blend_mode_pipeline(&mut self, p0: &rune_gpu::Device, p1: rune_gpu::TextureFormat, p2: BlendMode);
 }
-
 
 #[cfg(test)]
 #[path = "encode_tests.rs"]

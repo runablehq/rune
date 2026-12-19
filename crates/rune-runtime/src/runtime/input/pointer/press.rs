@@ -334,7 +334,7 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
-            let double_click = self.tree.nodes[ti].window_drag() == crate::el::WindowDrag::Drag;
+            let double_click = self.tree.nodes[ti].window_drag().allows_double_click();
             self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch, double_click);
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
@@ -389,7 +389,7 @@ impl RuntimeCore {
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
         if has_drag {
-            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);
+            self.frame.queue.push_press(Action::Drag(path.clone(), d, crate::PointerButton::Primary), activation);
         }
         if let Some(point) = on_down_point {
             self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks), activation);
@@ -398,7 +398,7 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         if let Some(threshold) = app_drag_threshold {
-            self.arm_app_drag(path.to_string(), (x, y), threshold);
+            self.arm_app_drag(path, (x, y), threshold);
         }
         if !touch {
             self.arm_mouse_long_press((x, y), now, activation);
@@ -597,11 +597,16 @@ impl RuntimeCore {
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
-        let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
+        let first = if !input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && h.modified_press.is_none()
-            && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
-            .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
+            && let Some(i) = self.live_index(&h.path)
+            && self.tree.nodes[i].handlers.on_double_press.is_some()
+        {
+            Some(capture::FirstClick { path: self.tree.nodes[i].path.clone(), at: h.down_at, point: h.at, touch: h.touch })
+        } else {
+            None
+        };
         let Some(held) = self.pointer.press.release(first) else { return false };
         self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());
@@ -635,10 +640,11 @@ impl RuntimeCore {
             {
                 let (dx, dy) = (x - at.0, y - at.1);
                 let [lx, ly] = [d.start_x + dx, d.start_y + dy];
-                self.pointer.push_drag_gone(path.clone(), handler);
+                let node_path = types::NodePath::from(path.as_str());
+                self.pointer.push_drag_gone(path, handler);
                 self.frame.queue.push_press(
                     Action::Drag(
-                        path,
+                        node_path,
                         Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), frame_id: self.frame.active_frame_id(), telemetry: self.pointer.drag_telemetry(d.telemetry), ..d },
                         button,
                     ),
@@ -672,7 +678,7 @@ impl RuntimeCore {
         if has_drag {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
-            self.frame.queue.push_press(Action::Drag(path.clone(), Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), frame_id: self.frame.active_frame_id(), telemetry: self.pointer.drag_telemetry(d.telemetry), ..d }, button), activation);
+            self.frame.queue.push_press(Action::Drag(self.tree.nodes[i].path.clone(), Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), frame_id: self.frame.active_frame_id(), telemetry: self.pointer.drag_telemetry(d.telemetry), ..d }, button), activation);
         }
         // A press that travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch) latched
         // `moved = true` in `move_pointer`: even if it returns before release, it is a drag.

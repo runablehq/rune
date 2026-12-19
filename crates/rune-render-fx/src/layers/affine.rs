@@ -3,6 +3,8 @@
 //!
 //! Pure rotations (`El::rotate` alone) stay on the uber shader's `Instance::turned` path so the
 //! precompiled Metal `.metallib` and DX12 `.dxbc` uber blobs remain untouched and fresh.
+use rune_alloc::SmallBuf;
+
 use super::plan::Planned;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
@@ -21,6 +23,7 @@ use super::*;
 ///   skew, `transform_matrix`, and perspective on exact f32 4-tap sampling)
 /// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
+#[cfg(not(target_arch = "wasm32"))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -144,6 +147,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
 }
 "#;
+/// Affine layer composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const WGSL: &str = crate::fx_wgsl::AFFINE;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for affine layer composites.
 pub fn source() -> String {
@@ -328,11 +334,11 @@ impl AffinePipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
-        // `Normal` plus at most one mode per entry, so the pushes below never reallocate.
-        let mut modes: Vec<BlendMode> = Vec::with_capacity(self.entries.len() + 1);
+        // `Normal` plus each distinct mode already cached; stays inline up to 16 modes.
+        let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         modes.push(BlendMode::Normal);
         for &(_, m, _) in &self.entries {
-            if !modes.contains(&m) {
+            if !modes.iter().any(|seen| *seen == m) {
                 modes.push(m);
             }
         }
@@ -351,17 +357,18 @@ impl LayersAffineFxExt for crate::Renderer {
     /// Ensures the lazy affine layer composite pipeline exists for every active target format when
     /// the current frame contains at least one visible non-rotation affine layer.
     fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         let mut has_affine = false;
         let Some(fx) = self.layers.fx.layers_ref() else {
             return;
         };
         for l in &fx.plan {
             if l.planned != Planned::Hidden
+                && !l.uses_filtered_composite()
                 && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
             {
                 has_affine = true;
-                if !modes.contains(&l.blend_mode) {
+                if !modes.iter().any(|seen| *seen == l.blend_mode) {
                     modes.push(l.blend_mode);
                 }
             }
@@ -369,10 +376,10 @@ impl LayersAffineFxExt for crate::Renderer {
         if !has_affine {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
+        if !modes.iter().any(|seen| *seen == BlendMode::Normal) {
             modes.push(BlendMode::Normal);
         }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
+        if plus_lighter && !modes.iter().any(|seen| *seen == BlendMode::PlusLighter) {
             modes.push(BlendMode::PlusLighter);
         }
         let layer_fmt = self.layer_format();

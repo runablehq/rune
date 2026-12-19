@@ -4,6 +4,8 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
+use rune_alloc::{SmallBuf, SmallVec};
+
 use super::super::*;
 use super::{
     ATLAS_PARENT_ID, AtlasCaptureSlot, AtlasPage, BlurAtlasQuad, BlurPassUniform, PageCaptureMode,
@@ -38,8 +40,9 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
         let work_gen = fx.blur_pool.work_gen();
         let active_pages = fx.blur_atlas.active_pages;
 
+        let mut needed_parents: SmallVec<(u64, u32), 8> = SmallVec::new();
         for page_idx in 0..active_pages {
-            let mut needed_parents: Vec<(u64, u32)> = Vec::new();
+            needed_parents.clear();
             let tile_count = fx.blur_atlas.pages[page_idx].tiles.len();
             for ti in 0..tile_count {
                 let layer_idx = fx.blur_atlas.pages[page_idx].tiles[ti].layer_index;
@@ -165,7 +168,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.direct_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let dtex = if exclusive {
                         fx.blur_pool.primary_texture()
                     } else {
@@ -174,7 +177,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = dtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]
@@ -257,7 +260,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.reduced_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let rtex = if exclusive {
                         fx.blur_pool.work_texture()
                     } else {
@@ -266,7 +269,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = rtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]

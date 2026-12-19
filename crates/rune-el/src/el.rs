@@ -126,8 +126,8 @@ pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 #[doc(hidden)] pub use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
-#[doc(hidden)]
-pub use rare::{AsHostedNativeView, HostedNativeView, HostedNativeViewSlot};
+pub use rare::AsHostedNativeView;
+#[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
@@ -143,7 +143,7 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[doc(hidden)]
 pub use tx::{SharedWindowOpen, SharedWindowRequest};
 #[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{AppHideRequest, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
+pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};
@@ -151,7 +151,7 @@ pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
+pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over

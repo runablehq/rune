@@ -6,15 +6,30 @@
 
 use super::*;
 
-fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::RetainedNodeFlags {
-    let mut flags = crate::memo::retained::RetainedNodeFlags::default();
-    for n in present_nodes {
-        flags.has_non_reusable_global |= n.has_aspect_or_above_fit();
-        flags.has_redacted |= n.text().is_some_and(|t| t.redacted);
-        if flags.has_non_reusable_global && flags.has_redacted {
-            break;
+fn retained_node_flags(
+    present_nodes: &[Node],
+    flag_bits: u64,
+) -> crate::memo::retained::RetainedNodeFlags {
+    use super::super::prune::flags::{F_ASPECT_OR_ABOVE_FIT, F_REDACTED_TEXT};
+    let flags = crate::memo::retained::RetainedNodeFlags {
+        has_non_reusable_global: (flag_bits & F_ASPECT_OR_ABOVE_FIT) != 0,
+        has_redacted: (flag_bits & F_REDACTED_TEXT) != 0,
+    };
+    #[cfg(debug_assertions)]
+    {
+        let mut expected = crate::memo::retained::RetainedNodeFlags::default();
+        for n in present_nodes {
+            expected.has_non_reusable_global |= n.has_aspect_or_above_fit();
+            expected.has_redacted |= n.text().is_some_and(|t| t.redacted);
+            if expected.has_non_reusable_global && expected.has_redacted {
+                break;
+            }
         }
+        debug_assert_eq!(flags.has_non_reusable_global, expected.has_non_reusable_global);
+        debug_assert_eq!(flags.has_redacted, expected.has_redacted);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = present_nodes;
     flags
 }
 
@@ -104,6 +119,7 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
+        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         exits::carry_live_bindings(
             &self.tree.node_index,
             &mut self.scene,
@@ -112,8 +128,9 @@ impl RuntimeCore {
             &memo_reused,
             &mut scratch.moved_spans,
             tx,
+            prev_summary_valid.then_some((scratch.prev_summary.node_lists.live.as_slice(), old_present_len)),
+            Some(next_summary.node_lists.live.as_slice()),
         );
-        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         if !first
             && self.commit.reuse.scale == self.env.scale
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
@@ -163,7 +180,7 @@ impl RuntimeCore {
             any_gone,
             !self.motion.flying.is_empty(),
             landed,
-            self.scroll.requests.has_keeps(),
+            self.scroll.requests.keeps().any(|k| k.hold.is_some()),
             !self.scene.exiting().is_empty(),
         );
         scratch.released_layouts.clear();
@@ -186,12 +203,14 @@ impl RuntimeCore {
         if same_id_topo {
             let base_clean_epochs = matches!(
                 kind,
-                relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout
+                relayout::CommitKind::Rebuild
+                    | relayout::CommitKind::Relayout
+                    | relayout::CommitKind::Retained
             ) && !self.tree.node_index.last_solve_bumped_reused_epoch()
                 && prev_summary_valid
-                && scratch.prev_summary.node_lists.live.is_empty()
-                && next_summary.node_lists.live.is_empty()
-                && self.motion.reflow_widths.is_empty();
+                && self.motion.reflow_widths.is_empty()
+                && (kind != relayout::CommitKind::Retained
+                    || self.commit.text_epoch == self.text.text_epoch());
             crate::runtime::hooks::paint::note_same_id_topo(
                 &mut self.paint,
                 prev_nodes_gen,
@@ -201,11 +220,33 @@ impl RuntimeCore {
                 &skip_spans,
                 &memo_reused,
                 &next_summary.virtual_list,
+                &next_summary.node_lists.live,
                 self.tree.text_fill_gen,
             );
         } else {
             crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
         }
+        let clean_prefix = if same_id_topo || kind == relayout::CommitKind::Retained {
+            let mut prefix = 0usize;
+            for span in &memo_reused {
+                if span.same_path && span.old_start == prefix && span.new_start == prefix {
+                    prefix += span.len;
+                } else if span.new_start > prefix {
+                    break;
+                }
+            }
+            prefix
+        } else {
+            0
+        };
+        self.tree.report_gates.note_commit(
+            self.commit.commit_gen,
+            self.tree.nodes_gen(),
+            same_id_topo,
+            kind == relayout::CommitKind::Rebuild,
+            kind == relayout::CommitKind::Retained,
+            clean_prefix,
+        );
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
@@ -302,7 +343,7 @@ impl RuntimeCore {
         }
         scratch.prev_summary = next_summary;
         scratch.departing_glides.clear();
-        scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
+        scratch.last_apply_scene_gen = Some(self.scene.presence_gen());
         self.commit.apply_scratch = scratch;
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
@@ -322,7 +363,8 @@ impl RuntimeCore {
         if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
-            let node_flags = || retained_node_flags(present_nodes);
+            let flag_bits = self.commit.apply_scratch.prev_summary.flags.flag_bits;
+            let node_flags = || retained_node_flags(present_nodes, flag_bits);
             match kind {
                 relayout::CommitKind::Rebuild => self.commit.retained.commit_staged(
                     node_flags,
@@ -400,8 +442,22 @@ impl RuntimeCore {
         let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
+        let summary = &self.commit.apply_scratch.prev_summary;
+        let (matched_or_loop, loop_present_len) = if summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        ) {
+            (summary.matched_or_loop.as_slice(), present_len)
+        } else {
+            (&[][..], 0)
+        };
         self.motion.sync_loops(
             &self.tree.nodes,
+            &self.tree.node_index,
+            matched_or_loop,
+            loop_present_len,
             &self.scene,
             self.t,
             self.clock,
@@ -467,9 +523,26 @@ impl RuntimeCore {
 
     fn sync_settle_announcements(&mut self, present_len: usize, initial_commit: bool) {
         self.host.announcement.begin_region_settle_pass();
-        let has_any = self.tree.nodes[..present_len]
-            .iter()
-            .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some()));
+        let summary = &self.commit.apply_scratch.prev_summary;
+        let has_any = if summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        ) {
+            let flag = (summary.flags.flag_bits & super::super::prune::flags::F_SETTLE_ANNOUNCE) != 0;
+            debug_assert_eq!(
+                flag,
+                self.tree.nodes[..present_len]
+                    .iter()
+                    .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some())),
+            );
+            flag
+        } else {
+            self.tree.nodes[..present_len]
+                .iter()
+                .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some()))
+        };
         if !has_any {
             self.host.announcement.prune_settled_regions();
             return;
@@ -498,7 +571,7 @@ impl RuntimeCore {
                 candidates.push((node.id, Some((ann.attempt, i))));
             }
         }
-        let a11y_active = self.host.a11y_slot().is_some();
+        let a11y_active = self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32");
         for (id, visible) in candidates {
             match visible {
                 None => self.host.announcement.touch_settled_region(id),
@@ -672,6 +745,7 @@ fn recycle_replaced_inputs(
             .cold
             .extra()
             .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+            || !old_inp.is_edit_unique()
         {
             return;
         }

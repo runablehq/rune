@@ -7,7 +7,7 @@ use rune_window::platform::web::WindowExtWebSys;
 mod loss;
 use crate::time::Instant;
 use super::{
-    Browser, Start, Wake, after,
+    Browser, Start, Wake, after, cpu_canvas,
     gpu::{self, Draw, Loss},
     health, pipelines, recovery::CpuCanvasFallback, web_math, yield_turn,
 };
@@ -71,6 +71,11 @@ impl Browser {
                     }
                     let tier = r.draw.cpu_render_tier();
                     upgrade_redraw |= r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
+                    if r.cpu_blocked_on_gpu && !r.presented {
+                        r.frame_touch.mark_full();
+                        r.note_covered_dirty();
+                        upgrade_redraw = true;
+                    }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
@@ -106,7 +111,12 @@ impl Browser {
                             // The browser compiles the renderer's pipelines in its GPU process, in order: a submit
                             // made after them is answered once they're built.
                             side.gpu.queue.submit([]);
-                            let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
+                            let barrier = gpu::when_done_or_timeout(
+                                &side,
+                                &self.proxy,
+                                Wake::HandoverBuilt,
+                                Wake::HandoverBuiltTimeout(side.gpu.device_key().as_u64()),
+                            );
                             {
                                 let rt = r.app.rt_mut();
                                 rt.text.atlas.resident_caches.clear();
@@ -219,43 +229,62 @@ impl Browser {
         self.apply_handover_effects(effects);
     }
 
+    /// The initial empty-queue WebGPU or WebGL2 barrier exhausted `FINISH_LIMIT` without resolving.
+    /// Ignores stale wakes from a superseded device, already-completed barriers, or a lost device
+    /// (handled by `lost_device`).
+    pub(super) fn on_handover_built_timeout(&mut self, device_key: u64) {
+        let should_timeout = {
+            let running = self.running.borrow();
+            matches!(
+                running.as_ref().map(|r| &r.draw),
+                Some(Draw::HandingOver(h))
+                    if h.side.gpu.device_key().as_u64() == device_key
+                        && !h.side.gpu.is_lost()
+                        && h.barrier.as_ref().is_some_and(|b| !b.is_done())
+            )
+        };
+        if should_timeout {
+            self.step_handover(web_math::handover_machine::HandoverEvent::BuildTimeout);
+        }
+    }
+
     /// `onSubmittedWorkDone` resolved for the submitted hand-over GPU frame `attempt`.
     pub(super) fn on_handover_done(&mut self, attempt: crate::machine::Attempt) {
         self.step_handover(web_math::handover_machine::HandoverEvent::GpuDone { attempt });
     }
 
-    /// The `FINISH_LIMIT` timeout timer fired for `attempt`. On WebGL2, gives the device one
-    /// final non-blocking poll first so a tab that was hidden (pausing rAF) still completes
-    /// cleanly if the GPU already finished.
-    pub(super) fn on_handover_timeout(&mut self, attempt: crate::machine::Attempt) {
+    /// The `FINISH_LIMIT` timeout timer fired for `attempt`. Delegates to
+    /// [`Self::poll_handover_timeout`] so WebGL2 still gets one final non-blocking poll before an
+    /// elapsed deadline fails hand-over.
+    pub(super) fn on_handover_timeout(&mut self, _attempt: crate::machine::Attempt) {
+        self.poll_handover_timeout();
+    }
+
+    /// Checks whether an in-flight hand-over or flip frame has passed `FINISH_LIMIT`. On WebGL2,
+    /// gives the device one final non-blocking poll first once the deadline elapses so a tab whose
+    /// `requestAnimationFrame` was paused still completes cleanly if the GPU already finished.
+    pub(super) fn poll_handover_timeout(&mut self) {
+        let now = Instant::now();
         let polled_done = {
             let running = self.running.borrow();
             match running.as_ref().map(|r| &r.draw) {
-                Some(Draw::HandingOver(h))
-                    if h.state.waiting_for_gpu() && web_math::needs_device_poll(h.side.backend) =>
-                {
-                    if let Some(barrier) = h.barrier.as_ref() {
+                Some(Draw::HandingOver(h)) if web_math::needs_device_poll(h.side.backend) => {
+                    h.state.expired_gpu_attempt(now).and_then(|attempt| {
+                        let barrier = h.barrier.as_ref()?;
                         // A lost device fails the poll; the barrier then stays unfinished and the
                         // timeout below falls back to the CPU as it would without the poll.
                         h.side.gpu.device.poll(rune_gpu::PollType::Poll).ok();
-                        barrier.is_done()
-                    } else {
-                        false
-                    }
+                        barrier.is_done().then_some(attempt)
+                    })
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if polled_done {
+        if let Some(attempt) = polled_done {
             self.on_handover_done(attempt);
         } else {
-            self.poll_handover_timeout();
+            self.step_handover(web_math::handover_machine::HandoverEvent::Tick { now });
         }
-    }
-
-    /// Checks whether a hand-over frame in `WaitingDone` has passed `FINISH_LIMIT`.
-    pub(super) fn poll_handover_timeout(&mut self) {
-        self.step_handover(web_math::handover_machine::HandoverEvent::Tick { now: Instant::now() });
     }
 
     fn step_handover(&mut self, event: web_math::handover_machine::HandoverEvent) {
@@ -381,6 +410,10 @@ impl Browser {
             if let Some(cpu) = r.draw.cpu_mut() {
                 cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
             }
+            if !r.presented {
+                r.frame_touch.mark_full();
+                r.note_covered_dirty();
+            }
             r.window_key.clone()
         });
         self.request_primary_redraw();
@@ -456,8 +489,9 @@ impl Browser {
         });
     }
 
-    /// Canvas is ready on a `CpuFirst` page: when WebGPU compiles pipelines asynchronously, kick
-    /// off the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode.
+    /// Canvas is ready on a `CpuFirst` page: on desktop when WebGPU compiles pipelines
+    /// asynchronously, kick off the async WebGPU probe now in parallel with pre-Frame-0 font
+    /// fetch/decode; mobile defers until `on_first_cpu_frame` (or `on_cpu_needs_gpu`).
     pub(super) fn on_cpu_first_canvas_ready(&mut self) {
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
@@ -465,6 +499,7 @@ impl Browser {
                 has_navigator_gpu: health::has_navigator_gpu(),
                 compiles_async: pipelines::browser_compiles_async(),
                 webgl_enabled: cfg!(feature = "webgl"),
+                is_mobile: cpu_canvas::is_mobile(),
             })
         };
         self.run_gpu_startup_effects(effects);

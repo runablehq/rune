@@ -125,6 +125,20 @@ fn tabbed(
     )
 }
 
+/// Returns `source`'s non-empty trimmed fence language tag, if any.
+pub(super) fn code_lang(source: Option<&Source>) -> Option<&str> {
+    source.and_then(|src| src.lang.as_deref()).map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// Wraps `card` in a named `role="group"` container when `source` names a non-empty trimmed
+/// language tag, since WAI-ARIA 1.2 prohibits naming `role="code"` directly.
+pub(super) fn wrap_code_lang(card: El, source: Option<&Source>) -> El {
+    match code_lang(source) {
+        Some(lang) => col().role("group").label(lang).w_full().child(card),
+        None => card,
+    }
+}
+
 impl Renderer<'_> {
     pub(in crate::markdown) fn wrap_code_default(&self) -> bool {
         self.code_frame.as_ref().is_some_and(|w| w.wrap_default)
@@ -138,6 +152,14 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn code(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> El {
+        if self.scroll_wide {
+            self.code_card(code, source, map, wrapped, true)
+        } else {
+            wrap_code_lang(self.code_card(code, source, map, wrapped, false), source)
+        }
+    }
+
+    pub(super) fn code_card(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool, inline_lang: bool) -> El {
         let s = &self.s;
         let highlights = self.text_highlights_for(code, map);
         let shell = s.shell.filter(|_| source.and_then(|src| src.lang.as_deref()).is_some_and(|l| SHELLS.iter().any(|sh| l.eq_ignore_ascii_case(sh))));
@@ -150,10 +172,11 @@ impl Renderer<'_> {
         let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && !s.syntax.has_weights() {
-            match self.color_syntax_spans(code, source) {
-                Some(cspans) if !cspans.is_empty() => rich(code, Vec::new()).color_spans_shared(cspans),
-                _ => rich(code, Vec::new()),
+        } else if !needs_tab_pad && let Some(cspans) = self.color_syntax_spans(code, source) {
+            if cspans.is_empty() {
+                rich(code, Vec::new())
+            } else {
+                rich(code, Vec::new()).color_spans_shared(cspans)
             }
             .text_highlights(highlights)
         } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
@@ -185,7 +208,15 @@ impl Renderer<'_> {
         let body = self.with_reveal(body).copy_breaks(2, 2);
         // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
         // Code reads left to right in any document, as `markdown.css` isolates it.
-        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
+        // When `inline_lang && self.scroll_wide`, place the named `group` on `frame` and
+        // `role("code")` on the padded inner box (not `scroll`, which web page mode emits as
+        // `scroll_x`) so `b{i}/scroll` stays directly under the block key with no extra wrapper.
+        let group_lang = if inline_lang && self.scroll_wide { code_lang(source) } else { None };
+        let frame = match group_lang {
+            Some(lang) => col().role("group").label(lang),
+            None => col().role("code"),
+        };
+        let frame = frame.dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
         let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
         if self.scroll_wide {
             // Keep `frame -> scroll -> pad -> body` (or `frame -> scroll-scroll-area -> scroll ->
@@ -199,6 +230,7 @@ impl Renderer<'_> {
                 if s.wide_fade > 0.0 { v.scroll_edge_fade(s.wide_fade) } else { v }
             };
             let inner = col().px(s.code_block_pad[0]).py(s.code_block_pad[1]);
+            let inner = if group_lang.is_some() { inner.role("code") } else { inner };
             let inner = if wrapped {
                 inner.w_full().child(self.select(body.w_full()))
             } else {
@@ -218,17 +250,14 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
-    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` whenever
-    /// `!self.s.syntax.has_weights()`, avoiding 92-byte [`Span`] allocation while reusing the
-    /// streaming lexer's settled frontier on open fences.
+    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` when none of its
+    /// highlighted tokens configure a font weight in `self.s.syntax`, avoiding 92-byte [`Span`]
+    /// allocation while reusing the streaming lexer's settled frontier on open fences.
     pub(in crate::markdown) fn color_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
     ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
-        if self.s.syntax.has_weights() {
-            return None;
-        }
         let src = source.filter(|_| self.s.highlight)?;
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]

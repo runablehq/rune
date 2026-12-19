@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use super::super::plan::{Disposition, Layer, Planned};
 use super::*;
@@ -22,7 +22,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::render::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,
@@ -193,7 +193,7 @@ fn visible_tile_residency_detects_hits_misses_sig_and_size_drift() {
     assert!(!all_visible_tiles_resident(&coords, &empty_grid));
 
     // Map lookup validates signature, tile_size, and exact layer_size (1-px drift guard).
-    let mut map: HashMap<u64, ResidentTileEntry> = HashMap::new();
+    let mut map: HashMap<u64, ResidentTileEntry> = Default::default();
     map.insert(7, (99, 512, [1500, 8000], coords));
     assert!(tiled_cache_resident(&map, 7, 99, edges, vis));
     assert!(!tiled_cache_resident(&map, 7, 100, edges, vis), "wrong signature");

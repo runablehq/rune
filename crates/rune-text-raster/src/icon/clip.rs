@@ -16,8 +16,8 @@
 
 mod bounds;
 
-use std::collections::HashMap;
-
+use rune_core::fx::FxHashMap;
+use rune_core::{SmallBuf, SmallVec};
 use rune_svg::{Fill, Point, Transform};
 
 use super::area;
@@ -60,12 +60,13 @@ struct ClipPathDef<'a> {
     units: ClipUnits,
     transform: Option<Transform>,
     clip_path: Option<&'a str>,
-    shapes: Vec<ClipShape<'a>>,
+    shapes: SmallBuf<ClipShape<'a>, 4>,
 }
 
 /// All `<clipPath id="...">` definitions found in an icon body.
 pub struct ClipDefs<'a> {
-    defs: HashMap<&'a str, ClipPathDef<'a>>,
+    // Capped at `MAX_CLIP_PATHS` (64) per icon, bounding worst-case collisions.
+    defs: FxHashMap<&'a str, ClipPathDef<'a>>,
 }
 
 /// Yields the next XML element start, self-closing, or end tag from `rest` (starting with `<`
@@ -259,10 +260,10 @@ impl<'a> ClipDefs<'a> {
     /// Zero allocations when `body` does not contain `clipPath`.
     pub fn parse(body: &'a str) -> Self {
         if !body.contains("clipPath") {
-            return Self { defs: HashMap::new() };
+            return Self { defs: FxHashMap::default() };
         }
-        let mut defs: HashMap<&'a str, ClipPathDef<'a>> = HashMap::new();
-        let mut rule_stack: Vec<Fill> = Vec::new();
+        let mut defs: FxHashMap<&'a str, ClipPathDef<'a>> = FxHashMap::default();
+        let mut rule_stack: SmallVec<Fill, 16> = SmallVec::new();
         let mut active: Option<(&'a str, ClipPathDef<'a>, Fill)> = None;
         // Nesting depth inside an open `<clipPath>` (0 = direct child of `<clipPath>`).
         let mut clip_subdepth: usize = 0;
@@ -325,7 +326,7 @@ impl<'a> ClipDefs<'a> {
                     units,
                     transform: attr(el, "transform").map(transform),
                     clip_path: clip_path_ref(el),
-                    shapes: Vec::new(),
+                    shapes: SmallBuf::new(),
                 };
                 if open {
                     active = Some((id, def, cur_rule));
@@ -375,7 +376,7 @@ impl<'a> ClipDefs<'a> {
         let mut get_bbox = || -> Option<BBox> {
             *cached_bbox.get_or_insert_with(|| bbox_cell.take().and_then(|f| f()))
         };
-        let mut visiting = Vec::with_capacity(MAX_CLIP_DEPTH);
+        let mut visiting: SmallVec<usize, MAX_CLIP_DEPTH> = SmallVec::new();
         self.rasterize_def(id, ctm, origin, px, &mut get_bbox, &mut visiting)
     }
 
@@ -399,14 +400,14 @@ impl<'a> ClipDefs<'a> {
         origin: Point,
         px: u32,
         bbox_fn: &mut dyn FnMut() -> Option<BBox>,
-        visiting: &mut Vec<*const ClipPathDef<'a>>,
+        visiting: &mut SmallVec<usize, MAX_CLIP_DEPTH>,
     ) -> Option<Vec<u8>> {
         let def = self.defs.get(id)?;
-        let ptr = def as *const ClipPathDef<'a>;
-        if visiting.len() >= MAX_CLIP_DEPTH || visiting.contains(&ptr) {
+        let addr = std::ptr::from_ref(def).addr();
+        if visiting.len() >= MAX_CLIP_DEPTH || visiting.contains(&addr) {
             return None;
         }
-        visiting.push(ptr);
+        visiting.push(addr);
 
         let len = (px as usize).saturating_mul(px as usize);
         let clip_ctm = def.transform.map_or(element_ctm, |t| then(t, element_ctm));
@@ -466,3 +467,7 @@ impl<'a> ClipDefs<'a> {
         Some(mask)
     }
 }
+
+#[cfg(test)]
+#[path = "clip_tests.rs"]
+mod clip_tests;

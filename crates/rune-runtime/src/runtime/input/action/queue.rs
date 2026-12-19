@@ -67,14 +67,9 @@ impl RuntimeCore {
                 let root = self.app_root();
                 self.tree.nodes.get(root).is_some() && self.is_node_local_only(root)
             }
-            Action::Dismiss(p)
-            | Action::ScrimWheelDismiss(p)
-            | Action::PointerMove(p, _)
+            Action::PointerMove(p, _)
             | Action::PointerLockMotion(p, _)
             | Action::AtBottom(p, _)
-            | Action::ScrollSnap(p, _)
-            | Action::GrowthSettled(p)
-            | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
             | Action::NearTop(p, _)
             | Action::VisibleRows(p, _)
@@ -87,17 +82,9 @@ impl RuntimeCore {
             | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
-            | Action::SelectionChange(p, _)
-            | Action::Press(p, ..)
-            | Action::DoublePress(p, ..)
-            | Action::MiddlePress(p, ..)
-            | Action::ModifiedPress(p, ..)
-            | Action::AnyPress(p, ..)
-            | Action::Link(p, ..)
-            | Action::LinkSecondary(p, ..)
             | Action::LinkHover(p, ..)
             | Action::TextHoverOffset(p, ..)
-            | Action::SecondaryPress(p, ..)
+            | Action::ScrimWheelDismiss(p)
             | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
@@ -105,11 +92,24 @@ impl RuntimeCore {
             | Action::LongPress(p, _)
             | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _)
+            | Action::ScrollSnap(p, _)
+            | Action::GrowthSettled(p)
+            | Action::AnimComplete { path: Some(p), .. }
+            | Action::AnyPress(p, ..)
+            | Action::SelectionChange(p, _) => self.path_local_only(p.as_str()),
+            Action::Dismiss(p)
+            | Action::Press(p, ..)
+            | Action::DoublePress(p, ..)
+            | Action::MiddlePress(p, ..)
+            | Action::ModifiedPress(p, ..)
+            | Action::Link(p, ..)
+            | Action::LinkSecondary(p, ..)
+            | Action::SecondaryPress(p, ..)
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
             Action::PressingChange(p, _, id) => {
-                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p.as_str()))
             }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
@@ -386,6 +386,10 @@ impl ActionQueue {
     #[doc(hidden)] pub fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
+    #[inline] #[doc(hidden)] pub fn capacity(&self) -> usize { self.items.capacity() }
+    #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0 } }
+    #[inline] #[doc(hidden)] pub fn into_vec(self) -> Vec<Queued> { self.items }
+    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn items_ptr(&self) -> *const Queued { self.items.as_ptr() }
     #[doc(hidden)] pub fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
@@ -435,12 +439,12 @@ impl ActionQueue {
     }
 
     /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
-    #[doc(hidden)] pub fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+    #[doc(hidden)] pub fn rebind_pressing_change(&mut self, id: u64, next: &types::NodePath) {
         for q in &mut self.items {
             if let Action::PressingChange(path, _, qid) = &mut q.action
                 && *qid == id
             {
-                *path = next.to_owned();
+                *path = next.clone();
             }
         }
     }
@@ -582,18 +586,11 @@ impl IntoIterator for ActionQueue {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
-        | Action::PressingChange(path, ..)
-        | Action::SelectionChange(path, _)
-        | Action::Press(path, ..)
-        | Action::DoublePress(path, ..)
-        | Action::MiddlePress(path, ..)
-        | Action::ModifiedPress(path, ..)
-        | Action::AnyPress(path, ..)
-        | Action::Link(path, ..)
-        | Action::LinkSecondary(path, ..)
         | Action::LinkHover(path, ..)
         | Action::TextHoverOffset(path, ..)
-        | Action::SecondaryPress(path, ..)
+        | Action::Visible(path, _)
+        | Action::Intersection(path, _)
+        | Action::PressingChange(path, ..)
         | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
@@ -601,14 +598,21 @@ impl IntoIterator for ActionQueue {
         | Action::LongPress(path, _)
         | Action::LongPressDrag(path, _)
         | Action::EdgeDrag(path, _)
-        | Action::Visible(path, _)
-        | Action::Intersection(path, _) => Some(path),
+        | Action::AnyPress(path, ..)
+        | Action::SelectionChange(path, _) => Some(path.as_str()),
+        Action::Press(path, ..)
+        | Action::DoublePress(path, ..)
+        | Action::MiddlePress(path, ..)
+        | Action::ModifiedPress(path, ..)
+        | Action::Link(path, ..)
+        | Action::LinkSecondary(path, ..)
+        | Action::SecondaryPress(path, ..) => Some(path),
         Action::Wheel(w) => w
             .chain
             .as_deref()
             .and_then(|c| c.first())
-            .map(String::as_str),
-        Action::Gesture(chain, _) => chain.first().map(String::as_str),
+            .map(types::NodePath::as_str),
+        Action::Gesture(chain, _) => chain.first().map(types::NodePath::as_str),
         Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
         Action::GestureArena(ev) => Some(&ev.path),
@@ -712,11 +716,7 @@ impl IntoIterator for ActionQueue {
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path)
-        | Action::ScrimWheelDismiss(path)
-        | Action::AtBottom(path, _)
-        | Action::ScrollSnap(path, _)
-        | Action::GrowthSettled(path)
+        Action::AtBottom(path, _)
         | Action::FarFromBottom(path, _)
         | Action::NearTop(path, _)
         | Action::VisibleRows(path, _)
@@ -724,6 +724,10 @@ impl IntoIterator for ActionQueue {
         | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
+        | Action::ScrimWheelDismiss(path)
+        | Action::ScrollSnap(path, _)
+        | Action::GrowthSettled(path) => Some(path.as_str()),
+        Action::Dismiss(path)
         | Action::Focus(path, ..)
         | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
@@ -755,8 +759,12 @@ impl IntoIterator for ActionQueue {
     ended: Vec<(String, crate::DragOutcome)>,
     open: &mut usize,
 ) -> ActionQueue {
+    if ended.is_empty() {
+        for a in queue.iter() { match a { Action::DragStart(_) => *open += 1, Action::DragEnd(..) => *open = open.saturating_sub(1), _ => {} } }
+        return ActionQueue { items: queue.items, paste_resolved_len: 0 };
+    }
     let mut ended = ended.into_iter().map(|(path, outcome)| Queued {
-        action: Action::DragEnd(path, outcome),
+        action: Action::DragEnd(path.into(), outcome),
         at: None,
         input: true,
         space_suppressed: false,

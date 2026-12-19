@@ -377,10 +377,10 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_code_card_digest(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_code_card_digest(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool, inline_lang: bool) -> Option<(u64, u64)> {
         if !self.highlighter.is_builtin() || source.is_some_and(|s| s.open) { return None; }
         let mut h = PairHasher::new();
-        (3u8, self.base_hash(), wrapped, code).hash(&mut h);
+        (3u8, self.base_hash(), wrapped, inline_lang, code).hash(&mut h);
         match source {
             Some(s) => (1u8, &s.lang, s.len, s.coloured, s.open).hash(&mut h),
             None => 0u8.hash(&mut h),
@@ -487,6 +487,7 @@ impl Renderer<'_> {
         (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
         (
             inline_code_key,
+            self.s.linked_code_chip.is_some(),
             epoch,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
             cap.to_bits(),
@@ -512,6 +513,7 @@ impl Renderer<'_> {
             n,
             fkey,
             inline_code_key,
+            self.s.linked_code_chip.is_some(),
             epoch,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),

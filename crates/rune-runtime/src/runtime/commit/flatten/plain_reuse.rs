@@ -17,6 +17,50 @@ use super::*;
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 
+/// Returns `true` when `el` has no text and should flatten through [`PlainContainerFrame`]:
+/// either it exceeds [`MAX_PLAIN_REUSE_CHILDREN`] or at least one direct child is itself nested
+/// or carries a `memo` payload (which [`try_reuse_plain_same_slot`] cannot match inline).
+#[inline]
+pub(super) fn is_plain_container(el: &El) -> bool {
+    el.text.is_none()
+        && (el.children.len() > MAX_PLAIN_REUSE_CHILDREN
+            || el
+                .children
+                .iter()
+                .any(|c| !c.children.is_empty() || c.cold.has_memo()))
+}
+
+#[inline(always)]
+fn has_modal_handler(handlers: &crate::cold::Cold<crate::el::Handlers>) -> bool {
+    handlers
+        .get()
+        .is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some()))
+}
+
+#[inline]
+fn plain_handlers_match(
+    el: &crate::cold::Cold<crate::el::Handlers>,
+    old: &crate::cold::Cold<crate::el::Handlers>,
+) -> bool {
+    if el.is_empty() && old.is_empty() {
+        return true;
+    }
+    // Check `modal` before `Cold::ptr_eq` / `same_handlers`: `same_handlers` short-circuits on
+    // pointer equality for `Handlers`, `HandlersMid`, and `HandlersRare`, so a cloned `El`
+    // template carrying `modal: Some(...)` must stay excluded explicitly.
+    if has_modal_handler(el) {
+        return false;
+    }
+    if crate::cold::Cold::ptr_eq(el, old) {
+        return true;
+    }
+    if has_modal_handler(old) {
+        return false;
+    }
+    el.press_scale.map(f32::to_bits) == old.press_scale.map(f32::to_bits)
+        && memo_reuse::same::same_handlers(el, old)
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -253,6 +297,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && !r.width_leads
         && !r.instant_entrances
         && !r.mount_whole
+        && !r.modal_exempt
         && r.option_as_alt == crate::el::OptionAsAlt::None
         && r.ime_purpose == crate::ImePurpose::Normal
         && r.window_drag_cold == crate::el::WindowDrag::None
@@ -304,10 +349,9 @@ fn plain_node_matches(
     if old.is_moved_stub()
         || old.has_table_overflow()
         || old.cold.get().is_some()
-        || !old.handlers.is_empty()
         || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
-        || !el.handlers.is_empty()
+        || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
         || el.vis_flags != crate::el::VisualFlags::default()
@@ -367,6 +411,39 @@ struct MatchedPlainRoot {
     lang_idx: u8,
 }
 
+/// Whether `parent_node` meets the plain-reuse parent preconditions required before matching or
+/// coalescing plain keyed children under it.
+#[inline]
+#[doc(hidden)] pub fn is_plain_reuse_parent(parent_node: &Node) -> bool {
+    parent_node.id != NodeId(0)
+        && !parent_node.hidden()
+        && !parent_node.in_secure()
+        && !parent_node.is_secure()
+        && !parent_node.directed()
+        && parent_node.flow() == crate::el::Flow::Ltr
+        && parent_node.trace_namespace.is_none()
+        && parent_node.text().is_none()
+        && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
+        && parent_node.lang_idx != types::NodeTables::OVERFLOW
+}
+
+/// Whether `parent_node` permits coalescing contiguous keyed plain siblings into one
+/// multi-sibling [`memo_reuse::ReusedSpan`] (non-growth, non-virtual-mount parents, plus 2D
+/// grids and horizontal virtual lists where `VirtualList::uses_growth_rows()` is false).
+#[inline]
+#[doc(hidden)] pub fn can_coalesce_keyed_parent(parent_node: &Node, taffy: &LayoutEngine) -> bool {
+    !parent_node.virtual_mount()
+        && parent_node.growth.is_none()
+        && (!parent_node.virtual_list() || {
+            let pst = taffy.style(parent_node.taffy);
+            pst.display() == Display::Grid
+                || matches!(
+                    pst.flex_direction(),
+                    FlexDirection::Row | FlexDirection::RowReverse
+                )
+        })
+}
+
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
 /// `NodeId` + inline `ElKey` path proof, re-syncing via `path_ids` + `old_node_index` on keyed
 /// cursor mismatches (e.g. head insertions, removals, or swaps) so trailing unchanged siblings
@@ -392,17 +469,7 @@ fn match_plain_root(
         return None;
     }
     let parent_node = &t.nodes[parent_idx];
-    if parent_node.id == NodeId(0)
-        || parent_node.hidden()
-        || parent_node.in_secure()
-        || parent_node.is_secure()
-        || parent_node.directed()
-        || parent_node.flow() != crate::el::Flow::Ltr
-        || parent_node.trace_namespace.is_some()
-        || parent_node.text().is_some()
-        || parent_node.hover_within_idx == types::NodeTables::OVERFLOW
-        || parent_node.lang_idx == types::NodeTables::OVERFLOW
-    {
+    if !is_plain_reuse_parent(parent_node) {
         return None;
     }
     let key = el.key.as_deref();
@@ -538,17 +605,8 @@ fn match_plain_root(
     // instead of O(cells). Keep unkeyed siblings uncoalesced so every unkeyed `ReusedSpan` root
     // stays individually visible at `span.new_start` to `apply/unkeyed.rs`.
     let can_coalesce_parent = key.is_some()
-        && !parent_node.virtual_mount()
-        && parent_node.growth.is_none()
         && at.in_row == RowLayout::Free
-        && (!parent_node.virtual_list() || {
-            let pst = t.taffy.style(parent_node.taffy);
-            pst.display() == Display::Grid
-                || matches!(
-                    pst.flex_direction(),
-                    FlexDirection::Row | FlexDirection::RowReverse
-                )
-        });
+        && can_coalesce_keyed_parent(parent_node, t.taffy);
     Some(MatchedPlainRoot {
         parent_idx,
         oi,
@@ -595,7 +653,7 @@ fn record_reused_span(
         && t.nodes[last.new_start].virtual_mount() == m.new_vm
         && t.nodes[last.new_start].key.as_deref().is_some()
         && t.nodes[last.new_start].cold.get().is_none()
-        && t.nodes[last.new_start].handlers.is_empty()
+        && !has_modal_handler(&t.nodes[last.new_start].handlers)
         && t.nodes[last.new_start].flow() == crate::el::Flow::Ltr
         && !t.nodes[last.new_start].virtual_list()
     {
@@ -620,8 +678,8 @@ fn record_reused_span(
 /// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
 /// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
 /// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
-/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, handler, cold
-/// metadata, or inherited change.
+/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, mismatched or
+/// `modal` handler, cold metadata, or inherited change.
 #[inline]
 #[doc(hidden)] pub fn try_reuse_plain_same_slot(
     el: &El,

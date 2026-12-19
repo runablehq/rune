@@ -21,7 +21,13 @@ impl OverlayCore {
         #[cfg(not(target_os = "windows"))]
         let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut());
         let Some(adapter) = adapter else { return false };
-        let queued = adapter.service_core(rt, self.name);
+        let sr_queued = Self::refresh_screen_reader_if_woken(
+            self.presence.shown(),
+            self.a11y_woken.as_deref(),
+            rt,
+            crate::a11y_host::system_screen_reader_active,
+        );
+        let queued = adapter.service_core(rt, self.name) || sr_queued;
         if queued {
             self.dirty = true;
             self.idle = false;
@@ -617,7 +623,10 @@ impl AnyHost for OverlayHost {
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        core.sync_layer_secure_focus(app.rt());
+        {
+            core.sync_layer_secure_focus(app.rt());
+            core.sync_layer_drop_interest(app.rt());
+        }
         a11y || more || core.after_committed.has_pending_next_turn()
     }
 

@@ -47,6 +47,25 @@ impl Uploads {
     }
 }
 
+/// Returns `true` when `patched` preserves a valid, empty, same-length occlusion map that has no
+/// prior occluders (`i > 0`) or occlusion-disabling layers. Must run before `held` is mutated.
+#[inline]
+fn patched_preserves_empty_occlusion(
+    occlusion: &occlude::Occlusion,
+    held: &[Instance],
+    instances: &[Instance],
+    patched: &[u32],
+) -> bool {
+    held.len() == instances.len()
+        && occlusion.can_keep_unoccluded_empty(instances.len())
+        && patched.iter().all(|&slot| {
+            let i = slot as usize;
+            held.get(i).zip(instances.get(i)).is_some_and(|(old, new)| {
+                occlude::patched_slot_preserves_unoccluded_empty(i, old, new)
+            })
+        })
+}
+
 impl Renderer {
     #[inline]
     fn invalidate_occlusion_tracked(
@@ -143,7 +162,7 @@ impl Renderer {
             let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
             dirty_spans.clear();
             let mut tracked = block_hash::ConsumerFirstDirty::new(occ_valid, prev_len, prev_len);
-            let diff = {
+            let (keep_empty_occ, diff) = {
                 let Baseline::Shadow {
                     instances: held,
                     last_used,
@@ -153,7 +172,13 @@ impl Renderer {
                     unreachable!()
                 };
                 *last_used = rune_core::time::now();
-                if touches_compact {
+                let keep_empty_occ = patched_preserves_empty_occlusion(
+                    &self.uploads.occlusion,
+                    held.as_slice(),
+                    instances,
+                    patched,
+                );
+                let diff = if touches_compact {
                     block_hash::write_patched_slots_tracked(
                         held,
                         &mut self.uploads.promoted,
@@ -172,7 +197,8 @@ impl Renderer {
                         &mut tracked,
                         |off, bytes| stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes),
                     )
-                }
+                };
+                (keep_empty_occ, diff)
             };
             self.uploads.patched = true;
             let installed_proof = if is_ui {
@@ -248,13 +274,15 @@ impl Renderer {
                 patched.len() as u64,
             );
             self.uploads.batched &= !diff.rebatch;
-            if diff.invalidate_occlusion {
+            if diff.invalidate_occlusion && !keep_empty_occ {
                 self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), tracked);
             }
-            if (
-                self.uploads.promoted.capacity(),
-                self.uploads.dirty_spans.capacity(),
-            ) != prev_scratch_caps
+            let shadow_shrunk = self.uploads.record_shadow_usage(instances.len());
+            if !shadow_shrunk
+                && (
+                    self.uploads.promoted.capacity(),
+                    self.uploads.dirty_spans.capacity(),
+                ) != prev_scratch_caps
             {
                 self.uploads.sync_gauge();
             }
@@ -357,6 +385,10 @@ impl Renderer {
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
                 shadow_tracked =
                     block_hash::ConsumerFirstDirty::new(occ_valid, prev_len, instances.len());
+                let wide_skipped = self
+                    .compact_glyphs
+                    .active()
+                    .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
                 let res = if skip_span_count > 0 {
                     let all_clean = prefix::UploadCleanSpans::from_edges_and_spans(
                         skip_prefix,
@@ -373,6 +405,7 @@ impl Renderer {
                         occ_empty_valid,
                         layer_scopes,
                         all_clean,
+                        wide_skipped,
                         &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
@@ -385,14 +418,11 @@ impl Renderer {
                         layer_scopes,
                         skip_prefix,
                         skip_suffix,
+                        wide_skipped,
                         &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
                 };
-                let wide_skipped = self
-                    .compact_glyphs
-                    .active()
-                    .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
                 let can_bypass = compact_synced
                     && prev_len == instances.len()
                     && !(instances.is_empty() && has_prev_compact)
@@ -585,12 +615,18 @@ impl Renderer {
         } else if occ_empty_valid {
             self.uploads.occlusion.keep_empty_for(instances.len());
         }
+        let shadow_shrunk = if shadow_prev_len.is_some() {
+            self.uploads.record_shadow_usage(instances.len())
+        } else {
+            self.uploads.reset_shadow_hysteresis();
+            false
+        };
         let now_bytes = (
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
         );
-        if now_bytes != prev_bytes {
+        if !shadow_shrunk && now_bytes != prev_bytes {
             self.uploads.sync_gauge();
         }
         if let Some(before) = before_staging {

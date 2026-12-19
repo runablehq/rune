@@ -3,14 +3,47 @@
 
 use std::collections::VecDeque;
 
+use rune_alloc::SmallVec;
+
 use super::*;
+
+/// Queue entry for iterative BFS promotion in [`Scene::promote_and_present_resting_subtree`].
+pub(in crate::scene) type PromoteWorkItem = (u32, u32, f64, f64, f64, f64, u32, bool);
+
+impl RestingStore {
+    /// Releases transient BFS and cascade scratch buffers back to zero capacity on compact/rest.
+    pub(in crate::scene) fn trim_scratch(&mut self) {
+        if self.cascaded_active_marks.capacity() > 0 {
+            self.cascaded_active_marks = Vec::new();
+            self.cascaded_active_gen = 0;
+        }
+        if self.bfs_queue.capacity() > 0 {
+            self.bfs_queue = VecDeque::new();
+        }
+        if self.pending_roots.capacity() > 0 {
+            self.pending_roots = Vec::new();
+        }
+        if self.active_seeds.capacity() > 0 {
+            self.active_seeds = Vec::new();
+        }
+        if self.promoted_active.capacity() > 0 {
+            self.promoted_active = VecDeque::new();
+        }
+        if self.touched_active_parents.capacity() > 0 {
+            self.touched_active_parents = Vec::new();
+        }
+        if self.promote_work.capacity() > 0 {
+            self.promote_work = VecDeque::new();
+        }
+    }
+}
 
 impl Scene {
     /// Promotes resting slot `r` and all of its resting ancestors into full active `Scene::nodes`
     /// storage, preserving exact presented poses (`world`, `origin`, `rests`, `last`) and
     /// maintaining the closed active prefix invariant. Does not bump `mutation_gen`.
     pub(in crate::scene) fn promote_resting(&mut self, r: usize) -> usize {
-        let mut chain = Vec::new();
+        let mut chain: SmallVec<u32, 16> = SmallVec::new();
         let mut cur = r as u32;
         let mut active_parent = loop {
             chain.push(cur);
@@ -263,8 +296,9 @@ impl Scene {
             return;
         };
         self.nodes[active_parent].set_has_resting_children(false);
-        let mut promoted = Vec::new();
-        let mut work = VecDeque::new();
+        let mut promoted: SmallVec<(usize, bool), 16> = SmallVec::new();
+        let mut work = core::mem::take(&mut self.resting.promote_work);
+        work.clear();
         let mut c = first;
         while c != NONE {
             let next_sib = self.resting.nodes[c as usize].next_sibling;
@@ -304,6 +338,8 @@ impl Scene {
             }
             promoted.push((new_slot as usize, had_pending));
         }
+        work.clear();
+        self.resting.promote_work = work;
         for (slot, had_pending) in promoted {
             self.nodes[slot].clear_present_dirty();
             self.present_node_inner(slot, scale, reduced, had_pending, true, true, false);
@@ -531,3 +567,7 @@ impl Scene {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "promote_tests.rs"]
+mod promote_tests;

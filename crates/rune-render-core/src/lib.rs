@@ -104,10 +104,12 @@ pub mod effect_backdrop {
         _layer_at: impl Fn(u32) -> Option<LayerStep>,
     ) -> Vec<Vec<usize>> {
         let mut order: Vec<usize> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i].at);
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (inputs[a].at, a) < (inputs[b].at, b));
         order.into_iter().map(|i| vec![i]).collect()
     }
 }
+#[cfg(test)]
+mod effect_backdrop_tests;
 #[doc(hidden)]
 pub mod effect_warm {
     pub use crate::layers_core::PrewarmEffects;
@@ -291,9 +293,6 @@ pub mod upload;
 pub mod variant;
 #[doc(hidden)]
 pub mod warm;
-#[cfg(feature = "wgsl-compiler")]
-#[path = "pipelines/wgsl_bridge.rs"]
-mod wgsl_bridge;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod wgsl_minify;
@@ -366,9 +365,9 @@ pub use surface_hooks::{
 pub use instance::{
     ClipCurve, Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT,
     KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL,
-    KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LayerTransform, NO_CLIP,
+    KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerFilter, LayerSpec, LayerTransform, NO_CLIP,
     LAYER_FADE_STOPS_PARAM, STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
-    homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, mul_homography_3x3,
+    homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, layer_mip_level_count, mul_homography_3x3,
     pack_clip_radii, pack_fade, pack_u64_f32, perspective_approx_affine, perspective_bounds,
     shader_consts, unpack_clip_radii, unpack_fade, unpack_u64_f32, unturn_point_2x3,
     unturn_point_3x3, word,
@@ -401,7 +400,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::{RenderTier, RendererKind};
+pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
@@ -1106,5 +1105,5 @@ pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }

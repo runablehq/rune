@@ -2,17 +2,26 @@ use std::ops::Range;
 
 use bytemuck::Zeroable as _;
 
-use crate::draw::compact_glyph::for_each_repair_range;
+use crate::draw::compact_glyph::{for_each_repair_range, span_overlaps_ranges};
+use crate::upload::block_hash::{
+    BLOCK, ConsumerFirstDirty, MAX_COALESCE_GAP, diff_with_shadow_from_occ_spans, same,
+    should_coalesce_shadow_span, write_patched_slots_tracked,
+};
 use crate::upload::image_fast::{SpanImageScan, is_promotable_unit_image};
-use crate::{Instance, KIND_IMAGE, KIND_RECT, NO_CLIP, shader_consts};
+use crate::upload::occlude::Occlusion;
+use crate::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
+use crate::{
+    Blend, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP,
+    shader_consts,
+};
 
 use super::flush::{WideWriteStats, flush_wide_with_compact};
-use super::spans::{push_dirty_bytes, push_dirty_bytes_with_stride};
+use super::spans::{diff_with_shadow_clean_spans, push_dirty_bytes, push_dirty_bytes_with_stride};
 use super::super::{
     NATIVE_WIDE_HOLE_COALESCE_MAX, WASM_WIDE_COALESCE_MAX_SKIPPED, WASM_WIDE_HOLE_COALESCE_MAX,
     WIDE_COALESCE_MAX_SKIPPED, WIDE_HOLE_COALESCE_MAX, for_each_excluding_coalesced,
 };
-use super::{GlobalsWritePlan, plan_globals_write};
+use super::{GlobalsWritePlan, patched_preserves_empty_occlusion, plan_globals_write};
 
 fn collect(span: Range<usize>, excluded: &[Range<u32>], max_hole: usize) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -466,4 +475,322 @@ fn push_dirty_bytes_guards_zero_stride_truncation_and_overflow() {
         push_dirty_bytes_with_stride(&mut dirty, u64::MAX - 1, 1, 1);
         assert_eq!(dirty.last(), Some(&((usize::MAX - 1)..usize::MAX, SpanImageScan::Unknown)));
     }
+}
+
+fn patched_rect(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.2, 0.4, 0.6, alpha],
+        params: [0.0, KIND_RECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn apply_patched_frame(
+    occ: &mut Occlusion,
+    held: &mut [Instance],
+    instances: &[Instance],
+    patched: &[u32],
+) {
+    let occ_valid = occ.is_valid();
+    let prev_len = held.len();
+    let keep_empty = patched_preserves_empty_occlusion(occ, held, instances, patched);
+    let mut scratch = Vec::new();
+    let mut tracked = ConsumerFirstDirty::new(occ_valid, prev_len, instances.len());
+    let diff = write_patched_slots_tracked(
+        held,
+        &mut scratch,
+        instances,
+        patched,
+        occ_valid,
+        None,
+        &mut tracked,
+        |_, _| {},
+    );
+    if diff.invalidate_occlusion && !keep_empty {
+        if occ_valid {
+            match tracked.first_occ_changed {
+                Some(0) => {
+                    let after = tracked
+                        .first_occ_changed_after_zero
+                        .unwrap_or(instances.len())
+                        .min(prev_len);
+                    occ.invalidate_slot0_and_from(after);
+                }
+                Some(fc) => occ.invalidate_from(fc),
+                None => occ.invalidate(),
+            }
+        } else {
+            occ.invalidate();
+        }
+    }
+    occ.ensure_for_test(instances);
+}
+
+#[test]
+fn patched_preserves_empty_occlusion_skips_rebuilds_only_when_sound() {
+    // 1. Moving small/translucent slots (including slot 0) keeps empty occlusion with 0 rebuilds.
+    let mut held: Vec<Instance> = (0..64)
+        .map(|i| patched_rect(400.0 + (i as f32) * 16.0, 400.0, 3.0, 3.0, 1.0))
+        .collect();
+    held[0] = patched_rect(20.0, 20.0, 10.0, 10.0, 1.0);
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&held, &[]);
+    assert!(occ.is_valid_empty_for(held.len()));
+    let rebuilds = occ.rebuilds;
+
+    let mut next = held.clone();
+    next[0].rect[0] += 4.0;
+    next[32] = patched_rect(100.0, 100.0, 200.0, 200.0, 0.5);
+    next[62].rect[1] += 2.0;
+    apply_patched_frame(&mut occ, &mut held, &next, &[0, 32, 62]);
+    assert_eq!(occ.rebuilds, rebuilds, "unoccluded non-occluder patch must skip rebuild");
+    assert!(occ.is_valid_empty_for(next.len()));
+
+    // Out-of-bounds patch slots and mismatched slice lengths fail closed.
+    assert!(!patched_preserves_empty_occlusion(&occ, &held, &next, &[next.len() as u32]));
+    assert!(!patched_preserves_empty_occlusion(&occ, &held, &next, &[u32::MAX]));
+    assert!(!patched_preserves_empty_occlusion(&occ, &held, &next[..next.len() - 1], &[]));
+
+    // 2. Resizing an opaque root rect at slot 0 keeps empty occlusion without rebuilding.
+    let mut root_held = vec![
+        patched_rect(0.0, 0.0, 1280.0, 800.0, 1.0),
+        patched_rect(20.0, 20.0, 10.0, 10.0, 0.5),
+    ];
+    let mut root_occ = Occlusion::default();
+    root_occ.rebuild_with_fences(&root_held, &[]);
+    let root_rebuilds = root_occ.rebuilds;
+    let mut root_next = root_held.clone();
+    root_next[0] = patched_rect(0.0, 0.0, 1440.0, 900.0, 1.0);
+    root_next[1].rect[0] += 5.0;
+    apply_patched_frame(&mut root_occ, &mut root_held, &root_next, &[0, 1]);
+    assert_eq!(root_occ.rebuilds, root_rebuilds);
+
+    // 3. Turning a patched slot `i > 0` into an opaque box invalidates and culls covered slots.
+    next[10] = patched_rect(0.0, 0.0, 200.0, 200.0, 1.0);
+    apply_patched_frame(&mut occ, &mut held, &next, &[10]);
+    assert_eq!(occ.rebuilds, rebuilds + 1);
+    assert_eq!(occ.culled_count(), 1);
+    assert_eq!(occ.occluded_by(0), Some(10));
+
+    // 4. Transitioning a patched slot to or from Layer/LayerEnd/Effect/BackdropBlur rebuilds.
+    let disable_layer = Instance::begin_layer(
+        [0.0, 0.0, 300.0, 300.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    let effect = Instance {
+        rect: [0.0, 0.0, 80.0, 80.0],
+        params: [1.0, KIND_EFFECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let blur = Instance {
+        rect: [0.0, 0.0, 80.0, 80.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    for barrier in [disable_layer, Instance::end_layer(), effect, blur] {
+        let mut b_held = vec![
+            patched_rect(0.0, 0.0, 10.0, 10.0, 1.0),
+            patched_rect(20.0, 0.0, 10.0, 10.0, 1.0),
+            patched_rect(40.0, 0.0, 10.0, 10.0, 1.0),
+        ];
+        let mut b_occ = Occlusion::default();
+        b_occ.rebuild_with_fences(&b_held, &[]);
+        let r0 = b_occ.rebuilds;
+
+        let mut to_barrier = b_held.clone();
+        to_barrier[1] = barrier;
+        apply_patched_frame(&mut b_occ, &mut b_held, &to_barrier, &[1]);
+        assert_eq!(b_occ.rebuilds, r0 + 1, "transition to barrier must rebuild");
+
+        let mut from_barrier = b_held.clone();
+        from_barrier[1] = patched_rect(60.0, 0.0, 10.0, 10.0, 1.0);
+        assert!(!patched_preserves_empty_occlusion(&b_occ, &b_held, &from_barrier, &[1]));
+        apply_patched_frame(&mut b_occ, &mut b_held, &from_barrier, &[1]);
+        assert_eq!(b_occ.rebuilds, r0 + 2, "transition from barrier must rebuild");
+    }
+
+    // 5. Stationary opaque occluder at `i > 0` (`any_occluder == true`, `culled_count == 0`):
+    //    moving a small rect underneath it must invalidate and cull it.
+    let mut occ_held: Vec<Instance> = (0..64)
+        .map(|i| patched_rect(400.0 + (i as f32) * 16.0, 400.0, 10.0, 10.0, 1.0))
+        .collect();
+    occ_held[50] = patched_rect(0.0, 0.0, 300.0, 300.0, 1.0);
+    let mut s_occ = Occlusion::default();
+    s_occ.rebuild_with_fences(&occ_held, &[]);
+    assert!(s_occ.is_valid_empty_for(occ_held.len()));
+    let r_occ = s_occ.rebuilds;
+    let mut occ_next = occ_held.clone();
+    occ_next[5] = patched_rect(40.0, 40.0, 10.0, 10.0, 1.0);
+    apply_patched_frame(&mut s_occ, &mut occ_held, &occ_next, &[5]);
+    assert_eq!(s_occ.rebuilds, r_occ + 1);
+    assert_eq!(s_occ.culled_count(), 1);
+    assert_eq!(s_occ.occluded_by(5), Some(50));
+
+    // 6. Disabling layer present (`any_disable_layer == true`): moving a slot must rebuild.
+    let mut d_held = vec![
+        disable_layer,
+        patched_rect(10.0, 10.0, 8.0, 8.0, 1.0),
+        patched_rect(30.0, 10.0, 8.0, 8.0, 1.0),
+        Instance::end_layer(),
+    ];
+    let mut d_occ = Occlusion::default();
+    d_occ.rebuild_with_fences(&d_held, &[]);
+    assert!(d_occ.is_valid_empty_for(d_held.len()));
+    let r_dis = d_occ.rebuilds;
+    let mut d_next = d_held.clone();
+    d_next[2].rect[0] += 10.0;
+    apply_patched_frame(&mut d_occ, &mut d_held, &d_next, &[2]);
+    assert_eq!(d_occ.rebuilds, r_dis + 1);
+    assert_eq!(d_occ.culled_count(), 0);
+}
+
+fn diff_shadow_both_paths(
+    base: &[Instance],
+    next: &[Instance],
+    clean_spans: UploadCleanSpans,
+    wide_skipped: &[Range<u32>],
+) -> Vec<Range<usize>> {
+    let mut held_plain = base.to_vec();
+    let mut tracked_plain = ConsumerFirstDirty::new(true, base.len(), next.len());
+    let mut spans_plain = Vec::new();
+    let (out_plain, _) = diff_with_shadow_from_occ_spans(
+        &mut held_plain,
+        next,
+        true,
+        false,
+        Some(&[]),
+        0,
+        0,
+        wide_skipped,
+        &mut tracked_plain,
+        |span, _| spans_plain.push(span),
+    );
+    assert!(same(&held_plain, next));
+    assert_eq!(out_plain.uploaded_spans, spans_plain.len() as u64);
+    assert_eq!(
+        out_plain.uploaded_instances,
+        spans_plain.iter().map(|r| r.len() as u64).sum::<u64>(),
+    );
+
+    let mut held_clean = base.to_vec();
+    let mut tracked_clean = ConsumerFirstDirty::new(true, base.len(), next.len());
+    let mut spans_clean = Vec::new();
+    let (out_clean, _) = diff_with_shadow_clean_spans(
+        &mut held_clean,
+        next,
+        true,
+        false,
+        Some(&[]),
+        clean_spans,
+        wide_skipped,
+        &mut tracked_clean,
+        |span, _| spans_clean.push(span),
+    );
+    assert!(same(&held_clean, next));
+    assert_eq!(out_clean, out_plain);
+    assert_eq!(spans_clean, spans_plain);
+    spans_plain
+}
+
+#[test]
+fn shadow_span_coalescing_respects_max_gap_and_wide_skipped() {
+    assert_eq!(MAX_COALESCE_GAP, 8);
+    let base: Vec<Instance> = (0..3 * BLOCK)
+        .map(|i| patched_rect((i % 32) as f32 * 8.0, (i / 32) as f32 * 8.0, 6.0, 6.0, 1.0))
+        .collect();
+    let clean_prefix = UploadCleanSpans::from_edges_and_spans(48, &[], 0, base.len(), true);
+    let left = BLOCK - 1;
+
+    // 1. Gaps `<= MAX_COALESCE_GAP` (8) with empty `wide_skipped` coalesce into 1 span.
+    for gap in 0..=(MAX_COALESCE_GAP as usize) {
+        let right = BLOCK + gap;
+        let mut next = base.clone();
+        next[left].fill[0] = 0.25;
+        next[right].fill[0] = 0.75;
+        let spans = diff_shadow_both_paths(&base, &next, clean_prefix, &[]);
+        assert_eq!(spans, vec![left..right + 1], "gap={gap} should coalesce");
+    }
+
+    // 2. Gaps `9..=64` (including the old `BLOCK = 64` threshold) stay 2 separate spans.
+    for gap in [MAX_COALESCE_GAP as usize + 1, 16, 32, BLOCK - 1, BLOCK] {
+        let right = BLOCK + gap;
+        let mut next = base.clone();
+        next[left].fill[0] = 0.25;
+        next[right].fill[0] = 0.75;
+        let spans = diff_shadow_both_paths(&base, &next, clean_prefix, &[]);
+        assert_eq!(
+            spans,
+            vec![left..left + 1, right..right + 1],
+            "gap={gap} must stay split",
+        );
+    }
+
+    // 3. A 2-instance gap overlapping `wide_skipped` stays 2 spans so
+    //    `span_overlaps_ranges(wide_skipped, r)` stays `false` (no spurious `needs_compact_sync`).
+    let right_2 = BLOCK + 2;
+    let mut next_2 = base.clone();
+    next_2[left].fill[0] = 0.25;
+    next_2[right_2].fill[0] = 0.75;
+    let gap_start = BLOCK as u32;
+    let gap_end = right_2 as u32;
+    for wide_skipped in [
+        &[gap_start..gap_end][..],
+        &[gap_start..gap_start + 1][..],
+        &[gap_start + 1..gap_end][..],
+    ] {
+        let spans = diff_shadow_both_paths(&base, &next_2, clean_prefix, wide_skipped);
+        assert_eq!(spans, vec![left..left + 1, right_2..right_2 + 1]);
+        assert!(!spans.iter().any(|r| span_overlaps_ranges(wide_skipped, r)));
+    }
+    // Non-overlapping `wide_skipped` runs outside the 2-instance gap still coalesce cleanly.
+    let disjoint_ws = [10..left as u32, (right_2 + 1) as u32..(right_2 + 12) as u32];
+    assert_eq!(
+        diff_shadow_both_paths(&base, &next_2, clean_prefix, &disjoint_ws),
+        vec![left..right_2 + 1],
+    );
+
+    // 4. Adjacent (`o.end == span.start`) and overlapping spans still coalesce when `wide_skipped`
+    //    is non-empty because there is no clean gap between them.
+    let mut next_adj = base.clone();
+    next_adj[left].fill[0] = 0.25;
+    next_adj[BLOCK].fill[0] = 0.75;
+    assert_eq!(
+        diff_shadow_both_paths(&base, &next_adj, clean_prefix, &[(left as u32 - 2)..(BLOCK as u32 + 4)]),
+        vec![left..BLOCK + 1],
+    );
+    assert!(should_coalesce_shadow_span(&(10..20), &(20..25), &[10..30]));
+    assert!(should_coalesce_shadow_span(&(10..20), &(15..25), &[12..18]));
+    assert!(should_coalesce_shadow_span(&(10..20), &(12..15), &[10..20]));
+
+    // 5. Interior `UploadCleanSpan` splitting inside `diff_with_shadow_clean_spans` honors the
+    //    same gap and `wide_skipped` checks.
+    let mut held_split = base.clone();
+    let mut tracked_split = ConsumerFirstDirty::new(true, base.len(), next_2.len());
+    let mut spans_split = Vec::new();
+    let clean_interior = UploadCleanSpans::from_edges_and_spans(
+        48,
+        &[UploadCleanSpan::new(gap_start, gap_end)],
+        0,
+        base.len(),
+        true,
+    );
+    let _ = diff_with_shadow_clean_spans(
+        &mut held_split,
+        &next_2,
+        true,
+        false,
+        Some(&[]),
+        clean_interior,
+        &[gap_start..gap_end],
+        &mut tracked_split,
+        |span, _| spans_split.push(span),
+    );
+    assert!(same(&held_split, &next_2));
+    assert_eq!(spans_split, vec![left..left + 1, right_2..right_2 + 1]);
 }

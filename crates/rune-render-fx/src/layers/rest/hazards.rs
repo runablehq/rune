@@ -223,12 +223,17 @@ impl Layers {
             || l.fade_stops.is_some()
             || l.motion_blur.is_some()
             || l.drop_shadow.is_some()
+            || !l.filter.is_linear()
+            || l.mips
             || is_sfb;
         if !has_any {
             return Some((0, 0));
         }
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+        if !l.filter.is_linear() || l.mips {
+            mix_words(&mut h1, &mut h2, &[7, u32::from(l.filter.as_u8()), u32::from(l.mips)]);
+        }
         if let Some(shader_idx) = l.shader {
             let draw = pending.shaders.get(shader_idx)?;
             if !draw.logical_size.iter().all(|v| v.is_finite())
@@ -383,10 +388,11 @@ impl Layers {
     }
 
     /// Snapshots active non-in-place layers (turned, `free`, blurred, element-shaded, masked,
-    /// motion-blurred, drop-shadowed, scroll-fade-blurred, or per-layer `fade_stops`) after
-    /// `prepare_layers` settles dispositions so GPU partial damage can allow disjoint dirty rects
-    /// and covered self-contained/pointwise updates while failing closed on any unsafe overlap,
-    /// pending compile, or non-finite geometry.
+    /// motion-blurred, drop-shadowed, scroll-fade-blurred, per-layer `fade_stops`, or tiled
+    /// `Disposition::Tiled` backing) after `prepare_layers` settles dispositions so GPU partial
+    /// damage allows disjoint dirty rects and covered self-contained/pointwise updates while
+    /// requiring full-rect coverage on `Tiled <-> Inline` backing transitions (preventing mixed
+    /// LCD inline vs. grayscale offscreen rasterization) and failing closed on unsafe overlaps.
     pub(crate) fn record_hazards(
         &self,
         hazards: &mut crate::hash_bits::LayerHazards,
@@ -413,25 +419,24 @@ impl Layers {
                 Some(
                     d @ (Disposition::Render { .. }
                     | Disposition::Cached { .. }
+                    | Disposition::Tiled { .. }
                     | Disposition::ScrollFadeBlur { .. }
                     | Disposition::BlurAtlas { .. }),
                 ) => d,
-                Some(
-                    Disposition::Inline
-                    | Disposition::InlineCutout(_)
-                    | Disposition::Skip
-                    | Disposition::Tiled { .. },
-                )
+                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip)
                 | None => continue,
             };
+            let is_tiled = matches!(disp, Disposition::Tiled { .. });
             let is_sfb = matches!(disp, Disposition::ScrollFadeBlur { .. });
             let has_effect = is_sfb
                 || l.shader.is_some()
                 || l.mask.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
-                || l.fade_stops.is_some();
-            if !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
+                || l.fade_stops.is_some()
+                || !l.filter.is_linear()
+                || l.mips;
+            if !is_tiled && !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
                 continue;
             }
             let Some(effect_sig) = self.layer_effect_sig(pending, page_bindings, image_content_gen, i, l, is_sfb) else {
@@ -501,10 +506,18 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline
-                | Disposition::InlineCutout(_)
-                | Disposition::Skip
-                | Disposition::Tiled { .. } => continue,
+                // Dedicated `Tiled` variant keyed by `ActiveTiledLayer::node` so unchanged-envelope
+                // tiled frames stay equal without hashing child instances, overlapping layers
+                // swapping `Tiled <-> Inline` never alias, and `Tiled` never collides with
+                // `LayerContentSig::Cached` for any `u64` node ID or `Target::identity`.
+                Disposition::Tiled { .. } => {
+                    let Some(t) = self.tiled.get(i) else {
+                        hazards.non_finite = true;
+                        continue;
+                    };
+                    LayerContentSig::Tiled { node: t.node }
+                }
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip => continue,
             };
             let partial_mode = if is_sfb
                 || l.turn.is_some()
@@ -541,3 +554,7 @@ impl Layers {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hazards_tests.rs"]
+mod tests;

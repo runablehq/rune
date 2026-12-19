@@ -19,9 +19,10 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use rune_alloc::{SmallBuf, SmallVec};
+use rune_core::FxHashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::dx12::Dx12Error;
 use crate::dx12::sync::Dx12SyncState;
@@ -131,37 +132,94 @@ impl ShadowEntry {
     }
 }
 
-type SavedTexStates = (Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>, Vec<D3D12_RESOURCE_STATES>);
-type SavedBufState = (Arc<Mutex<D3D12_RESOURCE_STATES>>, D3D12_RESOURCE_STATES);
+type SavedTexStates = (Dx12Texture, SmallVec<D3D12_RESOURCE_STATES, 1>);
+type SavedBufState = (Dx12Buffer, D3D12_RESOURCE_STATES);
 
-/// Per-submission overlay of `LazyInit` transitions and saved resource states.
+#[inline]
+fn clear_and_cap_shadow_map<K: Eq + core::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
+    map.clear();
+    if map.capacity() > super::scratch::SCRATCH_MAP_RETAIN_CAP {
+        map.shrink_to(0);
+    }
+}
+
+/// Reusable per-submission overlay of `LazyInit` transitions and saved resource states.
 ///
-/// No shared `LazyInit` is mutated until [`Self::commit`] runs after `ExecuteCommandLists`
-/// succeeds. If dropped uncommitted on a pre-execute error, all saved texture subresource states
-/// and buffer states are restored so future barrier preambles match actual GPU state.
+/// Borrow via [`Self::begin`] for each submission so hash-table allocations are retained across
+/// frames (bounded by `SCRATCH_MAP_RETAIN_CAP`). No shared `LazyInit` is mutated until
+/// [`LazyInitShadowGuard::commit`] runs after `ExecuteCommandLists` succeeds; dropping the guard
+/// (or an owned `LazyInitShadow`) uncommitted restores all saved texture and buffer states so
+/// future barrier preambles match actual GPU state.
 #[derive(Default)]
 pub(crate) struct LazyInitShadow {
-    entries: HashMap<usize, ShadowEntry>,
-    buf_zeroed: HashMap<usize, Arc<AtomicBool>>,
-    saved_tex_states: HashMap<usize, SavedTexStates>,
-    saved_buf_states: HashMap<usize, SavedBufState>,
+    entries: FxHashMap<usize, ShadowEntry>,
+    buf_zeroed: FxHashMap<usize, Dx12Buffer>,
+    saved_tex_states: FxHashMap<usize, SavedTexStates>,
+    saved_buf_states: FxHashMap<usize, SavedBufState>,
+}
+
+/// RAII borrow of a reusable [`LazyInitShadow`] scoped to a single submission.
+pub(crate) struct LazyInitShadowGuard<'a> {
+    shadow: &'a mut LazyInitShadow,
     committed: bool,
 }
 
+impl LazyInitShadowGuard<'_> {
+    /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
+    /// `ExecuteCommandLists` has succeeded, clearing and capping map capacities while disarming
+    /// rollback.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.shadow.commit_in_place();
+    }
+}
+
+impl core::ops::Deref for LazyInitShadowGuard<'_> {
+    type Target = LazyInitShadow;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target { self.shadow }
+}
+
+impl core::ops::DerefMut for LazyInitShadowGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target { self.shadow }
+}
+
+impl Drop for LazyInitShadowGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.shadow.rollback();
+        }
+    }
+}
+
 impl LazyInitShadow {
+    /// Starts a scoped submission overlay that rolls back saved states and clears maps on drop
+    /// unless [`LazyInitShadowGuard::commit`] is called.
+    #[inline]
+    pub(crate) fn begin(&mut self) -> LazyInitShadowGuard<'_> {
+        debug_assert!(
+            self.entries.is_empty()
+                && self.buf_zeroed.is_empty()
+                && self.saved_tex_states.is_empty()
+                && self.saved_buf_states.is_empty()
+        );
+        LazyInitShadowGuard { shadow: self, committed: false }
+    }
+
     #[inline]
     fn has_entry(&self, lazy_id: usize) -> bool { self.entries.contains_key(&lazy_id) }
 
     #[inline]
     pub(crate) fn buffer_needs_zero(&self, buffer: &Dx12Buffer) -> bool {
         buffer.needs_zero_init.load(Ordering::Acquire)
-            && !self.buf_zeroed.contains_key(&Arc::as_ptr(&buffer.needs_zero_init).addr())
+            && !self.buf_zeroed.contains_key(&buffer.identity())
     }
 
     #[inline]
     pub(crate) fn mark_buffer_zeroed(&mut self, buffer: &Dx12Buffer) {
-        let id = Arc::as_ptr(&buffer.needs_zero_init).addr();
-        self.buf_zeroed.entry(id).or_insert_with(|| Arc::clone(&buffer.needs_zero_init));
+        self.buf_zeroed.entry(buffer.identity()).or_insert_with(|| buffer.clone());
     }
 
     fn is_uninit(&self, lazy: &Arc<LazyInit>, layers: u32, mip: u32, layer: u32, plane: u32) -> bool {
@@ -198,11 +256,23 @@ impl LazyInitShadow {
 
     /// Snapshots `texture.subresource_states` on its first mutation within this submission.
     pub(crate) fn save_tex_state(&mut self, texture: &Dx12Texture) {
-        let id = Arc::as_ptr(&texture.subresource_states).addr();
-        self.saved_tex_states.entry(id).or_insert_with(|| {
+        self.saved_tex_states.entry(texture.identity()).or_insert_with(|| {
             let cur = texture.subresource_states.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            (Arc::clone(&texture.subresource_states), cur)
+            (texture.clone(), cur)
         });
+    }
+
+    /// Snapshots a pre-locked `texture.subresource_states` slice on its first mutation within this
+    /// submission without re-locking `texture.subresource_states`.
+    #[inline]
+    pub(crate) fn save_tex_state_snapshot(
+        &mut self,
+        texture: &Dx12Texture,
+        cur: &SmallVec<D3D12_RESOURCE_STATES, 1>,
+    ) {
+        self.saved_tex_states
+            .entry(texture.identity())
+            .or_insert_with(|| (texture.clone(), cur.clone()));
     }
 
     /// Snapshots `buffer.state` on its first mutation within this submission.
@@ -210,30 +280,31 @@ impl LazyInitShadow {
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
             return;
         }
-        let id = Arc::as_ptr(&buffer.state).addr();
-        self.saved_buf_states.entry(id).or_insert_with(|| {
+        self.saved_buf_states.entry(buffer.identity()).or_insert_with(|| {
             let cur = *buffer.state.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&buffer.state), cur)
+            (buffer.clone(), cur)
         });
     }
 
-    /// Snapshots every texture and buffer state that `build_state_preamble(cb)` will advance.
-    pub(crate) fn save_cb_states(&mut self, cb: &Dx12CommandBuffer) {
-        for rec in &cb.initial_tex_states {
-            self.save_tex_state(&rec.texture);
+    /// Snapshots a pre-locked `buffer.state` value on its first mutation within this submission
+    /// without re-locking `buffer.state`.
+    #[inline]
+    pub(crate) fn save_buf_state_snapshot(
+        &mut self,
+        buffer: &Dx12Buffer,
+        cur: D3D12_RESOURCE_STATES,
+    ) {
+        if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
+            return;
         }
-        for rec in &cb.initial_buf_states {
-            self.save_buf_state(&rec.buffer);
-        }
+        self.saved_buf_states.entry(buffer.identity()).or_insert_with(|| (buffer.clone(), cur));
     }
 
-    /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
-    /// `ExecuteCommandLists` has succeeded, disarming state rollback.
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-        self.saved_tex_states.clear();
-        self.saved_buf_states.clear();
-        for (_, flag) in self.buf_zeroed.drain() { flag.store(false, Ordering::Release); }
+    fn commit_in_place(&mut self) {
+        clear_and_cap_shadow_map(&mut self.saved_tex_states);
+        clear_and_cap_shadow_map(&mut self.saved_buf_states);
+        for (_, buf) in self.buf_zeroed.drain() { buf.needs_zero_init.store(false, Ordering::Release); }
+        clear_and_cap_shadow_map(&mut self.buf_zeroed);
         for (_, entry) in self.entries.drain() {
             let mips = entry.mips as usize;
             for (idx, state) in entry.ops.into_iter().enumerate() {
@@ -249,20 +320,30 @@ impl LazyInitShadow {
                 }
             }
         }
+        clear_and_cap_shadow_map(&mut self.entries);
+    }
+
+    fn rollback(&mut self) {
+        if !self.saved_tex_states.is_empty() {
+            for (_, (tex, orig)) in self.saved_tex_states.drain() {
+                *tex.subresource_states.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+            }
+        }
+        clear_and_cap_shadow_map(&mut self.saved_tex_states);
+        if !self.saved_buf_states.is_empty() {
+            for (_, (buf, orig)) in self.saved_buf_states.drain() {
+                *buf.state.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+            }
+        }
+        clear_and_cap_shadow_map(&mut self.saved_buf_states);
+        clear_and_cap_shadow_map(&mut self.buf_zeroed);
+        clear_and_cap_shadow_map(&mut self.entries);
     }
 }
 
 impl Drop for LazyInitShadow {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for (_, (states, orig)) in self.saved_tex_states.drain() {
-            *states.lock().unwrap_or_else(|e| e.into_inner()) = orig;
-        }
-        for (_, (state, orig)) in self.saved_buf_states.drain() {
-            *state.lock().unwrap_or_else(|e| e.into_inner()) = orig;
-        }
+        self.rollback();
     }
 }
 
@@ -338,12 +419,17 @@ pub(crate) fn build_lazy_init_preamble(
     sync: &Dx12SyncState,
     cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
 ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-    let recorded = &cb.lazy_init_ops;
-    let bufs: Vec<&Dx12Buffer> =
-        cb.initial_buf_states.iter().map(|r| &r.buffer).filter(|b| shadow.buffer_needs_zero(b)).collect();
+    let recorded = &cb.scratch.lazy_init_ops;
+    let bufs: SmallBuf<&Dx12Buffer, 8> = cb
+        .scratch
+        .initial_buf_states
+        .iter()
+        .map(|r| &r.buffer)
+        .filter(|b| shadow.buffer_needs_zero(b))
+        .collect();
     if recorded.is_empty() && bufs.is_empty() { return Ok(None); }
-    let mut tasks: Vec<ClearTask<'_>> = Vec::new();
-    let mut updates: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
+    let mut tasks: SmallBuf<ClearTask<'_>, 8> = SmallBuf::new();
+    let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
     for (rec_idx, rec) in recorded.iter().enumerate() {
         let is_ds = is_depth_stencil_format(rec.texture.format);
         for layer in 0..rec.layers {
@@ -374,22 +460,25 @@ pub(crate) fn build_lazy_init_preamble(
             "CreateCommandAllocator(lazy_init_preamble)",
             "CreateCommandList(lazy_init_preamble)",
         )?;
-        let mut retained = RetainedResources::default();
+        let mut scratch = sync.cmd_pool.acquire_scratch();
         let record_res = (|| -> Result<(), Dx12Error> {
-            zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut retained)?;
+            for &buf in &bufs {
+                zero_buffers_direct(device, ring, &list, &[buf], shadow, &mut scratch.retained)?;
+            }
             for task in tasks {
                 if let Some(view) = task.view {
                     emit_clear_direct(&list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
-                    retained.views.push(view);
-                    retained.textures.push(task.texture.clone());
+                    scratch.retained.views.push(view);
+                    scratch.retained.textures.push(task.texture.clone());
                 } else {
-                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut retained)?;
+                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained)?;
                 }
             }
             Ok(())
         })();
         if let Err(err) = record_res {
             sync.release_abandoned_open(list, allocator, trim_state);
+            sync.cmd_pool.release_scratch(scratch);
             return Err(err);
         }
         let drain_marker = drain.record(&list);
@@ -397,6 +486,7 @@ pub(crate) fn build_lazy_init_preamble(
         if let Err(e) = unsafe { list.Close() } {
             drop(list);
             sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            sync.cmd_pool.release_scratch(scratch);
             return Err(Dx12Error::from_win("Close(lazy_init_preamble)", &e));
         }
         Some(Dx12CommandBuffer {
@@ -404,8 +494,7 @@ pub(crate) fn build_lazy_init_preamble(
             trim_state: Some(trim_state),
             stats: SubmissionStats { lists: 1, commands },
             list: Some(list),
-            drain_marker, retained,
-            initial_tex_states: Vec::new(), initial_buf_states: Vec::new(), lazy_init_ops: Vec::new(),
+            drain_marker, scratch,
             pending_maps: Vec::new(), pending_work_done: Vec::new(),
         })
     };
@@ -476,6 +565,9 @@ pub(super) struct PendingLazyInit<'a> {
     len: usize,
 }
 
+/// Inline storage for up to 8 color attachments plus 1 depth-stencil attachment before spilling.
+pub(super) type PendingLazyBuf<'a> = SmallBuf<PendingLazyInit<'a>, 9>;
+
 /// Pre-allocated inline discard->load clear view ready to emit infallibly once validation passes.
 pub(super) struct PreparedInlineClear {
     texture: Dx12Texture,
@@ -485,8 +577,11 @@ pub(super) struct PreparedInlineClear {
     view: Dx12TextureView,
 }
 
+/// Inline storage for up to 4 discard-then-load inline clears before spilling.
+pub(super) type PreparedInlineClears = SmallBuf<PreparedInlineClear, 4>;
+
 pub(super) fn push_subresource_lazy_init<'a>(
-    out: &mut Vec<PendingLazyInit<'a>>,
+    out: &mut PendingLazyBuf<'a>,
     texture: &'a Dx12Texture,
     mip: u32,
     layer: u32,
@@ -500,7 +595,7 @@ pub(super) fn push_subresource_lazy_init<'a>(
 }
 
 pub(super) fn push_color_attachment_lazy_init<'a>(
-    out: &mut Vec<PendingLazyInit<'a>>,
+    out: &mut PendingLazyBuf<'a>,
     view: &'a Dx12TextureView,
     ops: types::Operations<types::Color>,
 ) {
@@ -546,7 +641,7 @@ pub(super) fn depth_stencil_lazy_init_planes(
 }
 
 pub(super) fn push_depth_stencil_lazy_init<'a>(
-    out: &mut Vec<PendingLazyInit<'a>>,
+    out: &mut PendingLazyBuf<'a>,
     view: &'a Dx12TextureView,
     depth_included: bool,
     stencil_included: bool,
@@ -575,8 +670,9 @@ impl Dx12CommandEncoder {
         if let Some(rtv) = view.rtv() {
             let sub = texture.calc_subresource(mip, layer);
             self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            self.retained.views.push(view);
-            self.retained.textures.push(texture.clone());
+            let retained = self.retained_mut();
+            retained.views.push(view);
+            retained.textures.push(texture.clone());
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `rtv` is retained through fence completion and transitioned to `RENDER_TARGET`.
@@ -588,8 +684,9 @@ impl Dx12CommandEncoder {
                 let sub = texture.calc_subresource_plane(mip, layer, plane);
                 self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             }
-            self.retained.views.push(view);
-            self.retained.textures.push(texture.clone());
+            let retained = self.retained_mut();
+            retained.views.push(view);
+            retained.textures.push(texture.clone());
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `dsv` is retained through fence completion with cleared plane(s) in `DEPTH_WRITE`.
@@ -600,17 +697,17 @@ impl Dx12CommandEncoder {
 
     pub(super) fn prepare_inline_clears(
         &self,
-        ops: &[PendingLazyInit<'_>],
-    ) -> Result<Vec<PreparedInlineClear>, Dx12Error> {
-        let mut clears = Vec::new();
-        let mut seen: Vec<(usize, u32, u32, u32)> = Vec::new();
+        ops: &PendingLazyBuf<'_>,
+    ) -> Result<PreparedInlineClears, Dx12Error> {
+        let mut clears = PreparedInlineClears::new();
+        let mut seen: SmallVec<(usize, u32, u32, u32), 16> = SmallVec::new();
         for op in ops {
             let Some(lazy) = &op.texture.lazy_init else { continue };
             if op.mip >= op.texture.mip_level_count || op.layer >= op.texture.array_layer_count || op.len == 0 {
                 continue;
             }
             let id = Arc::as_ptr(lazy).addr();
-            let Some(entry) = self.local_lazy_init.get(&id) else { continue };
+            let Some(entry) = self.scratch().local_lazy_init.get(&id) else { continue };
             let is_ds = is_depth_stencil_format(op.texture.format);
             let (mut need_color, mut dsv_flags) = (false, D3D12_CLEAR_FLAGS(0));
             for &(plane, needs_clear, _) in &op.planes[..op.len] {
@@ -644,8 +741,8 @@ impl Dx12CommandEncoder {
 
     pub(super) fn commit_prepared_lazy_init(
         &mut self,
-        clears: Vec<PreparedInlineClear>,
-        ops: &[PendingLazyInit<'_>],
+        clears: PreparedInlineClears,
+        ops: &PendingLazyBuf<'_>,
     ) {
         for c in clears {
             self.emit_prepared_inline_clear(&c.texture, c.mip, c.layer, c.dsv_flags, c.view);
@@ -669,6 +766,7 @@ impl Dx12CommandEncoder {
         let id = Arc::as_ptr(lazy).addr();
         let planes = lazy_init_plane_count(texture.format);
         let entry = self
+            .scratch_mut()
             .local_lazy_init
             .entry(id)
             .or_insert_with(|| RecordedLazyInit::new(texture, lazy, planes));
@@ -689,12 +787,13 @@ impl Dx12CommandEncoder {
         let mut planes = [(0u32, false, false); 2];
         let len = plane_ops.len().min(2);
         planes[..len].copy_from_slice(&plane_ops[..len]);
-        let op = PendingLazyInit { texture, mip, layer, planes, len };
-        let clears = self.prepare_inline_clears(core::slice::from_ref(&op))?;
+        let mut ops = PendingLazyBuf::new();
+        ops.push(PendingLazyInit { texture, mip, layer, planes, len });
+        let clears = self.prepare_inline_clears(&ops)?;
         if !clears.is_empty() {
             let _ = self.ensure_list()?;
         }
-        self.commit_prepared_lazy_init(clears, core::slice::from_ref(&op));
+        self.commit_prepared_lazy_init(clears, &ops);
         Ok(())
     }
 

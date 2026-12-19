@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
@@ -50,7 +50,7 @@ pub(super) fn resolve_row_height(
 /// Builds a lazy per-column custom header resolver giving `header_el` precedence over
 /// `header_cell`, invoked only for mounted columns.
 pub(super) fn resolve_header_fn<'a, S>(
-    header_els: &'a mut HashMap<String, El>,
+    header_els: &'a mut HashMap<String, El, BuildHasherDefault<rune_motion::Fx>>,
     header_cell: Option<&'a HeaderCellFn<S>>,
     s: &'a S,
     k: &'a Kit,
@@ -123,11 +123,11 @@ pub(super) fn build_row_el(
         return r;
     }
     for item in &spec.plan.items {
-        match item {
-            ColumnItem::Spacer { key, width } => {
-                r = r.child(window::spacer_el(key, *width));
+        match *item {
+            ColumnItem::Spacer { spacer_index, width } => {
+                r = r.child(window::spacer_el(spacer_index, width));
             }
-            &ColumnItem::Col { index: j, frozen, in_base_window } => {
+            ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
@@ -327,8 +327,8 @@ pub(super) fn header_row(
     let header_bg = Color { a: 1.0, ..k.c.bg_base };
     for item in &plan.items {
         let &ColumnItem::Col { index: j, frozen, .. } = item else {
-            if let ColumnItem::Spacer { key, width } = item {
-                h = h.child(window::spacer_el(key, *width));
+            if let &ColumnItem::Spacer { spacer_index, width } = item {
+                h = h.child(window::spacer_el(spacer_index, width));
             }
             continue;
         };

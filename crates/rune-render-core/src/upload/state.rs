@@ -88,6 +88,11 @@ pub struct Uploads {
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
     pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
+    /// Consecutive active `Baseline::Shadow` frames with `len * 4 < capacity` (above
+    /// `SHADOW_SHRINK_MIN_CAP`).
+    pub(super) shadow_small_frames: u8,
+    /// Peak live instance count seen across the current `shadow_small_frames` streak.
+    pub(super) shadow_small_peak: usize,
     /// Cumulative prefix/span-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
     pub prefix_stats: prefix::UploadPrefixStats,
     /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
@@ -140,6 +145,9 @@ pub struct Uploads {
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
     pub surface_format_compiles: u64,
+    /// Whether the active frame's native-surface draws record sampled `(surface_id, frame_id)`s.
+    #[cfg(feature = "media")]
+    pub(crate) collect_sampled_surfaces: bool,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     #[doc(hidden)]
     pub block_images: compressed::BlockImageState,
@@ -181,6 +189,8 @@ impl Default for Uploads {
             next: None,
             next_prefix: None,
             shadow_stamp: None,
+            shadow_small_frames: 0,
+            shadow_small_peak: 0,
             prefix_stats: prefix::UploadPrefixStats::new(),
             stats_epoch: prefix::next_upload_stats_epoch(),
             strict_prefix_check: false,
@@ -210,6 +220,8 @@ impl Default for Uploads {
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
+            #[cfg(feature = "media")]
+            collect_sampled_surfaces: false,
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
@@ -233,6 +245,7 @@ impl Uploads {
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
         self.batched = false;
         self.first_layer = None;
         self.occlusion.invalidate();
@@ -258,6 +271,7 @@ impl Uploads {
         self.next = None;
         self.next_prefix = None;
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
@@ -366,9 +380,58 @@ impl Uploads {
         }
         self.sync_gauge();
     }
+    /// Resets the active `Baseline::Shadow` shrink-hysteresis streak.
+    #[inline]
+    pub(super) fn reset_shadow_hysteresis(&mut self) {
+        self.shadow_small_frames = 0;
+        self.shadow_small_peak = 0;
+    }
+
+    /// Tracks active `Baseline::Shadow` occupancy after a UI upload and shrinks oversized
+    /// capacity in place once `len * 4 < capacity` (above `SHADOW_SHRINK_MIN_CAP`) holds for
+    /// `SHADOW_SHRINK_FRAMES` consecutive frames, mirroring `Damage::Scratch::record_usage`.
+    ///
+    /// Targeting `(peak * 2).max(SHADOW_SHRINK_MIN_CAP / 2)` preserves a 2× hysteresis band below
+    /// the `len * 4 < capacity` trigger (even under power-of-two allocator rounding), keeps live
+    /// instances, `held_paint`, and `shadow_stamp` intact (no baseline invalidation), and syncs
+    /// `rune.render.uploads` when capacity strictly decreases.
+    #[inline]
+    pub(super) fn record_shadow_usage(&mut self, len: usize) -> bool {
+        let cap = match &self.baseline {
+            Baseline::Shadow { instances, .. } => instances.capacity(),
+            Baseline::Empty | Baseline::Hashes { .. } => {
+                self.reset_shadow_hysteresis();
+                return false;
+            }
+        };
+        let limit = len
+            .saturating_mul(4)
+            .max(block_hash::SHADOW_SHRINK_MIN_CAP);
+        if cap <= limit {
+            self.reset_shadow_hysteresis();
+            return false;
+        }
+        self.shadow_small_peak = self.shadow_small_peak.max(len);
+        self.shadow_small_frames = self.shadow_small_frames.saturating_add(1);
+        if self.shadow_small_frames < block_hash::SHADOW_SHRINK_FRAMES {
+            return false;
+        }
+        let target = self
+            .shadow_small_peak
+            .saturating_mul(2)
+            .max(block_hash::SHADOW_SHRINK_MIN_CAP / 2);
+        self.reset_shadow_hysteresis();
+        let shrunk = self.baseline.shrink_shadow_to(target);
+        if shrunk {
+            self.sync_gauge();
+        }
+        shrunk
+    }
+
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
         if self.baseline.demote_to_hashes() {
             self.invalidate_run_bounds();
         } else {
@@ -384,9 +447,10 @@ impl Uploads {
         let demoted = self.baseline.demote_if_quiet(now);
         if demoted {
             self.shadow_stamp = None;
+            self.reset_shadow_hysteresis();
             self.invalidate_run_bounds();
-        } else {
-            self.baseline.shrink_if_oversized();
+        } else if self.baseline.shrink_if_oversized() {
+            self.reset_shadow_hysteresis();
         }
         self.clear_transient_scratch();
         demoted

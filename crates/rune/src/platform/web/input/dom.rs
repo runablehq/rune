@@ -133,7 +133,7 @@ impl Running {
             return !pinch_resized;
         }
         let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
-        let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+        let app_handles_keyboard = self.app.rt().app_handles_keyboard();
         if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
@@ -586,7 +586,10 @@ impl Running {
             // The browser's `forced-colors` system colours and `prefers-contrast: more` preference.
             Some("contrast") => if !pe::apply_contrast(self.app.rt_mut(), event) { return false; },
             // The browser's default font size (root `font-size` / 16px), for `Cx::system_text_scale`.
-            Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
+            Some("text_scale") => {
+                if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; }
+                self.input.wheel_line_px = None;
+            }
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
                 let cap_wake = self.frame_cap.set_focused(focus.focused);
@@ -620,6 +623,9 @@ impl Running {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
+                    if self.resume_if_laid_out(window) {
+                        self.frame_touch.mark_full();
+                    }
                     self.ensure_webgpu_surface_configured();
                     let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
                     self.on_window_focus_changed(focused, crate::time::Instant::now());

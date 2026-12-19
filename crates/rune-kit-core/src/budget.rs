@@ -5,7 +5,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -91,7 +91,7 @@ pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 const SWEEP_INTERVAL: u64 = 64;
 
 pub(crate) struct Budget<K, V> {
-    map: HashMap<K, Slot<V>>,
+    map: HashMap<K, Slot<V>, BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
     gauge_payload_bytes: usize,
     limit: usize,
@@ -109,7 +109,7 @@ pub(crate) struct Budget<K, V> {
 impl<K: Hash + Eq, V> Budget<K, V> {
     fn build(limit: usize, per_runtime: bool, gauge: Option<procwatch::Lease>) -> Self {
         Budget {
-            map: HashMap::new(),
+            map: HashMap::default(),
             bytes: 0,
             gauge_payload_bytes: 0,
             limit,
@@ -163,7 +163,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.get_inner(key, now_wall())
+        self.get_inner(key, now_wall)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -171,10 +171,10 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.get_inner(key, TouchedAt::from_instant(wall))
+        self.get_inner(key, || TouchedAt::from_instant(wall))
     }
 
-    fn get_inner<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, wall: TouchedAt) -> Option<&V>
+    fn get_inner<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, wall: impl FnOnce() -> TouchedAt) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -186,7 +186,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             slot.prev_live = slot.commit;
         }
         slot.commit = now;
-        slot.touched_at = wall;
+        slot.touched_at = wall();
         Some(&slot.value)
     }
 
@@ -422,7 +422,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
         let mut old: Vec<(u64, usize, usize)> =
             self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes, s.gauge_bytes)).collect();
-        old.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut old, |a, b| a < b);
         let target = self.limit / 4 * 3;
         let mut bytes = self.bytes;
         let mut gauge_payload = self.gauge_payload_bytes;
@@ -466,7 +466,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             .filter(|&(k, _)| k != keep)
             .map(|(_, s)| (s.used, s.bytes))
             .collect();
-        candidates.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| a < b);
         let mut bytes = self.bytes;
         let mut last = None;
         for (used, b) in candidates {

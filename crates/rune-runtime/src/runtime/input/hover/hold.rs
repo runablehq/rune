@@ -11,7 +11,7 @@ use super::*;
 /// handler.
 #[derive(Clone)]
 #[doc(hidden)] pub struct HoveredTextOffset {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: types::NodePath,
     #[doc(hidden)] pub node_id: crate::NodeId,
     #[doc(hidden)] pub offset: usize,
     #[doc(hidden)] pub handler: crate::el::HoverOffsetFn,
@@ -22,7 +22,7 @@ use super::*;
 #[derive(Default)]
 #[doc(hidden)] pub struct TextHoverState {
     #[doc(hidden)] pub active: Option<Box<HoveredTextOffset>>,
-    gone: Vec<(String, crate::el::HoverOffsetFn)>,
+    gone: Vec<(types::NodePath, crate::el::HoverOffsetFn)>,
 }
 
 impl TextHoverState {
@@ -38,7 +38,7 @@ impl TextHoverState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_gone(&mut self, path: String, f: crate::el::HoverOffsetFn) {
+    #[doc(hidden)] pub fn push_gone(&mut self, path: types::NodePath, f: crate::el::HoverOffsetFn) {
         self.gone.push((path, f));
     }
 
@@ -166,7 +166,7 @@ impl capture::PointerState {
         let shown = self.hover_delays.forget(&n.path);
         let heard = if n.handlers.hover_delay == [0.0; 2] { inside } else { shown };
         let Some(f) = n.handlers.on_hover_change.clone().filter(|_| heard) else { return false };
-        self.push_hover_gone(n.path.to_string(), f);
+        self.push_hover_gone(n.path.clone(), f);
         true
     }
 
@@ -485,7 +485,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn text_hover_held_stays(&self, i: usize, cur: &HoveredTextOffset) -> bool {
         if !self.hand_carries(i) { return true; }
         let Some((x, y)) = self.pointer.pos else { return false };
-        self.pointer.hover_hit.as_deref() == Some(cur.path.as_str())
+        self.pointer.hover_hit.as_ref() == Some(&cur.path)
             && self.node_glyph_offset_at(i, x, y) == Some(cur.offset)
     }
 

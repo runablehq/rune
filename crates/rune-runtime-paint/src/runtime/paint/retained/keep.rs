@@ -38,7 +38,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct CloseIneligibleMemo {
     #[doc(hidden)] pub id: RetainedLayerId,
-    #[doc(hidden)] pub commit_gen: u64,
+    #[doc(hidden)] pub viewport_bits: [u32; 2],
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub scroll_offset: [f32; 2],
     #[doc(hidden)] pub half_span: [f32; 2],
@@ -130,16 +130,24 @@ impl RetainedKeepState {
         self.drawn_rect_entries.clear();
     }
 
-    /// Appends captured descendant `(base_rect, target_live)` bindings for `layer_id`.
-    #[doc(hidden)] pub fn push_drawn_rect_group(
+    /// Takes `drawn_rect_entries` so capture appends directly into its retained capacity without
+    /// allocating a temporary `Vec`.
+    #[inline]
+    pub(super) fn take_drawn_rect_entries(&mut self) -> Vec<([f32; 4], crate::Live<[f32; 4]>)> {
+        std::mem::take(&mut self.drawn_rect_entries)
+    }
+
+    /// Restores `entries` taken by [`Self::take_drawn_rect_entries`] and records a group for the
+    /// newly appended `start..` tail when non-empty.
+    pub(super) fn finish_drawn_rect_entries(
         &mut self,
         layer_id: RetainedLayerId,
         base_scroll_offset: rune_motion::Vec2,
-        entries: impl IntoIterator<Item = ([f32; 4], crate::Live<[f32; 4]>)>,
+        start: usize,
+        entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
     ) {
-        let start = self.drawn_rect_entries.len();
-        self.drawn_rect_entries.extend(entries);
-        let len = self.drawn_rect_entries.len() - start;
+        self.drawn_rect_entries = entries;
+        let len = self.drawn_rect_entries.len().saturating_sub(start);
         if len > 0 {
             self.drawn_rect_groups.push(RetainedDrawnRectGroup {
                 layer_id,

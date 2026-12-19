@@ -5,7 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn offscreen_node_rect_px(
     p: &rune_motion::Presented,
     n: &Node,
@@ -107,7 +107,7 @@ fn inh_bits_eq(a: &Inh, b: &Inh) -> bool {
         && a.flags == b.flags
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
     pcold.first_fade == 1.0
         && pcold.fade == [0.0; 4]
@@ -166,7 +166,13 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        if tree_order || !k.recording || !k.on || k.in_lifted || !k.recs[i].keep() {
+        if !k.recording
+            || !k.on
+            || k.in_lifted
+            || pcold_buf.is_some()
+            || !k.recs[i].keep()
+            || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(i))
+        {
             return None;
         }
         self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)
@@ -191,23 +197,24 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             self.tree.nodes.len(),
             self.paint.inh_cold_of(pinh),
         );
+        let has_sticky = self.tree.has_sticky;
         let has_virtual_or_growth = !self.commit.virtuals.is_empty()
             || !self.paint.row_dy.is_empty()
             || !self.paint.row_h.is_empty()
             || !self.paint.row_mask.is_empty();
-        if tree_order
+        if (tree_order
+            && (self.paint.layer_paint_order.len() != n_nodes
+                || self.paint.layer_paint_order.get(k.cur_paint_index).copied() != Some(i as u32)))
             || !k.recording
             || !k.on
             || k.in_lifted
             || !k.recs[i].keep()
             || self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
-            || self.tree.has_sticky
+            || (has_sticky && self.scroll.sticky_frame.is_ancestor(i))
             || self.tree.has_dissolve
             || self.tree.has_cache
-            || self.tree.has_versioned_shapes()
             || k.cycles.has_open_cycle()
-            || !self.motion.loops_is_empty()
+            || k.cycles.open.is_some()
             || (has_virtual_or_growth && !pcold.in_scroll)
             || !self.scene.exiting().is_empty()
             || self.host.system_invert_colors
@@ -237,14 +244,33 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         if end <= i || end > n_nodes {
             return None;
         }
+        let capturing_retained = self.paint.is_capturing_retained();
+        if capturing_retained
+            && self
+                .paint
+                .present
+                .as_deref()
+                .and_then(|p| p.open_capture.as_ref())
+                .is_some_and(|c| {
+                    c.early_fallback.is_some()
+                        || c.node_index == i
+                        || (c.spec.scroll.is_some()
+                            && !c.budget_exceeded
+                            && self.instances.len().saturating_sub(c.inst_start)
+                                > rune_present::POSE_MAX_RETAINED_INSTANCES)
+                })
+        {
+            return None;
+        }
         let vis_clip = pinh_clips.1;
+        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
         let (store, nodes, scan_flags, len) =
             (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i);
         let eff_clip = [
-            vis_clip[0].max(vp[0]),
-            vis_clip[1].max(vp[1]),
-            vis_clip[2].min(vp[2]),
-            vis_clip[3].min(vp[3]),
+            vis_clip[0].max(active_vp[0]),
+            vis_clip[1].max(active_vp[1]),
+            vis_clip[2].min(active_vp[2]),
+            vis_clip[3].min(active_vp[3]),
         ];
         let (has_active, mut cached) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16]);
         for d in 0..len {
@@ -256,6 +282,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || n.elided.is_some()
                 || n.growth.is_some()
                 || n.virtual_list()
+                || n.scroll.is_some()
                 || !n.in_flow()
                 || n.above.is_some()
                 || n.sticky.is_some()
@@ -325,6 +352,15 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 cached[d] = [rect_pt, sr];
             }
         }
+        let capture_slot = if capturing_retained {
+            let (keep_ok, slot) = self.retained_keep_open_state(i, true);
+            if !keep_ok || slot == 0 {
+                return None;
+            }
+            slot
+        } else {
+            0
+        };
         let (inst_pos, inh_i, inh_base_i, origin) = (
             self.instances.len() as u32,
             self.paint.keep.or_init().recs[i].inh,
@@ -355,6 +391,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 (sr[3] - sr[1]) / s,
             ];
             self.paint.inh_scratch[j] = *pinh;
+            if has_sticky {
+                self.scroll.sticky_frame.set_from_parent_band(j, n.parent());
+            }
             self.paint.set_drawn_scale(j, 1.0, n_nodes);
             self.paint.seen.set(j, false);
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
@@ -391,7 +430,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 up: n.parent().map_or(0, |pr| (j - pr) as u32),
                 end: k.end[j],
                 inst_start: inst_pos,
-                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, 0),
+                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
                 inst_len: 0,
                 range_mask: 0,
                 flags: REC_FLAG_FITS | REC_FLAG_KEEP | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
@@ -403,6 +442,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 cull,
                 flags,
                 contain: 0,
+                extra_flags: 0,
             };
             if !k.cur_virtual_origins.is_empty() && j < k.cur_scene_stamps.len() {
                 k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);
@@ -418,6 +458,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             fold_child_rec(&self.tree.nodes, k, i, p);
         }
         k.hi = k.hi.max(end);
+        #[cfg(any(test, feature = "test-helpers"))]
+        note_offscreen_subtree_skip_range(i, end);
         Some(len)
     }
 
@@ -457,13 +499,10 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             || (!self.paint.drawn_scale.is_empty() && self.paint.drawn_scale.len() != n_nodes)
             || self.paint.inh_scratch.len() != n_nodes
             || self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
-            || self.tree.has_sticky
             || self.tree.has_dissolve
             || self.tree.has_cache
-            || self.tree.has_versioned_shapes()
             || k.cycles.has_open_cycle()
-            || !self.motion.loops_is_empty()
+            || k.cycles.open.is_some()
             || !self.scene.exiting().is_empty()
             || self.host.system_invert_colors
             || !self.paint.self_origin_delta.is_empty()
@@ -505,12 +544,36 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         {
             return None;
         }
+        let has_sticky = self.tree.has_sticky;
+        let capturing_retained = self.paint.is_capturing_retained();
+        let expected_slot = if capturing_retained {
+            let s = self.paint.keep.or_init().prev[run_start].capture_slot();
+            if s == 0
+                || !self.retained_keep_slot_matches(s)
+                || self
+                    .paint
+                    .present
+                    .as_deref()
+                    .and_then(|p| p.open_capture.as_ref())
+                    .is_some_and(|c| {
+                        c.spec.scroll.is_some()
+                            && self.instances.len().saturating_sub(c.inst_start)
+                                > rune_present::POSE_MAX_RETAINED_INSTANCES
+                    })
+            {
+                return None;
+            }
+            s
+        } else {
+            0
+        };
         let vis_clip = pinh_clips.1;
+        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
         let eff_clip = [
-            vis_clip[0].max(vp[0]),
-            vis_clip[1].max(vp[1]),
-            vis_clip[2].min(vp[2]),
-            vis_clip[3].min(vp[3]),
+            vis_clip[0].max(active_vp[0]),
+            vis_clip[1].max(active_vp[1]),
+            vis_clip[2].min(active_vp[2]),
+            vis_clip[3].min(active_vp[3]),
         ];
         if !eff_clip.iter().all(|v| v.is_finite()) {
             return None;
@@ -525,8 +588,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 &self.paint.inh_cold,
                 self.paint.pixel_snap.or_init(),
                 &self.tree.nodes,
-                self.tree.has_sticky,
-                &k.sticky_frame,
+                has_sticky,
+                &self.scroll.sticky_frame,
                 i,
                 &pinh,
                 pinh_clips,
@@ -563,14 +626,18 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             if j > run_start && is_row_root {
                 valid_end = j;
             }
-            if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP) {
+            if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (has_sticky
+                    && (nodes[j].sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
+            {
                 failed = true;
                 break;
             }
             let pr = k.prev[j];
             let ps = k.prev_shift[j];
             if !pr.keep()
-                || pr.capture_slot() != 0
+                || pr.capture_slot() != expected_slot
+                || (capturing_retained && ps.cull[1] > ps.cull[3])
                 || !pr.inst_empty()
                 || pr.range_mask != 0
                 || (ps.flags & shift::SHIFT_OFF) == 0
@@ -626,6 +693,16 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         } else {
             self.paint.inh_scratch[run_start..valid_end].fill(pinh);
         }
+        if has_sticky {
+            let k = self.paint.keep.or_insert();
+            self.scroll.sticky_frame.copy_range_from_cached(
+                run_start,
+                run_start,
+                len,
+                &k.sticky_frame,
+                &mut k.sticky_remap,
+            );
+        }
         let k = self.paint.keep.or_insert();
         k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
@@ -633,6 +710,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         for j in run_start..valid_end {
             let mut r = k.prev[j];
             r.inst_start = inst_pos;
+            if capturing_retained {
+                r.set_capture_slot(crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT);
+            }
             let mut sr = k.prev_shift[j];
             sr.origin_id = origin_id;
             if !same_parent_inh {
@@ -669,6 +749,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 thread_local! {
     static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -677,6 +759,16 @@ fn note_deferred_cull_skip_range(start: usize, end: usize) {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
+fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_deferred_cull_skip_ranges() -> Vec<(usize, usize)> {
     DEFERRED_CULL_SKIP_RANGES.with(std::cell::RefCell::take)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
 }

@@ -7,7 +7,8 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true, features = ["full-runtime", "icons", "text-full", "virtual-list"] }
+rune = { workspace = true, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
+rune-core = { workspace = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }
@@ -16,6 +17,7 @@ rune-highlights = { workspace = true, optional = true }
 rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
+rune-sha = { workspace = true, default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
 rune-unicode = { workspace = true }
 
@@ -59,11 +61,15 @@ default = ["syntax"]
 ansi-log = []
 chart = []
 code-editor = []
+extra-widgets = []
 media-viewer = ["timeline", "zoom-pan"]
+menu = []
 node-graph = ["zoom-pan", "rune-headless/node-graph"]
 number-pad = []
+shell-layout = []
 sortable = []
-swipe-row = []
+swipe-row = ["menu"]
+table = []
 timeline = ["zoom-pan"]
 wheel-picker = []
 zoom-pan = []
@@ -72,11 +78,15 @@ studio = [
     "ansi-log",
     "chart",
     "code-editor",
+    "extra-widgets",
     "media-viewer",
+    "menu",
     "node-graph",
     "number-pad",
+    "shell-layout",
     "sortable",
     "swipe-row",
+    "table",
     "timeline",
     "wheel-picker",
     "zoom-pan",
@@ -99,6 +109,7 @@ math = [
     "markdown",
     "dep:rune-deflate",
     "dep:rune-font",
+    "dep:rune-sha",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",

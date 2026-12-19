@@ -9,8 +9,10 @@
 
 mod audit;
 mod bounds;
+mod bounds_exact;
 mod context;
 mod latin1;
+mod latin1_ctx;
 pub mod segment;
 #[cfg(test)]
 mod tests;
@@ -25,6 +27,7 @@ use rune_font::{
 };
 
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
+pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub use segment::SegmentPlan;
@@ -208,6 +211,16 @@ impl AsciiShapeTable {
         self.advance_bounds.as_deref()
     }
 
+    /// Returns cached exact-advance masks, computing them lazily on first demand using `font` and
+    /// `features` so no extra font reference is held inside `AdvanceBounds`.
+    #[inline]
+    pub(crate) fn exact_masks(&self, font: &FontRef<'_>, features: &[Feature]) -> Option<&ExactMasks> {
+        let bounds = self.advance_bounds.as_deref()?;
+        Some(bounds.exact_masks.get_or_init(|| {
+            bounds_exact::build_exact_masks(font, self, features, bounds.has_pair_value2)
+        }))
+    }
+
     #[inline]
     pub fn has_any_kerning(&self) -> bool {
         self.kern_first_mask != 0 && self.kern_second_mask != 0
@@ -261,7 +274,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.as_deref().map_or(0, std::mem::size_of_val)
+            + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
@@ -334,6 +347,25 @@ impl AsciiShapeTable {
             segment_guard: self.segment_guard,
             segment_pad: self.segment_pad,
         }
+    }
+
+    /// Attaches synthetic static `max_x_advance` bounds to a test-only table (leaving all other
+    /// `AdvanceBounds` fields at conservative defaults).
+    #[cfg(test)]
+    pub(crate) fn with_test_max_x_advance(mut self, max: [i32; ASCII_COUNT]) -> Self {
+        self.advance_bounds = Some(Box::new(AdvanceBounds {
+            single_min: [0; ASCII_COUNT],
+            single_max: max,
+            lig2_min: [0; ASCII_COUNT],
+            lig2_max: max,
+            min: [0; ASCII_COUNT],
+            max,
+            gsub_mutable_mask: 0,
+            ligature_mask: 0,
+            exact_masks: std::sync::OnceLock::new(),
+            has_pair_value2: false,
+        }));
+        self
     }
 
     /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.

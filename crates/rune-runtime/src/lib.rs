@@ -143,7 +143,7 @@ pub mod input {
 pub mod native_view {
     pub use rune_el::runtime_pods::native_view::{
         FocusDir, FocusInbox, KeyboardOwner, NativeViewFocus, NativeViewId, NativeViewPlacement,
-        OccluderScale, PlatformFocusEvent, ResponderCommand,
+        NativeViewRoundedClip, OccluderScale, PlatformFocusEvent, ResponderCommand,
     };
 
     pub type NativeViewDraw =
@@ -340,6 +340,6 @@ pub use runtime::Runtime;
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use runtime::{
-    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, runtime_slot,
-    with_scene_setup,
+    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, panic_boundary,
+    runtime_slot, with_scene_setup,
 };

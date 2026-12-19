@@ -218,9 +218,14 @@ impl Host {
 
     #[doc(hidden)] pub fn set_exclude_from_capture(&mut self, exclude: bool) {
         self.exclude_from_capture = Some(exclude);
-        let Some(w) = &self.win else { return };
+        let Some(w) = self.win.as_mut() else { return };
         #[cfg(target_os = "windows")]
-        let _ = crate::platform::win32::set_exclude_from_capture(&w.window, exclude);
+        {
+            let r = exclude && w.native.tooltip.set_owner_excluded(&w.window, self.app.rt_mut(), true);
+            let _ = crate::platform::win32::set_exclude_from_capture(&w.window, exclude);
+            let r = r || (!exclude && w.native.tooltip.set_owner_excluded(&w.window, self.app.rt_mut(), false));
+            if r { w.request_redraw(); }
+        }
         #[cfg(target_os = "macos")]
         match &w.native.panel {
             Some(panel) => { let _ = panel.set_capture_exclusion(exclude); }
@@ -569,8 +574,14 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         { l.native.prime.stop(); }
+        #[cfg(target_os = "macos")]
+        let was_sys = self.life.covered_by(Cover::System);
         let was = self.life.cover(cover, on);
-        l.backoff_step(BackoffEvent::Uncovered);
+        #[cfg(target_os = "macos")]
+        let backoff_ev = super::events::window::geometry::macos_cover_backoff_event(cover, on, was_sys, self.life.covered_by(Cover::System));
+        #[cfg(not(target_os = "macos"))]
+        let backoff_ev = BackoffEvent::Uncovered;
+        l.backoff_step(backoff_ev);
         if was != self.life.covered() {
             l.presented = None;
         }
@@ -753,7 +764,7 @@ impl Host {
 
     /// Clears a stale `Cover::System` on macOS (for example after a missed or delayed
     /// `windowDidChangeOcclusionState:` on Space return or lid wake) when AppKit reports the
-    /// window is neither occluded nor minimized, restores hidden `CAMetalLayer` drawables, and
+    /// window is ordered in (`isVisible`), not occluded, and not minimized, restores hidden drawables, and
     /// schedules a full redraw with a fresh swap generation.
     #[cfg(target_os = "macos")]
     pub(crate) fn recover_stale_macos_system_cover(&mut self) -> bool {

@@ -1,3 +1,4 @@
+#[cfg(feature = "aat")]
 pub mod aat;
 pub(crate) mod buffer;
 pub(crate) mod complex;
@@ -18,12 +19,14 @@ pub(crate) mod shape;
 pub(crate) mod shaper;
 pub(crate) mod value;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aat"))]
 mod aat_tests;
 #[cfg(test)]
 mod context_digest_tests;
 #[cfg(test)]
 mod gpos_pair_tests;
+#[cfg(test)]
+mod lazy_context_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

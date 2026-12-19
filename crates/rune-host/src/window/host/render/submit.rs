@@ -31,7 +31,7 @@ use super::*;
     let PreparedWindowFrame {
         frame,
         view,
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_mut))]
         mut encoder,
         size,
         whole_why,
@@ -91,8 +91,12 @@ use super::*;
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     let frame_submission = {
         let _submit = StageGuard::enter(FrameStage::Submit);
+        #[cfg(target_os = "windows")]
+        gpu.transition_for_dx12_present(encoder.encoder_mut(), &frame.texture);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
+    #[cfg(all(target_os = "linux", not(feature = "test-gpu-noop")))]
+    if frame_submission == rune_gpu::SubmissionIndex::new(0) { renderer.core.release_damage_copy(); }
     renderer.sync_confirmed_tiled_residency(&mut host.app.rt_mut().text.atlas);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
@@ -118,7 +122,7 @@ use super::*;
         host.note_frame_texture_released();
         return crate::time::now();
     }
-    let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+    let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
                 host.frame_capture.send(id, res)
@@ -133,8 +137,8 @@ use super::*;
     }
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
-    *encoded = host.frame_reports.stamp();
-    let mut present_stage = StageGuard::enter(FrameStage::Present);
+    *encoded = crate::frame::encoded::stamp_encoded(&mut host.frame_reports, renderer);
+    let (mut present_stage, present_wd) = (StageGuard::enter(FrameStage::Present), crate::watchdog::enter_present());
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]
     {
@@ -189,7 +193,7 @@ use super::*;
         }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-    if host.wayland
+    if host.wayland && !(cfg!(all(target_os = "linux", not(feature = "test-gpu-noop"))) && frame_submission == rune_gpu::SubmissionIndex::new(0))
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
     {
         damage::vulkan_present::set_present_rects(surface, rects);
@@ -301,8 +305,8 @@ use super::*;
         all(target_os = "windows", feature = "windows-system-material")
     )))]
     gpu.queue.present(frame);
-    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); }
-    present_stage.end();
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
+    present_stage.end(); drop(present_wd);
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
     *present_returned = host.frame_reports.stamp();

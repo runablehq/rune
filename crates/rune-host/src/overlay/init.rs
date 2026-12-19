@@ -96,6 +96,11 @@ impl OverlayCore {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             wayland_globals: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            layer_drop_sync: None,
             mods: Default::default(),
             control_click: false,
             ime: Default::default(),
@@ -119,6 +124,7 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
+            a11y_woken: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]

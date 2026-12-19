@@ -10,9 +10,9 @@ use crate::avif;
 use crate::header::{bmff, jxl_probe};
 use crate::heif;
 use crate::jxl;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod gif;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "jpeg"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
@@ -20,7 +20,7 @@ mod png;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod queue;
 mod raster;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 mod webp;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use queue::{
@@ -620,11 +620,17 @@ fn decode_alive(
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if bmff::is_avif(&bytes) {
-        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, src_limits) {
+        #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+        let (w, h, rgba, gamut) = match avif::rgba_with_gamut_and_limits(&bytes, src_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, resize, limits, alive);
+        #[cfg(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))))]
+        let (w, h, rgba, gamut) = match avif::rgba_with_limits(&bytes, src_limits) {
+            Ok((w, h, rgba)) => (w, h, rgba, ColorGamut::Srgb),
+            Err(e) => return Some(Err(e)),
+        };
+        return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
     }
     if jxl_probe::is_jxl(&bytes) {
         let (w, h, rgba) = match jxl::rgba_with_limits(&bytes, src_limits) {

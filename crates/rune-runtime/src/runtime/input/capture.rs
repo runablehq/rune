@@ -17,7 +17,7 @@ mod pressing;
 use crate::PointerButton;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::el::Drag;
-use crate::runtime::types::TreeState;
+use crate::runtime::types::{NodePath, TreeState};
 
 #[doc(hidden)] pub mod buttons;
 #[doc(hidden)] pub use buttons::{Secondary, SecondaryLink, Tint};
@@ -33,7 +33,7 @@ use crate::runtime::types::TreeState;
     Idle,
     /// Handler at `path` accepted `Began` and receives `Moved` and `Ended` in its own local
     /// coordinates even if the midpoint or cursor leaves its bounds.
-    Owned(String),
+    Owned(NodePath),
     /// `Began` had no accepting handler (or the owning handler disappeared or declined); later
     /// `Moved` and `Ended` of this gesture are ignored until `Ended` returns to `Idle`.
     Declined,
@@ -91,7 +91,7 @@ impl GestureOwners {
 /// Currently hovered link reported to a text node's [`crate::El::on_link_hover`] handler.
 #[derive(Clone)]
 #[doc(hidden)] pub struct HoveredLink {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub node_id: crate::NodeId,
     #[doc(hidden)] pub link_index: usize,
     #[doc(hidden)] pub link_id: String,
@@ -102,7 +102,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingObserver {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub activation: Option<crate::PressActivation>,
     #[doc(hidden)] pub delivered: bool,
@@ -112,7 +112,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingGone {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub delivered: bool,
 }
@@ -127,10 +127,12 @@ impl GestureOwners {
     #[doc(hidden)] pub hover_paused: bool,
     /// The host starts OS drags, so `drag_out` elements start one (headless tools act as one).
     #[doc(hidden)] pub os_drag: bool,
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled (default `true`).
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     /// Distinct bits for currently held named mouse buttons (Primary..Forward), for
     /// `PointerEvent::pressing` and `El::on_any_press` chord suppression.
     buttons_down: u8,
-    #[doc(hidden)] pub hovered: Option<String>,
+    #[doc(hidden)] pub hovered: Option<NodePath>,
     /// Elements with `on_hover_change` that the pointer is inside.
     #[doc(hidden)] pub hover_within: Vec<String>,
     /// Hover waiting out layout motion under a still pointer.
@@ -145,11 +147,11 @@ impl GestureOwners {
     /// Elements with `hover_delays`: which heard the enter, and which wait out a delay.
     #[doc(hidden)] pub hover_delays: crate::runtime::hover_delay::HoverDelays,
     /// `on_hover_change` handlers of elements that left the tree, owed their queued leave.
-    hover_gone: Vec<(String, crate::el::WindowFocusFn)>,
+    hover_gone: Vec<(NodePath, crate::el::WindowFocusFn)>,
     /// Currently hovered link reported to a text node's `on_link_hover` handler.
     #[doc(hidden)] pub link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
-    link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    link_hover_gone: Vec<(NodePath, crate::el::LinkHoverFn)>,
     #[doc(hidden)] pub text_hover: crate::runtime::hover::TextHoverState,
     /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
     next_pressing_id: u64,
@@ -200,7 +202,7 @@ impl GestureOwners {
     /// `flush_cancel_pointer`, consumed when pruning the detached pending action batch.
     #[doc(hidden)] pub cancelled_gesture_owners: Option<Box<GestureOwners>>,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
-    #[doc(hidden)] pub hover_hit: Option<String>,
+    #[doc(hidden)] pub hover_hit: Option<NodePath>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
     #[doc(hidden)] pub hover_dirty: bool,
     /// Inputs observed at the last completed `update_interaction` pass.
@@ -262,6 +264,7 @@ impl PointerState {
             file_drag: Default::default(),
             app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
+            text_drag_and_drop: true,
             buttons_down: 0,
             drag_out_request: None,
             drag_ends: Default::default(),
@@ -564,7 +567,7 @@ impl PointerState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: String, f: crate::el::WindowFocusFn) {
+    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: NodePath, f: crate::el::WindowFocusFn) {
         self.hover_gone.push((path, f));
     }
 
@@ -579,7 +582,7 @@ impl PointerState {
     #[inline]
     #[doc(hidden)] pub fn push_link_hover_gone(
         &mut self,
-        path: String,
+        path: NodePath,
         f: crate::el::LinkHoverFn,
     ) {
         self.link_hover_gone.push((path, f));
@@ -633,7 +636,7 @@ impl PointerState {
             let rebound_obs = if let Some(obs) = self.pressing_observer.as_deref_mut()
                 && obs.path == old
             {
-                obs.path = next.to_owned();
+                obs.path = NodePath::from(next);
                 Some(obs.id)
             } else {
                 None

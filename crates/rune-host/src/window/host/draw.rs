@@ -116,12 +116,21 @@ impl Host {
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
             return self.draw_cpu(resizing);
         }
+        // macOS: clear a stale `Cover::System` before gating either the CPU or Metal renderer
+        // when AppKit already reports the window visible and unminimized (mirroring Windows' `look`).
+        #[cfg(target_os = "macos")]
+        if self.life.covered_by(crate::window::state::Cover::System) && !self.life.finished() {
+            let _ = self.recover_stale_macos_system_cover();
+        }
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
             self.draw_cpu(resizing);
             self.sync_macos_launch_activity();
             return;
+        }
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.core.layers.frame_seq = renderer.core.layers.frame_seq.saturating_add(1);
         }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();

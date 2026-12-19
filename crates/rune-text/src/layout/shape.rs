@@ -160,6 +160,7 @@ fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<
     })
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
 fn predict_stack_dw_face(
     fonts: &Collection,
     sys_ids: &[FamilyId],
@@ -173,7 +174,7 @@ fn predict_stack_dw_face(
         let Some(fid) = fonts.family_id(name.as_ref()) else { continue };
         let Some(family) = fonts.family(fid) else { continue };
         if family.fonts().is_empty() { continue; }
-        if !sys_ids.contains(&fid) || family.fonts().iter().any(|f| f.has_weight_axis()) {
+        if sys_ids.binary_search(&fid).is_err() || family.fonts().iter().any(|f| f.has_weight_axis()) {
             return (None, false);
         }
         let has_italic = italic
@@ -203,10 +204,11 @@ fn predict_stack_dw_face(
     (None, false)
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fonts: &Collection,
-    font_files: &crate::fonts::system_fonts::LoadedFiles,
+    sys_ids: &[FamilyId],
     text: &str,
     spans: &[Span],
     weight_map: &SpanMap<f32>,
@@ -217,12 +219,9 @@ fn predict_windows_weights_and_bold(
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
+    cuts: &mut Vec<usize>,
 ) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
-    if text.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let sys_ids = font_files.family_ids();
-    if sys_ids.is_empty() {
+    if text.is_empty() || sys_ids.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut pre_weights: Vec<(Range<usize>, f32)> = Vec::new();
@@ -235,7 +234,7 @@ fn predict_windows_weights_and_bold(
         && routed.is_empty()
         && pua_routed.is_empty();
     if simple {
-        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, sans, style.weight, style.italic);
+        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, sans, style.weight, style.italic);
         if let Some(w) = w_ov { pre_weights.push((0..text.len(), w)); }
         if needs_bold { pre_bold_ranges.push(0..text.len()); }
     } else {
@@ -251,7 +250,8 @@ fn predict_windows_weights_and_bold(
         } else {
             SpanMap::new(spans.iter().filter(|s| s.italic && s.start < s.end).map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())))
         };
-        let mut cuts = Vec::with_capacity(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
+        cuts.clear();
+        cuts.reserve(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
         cuts.push(0);
         cuts.push(len);
         for s in spans {
@@ -263,7 +263,7 @@ fn predict_windows_weights_and_bold(
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        rune_core::sort::sort_usize(&mut cuts);
+        rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
@@ -275,7 +275,7 @@ fn predict_windows_weights_and_bold(
                 .unwrap_or_else(|| if mono_map.get(a).is_some() { mono } else { sans });
             let wanted = weight_map.get(a).unwrap_or(style.weight);
             let italic = style.italic || italic_map.get(a).is_some();
-            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, stack, wanted, italic);
+            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, stack, wanted, italic);
             if let Some(w) = w_ov {
                 match pre_weights.last_mut() {
                     Some((last, prev)) if last.end == a && *prev == w => last.end = b,

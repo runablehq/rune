@@ -15,13 +15,13 @@ use super::{VulkanError, check_same_device, lock_unpoison};
 use super::descriptors::VulkanPipelineLayout;
 use super::device::VulkanDeviceShared;
 use super::instance::VulkanPhysicalProperties;
+use super::spv_entry::{EntryPointRenames, create_shader_module_for_device, resolve_entry_cstr};
 use super::sync::RetainedObject;
+use crate::builtin_spv::SPIRV_MAGIC;
 use crate::types::{
     BlendState, ColorWrites, CompareFunction, DepthStencilState, LoadOp, MultisampleState,
     PrimitiveState, PrimitiveTopology, StoreOp, TextureFormat, VertexAttribute, VertexStepMode,
 };
-
-const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_MIN_WORDS: usize = 5;
 const VK_PIPELINE_CACHE_HEADER_LEN: usize = 32;
 const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1;
@@ -73,14 +73,11 @@ pub(crate) fn create_raw_shader_module(raw: &vk::Device, spirv: &[u32]) -> Resul
     unsafe { raw.create_shader_module(&info) }.map_err(ShaderError::Vulkan)
 }
 
-struct ScopedShaderModule<'a> {
-    raw_device: &'a vk::Device,
-    module: vk::ShaderModule,
-}
-
+struct ScopedShaderModule<'a> { raw_device: &'a vk::Device, module: vk::ShaderModule, renames: EntryPointRenames }
 impl<'a> ScopedShaderModule<'a> {
-    fn new(raw_device: &'a vk::Device, spirv: &[u32]) -> Result<Self, ShaderError> {
-        Ok(Self { raw_device, module: create_raw_shader_module(raw_device, spirv)? })
+    fn new(shared: &'a VulkanDeviceShared, spirv: &[u32]) -> Result<Self, ShaderError> {
+        let (module, renames) = create_shader_module_for_device(shared, spirv)?;
+        Ok(Self { raw_device: &shared.raw, module, renames })
     }
 }
 
@@ -95,12 +92,13 @@ impl Drop for ScopedShaderModule<'_> {
 pub struct VulkanShaderModule {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     raw: vk::ShaderModule,
+    renames: EntryPointRenames,
 }
 
 impl VulkanShaderModule {
     pub(crate) fn from_spv(shared: &Arc<VulkanDeviceShared>, spirv: &[u32]) -> Result<Self, ShaderError> {
-        let raw = create_raw_shader_module(&shared.raw, spirv)?;
-        Ok(Self { shared: Arc::clone(shared), raw })
+        let (raw, renames) = create_shader_module_for_device(shared, spirv)?;
+        Ok(Self { shared: Arc::clone(shared), raw, renames })
     }
 
     pub(crate) fn from_spv_bytes(shared: &Arc<VulkanDeviceShared>, bytes: &[u8]) -> Result<Self, ShaderError> {
@@ -116,7 +114,10 @@ impl VulkanShaderModule {
         Self::from_spv(shared, &words)
     }
 
+    /// Returns the underlying `VkShaderModule`. On Android Qualcomm Adreno, modules with `>= 2`
+    /// short (`<= 3`-byte) `OpEntryPoint` names may be rewritten; direct callers should use `>= 4` bytes.
     #[must_use] pub const fn raw(&self) -> vk::ShaderModule { self.raw }
+    #[must_use] pub(crate) fn renames(&self) -> &[(String, CString)] { &self.renames }
 }
 
 impl Drop for VulkanShaderModule {
@@ -387,7 +388,7 @@ pub struct ComputePipelineDesc<'a> {
 pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Pipeline,
-    pub(crate) layout: Arc<VulkanPipelineLayout>,
+    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -415,16 +416,16 @@ impl VulkanRenderPipeline {
     pub(crate) fn from_modules(
         shared: &Arc<VulkanDeviceShared>,
         desc: &RenderPipelineDesc<'_>,
-        vertex_module: vk::ShaderModule,
-        fragment_module: Option<vk::ShaderModule>,
+        (vertex_module, vertex_renames): (vk::ShaderModule, &[(String, CString)]),
+        fragment: Option<(vk::ShaderModule, &[(String, CString)])>,
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
         if desc.vertex_buffers.len() > shared.limits.max_vertex_buffers as usize { return Err(VulkanError::InvalidArgument("vertex buffer slots exceed max_vertex_buffers")); }
         if desc.targets.len() > shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments")); }
-
-        let vert_cstr = CString::new(desc.vertex_entry).map_err(|_| ShaderError::InvalidEntryPoint)?;
-        let frag_cstr = desc.fragment_entry.map(CString::new).transpose().map_err(|_| ShaderError::InvalidEntryPoint)?;
+        let (fragment_module, frag_renames) = fragment.map_or((None, &[][..]), |(m, r)| (Some(m), r));
+        let vert_cstr = resolve_entry_cstr(vertex_renames, desc.vertex_entry)?;
+        let frag_cstr = desc.fragment_entry.map(|e| resolve_entry_cstr(frag_renames, e)).transpose()?;
 
         let mut stages = vec![vk::PipelineShaderStageCreateInfo {
             stage: vk::ShaderStageFlags::VERTEX,
@@ -441,10 +442,10 @@ impl VulkanRenderPipeline {
             });
         }
 
-        let mut bindings = Vec::with_capacity(desc.vertex_buffers.len());
-        let mut attrs = Vec::new();
+        let (mut bindings, mut attrs, mut required_vertex_slots) = (Vec::with_capacity(desc.vertex_buffers.len()), Vec::new(), 0u32);
         for (slot, vb_opt) in desc.vertex_buffers.iter().enumerate() {
             let Some(vb) = vb_opt else { continue };
+            if slot < 32 { required_vertex_slots |= 1u32 << slot; }
             bindings.push(vk::VertexInputBindingDescription {
                 binding: slot as u32,
                 stride: vb.array_stride as u32,
@@ -566,7 +567,7 @@ impl VulkanRenderPipeline {
             inner: Arc::new(VulkanRenderPipelineInner {
                 shared: Arc::clone(shared),
                 raw,
-                layout: Arc::clone(desc.layout),
+                layout: Arc::clone(desc.layout), required_vertex_slots,
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
@@ -579,9 +580,9 @@ impl VulkanRenderPipeline {
         vertex_spv: &[u32],
         fragment_spv: Option<&[u32]>,
     ) -> Result<Self, VulkanError> {
-        let vert_guard = ScopedShaderModule::new(&shared.raw, vertex_spv)?;
-        let frag_guard = fragment_spv.map(|spv| ScopedShaderModule::new(&shared.raw, spv)).transpose()?;
-        let pipeline = Self::from_modules(shared, desc, vert_guard.module, frag_guard.as_ref().map(|g| g.module))?;
+        let vert_guard = ScopedShaderModule::new(shared, vertex_spv)?;
+        let frag_guard = fragment_spv.map(|spv| ScopedShaderModule::new(shared, spv)).transpose()?;
+        let pipeline = Self::from_modules(shared, desc, (vert_guard.module, &vert_guard.renames), frag_guard.as_ref().map(|g| (g.module, g.renames.as_ref())))?;
         drop(frag_guard);
         drop(vert_guard);
         Ok(pipeline)
@@ -589,6 +590,7 @@ impl VulkanRenderPipeline {
 
     #[must_use] pub fn raw(&self) -> vk::Pipeline { self.inner.raw }
     #[must_use] pub fn layout(&self) -> &Arc<VulkanPipelineLayout> { &self.inner.layout }
+    #[must_use] pub(crate) fn required_vertex_slots(&self) -> u32 { self.inner.required_vertex_slots }
 }
 
 pub(crate) struct VulkanComputePipelineInner {
@@ -621,11 +623,11 @@ impl VulkanComputePipeline {
     pub(crate) fn from_module(
         shared: &Arc<VulkanDeviceShared>,
         desc: &ComputePipelineDesc<'_>,
-        module: vk::ShaderModule,
+        (module, renames): (vk::ShaderModule, &[(String, CString)]),
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
-        let entry = CString::new(desc.entry_point).map_err(|_| ShaderError::InvalidEntryPoint)?;
+        let entry = resolve_entry_cstr(renames, desc.entry_point)?;
         let stage = vk::PipelineShaderStageCreateInfo {
             stage: vk::ShaderStageFlags::COMPUTE,
             module,
@@ -658,8 +660,8 @@ impl VulkanComputePipeline {
         desc: &ComputePipelineDesc<'_>,
         compute_spv: &[u32],
     ) -> Result<Self, VulkanError> {
-        let guard = ScopedShaderModule::new(&shared.raw, compute_spv)?;
-        let pipeline = Self::from_module(shared, desc, guard.module)?;
+        let guard = ScopedShaderModule::new(shared, compute_spv)?;
+        let pipeline = Self::from_module(shared, desc, (guard.module, &guard.renames))?;
         drop(guard);
         Ok(pipeline)
     }

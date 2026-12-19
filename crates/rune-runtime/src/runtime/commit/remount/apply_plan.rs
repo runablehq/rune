@@ -304,8 +304,8 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            clock_generation_read: Some(self.clock_generation_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
+            clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -370,7 +370,7 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &kept_rows,
@@ -519,11 +519,11 @@ impl Measurement<'_> {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
                 drop((memo, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
-                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload); boundaries.finish(self.panic);
                 return RemountOutcome::Fallback;
             }
         } else { build_rows(); }
-        let (memo, replayed) = memo.finish();
+        let (memo, replayed) = memo.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         if let Some(path) = retained_blocker {
@@ -548,8 +548,8 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
-        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status;
-        self.clock_generation_read |= replayed.clock_generation;
+        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status; self.blur_allowed_read |= replayed.blur_allowed; self.system_screen_reader_read |= replayed.system_screen_reader;
+        self.clock_generation_read |= replayed.clock_generation; self.keyboard_inset_read |= replayed.keyboard_inset;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
                 Some(cur) => cur.min(replayed_wake),
@@ -777,8 +777,8 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            clock_generation_read: Some(self.clock_generation_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
+            clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,

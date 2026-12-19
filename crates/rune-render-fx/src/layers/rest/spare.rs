@@ -178,6 +178,7 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
             .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
+            .saturating_add(self.tiled.resize_heap_bytes())
             .saturating_add(self.blur_atlas.scratch.heap_bytes());
         for al in &self.tiled.active {
             bytes = bytes.saturating_add(vec_cap_bytes(&al.tiles));
@@ -254,6 +255,10 @@ impl LayersRestSpareFxExt for crate::Renderer {
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
     fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
+        let frame_seq = self.layers.frame_seq;
+        if let Some(next_seq) = self.layers.fx.layers_mut().map(|fx| fx.tiled.tick_kept_frame(frame_seq)) {
+            self.layers.frame_seq = next_seq;
+        }
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
         }
@@ -369,7 +374,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         &mut self,
         all: bool,
         evict_active_caches: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) {
         if all && evict_active_caches {
             self.layers.plan.clear();
@@ -401,6 +406,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                     resident.remove(&al.node);
                 }
                 fx.tiled.by_layer.clear();
+                fx.tiled.clear_resize_flight();
                 fx.plan.clear();
                 fx.inline_cutouts.clear();
                 fx.planner.dispositions.clear();
@@ -445,7 +451,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
 
     fn trim_unused_layers_pre_impl(
         &mut self,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) {
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
@@ -500,9 +506,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersRestSpare2FxExt {
     fn invalidate_layer_format_layers_impl(&mut self);
-    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut std::collections::HashMap<u64, u64>);
+    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>);
     fn give_back_layers_post_impl(&mut self, p0: bool);
-    fn trim_unused_layers_pre_impl(&mut self, p0: &mut std::collections::HashMap<u64, u64>);
+    fn trim_unused_layers_pre_impl(&mut self, p0: &mut rune_core::HashMap<u64, u64>);
     fn trim_unused_layers_post_impl(&mut self, p0: u64, p1: bool);
 }
 

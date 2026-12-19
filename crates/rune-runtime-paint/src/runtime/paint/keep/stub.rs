@@ -262,10 +262,15 @@ impl PaintKeep {
         self.frame_unshifted_hits = 0;
         self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
     }
+    /// Always increments `shape_spliced_frames`; only writes `ShapeSplice` when no built/diagnostic
+    /// path claimed the frame (post-step `repaint_dirty_versioned_shapes` runs after `finish_frame_telemetry`).
     #[inline]
     #[doc(hidden)] pub fn record_shape_splice(&mut self) {
+        use crate::frame::stage::FrameExecPath as P;
         self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+        if matches!(self.frame_exec_path, P::Unknown | P::IdlePaintSkip) {
+            self.frame_exec_path = P::ShapeSplice;
+        }
     }
     #[inline]
     #[doc(hidden)] pub fn record_double_build_shape(&mut self) {
@@ -308,6 +313,7 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn note_same_id_topo(
         &mut self,
         _prev_gen: u64,
@@ -317,6 +323,7 @@ impl PaintKeep {
         _skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
         _reused: &[crate::runtime::memo_reuse::ReusedSpan],
         _virtual_lists: &[usize],
+        _live_nodes: &[usize],
         _text_fill_gen: u64,
     ) {
     }

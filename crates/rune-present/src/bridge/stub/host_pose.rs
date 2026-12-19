@@ -14,8 +14,8 @@ use crate::content::{RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::PresenterFeedback;
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::pose::{
-    ArmedPoseLayer, ArmedScrollChrome, EvaluatedScrollChrome, PoseNoArmedReason, PosePlan,
-    PoseRejectReason, PoseTelemetry,
+    ArmedPoseLayer, ArmedScrollChrome, EvaluatedScrollChrome, PoseDirtySubreason,
+    PoseNoArmedReason, PosePlan, PoseRejectReason, PoseTelemetry,
 };
 use crate::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
 use crate::timing::encoded::FrameEncoded;
@@ -393,6 +393,14 @@ impl PresentBridge {
     pub fn record_pose_no_armed_rejection(&mut self, _subreason: PoseNoArmedReason) {}
 
     #[inline]
+    pub fn record_pose_dirty_subreason(
+        &mut self,
+        _subreason: PoseDirtySubreason,
+        _blocking_anim_sources: u16,
+    ) {
+    }
+
+    #[inline]
     pub fn set_pending_pose_wheel(&mut self, _pending: bool) {}
 
     #[inline]
@@ -419,6 +427,7 @@ impl PresentBridge {
     pub fn sync_input_chrome_at(
         &mut self,
         _event_time_s: f64,
+        _allow_occluder: bool,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
         None
     }

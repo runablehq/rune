@@ -227,28 +227,26 @@ impl QuietTick { #[inline] #[doc(hidden)] pub const fn is_active(self) -> bool {
 /// tests, unifying `keep_active` and `!async_pending` resting parity with `settle_window_frame`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn settle_unchanged_core(
-    presented: &mut Option<Presented>,
-    idle_out: &mut bool,
-    rt: &RuntimeCore,
-    animating: bool,
-    window_moving: bool,
-    next_tick: Option<Instant>,
-    gesture_active: bool,
-    trace_frames: bool,
-    hidden: bool,
-    async_pending: bool,
-    surface_swap: u64,
-    no_pose_plan: bool,
-    composed: bool,
-    quiet_tick: bool,
+    presented: &mut Option<Presented>, idle_out: &mut bool, rt: &RuntimeCore,
+    animating: bool, window_moving: bool, next_tick: Option<Instant>,
+    gesture_active: bool, trace_frames: bool, hidden: bool, async_pending: bool,
+    surface_swap: u64, no_pose_plan: bool, composed: bool, quiet_tick: bool,
+) -> (UnchangedPacing, bool) {
+    settle_unchanged_core_with_hold(presented, idle_out, rt, animating, window_moving, next_tick, gesture_active, false, trace_frames, hidden, async_pending, surface_swap, no_pose_plan, composed, quiet_tick)
+}
+
+/// Like [`settle_unchanged_core`], also keeping pacing active when `preserve_hold` is true on a
+/// `quiet_tick == false` timer/app wake (used for an active macOS unphased scroll grace hold).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn settle_unchanged_core_with_hold(
+    presented: &mut Option<Presented>, idle_out: &mut bool, rt: &RuntimeCore,
+    animating: bool, window_moving: bool, next_tick: Option<Instant>,
+    gesture_active: bool, preserve_hold: bool, trace_frames: bool, hidden: bool,
+    async_pending: bool, surface_swap: u64, no_pose_plan: bool, composed: bool, quiet_tick: bool,
 ) -> (UnchangedPacing, bool) {
     let (idle, keep_active) = super::settle::evaluate_window_keep_active(
-        rt,
-        animating,
-        window_moving,
-        next_tick,
-        quiet_tick && gesture_active,
-        trace_frames,
+        rt, animating, window_moving, next_tick,
+        (quiet_tick && gesture_active) || preserve_hold, trace_frames,
     );
     let rests = super::settle::window_frame_rests(
         hidden,
@@ -469,19 +467,31 @@ impl WindowFrame<'_> {
         if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
+        #[cfg(target_os = "windows")]
+        let opaque_due = !self.state.quiet_tick.is_active()
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.under_alpha.opaque_due(now));
+        #[cfg(not(target_os = "windows"))]
+        let opaque_due = false;
+        let step_mode = quiet_step_passive_shape_mode(self.host.app.rt(), opaque_due);
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
             self,
             |h| h.host.app.rt_mut(),
-            crate::el::PassiveShapeMode::Hold,
+            step_mode,
             |h| {
                 // When a versioned shape is dirty on a LoopOnly tick, try `loop_step` in `Live`
                 // mode so same-length passive/active shapes splice atomically in place; any
-                // decline restores `Hold` cleanly and falls through to `clock_advance`.
+                // decline restores `step_mode` cleanly and falls through to `clock_advance`.
                 let use_loop =
                     h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
                 let mut patched = take_loop_patched_scratch();
                 let step = if use_loop {
-                    if h.host.app.rt().has_dirty_versioned_shape() {
+                    if step_mode == crate::el::PassiveShapeMode::Hold
+                        && h.host.app.rt().has_dirty_versioned_shape()
+                    {
                         crate::runtime::RuntimeCore::with_passive_shape_mode_in(
                             h,
                             |h| h.host.app.rt_mut(),
@@ -609,18 +619,20 @@ impl WindowFrame<'_> {
         gpu_telemetry::drain_macos_present_time_if_observed(self.host);
         let quiet_tick = self.state.quiet_tick.is_active();
         let gesture_active = quiet_tick && self.gesture_keeps_pacing_active(now);
+        #[cfg(target_os = "macos")]
+        let unphased_hold = !quiet_tick && !self.state.deferred && self.unphased_scroll_keeps_pacing_active(now);
+        #[cfg(not(target_os = "macos"))]
+        let unphased_hold = false;
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if self.from_display_tick {
-            l.redraw_step(RedrawEvent::DrewOutsidePaint);
-        }
+        if self.from_display_tick { l.redraw_step(RedrawEvent::DrewOutsidePaint); }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if quiet_tick { l.unclaim_pacing(); }
+        if quiet_tick || unphased_hold { l.unclaim_pacing(); }
         let (next_tick, surface_swap) = (l.next_tick(now).filter(|_| !self.state.hidden), l.swap_generation());
-        let (action, settled_idle) = settle_unchanged_core(
+        let (action, settled_idle) = settle_unchanged_core_with_hold(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
-            window_moving, next_tick, gesture_active, trace_frames, self.state.hidden,
-            async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
+            window_moving, next_tick, gesture_active, unphased_hold, trace_frames,
+            self.state.hidden, async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
         );
         let pacing_moving = match action {
             UnchangedPacing::KeepActive {
@@ -709,6 +721,22 @@ impl WindowFrame<'_> {
             l.start_deferred_compositor_frame(crate::time::now());
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
+    }
+}
+
+/// Selects `PassiveShapeMode::Live` strictly when `WindowFrame::check_unchanged` is already
+/// guaranteed to return `false` after stepping (`opaque_due` on Windows when `!quiet_tick`, or
+/// active compositor markers), so `clock_advance` resolves passive `El::shape_with_rev` nodes in
+/// one pass without forcing extra acquires/presents on speculative quiet frames.
+#[inline]
+#[doc(hidden)] pub fn quiet_step_passive_shape_mode(
+    rt: &RuntimeCore,
+    opaque_due: bool,
+) -> crate::el::PassiveShapeMode {
+    if opaque_due || rt.paint.has_compositor_markers() {
+        crate::el::PassiveShapeMode::Live
+    } else {
+        crate::el::PassiveShapeMode::Hold
     }
 }
 

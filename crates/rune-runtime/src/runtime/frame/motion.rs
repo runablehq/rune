@@ -282,8 +282,7 @@ impl RuntimeCore {
             }
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
-        self.paint
-            .record_moved(self.scene.paint_changed().iter().copied());
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit.sync_scene_gauge(&self.scene);
         pending_dirty
     }
@@ -434,8 +433,7 @@ impl RuntimeCore {
         }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
-        self.paint
-            .record_moved(self.scene.paint_changed().iter().copied());
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
         let mut non_text_fill = animating;
@@ -448,8 +446,7 @@ impl RuntimeCore {
                 .caret_blink
                 .tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let motion_clean = manual == 0.0
-            && !out_animating
+        let motion_clean_base = manual == 0.0
             && !exited
             && !completions_queued
             && !gate_flipped
@@ -474,13 +471,14 @@ impl RuntimeCore {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
-            self.try_skip_idle_build(motion_clean)
+            self.try_skip_idle_build(motion_clean_base && !out_animating, motion_clean_base && out_animating)
         {
             return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
         }
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
+        self.paint.repaint_pending = false;
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);

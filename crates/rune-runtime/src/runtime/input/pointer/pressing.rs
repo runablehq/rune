@@ -3,6 +3,14 @@
 use super::*;
 
 impl RuntimeCore {
+    #[inline]
+    fn share_pressing_path(&self, path: &str) -> types::NodePath {
+        self.tree
+            .path_ids
+            .get_key_value(path)
+            .map_or_else(|| types::NodePath::from(path), |(k, _)| k.clone())
+    }
+
     /// Starts passive `El::on_pressing_change` observation for the newly held press, ending any
     /// previously observed press first (for example on ancestor drag claim) and either adopting or
     /// disarming any overlapping Space-release hold.
@@ -23,13 +31,13 @@ impl RuntimeCore {
                 Some((
                     self.tree.nodes[i].id,
                     h.link,
-                    h.path.clone(),
+                    self.tree.nodes[i].path.clone(),
                     h.activation,
                     handler,
                     self.tree.nodes[i].pressing_tracks_bounds(),
                 ))
             });
-        let Some((node_id, link, path, activation, handler, tracks_bounds)) = target else {
+        let Some((node_id, link, node_path, activation, handler, tracks_bounds)) = target else {
             let _ = self.disarm_space_for_pointer(None);
             return;
         };
@@ -37,7 +45,7 @@ impl RuntimeCore {
         let id = self.pointer.next_pressing_id();
         self.pointer.pressing_observer = Some(Box::new(capture::PressingObserver {
             id,
-            path: path.clone(),
+            path: node_path.clone(),
             handler,
             activation,
             delivered: adopted,
@@ -49,7 +57,7 @@ impl RuntimeCore {
             self.pointer.note_pressing_queued(id);
             self.frame
                 .queue
-                .push_press(Action::PressingChange(path, true, id), activation);
+                .push_press(Action::PressingChange(node_path, true, id), activation);
         }
     }
 
@@ -85,7 +93,13 @@ impl RuntimeCore {
     /// rebinding any pending `Action::PressingChange` queued for that press as well.
     #[doc(hidden)] pub fn rebind_press_path(&mut self, next: &str) {
         if let Some(id) = self.pointer.rebind_press_path(next) {
-            self.frame.queue.rebind_pressing_change(id, next);
+            let shared = self.share_pressing_path(next);
+            if let Some(obs) = self.pointer.pressing_observer.as_deref_mut()
+                && obs.id == id
+            {
+                obs.path = shared.clone();
+            }
+            self.frame.queue.rebind_pressing_change(id, &shared);
         }
     }
 

@@ -348,7 +348,7 @@ fn corner_point_clear(dx: f32, dy: f32, radius: f32) -> bool {
 
 /// True when an inner rounded corner (`r_in`) inset `(dx, dy)` inside an outer rounded corner
 /// (`r_out`) stays clear of the outer corner's curve, including the `0.5` px AA band on both.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn corner_arc_clear(dx: f32, dy: f32, r_out: f32, r_in: f32) -> bool {
     if corner_point_clear(dx, dy, r_out) {
         return true;
@@ -393,7 +393,7 @@ fn radii_pack_exact(rect: [f32; 4], radii: [f32; 4]) -> bool {
 /// a plain rectangle (`*round = None`, `*clip = cut`). When only a subset of corners are cleared
 /// on integer-aligned trimmed edges, drops those corners to `0.0` in place; `narrow_on_trim` also
 /// tightens `*clip` to `cut`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn trim_round_mask(
     clip: &mut [f32; 4],
     round: &mut Option<([f32; 4], [f32; 4])>,

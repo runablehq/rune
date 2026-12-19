@@ -14,6 +14,8 @@
 //! inserted worker if registration unwinds.
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -108,7 +110,7 @@ struct DeferredRegistry<D, W> {
     /// Cleared only inside `activate_all` while holding both `activation` and an empty `pending`.
     has_pending: AtomicBool,
     activation: Mutex<()>,
-    pending: Mutex<Vec<Weak<PendingGuard<D>>>>,
+    pending: Mutex<VecDeque<Weak<PendingGuard<D>>>>,
     /// Owns strong worker handles for active guards so `ImageUploadGuard` never carries `W` in
     /// its own layout or drop glue.
     active: OnceLock<Mutex<Vec<(u64, W)>>>,
@@ -120,7 +122,7 @@ impl<D, W> DeferredRegistry<D, W> {
         Self {
             has_pending: AtomicBool::new(false),
             activation: Mutex::new(()),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
             active: OnceLock::new(),
         }
     }
@@ -137,7 +139,7 @@ impl<D, W> DeferredRegistry<D, W> {
     fn push_pending(&self, guard: &Arc<PendingGuard<D>>) {
         let mut list = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|w| w.strong_count() > 0);
-        list.push(Arc::downgrade(guard));
+        list.push_back(Arc::downgrade(guard));
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -241,12 +243,12 @@ impl<D, W> DeferredRegistry<D, W> {
             loop {
                 let next = {
                     let mut list = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if list.is_empty() {
+                    // FIFO preserves registration order when two guards share a `DeviceId`.
+                    let Some(next) = list.pop_front() else {
                         self.has_pending.store(false, Ordering::Release);
                         break;
-                    }
-                    // FIFO preserves registration order when two guards share a `DeviceId`.
-                    list.remove(0)
+                    };
+                    next
                 };
                 if let Some(pg) = next.upgrade() {
                     self.activate_one(
@@ -520,7 +522,7 @@ pub fn evict_image_uploader_by_key(device_key: u64) {
 #[doc(hidden)]
 pub fn touch_active_for_device(
     device_key: u64,
-    active_slot_ptrs: &std::collections::HashSet<usize>,
+    active_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
 ) {
     if !rune_core::render_used::image_used() || active_slot_ptrs.is_empty() {
@@ -537,7 +539,7 @@ pub fn touch_active_for_device(
 #[doc(hidden)]
 pub fn evict_stale_for_device(
     device_key: u64,
-    keep_slot_ptrs: &std::collections::HashSet<usize>,
+    keep_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
     min_age: std::time::Duration,
 ) -> bool {

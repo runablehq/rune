@@ -11,7 +11,7 @@
 //! strictly disjoint integer rectangles (`any(p < 0.0) || any(p >= rect.zw)` discards outside each
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -24,6 +24,7 @@ pub mod grid;
 pub use grid::*;
 pub mod gpu;
 pub(crate) mod over_budget;
+mod resize;
 #[cfg(test)]
 mod tests;
 pub use cull::*;
@@ -39,7 +40,7 @@ const MAX_RESIDENT_COORD_CAP: usize = MAX_VISIBLE_TILES_PER_LAYER;
 
 #[inline]
 fn target_is_reusable(t: &Target) -> bool {
-    !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
+    t.texture.mip_level_count() == 1 && !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
 }
 
 fn take_coord_buf(pool: &mut Vec<Vec<u64>>, min_cap: usize) -> Vec<u64> {
@@ -254,6 +255,7 @@ pub struct TiledLayers {
     /// Reusable `Vec<u64>` coord buffers recycled from `Atlas::resident_cache_tiles` so
     /// `sync_resident_cache_tiles` avoids per-frame heap allocations at 160 Hz.
     resident_coords_pool: Vec<Vec<u64>>,
+    resize: resize::TileResizeTracker,
     #[cfg(any(test, feature = "test-hooks"))]
     pub drawn_instances: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -277,6 +279,43 @@ impl TiledLayers {
         self.retained.clear();
         self.by_layer.clear();
         self.resident_coords_pool.clear();
+        self.resize.clear();
+    }
+
+    #[inline]
+    pub(crate) fn has_deferred_resize(&self) -> bool {
+        self.resize.has_deferred()
+    }
+
+    #[inline]
+    pub(crate) fn begin_resize_frame(&mut self, frame_seq: u64) -> u64 {
+        let seq = self.resize.next_frame_seq(frame_seq);
+        self.resize.begin_frame(seq);
+        seq
+    }
+
+    #[inline]
+    pub(crate) fn tick_kept_frame(&mut self, frame_seq: u64) -> u64 {
+        let seq = self.resize.next_frame_seq(frame_seq);
+        self.resize.tick_kept_frame(seq);
+        seq
+    }
+
+    #[inline]
+    pub(crate) fn clear_resize_flight(&mut self) {
+        self.resize.clear();
+    }
+
+    #[inline]
+    pub(crate) fn resize_heap_bytes(&self) -> usize {
+        self.resize.heap_bytes()
+    }
+
+    /// Parks confirmed active tiles and advances resize-flight tracking to monotonic `frame_seq`.
+    #[inline]
+    pub(crate) fn park_active_to_retained_at(&mut self, frame_seq: u64) -> u64 {
+        self.park_active_to_retained();
+        self.begin_resize_frame(frame_seq)
     }
 
     /// Moves confirmed active tiles into the retained LRU pool at the start of `prepare_layers`.
@@ -328,7 +367,7 @@ impl TiledLayers {
     /// incomplete, and removes affected node IDs from `resident` when provided.
     pub fn evict_image_backed_active(
         &mut self,
-        mut resident: Option<&mut std::collections::HashMap<u64, u64>>,
+        mut resident: Option<&mut HashMap<u64, u64>>,
     ) -> bool {
         let mut evicted = false;
         let mut removed_layer = false;
@@ -535,6 +574,7 @@ impl TiledLayers {
         if self.resident_coords_pool.capacity() > MAX_RESIDENT_COORD_POOL {
             self.resident_coords_pool.shrink_to(MAX_RESIDENT_COORD_POOL);
         }
+        self.resize.shrink();
     }
 }
 

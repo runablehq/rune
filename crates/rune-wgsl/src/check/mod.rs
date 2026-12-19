@@ -7,17 +7,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::ast::*;
 use super::lexer::Span;
 mod body;
-mod eval;
+mod enable;
+#[cfg(test)]
+mod enable_tests;
+pub(crate) mod eval;
 mod io;
+#[cfg(test)]
+mod io_tests;
 mod matrix;
 mod ops;
 mod order;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 mod order_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "spv"))]
 mod soundness_tests;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
+#[cfg(any(feature = "hlsl", feature = "msl"))]
 pub(crate) use io::is_integer_io_type;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
@@ -186,6 +192,7 @@ pub struct ValidatedModule {
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
     pub(crate) globals: Vec<GlobalBindingInfo>,
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) aliases: HashMap<String, Type>,
 }
 
@@ -202,6 +209,7 @@ impl ValidatedModule {
         self.structs.get(name)
     }
 
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
         if is_uniform {
             self.uniform_structs.get(name).or_else(|| self.structs.get(name))
@@ -230,6 +238,7 @@ impl ValidatedModule {
         self.const_value(name)?.as_u32()
     }
 
+    #[cfg_attr(not(any(feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
         eval::eval_const_in(&self.consts, expr, None, Span::default(), 0).ok()?.as_u32()
     }
@@ -284,23 +293,7 @@ pub fn validate_module(
     mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
-    let mut dual_enabled = false;
-    for ext in &ast.enables {
-        match ext.as_str() {
-            "dual_source_blending" => {
-                if !caps.contains(WgslCapabilities::DUAL_SOURCE_BLENDING) {
-                    return Err(WgslError::msg(
-                        "shader requires `enable dual_source_blending;` capability",
-                    ));
-                }
-                dual_enabled = true;
-            }
-            "f16" | "clip_distances" | "subgroups" => {}
-            other => {
-                return Err(WgslError::msg(format!("unsupported WGSL enable extension '{other}'")));
-            }
-        }
-    }
+    let dual_enabled = enable::validate_enables(&ast.enables, caps)?;
 
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
@@ -452,10 +445,10 @@ pub fn validate_module(
         let return_ty = f.return_ty.as_ref().map(|rt| ctx.resolve_type(rt, f.span)).transpose()?;
         if let Some(stage) = stage {
             let ep = io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?;
-            validate_frag_depth(&ctx, f, Some(&ep))?;
+            validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
-            validate_frag_depth(&ctx, f, None)?;
+            io::validate_helper_builtins(f)?;
         }
     }
 
@@ -477,18 +470,11 @@ pub fn validate_module(
     })
 }
 
-fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: Option<&EntryPointInfo>) -> Result<(), WgslError> {
+fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: &EntryPointInfo) -> Result<(), WgslError> {
     let check = |b: Option<&FieldBinding>, ty: &Type, allow: bool| -> Result<(), WgslError> {
         if !matches!(b, Some(FieldBinding::Builtin(n)) if n == "frag_depth") { return Ok(()); }
         if !allow { return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs")); }
         (*ty == Type::Scalar(Scalar::F32)).then_some(()).ok_or_else(|| WgslError::at(f.span, "@builtin(frag_depth) requires type f32"))
-    };
-    let Some(ep) = ep else {
-        let is_fd = |a: &[Attribute]| ctx.attr_ident(a, "builtin").as_deref() == Some("frag_depth");
-        if f.params.iter().any(|p| is_fd(&p.attrs)) || is_fd(&f.return_attrs) {
-            return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs"));
-        }
-        return Ok(());
     };
     let out_ok = ep.stage == WgslStage::Fragment;
     for (io, allow) in ep.inputs.iter().map(|i| (i, false)).chain(ep.output.iter().map(|o| (o, out_ok))) {
@@ -526,19 +512,6 @@ impl CheckCtx {
             }
         }
         Ok(None)
-    }
-
-    pub(super) fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
-        for a in attrs {
-            if a.name == name {
-                match a.args.first() {
-                    Some(AttrArg::Ident(s)) => return Some(s.clone()),
-                    Some(AttrArg::Expr(Expr::Ident(s))) => return Some(s.clone()),
-                    _ => {}
-                }
-            }
-        }
-        None
     }
 
     pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {

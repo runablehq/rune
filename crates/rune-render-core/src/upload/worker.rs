@@ -14,7 +14,7 @@ mod encode;
 mod guard;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,12 +136,12 @@ struct GenEntry { latest: u64, active: usize }
 #[cfg(not(target_arch = "wasm32"))]
 struct UploadJobQueue<J> {
     jobs: VecDeque<J>,
-    tracked: HashMap<(u64, Option<usize>), GenEntry>,
+    tracked: rune_core::fx::FxHashMap<(u64, Option<usize>), GenEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<J> Default for UploadJobQueue<J> {
-    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: rune_core::fx::FxHashMap::default() } }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -310,7 +310,7 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
 #[inline(never)]
 pub(super) fn touch_active_for_device_cold(
     device_key: u64,
-    active_slot_ptrs: &std::collections::HashSet<usize>,
+    active_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
 ) {
     let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
@@ -332,7 +332,7 @@ pub(super) fn touch_active_for_device_cold(
 #[inline(never)]
 pub(super) fn evict_stale_for_device_cold(
     device_key: u64,
-    keep_slot_ptrs: &std::collections::HashSet<usize>,
+    keep_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
     min_age: std::time::Duration,
 ) -> bool {
@@ -371,7 +371,7 @@ pub(super) fn evict_stale_for_device_cold(
 pub fn evict_all_resident(device_key: u64) {
     let _ = evict_stale_for_device(
         device_key,
-        &std::collections::HashSet::new(),
+        &Default::default(),
         rune_core::time::now(),
         std::time::Duration::ZERO,
     );

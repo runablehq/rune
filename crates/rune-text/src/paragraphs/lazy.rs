@@ -14,6 +14,7 @@ mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
+mod row_bound;
 mod split;
 pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
@@ -23,8 +24,15 @@ pub use ascii::AsciiLine;
 pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_paragraph_y, advance_waiting_y, printable, printable_or_tab, tab_advance};
+pub(super) use row_bound::{AsciiRowBound, ROW_BOUND_MIN_SCAN_BYTES};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
+#[cfg(test)]
+pub(super) use row_bound::{
+    ROW_BOUND_MARGIN, ROW_BOUND_MAX_BYTES, ROW_BOUND_MAX_MISSES, ROW_BOUND_MAX_SCALE,
+    ROW_BOUND_MIN_SCALE, UNSUPPORTED_BOUND, take_row_bound_builds, take_row_bound_hits,
+    take_row_bound_misses, with_row_bound_disabled,
+};
 #[cfg(test)]
 pub(super) use content::take_compaction_stats;
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
@@ -610,6 +618,7 @@ impl TextSystem {
         let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
         let can_share_wrapped = can_share_fill && prev_exact_int_y && lazy.ascii.height.is_finite() && lazy.ascii.height.fract() == 0.0 && meta.max_width.is_some_and(|w| w.is_finite() && w > 0.0);
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
+        let mut spans_scratch: Vec<Span> = Vec::new();
         loop {
             if shaped_any && start.elapsed() >= budget { break; }
             let Some(k) = types::pick_in_fill_band(paragraphs, shifts, &mut fwd, &mut bwd, &mut skipped_waiting, rows, band) else { break };
@@ -657,16 +666,15 @@ impl TextSystem {
             let (ps, pe) = p.byte_range_shifted(sh);
             let old_widths = p.widths;
             let words = lazy.content.slice(ps..pe);
-            let spans: Vec<Span> = if lazy.spans.is_empty() {
-                Vec::new()
-            } else {
-                spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect()
-            };
+            spans_scratch.clear();
+            if !lazy.spans.is_empty() {
+                spans_scratch.extend(spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans));
+            }
             let plain_row = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256;
             let wrapped_shareable = plain_row && can_share_wrapped && p.lines > 1 && p.is_fixed_wrap() && p.flow() == Flow::Ltr && p.y_frac == 0.0 && p.height.is_finite() && p.height.fract() == 0.0;
             let row_shareable = (plain_row && p.lines == 1) || wrapped_shareable;
             let slot_idx = (p.key as usize) & 3;
-            let hit = if row_shareable && spans.is_empty() {
+            let hit = if row_shareable && spans_scratch.is_empty() {
                 reuse_slots[slot_idx]
                     .as_ref()
                     .filter(|slot| {
@@ -684,21 +692,21 @@ impl TextSystem {
                 reused
             } else {
                 let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow()) };
-                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, redacted: lazy.redacted, ..TextInput::plain(&words, &spans, lazy.style) };
+                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, redacted: lazy.redacted, ..TextInput::plain(&words, &spans_scratch, lazy.style) };
                 let l = self.layout_input(&para_in, lazy.scale, meta.max_width, meta.align, Keep::Owned);
                 let new_height = l.height();
                 let new_widths = [l.width(), l.full_width()];
                 let single_line = l.len() <= 1;
                 all_single_line &= l.len().max(1) == p.lines as usize && (single_line || (prev_exact_int_y && p.y_frac == 0.0));
                 let base_clean = meta.primary_face.is_some_and(|pf| {
-                    fallback_retain::is_paragraph_base_clean(&l, &words, pf, can_mark_clean && spans.is_empty())
+                    fallback_retain::is_paragraph_base_clean(&l, &words, pf, can_mark_clean && spans_scratch.is_empty())
                 });
                 if let Some((sb, sc)) = &mut stats {
                     *sb += pe - ps;
                     *sc += 1;
                 }
                 let can_insert = if wrapped_shareable { l.len().max(1) == p.lines as usize && new_height.is_finite() && new_height.fract() == 0.0 && new_height.to_bits() == p.height.to_bits() && l.exact_height().fract() == 0.0 } else { single_line };
-                if row_shareable && spans.is_empty() && can_insert {
+                if row_shareable && spans_scratch.is_empty() && can_insert {
                     reuse_slots[slot_idx] = Some(FillReuseSlot {
                         key: p.key,
                         start: ps as u32,

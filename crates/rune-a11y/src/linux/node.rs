@@ -1,8 +1,9 @@
 //! `PlatformNode` and `PlatformRoot` AT-SPI2 object implementations (non-text interfaces).
 
 use core::hash::{Hash, Hasher};
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
+
+use rune_core::fx::FxHashMap;
 
 use crate::filter::{FilterResult, common_filter as filter};
 use crate::geometry::Point;
@@ -102,8 +103,8 @@ impl PlatformNode {
     pub(crate) fn locale(&self) -> Result<String> { self.resolve(|n| Ok(n.language().unwrap_or_default().to_string())) }
     pub(crate) fn role(&self) -> Result<AtspiRole> { self.resolve(|n| Ok(NodeWrapper(&n).role())) }
     pub(crate) fn localized_role_name(&self) -> Result<String> { self.resolve(|n| Ok(n.role_description().unwrap_or_default().to_string())) }
-    pub(crate) fn attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).attributes())) }
-    pub(crate) fn document_attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).document_attributes())) }
+    pub(crate) fn attributes(&self) -> Result<FxHashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).attributes())) }
+    pub(crate) fn document_attributes(&self) -> Result<FxHashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).document_attributes())) }
     pub(crate) fn document_attribute_value(&self, name: &str) -> Result<String> {
         self.resolve(|n| Ok(NodeWrapper(&n).document_attribute_value(name).unwrap_or_default()))
     }
@@ -256,9 +257,9 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn relation_set<T>(&self, f: impl Fn(NodeId) -> T) -> Result<HashMap<RelationType, Vec<T>>> {
+    pub(crate) fn relation_set<T>(&self, f: impl Fn(NodeId) -> T) -> Result<FxHashMap<RelationType, Vec<T>>> {
         self.resolve(|node| {
-            let mut relations = HashMap::new();
+            let mut relations = FxHashMap::default();
             let controls: Vec<_> = node
                 .controls()
                 .filter(|c| filter(c) == FilterResult::Include)
@@ -605,6 +606,7 @@ impl PlatformNode {
     pub(crate) fn maximum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.max_numeric_value().filter(|v| v.is_finite()).unwrap_or(f64::MAX))) }
     pub(crate) fn minimum_increment(&self) -> Result<f64> { self.resolve(|n| Ok(n.numeric_value_step().filter(|v| v.is_finite()).unwrap_or(0.0))) }
     pub(crate) fn current_value(&self) -> Result<f64> { self.resolve(|n| Ok(NodeWrapper(&n).current_value().unwrap_or(0.0))) }
+    pub(crate) fn value_text(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).value_text().unwrap_or_default().to_string())) }
     pub(crate) fn set_current_value(&self, value: f64) -> Result<()> {
         let context = self.upgrade_context()?;
         let tree = context.read_tree();

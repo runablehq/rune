@@ -242,6 +242,7 @@ fn accumulate_unequal_union(
     old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
     size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool, most_pct: u32,
 ) -> Area {
+    s.diff_escalated = true;
     let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
     let prefix_depth = s.clip_stack.len();
     if allow_suffix_occlude && end > 0 {
@@ -389,7 +390,7 @@ fn accumulate_unequal_union(
     while i < hashes.len() {
         let idx = start + i;
         let inst = &full[idx];
-        let changed = counts[&hashes[i]].0 != 0;
+        let changed = counts[&hashes[i]].net != 0;
         let spatial_anc = open_layers.iter().position(|&(_, sp)| sp);
         if changed && let Some(anc_pos) = spatial_anc {
             let anc_idx = open_layers[anc_pos].0;

@@ -180,7 +180,7 @@ impl PresentBridge {
         next_fallback_poses.clear();
         for cap in self.frame_captures.drain(..) {
             match cap {
-                CapturedLayer::Eligible { spec, content } => eligible.push((*spec, *content)),
+                CapturedLayer::Eligible { spec, content } => eligible.push((spec, content)),
                 CapturedLayer::Fallback {
                     id,
                     traits,
@@ -250,6 +250,11 @@ impl PresentBridge {
         let mut old_order = core::mem::replace(&mut self.committed_order, next_order);
         old_order.clear();
         self.capture_pool.scratch_next_order = old_order;
+        self.capture_pool.note_commit_occupancy(
+            eligible_count == 0
+                && self.contents.is_empty()
+                && self.last_fallback_poses.is_empty(),
+        );
         self.built_this_frame = true;
         self.prune_retired_generations(false);
         self.update_gauge();

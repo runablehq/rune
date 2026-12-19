@@ -44,7 +44,7 @@ pub(crate) fn preprocess(
     shaper: ComplexShaper,
     script: Tag,
     cmap: &Cmap<'_>,
-    outer_chars: (&[char], &[char]),
+    outer: OuterContext<'_>,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     has_thai_ot: bool,
@@ -53,7 +53,8 @@ pub(crate) fn preprocess(
     match shaper {
         ComplexShaper::Default | ComplexShaper::Myanmar { is_v2: false } => Ok(()),
         ComplexShaper::Arabic { syriac } => {
-            arabic::apply_masks_with_context(glyphs, outer_chars.0, outer_chars.1, syriac);
+            let chars = outer.chars();
+            arabic::apply_masks_with_context(glyphs, chars.pre(), chars.post(), syriac);
             Ok(())
         }
         ComplexShaper::Hebrew => hebrew::reorder_marks(glyphs, scratch),
@@ -68,7 +69,7 @@ pub(crate) fn preprocess(
         ComplexShaper::Myanmar { is_v2: true } => myanmar::preprocess(glyphs, scratch),
         ComplexShaper::Tibetan => tibetan::preprocess(cmap, glyphs, scratch, max_len),
         ComplexShaper::Use => {
-            use_shaper::preprocess(script, cmap, outer_chars, glyphs, scratch, max_len)
+            use_shaper::preprocess(script, cmap, outer, glyphs, scratch, max_len)
         }
     }
 }
@@ -647,7 +648,9 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     if out.len() < 2 {
         return;
     }
-    out.sort_unstable_by_key(|e| (e.stage, e.index, e.value, e.feat_mask));
+    rune_alloc::sort::small_sort_unstable_by(out, |a, b| {
+        (a.stage, a.index, a.value, a.feat_mask) < (b.stage, b.index, b.value, b.feat_mask)
+    });
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
