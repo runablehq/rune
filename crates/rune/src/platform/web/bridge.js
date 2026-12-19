@@ -4353,6 +4353,7 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
 }
 
 function forwardWheelToCanvas(h, event) {
+    const r = h.canvas.getBoundingClientRect();
     const init = {
         deltaX: event.deltaX ?? 0,
         deltaY: event.deltaY ?? 0,
@@ -4372,6 +4373,10 @@ function forwardWheelToCanvas(h, event) {
     const forwarded = typeof WheelEvent === 'function'
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    const ox = init.clientX - r.left;
+    const oy = init.clientY - r.top;
+    Object.defineProperty(forwarded, 'offsetX', { value: ox, configurable: true });
+    Object.defineProperty(forwarded, 'offsetY', { value: oy, configurable: true });
     // Stash the original event so the canvas capture listener records its legacy
     // `wheelDeltaX` / `wheelDeltaY` (which `new WheelEvent(...)` omits) and runs the same
     // capture -> bubble reachability lifecycle as direct canvas wheels.
@@ -4434,10 +4439,11 @@ function forwardPointerToCanvas(h, type, src) {
     }
     const ox = init.clientX - r.left;
     const oy = init.clientY - r.top;
-    if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
-        Object.defineProperty(forwarded, 'offsetX', { value: ox });
-        Object.defineProperty(forwarded, 'offsetY', { value: oy });
-    }
+    // Unconditionally pin own offsetX/offsetY: Blink's MouseEvent getter divides synthetic
+    // PointerEvent coordinates by devicePixelRatio during dispatchEvent() at native DPR > 1
+    // even when the pre-dispatch values already equal ox/oy (anomalyco/rune#10252).
+    Object.defineProperty(forwarded, 'offsetX', { value: ox, configurable: true });
+    Object.defineProperty(forwarded, 'offsetY', { value: oy, configurable: true });
     // Synthetic PointerEvents return [] from getCoalescedEvents() in Chromium, which causes
     // winit's pointer_move_event() to drop forwarded moves unless we expose the event itself.
     if (type === 'pointermove') {

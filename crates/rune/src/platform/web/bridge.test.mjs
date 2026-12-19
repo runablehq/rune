@@ -9575,13 +9575,20 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             bridge.syncNativeViews(h, 1, false, clrNums, clrClips, false, '');
             assert.equal(slot.clipEl.style.clipPath, '');
 
-            // Pointer and wheel events on the shield forward to the canvas.
+            // Pointer and wheel events on the shield forward to the canvas with own offsetX/offsetY
+            // pinned unconditionally (preventing Blink's DPR > 1 synthetic getter halving, #10252).
             const seen = [];
-            canvas.addEventListener('pointerdown', e => seen.push(`down:${e.clientX},${e.clientY}`));
-            canvas.addEventListener('pointermove', e => seen.push(`move:${e.clientX},${e.clientY}`));
-            canvas.addEventListener('pointerup', e => seen.push(`up:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('pointerdown', e => {
+                assert.equal(Object.hasOwn(e, 'offsetX'), true);
+                assert.equal(Object.hasOwn(e, 'offsetY'), true);
+                seen.push(`down:${e.clientX},${e.clientY}@${e.offsetX},${e.offsetY}`);
+            });
+            canvas.addEventListener('pointermove', e => seen.push(`move:${e.clientX},${e.clientY}@${e.offsetX},${e.offsetY}`));
+            canvas.addEventListener('pointerup', e => seen.push(`up:${e.clientX},${e.clientY}@${e.offsetX},${e.offsetY}`));
             canvas.addEventListener('wheel', e => {
-                seen.push(`wheel:${e.deltaY}`);
+                assert.equal(Object.hasOwn(e, 'offsetX'), true);
+                assert.equal(Object.hasOwn(e, 'offsetY'), true);
+                seen.push(`wheel:${e.deltaY}@${e.offsetX},${e.offsetY}`);
                 e.preventDefault();
             });
             h.nativeViewsShield.dispatchEvent({ type: 'pointerdown', clientX: 50, clientY: 50, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {} });
@@ -9589,7 +9596,7 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             h.nativeViewsShield.dispatchEvent({ type: 'pointerup', clientX: 60, clientY: 55, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 0 });
             let wheelPrevented = false;
             h.nativeViewsShield.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 24, clientX: 50, clientY: 50, preventDefault() { wheelPrevented = true; } });
-            assert.deepEqual(seen, ['down:50,50', 'move:60,55', 'up:60,55', 'wheel:24']);
+            assert.deepEqual(seen, ['down:50,50@50,50', 'move:60,55@60,55', 'up:60,55@60,55', 'wheel:24@50,50']);
             assert.equal(wheelPrevented, true);
 
             // Shield-only update (empty slot updates) updates clip-path without touching slot.
