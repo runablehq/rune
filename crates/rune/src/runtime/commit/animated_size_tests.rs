@@ -590,3 +590,57 @@ fn decay_curve_normalizes_to_instant_and_reaches_requested_target_from_rest() {
     assert!(node_height_is_auto(&rt, "panel"));
     assert!(!node_is_collapsing(&rt, "panel"));
 }
+
+#[test]
+fn animated_height_auto_closing_inside_a_gliding_growth_row_keeps_the_row_gliding() {
+    struct App {
+        body_h: f32,
+        line: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let line = el()
+            .key("line")
+            .w_full()
+            .animated_height_auto(s.line, Spring::new(0.2, 0.0))
+            .child(el().w_full().h(28.0).fill(ACCENT));
+        let reply = col()
+            .key("reply")
+            .w_full()
+            .arrives_whole()
+            .child(line)
+            .child(el().key("body").w_full().h(s.body_h).fill(PANEL));
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec { spring: Spring::new(0.56, 0.0), ..GrowthSpec::default() })
+            .child(el().key("earlier").w_full().h(600.0).fill(BG))
+            .child(reply);
+        col().w_full().h_full().child(
+            col().key("viewport").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows),
+        )
+    }
+
+    let mut rt = Runtime::new(App { body_h: 100.0, line: true }, view, (300.0, 400.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    let reply = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reply")).unwrap().id;
+    rt.update(|s, _| s.body_h = 200.0);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let gliding = rt.motion.grows[&reply].h;
+    assert!(gliding < 228.0 - 20.0, "the row is still gliding toward 228: {gliding}");
+
+    // The line starts closing while the row still trails its contents: the row keeps its glide
+    // and moves by the line's change alone, rather than landing the rest of its glide at once.
+    rt.update(|s, _| s.line = false);
+    let mut last = gliding;
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+        let h = rt.motion.grows[&reply].h;
+        assert!((h - last).abs() < 8.0, "the row jumped from {last} to {h} in one frame");
+        last = h;
+    }
+    assert!((last - 200.0).abs() < 0.5, "the row lands on its contents: {last}");
+}
