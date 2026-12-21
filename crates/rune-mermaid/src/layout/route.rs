@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use super::draw::{ClusterChains, NodeShape, boundary, outline, outline_with_radius};
 use super::fan::{FanEnd, departure, spread};
-use super::grid::{Grid, overlaps};
+use super::grid::{Grid, QuerySpan, overlaps};
 use super::layered::{LoopSide, Placed};
 use curve::{along, anchor_slopes, curve_with_slopes, samples_ok, seg_dist};
 use crate::canvas::contains_polygon as inside;
@@ -28,6 +28,8 @@ const LABEL_GAP: f32 = 2.0;
 /// The least distance between two edges' ends on the same side of a node: an arrowhead's width
 /// and a little air, so heads arriving together sit side by side instead of on one point.
 pub(super) const PORT_GAP: f32 = 14.0;
+/// Candidate-entry count above which [`Ctx::clear_segment`] probes a multi-cell grid per sample.
+const STREAM_THRESHOLD: usize = 32;
 
 /// The drawing an edge routes through.
 pub(crate) struct Ctx<'a> {
@@ -121,6 +123,30 @@ struct QueryScratch {
     nodes: Vec<usize>,
     boxes: Vec<[f32; 4]>,
     foreign: Vec<[f32; 4]>,
+    label_seen: Vec<u32>,
+    cluster_seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl QueryScratch {
+    fn begin(&mut self, label_len: usize, cluster_len: usize) -> u32 {
+        self.nodes.clear();
+        self.boxes.clear();
+        self.foreign.clear();
+        if self.label_seen.len() < label_len {
+            self.label_seen.resize(label_len, 0);
+        }
+        if self.cluster_seen.len() < cluster_len {
+            self.cluster_seen.resize(cluster_len, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.label_seen.fill(0);
+            self.cluster_seen.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
 }
 
 /// An edge drawn: its curve and the tips and directions of its heads, in screen points.
@@ -222,26 +248,26 @@ impl<'a> Ctx<'a> {
     /// Stops edge ends on subgraph borders, `[start, end]` per edge: each subgraph named joins as
     /// a box the edge meets the way it meets a node, and that nodes keep clear of.
     pub(crate) fn cluster_ends(mut self, on: &[[Option<usize>; 2]]) -> Self {
-        let mut boxes: Vec<(usize, usize)> = Vec::new();
+        let mut cluster_node = Vec::new();
         for (i, ends) in on.iter().enumerate().take(self.ends.len()) {
             for (k, c) in ends.iter().enumerate() {
                 let Some(b) = c.and_then(|c| self.placed.clusters.get(c).copied().filter(|b| *b != [0.0; 4]).map(|b| (c, b))) else { continue };
-                let v = match boxes.iter().find(|x| x.0 == b.0) {
-                    Some(&(_, v)) => v,
-                    None => {
-                        let [x0, y0, x1, y1] = b.1;
-                        let (c, size) = ([(x0 + x1) / 2.0, (y0 + y1) / 2.0], self.screen([x1 - x0, y1 - y0]));
-                        let shape = NodeShape::Rect;
-                        let pts = outline(shape, self.screen(c), size);
-                        self.outlines.push(&pts, self.across);
-                        self.centers.push(c);
-                        self.sizes.push(size);
-                        self.shapes.push(shape);
-                        boxes.push((b.0, self.sizes.len() - 1));
-                        self.stops.push(b.0);
-                        self.sizes.len() - 1
-                    }
-                };
+                if cluster_node.is_empty() {
+                    cluster_node.resize(self.placed.clusters.len(), usize::MAX);
+                }
+                if cluster_node[b.0] == usize::MAX {
+                    let [x0, y0, x1, y1] = b.1;
+                    let (c, size) = ([(x0 + x1) / 2.0, (y0 + y1) / 2.0], self.screen([x1 - x0, y1 - y0]));
+                    let shape = NodeShape::Rect;
+                    let pts = outline(shape, self.screen(c), size);
+                    self.outlines.push(&pts, self.across);
+                    self.centers.push(c);
+                    self.sizes.push(size);
+                    self.shapes.push(shape);
+                    cluster_node[b.0] = self.sizes.len() - 1;
+                    self.stops.push(b.0);
+                }
+                let v = cluster_node[b.0];
                 if k == 0 {
                     self.ends[i].0 = v;
                 } else {
@@ -249,7 +275,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        if !boxes.is_empty() {
+        if !cluster_node.is_empty() {
             self.twins = compute_twins(&self.ends);
         }
         self
@@ -438,43 +464,121 @@ impl<'a> Ctx<'a> {
     /// Whether the cubic from `a` to `b` (with endpoint slopes `m0`, `m1`) stays clear of every
     /// node but `ends`, other labels, and foreign clusters.
     fn clear_segment(&self, edge: usize, a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, ends: (usize, usize)) -> bool {
+        const EMPTY_NODES: &[usize] = &[];
+        const EMPTY_RECTS: &[[f32; 4]] = &[];
         // Every point on a monotone Hermite / zero-slope cubic lies within the convex hull of its
         // control points, which is bounded by the segment's AABB.
         let q = [a[0].min(b[0]) - 1e-3, a[1].min(b[1]) - 1e-3, a[0].max(b[0]) + 1e-3, a[1].max(b[1]) + 1e-3];
-        let mut scratch = self.scratch.borrow_mut();
-        let QueryScratch { nodes, boxes, foreign } = &mut *scratch;
-        nodes.clear();
-        boxes.clear();
-        foreign.clear();
-        self.node_grid.query(q, |v| {
-            if v != ends.0 && v != ends.1 && overlaps(self.node_boxes[v], q) {
-                nodes.push(v);
-            }
-        });
-        if nodes.len() > 1 {
-            crate::sort::sort_usize(nodes);
-            nodes.dedup();
-        }
-        self.label_grid.query(q, |idx| {
-            let (j, r) = self.label_rects[idx];
-            if j != edge && overlaps(r, q) && !boxes.contains(&r) {
-                boxes.push(r);
-            }
-        });
-        let (from, to) = self.ends[edge];
-        self.cluster_grid.query(q, |idx| {
-            let (c, r) = self.cluster_rects[idx];
-            if overlaps(r, q) && !self.in_home(from, c) && !self.in_home(to, c) && !foreign.contains(&r) {
-                foreign.push(r);
-            }
-        });
-        if nodes.is_empty() && boxes.is_empty() && foreign.is_empty() {
+        let node_span = self.node_grid.query_span(q);
+        let label_span = self.label_grid.query_span(q);
+        let cluster_span = self.cluster_grid.query_span(q);
+        if node_span.entries == 0 && label_span.entries == 0 && cluster_span.entries == 0 {
             return true;
         }
+        let q_finite = q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite();
+        let stream = |span: QuerySpan| q_finite && span.cells > 4 && span.entries > STREAM_THRESHOLD;
+        let (stream_nodes, stream_labels, stream_clusters) = (stream(node_span), stream(label_span), stream(cluster_span));
+        let (need_nodes, need_labels, need_clusters) = (
+            !stream_nodes && node_span.entries > 0,
+            !stream_labels && label_span.entries > 0,
+            !stream_clusters && cluster_span.entries > 0,
+        );
+        let (from, to) = self.ends[edge];
+        let mut scratch_guard = if need_nodes || need_labels || need_clusters { Some(self.scratch.borrow_mut()) } else { None };
+        if let Some(scratch) = scratch_guard.as_deref_mut() {
+            let stamp = scratch.begin(
+                if need_labels { self.label_rects.len() } else { 0 },
+                if need_clusters { self.cluster_rects.len() } else { 0 },
+            );
+            let QueryScratch { nodes, boxes, foreign, label_seen, cluster_seen, .. } = scratch;
+            if need_nodes {
+                self.node_grid.query(q, |v| {
+                    if v != ends.0 && v != ends.1 && overlaps(self.node_boxes[v], q) {
+                        nodes.push(v);
+                    }
+                });
+                if nodes.len() > 1 {
+                    crate::sort::sort_usize(nodes);
+                    nodes.dedup();
+                }
+            }
+            // `boxes` and `foreign` are private scratch read only via `.is_empty()` and `.all(...)`
+            // below, so skipping repeat multi-cell hits by entry `idx` preserves the exact boolean
+            // result (including when distinct entries share identical coords) without an O(k^2) scan.
+            if need_labels {
+                self.label_grid.query(q, |idx| {
+                    if label_seen[idx] == stamp {
+                        return;
+                    }
+                    label_seen[idx] = stamp;
+                    let (j, r) = self.label_rects[idx];
+                    if j != edge && overlaps(r, q) {
+                        boxes.push(r);
+                    }
+                });
+            }
+            if need_clusters {
+                self.cluster_grid.query(q, |idx| {
+                    if cluster_seen[idx] == stamp {
+                        return;
+                    }
+                    cluster_seen[idx] = stamp;
+                    let (c, r) = self.cluster_rects[idx];
+                    if overlaps(r, q) && !self.in_home(from, c) && !self.in_home(to, c) {
+                        foreign.push(r);
+                    }
+                });
+            }
+        }
+        let (nodes, boxes, foreign) = match scratch_guard.as_deref() {
+            Some(s) => (s.nodes.as_slice(), s.boxes.as_slice(), s.foreign.as_slice()),
+            None => (EMPTY_NODES, EMPTY_RECTS, EMPTY_RECTS),
+        };
+        if !stream_nodes && !stream_labels && !stream_clusters && nodes.is_empty() && boxes.is_empty() && foreign.is_empty() {
+            return true;
+        }
+        let node_max = self.node_grid.max_abs();
+        let hits_rect = |p: [f32; 2], r: [f32; 4]| !(p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3]);
         samples_ok(a, b, m0, m1, |p| {
-            nodes.iter().all(|&v| self.clear_of(v, p, NODE_GAP))
-                && boxes.iter().all(|r| p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3])
-                && foreign.iter().all(|r| p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3])
+            let p_finite = p[0].is_finite() && p[1].is_finite();
+            let nodes_ok = if stream_nodes {
+                let pq = if p_finite {
+                    // Pad by a few ULPs of the active scale so `|p - c| <= s/2 + NODE_GAP`
+                    // rounding never straddles a cell boundary outside `node_boxes[v]`.
+                    let eps = node_max.max(p[0].abs()).max(p[1].abs()).max(1.0) * (8.0 * f32::EPSILON) + 1e-3;
+                    [p[0] - eps, p[1] - eps, p[0] + eps, p[1] + eps]
+                } else {
+                    q
+                };
+                !self.node_grid.query_any(pq, |v| {
+                    v != ends.0 && v != ends.1 && overlaps(self.node_boxes[v], q) && !self.clear_of(v, p, NODE_GAP)
+                })
+            } else {
+                nodes.iter().all(|&v| self.clear_of(v, p, NODE_GAP))
+            };
+            if !nodes_ok {
+                return false;
+            }
+            let pt = if p_finite { [p[0], p[1], p[0], p[1]] } else { q };
+            let labels_ok = if stream_labels {
+                !self.label_grid.query_any(pt, |idx| {
+                    let (j, r) = self.label_rects[idx];
+                    j != edge && hits_rect(p, r) && overlaps(r, q)
+                })
+            } else {
+                boxes.iter().all(|&r| !hits_rect(p, r))
+            };
+            if !labels_ok {
+                return false;
+            }
+            if stream_clusters {
+                !self.cluster_grid.query_any(pt, |idx| {
+                    let (c, r) = self.cluster_rects[idx];
+                    hits_rect(p, r) && overlaps(r, q) && !self.in_home(from, c) && !self.in_home(to, c)
+                })
+            } else {
+                foreign.iter().all(|&r| !hits_rect(p, r))
+            }
         })
     }
 
