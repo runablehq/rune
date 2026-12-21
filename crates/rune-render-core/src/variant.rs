@@ -168,7 +168,7 @@ pub fn rect_opaque_wgsl() -> &'static str {
 }
 
 /// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
 pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
 /// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
@@ -233,8 +233,8 @@ pub fn dual_wgsl() -> Option<String> {
 }
 
 /// Classic's bindings and the outline store's.
-pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 7] {
-    let [a, b, c, d, e, plain] = metallib::uber_bind_entries();
+pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 8] {
+    let [a, b, c, d, e, plain, spatial] = metallib::uber_bind_entries();
     let outlines = rune_gpu::BindingType::Texture {
         sample_type: rune_gpu::TextureSampleType::Uint,
         view_dimension: rune_gpu::TextureViewDimension::D2,
@@ -248,6 +248,7 @@ pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 7] {
         e,
         rune_gpu::BindGroupLayoutEntry { binding: 5, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
         plain,
+        spatial,
     ]
 }
 
@@ -789,7 +790,7 @@ fn compile(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dx
 
 /// Like [`compile`], without registering `uber_*` archives (for `FLAT_CORE_ARCHIVE` shaders
 /// such as `rect_fast.wgsl`).
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", not(any(feature = "uber-shaders", test))))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos", not(any(feature = "uber-shaders", test))))]
 pub(crate) fn compile_flat(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), super::shader_check::ShaderError> {
     super::shader_check::checked_sync(device, || {
         let shader = dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), wgsl);

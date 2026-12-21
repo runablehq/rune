@@ -4,12 +4,15 @@
 pub mod cache;
 #[doc(hidden)]
 pub mod descriptors;
+#[doc(hidden)]
+pub use descriptors::{should_use_warp_pinned_layer_composite, warp_pinned_layer_composite};
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{
-    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, SPATIAL_TABLE_BYTES, SpatialNode,
+    dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warm::WarmRenderer,
@@ -82,6 +85,21 @@ impl Renderer {
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
+        let spatial_raw = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("spatial nodes"),
+            size: SPATIAL_TABLE_BYTES as u64,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut range) = spatial_raw.slice(..).get_mapped_range_mut() {
+            let id_bytes = bytemuck::bytes_of(&SpatialNode::IDENTITY);
+            let stride = std::mem::size_of::<SpatialNode>();
+            for off in (0..SPATIAL_TABLE_BYTES).step_by(stride) {
+                range.slice(off..off + stride).copy_from_slice(id_bytes);
+            }
+        }
+        spatial_raw.unmap();
+        let spatial_buf = rune_staging::OwnedBuffer::from(spatial_raw);
         let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", rune_gpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
         let image_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("image linear"),
@@ -284,7 +302,7 @@ impl Renderer {
             allow_atlas_t2t_copy,
             ATLAS_PAGE0_START_ROWS,
         ));
-        let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
+        let bind_group = Self::bind_group(device, &bgl, &globals, &spatial_buf, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -326,6 +344,7 @@ impl Renderer {
             bind_group,
             bind_layout: bgl,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd: variant::Lcd::Unbuilt,

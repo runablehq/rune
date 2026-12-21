@@ -52,11 +52,12 @@ use crate::runtime::semantic::SemanticView;
         view.a11y_expand_static_text_runs(),
         modal_mask.is_some(),
     );
-    let (has_sticky, has_virtuals, has_exiting, nodes_gen) = (
+    let (has_sticky, has_virtuals, has_exiting, nodes_gen, presence_gen) = (
         view.has_sticky(),
         view.has_virtuals(),
         view.has_exiting(),
         view.nodes_gen(),
+        view.presence_gen(),
     );
 
     let can_use_prev = !full
@@ -67,8 +68,10 @@ use crate::runtime::semantic::SemanticView;
     let commits = view.commits();
     let live_text_gen = view.live_text_gen();
     let tree_changed = commits != cache.prev_commits || nodes_gen != cache.prev_nodes_gen;
+    let presence_changed = presence_gen != cache.prev_presence_gen;
     let same_topology = can_use_prev
         && !tree_changed
+        && !presence_changed
         && !has_exiting
         && !cache.prev_has_exiting
         && !cache.prev_has_non_contiguous
@@ -79,6 +82,7 @@ use crate::runtime::semantic::SemanticView;
             .first()
             .is_none_or(|r| (r.flags & F_HAD_TAIL_CHILD) == 0);
     let relations_dirty = tree_changed
+        || presence_changed
         || live_text_gen != cache.prev_live_text_gen
         || modal_active != cache.prev_modal_active
         || cache.prev_has_exiting;
@@ -95,7 +99,8 @@ use crate::runtime::semantic::SemanticView;
         box_clean: true,
         local_xy_clean: true,
     }];
-    let reused_spans: &[crate::runtime::memo_reuse::A11yReusedSpan] = if !can_use_prev {
+    let reused_spans: &[crate::runtime::memo_reuse::A11yReusedSpan] =
+        if !can_use_prev || (!tree_changed && presence_changed) {
         &[]
     } else if same_topology {
         &identity_span
@@ -126,7 +131,7 @@ use crate::runtime::semantic::SemanticView;
     let mut geom_hashed = 0usize;
     let mut i = 0usize;
     while i < n_nodes {
-        let n = &nodes[i];
+        let n = view.node(i);
         let parent = n.parent();
         if !same_topology {
             while let Some(&r) = cache.open.last()
@@ -146,7 +151,7 @@ use crate::runtime::semantic::SemanticView;
                         break;
                     }
                     cache.tail_anc[a] = true;
-                    cur = nodes[a].parent();
+                    cur = view.node(a).parent();
                 }
             }
             cache.open.push(i);
@@ -204,7 +209,7 @@ use crate::runtime::semantic::SemanticView;
             || subtree_gone
             || is_exiting
             || !in_scene
-            || crate::runtime::is_elided_inline_child(nodes, i);
+            || crate::runtime::is_elided_inline_child(nodes, view.geom(), i);
         let modal_gone = (anc_s1 & S1_MODAL_GONE) != 0
             || (!gone && modal_mask.is_some_and(|m| !m.visible(i)));
         let is_sticky_own = has_sticky && view.has_sticky_at(i);
@@ -216,7 +221,7 @@ use crate::runtime::semantic::SemanticView;
         let in_sticky = (anc_s1 & S1_IN_STICKY) != 0 || has_sticky_own;
         let anc_in_clip = (anc_s1 & S1_IN_CLIP) != 0;
         let anc_in_leaf = (anc_s1 & S1_IN_LEAF_CONTROL) != 0;
-        let has_children = nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i));
+        let has_children = crate::a11y::has_present_child(view, i);
         let p_role = if !gone && !modal_gone && has_children && !anc_in_leaf {
             let can_focus_here = (anc_s1
                 & (S1_ANC_FOCUS_DISABLED | S1_ANC_INVISIBLE | S1_ANC_EXITING))
@@ -224,8 +229,7 @@ use crate::runtime::semantic::SemanticView;
                 && !is_exiting
                 && !n.inert()
                 && n.vis.opacity > 0.0
-                && n.local.w > 0.0
-                && n.local.h > 0.0
+                && { let (w, h) = view.node_size(n); w > 0.0 && h > 0.0 }
                 && view.allowed(i)
                 && view.locally_focusable(n);
             node::role_without_text_s1(view, i, can_focus_here)
@@ -248,7 +252,7 @@ use crate::runtime::semantic::SemanticView;
             && p_role.is_some_and(scroll::is_transform_container_role);
         let entering_shift = parent.map_or([0.0, 0.0], |p| cache.child_shift[p]);
         let mut child_shift = if is_tf {
-            let d = view.drawn()[i];
+            let d = view.drawn_at(i);
             [-f64::from(d[0]), -f64::from(d[1])]
         } else {
             entering_shift
@@ -403,7 +407,7 @@ use crate::runtime::semantic::SemanticView;
                     i = s_root;
                 }
             }
-            if let Some(p) = nodes[i].parent() {
+            if let Some(p) = view.node(i).parent() {
                 if !skip_step3 && !cache.content_clean[i] {
                     cache.content_clean[p] = false;
                 }
@@ -437,7 +441,7 @@ use crate::runtime::semantic::SemanticView;
                 cache.content_clean[i] = false;
                 cache.walk_clean[i] = false;
             }
-            if let Some(p) = nodes[i].parent() {
+            if let Some(p) = view.node(i).parent() {
                 let up = (i - p) as u32;
                 let op = cache.old[p];
                 let same_pos = o != NONE
@@ -459,7 +463,7 @@ use crate::runtime::semantic::SemanticView;
         }
     } else {
         for i in (0..n_nodes).rev() {
-            if let Some(p) = nodes[i].parent() {
+            if let Some(p) = view.node(i).parent() {
                 let child_flags = cache.node_flags[i];
                 cache.node_flags[p] |= child_flags & F_SUB_MASK;
                 if (child_flags & (F_IS_TF | F_SUB_INNER_TF)) != 0 {
@@ -474,7 +478,7 @@ use crate::runtime::semantic::SemanticView;
     let mut stats = A11yWalkStats { geom_hashed, ..Default::default() };
     if !skip_step3 {
         cache.compute_content_prints(
-            nodes,
+            view,
             has_non_contiguous,
             #[cfg(any(test, feature = "test-helpers"))]
             &mut stats,
@@ -490,11 +494,27 @@ use crate::runtime::semantic::SemanticView;
     root_inh.walk = root_walk;
     root_inh.hash = root_inh.compute_hash(Role::Window, true, false);
 
-    cache.next.clear_for_walk(n_nodes, root_walk);
+    let cold_or_grown =
+        cache.prev.slots.is_empty() || n_nodes > cache.prev.nodes.len().saturating_mul(2);
+    let slot_cap = if cold_or_grown {
+        cache.prev.slots.len().max(n_nodes / 2 + 2)
+    } else {
+        cache.prev.slots.len()
+    }
+    .clamp(1, n_nodes.saturating_add(1));
+    let kid_cap = if cold_or_grown {
+        cache.prev.kids.len().max(n_nodes / 2 + 1)
+    } else {
+        cache.prev.kids.len()
+    }
+    .min(n_nodes);
+    cache.next.clear_for_walk(n_nodes, root_walk, slot_cap, kid_cap);
     cache.long_fields.clear();
     cache.kid_prints.clear();
+    cache.kid_prints.reserve(slot_cap);
     cache.kid_prints.push(0);
     cache.slot_is_new.clear();
+    cache.slot_is_new.reserve(slot_cap);
     cache.slot_is_new.push(true);
     cache.child_inh.resize(n_nodes, InhState::default());
     cache.spoken.clear();
@@ -510,7 +530,7 @@ use crate::runtime::semantic::SemanticView;
             cache.next.close_node(r);
             cache.open.pop();
         }
-        let n = &nodes[i];
+        let n = view.node(i);
         let entering = n.parent().map_or(root_inh, |p| cache.child_inh[p]);
         let o = cache.old[i];
 
@@ -536,7 +556,7 @@ use crate::runtime::semantic::SemanticView;
                 && (i..end).contains(&f)
                 && (cache.prev.nodes[o + (f - i)].flags & F_EMITTED) != 0
             {
-                let fn_node = &nodes[f];
+                let fn_node = view.node(f);
                 let id = element_id(fn_node.id);
                 focus = link_focus
                     .filter(|&k| fn_node.text().is_some_and(|t| k < t.cold.links.len()))
@@ -662,10 +682,15 @@ use crate::runtime::semantic::SemanticView;
     cache.prev_live_text_gen = live_text_gen;
     cache.prev_live_layout_gen = view.live_layout_gen();
     cache.prev_nodes_gen = nodes_gen;
+    cache.prev_presence_gen = presence_gen;
     let drawn_gen = view.drawn_gen();
     if cache.prev_drawn_gen != drawn_gen || cache.prev_drawn.len() != view.drawn().len() {
         cache.prev_drawn.clear();
-        cache.prev_drawn.extend_from_slice(view.drawn());
+        if view.has_spatial_nodes() {
+            cache.prev_drawn.extend((0..view.drawn().len()).map(|i| view.drawn_at(i)));
+        } else {
+            cache.prev_drawn.extend_from_slice(view.drawn());
+        }
         cache.prev_drawn_scale.clear();
         cache.prev_drawn_scale.extend_from_slice(view.drawn_scale());
         cache.prev_drawn_gen = drawn_gen;

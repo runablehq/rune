@@ -39,7 +39,7 @@ impl RuntimeCore {
         let style = crate::runtime::paint::state::highlight_caret_style(h);
         let w_pt = crate::runtime::paint::state::caret_width_px(Some(style), z, s) / s;
         let half_pt = crate::runtime::paint::state::caret_center_offset_px(Some(style), w_pt);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             #[cfg(any(test, feature = "test-helpers"))]
             super::links::note_span_box_query();
@@ -149,12 +149,12 @@ impl RuntimeCore {
                     ranges.push((h.start, h.end));
                 }
             }
-            for (_, r) in self.span_inline_boxes(n, n.target, 1.0, ranges) {
+            for (_, r) in self.span_inline_boxes(n, self.geom().target(nodes, i), 1.0, ranges) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
             }
             for h in carets {
-                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                if let Some(r) = self.highlight_caret_box(n, spec, self.geom().target(nodes, i), 1.0, h) {
                     first_node.get_or_insert(i);
                     union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
                 }
@@ -183,7 +183,7 @@ impl RuntimeCore {
             if !super::in_scope(&n.path, scope) {
                 return;
             }
-            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
@@ -212,7 +212,7 @@ impl RuntimeCore {
             let n = &nodes[i];
             if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
-            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
@@ -222,9 +222,7 @@ impl RuntimeCore {
         match self.key_index_for(nodes) {
             Some(index) => index.marked(key).into_iter().for_each(&mut visit),
             None => {
-                visit(root);
-                for i in (root + 1)..nodes.len() {
-                    if !in_subtree(&nodes[i].path) { break; }
+                for i in self.tree.walk_preorder(root) {
                     visit(i);
                 }
             }
@@ -259,10 +257,10 @@ impl RuntimeCore {
             {
                 return Some((i, rect, false));
             }
-            return Some((row, self.tree.nodes[row].target, true));
+            return Some((row, self.node_target(row), true));
         }
         if let Some(i) = self.live_named(scope, key) {
-            return Some((i, self.tree.nodes[i].target, true));
+            return Some((i, self.node_target(i), true));
         }
         if let Some((i, rect)) = self.highlight_target_in(&self.tree.nodes, scope, key)
             && !self.subtree_exiting(i)
@@ -287,14 +285,15 @@ impl RuntimeCore {
     /// Owning text node and first drawn line box `[x0, y0, x1, y1]` (in points) of the highlight
     /// keyed `key`.
     #[doc(hidden)] pub fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
-        (0..self.tree.nodes.len())
+        self.tree
+            .walk_present()
             .filter(|&i| {
                 !self.subtree_exiting(i)
                     && !self.subtree_unmounted(i)
                     && !self.tree.node_is_secure(i)
             })
             .find_map(|i| {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let highlights = &n.text()?.cold.highlights;
                 let mut layout = None;
                 for (k, h) in highlights.iter().enumerate() {
@@ -327,12 +326,12 @@ impl RuntimeCore {
         let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             if self.tree.node_is_secure(i) { continue; }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
             let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
-            let targets = self.highlight_boxes_in(&self.tree.nodes, i, n.target, 1.0);
+            let targets = self.highlight_boxes_in(&self.tree.nodes, i, self.node_target(i), 1.0);
             let unions = |bs: &[(usize, [f32; 4])]| {
                 let mut out = vec![None; spec.cold.highlights.len()];
                 for &(k, r) in bs {

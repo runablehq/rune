@@ -17,12 +17,9 @@ const OVERSCAN_BUDGET: Duration = Duration::from_millis(2);
 const MIN_EXTRA_OVERSCAN_ROWS: usize = 2;
 
 #[inline]
-fn row_range(rows: &[RowSpan], nodes: &[Node], y0: f32, y1: f32) -> (usize, usize) {
-    let start = rows.partition_point(|r| {
-        let n = &nodes[r.start as usize];
-        n.local.y + n.local.h < y0
-    });
-    let end = start + rows[start..].partition_point(|r| nodes[r.start as usize].local.y <= y1);
+fn row_range(rows: &[RowSpan], nodes: &[Node], geom: types::NodeGeom<'_>, y0: f32, y1: f32) -> (usize, usize) {
+    let start = rows.partition_point(|r| { let l = geom.local(nodes, r.start as usize); l.y + l.h < y0 });
+    let end = start + rows[start..].partition_point(|r| geom.local(nodes, r.start as usize).y <= y1);
     (start, end)
 }
 
@@ -127,29 +124,22 @@ fn collect_list_rows(nodes: &[Node], present_len: usize, list_idx: usize) -> (us
 fn place_row_descendants(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     row_start: usize,
     row_end: usize,
 ) {
     for i in (row_start + 1)..row_end {
         let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
+        let rtl_parent = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-        {
-            l.x = nodes[p].local.w - l.x - l.w;
+            .is_some_and(|p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing);
+        if rtl_parent && let Some(p) = nodes[i].parent() {
+            l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
-        }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-        let (px, py) = nodes[i]
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        let x = px + l.x;
-        let y = py + l.y;
-        nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
+        types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
+        let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| origins[p]);
+        origins[i] = [px + l.x, py + l.y];
         nodes[i].set_deferred_offscreen(false);
     }
 }
@@ -231,21 +221,32 @@ impl RuntimeCore {
                 row_end,
             );
         }
+        let had_deferred = self.tree.nodes[row_start..row_end]
+            .iter()
+            .any(Node::deferred_offscreen);
         place_row_descendants(
             &self.commit.layout,
             &mut self.tree.nodes[..present_len],
-            &mut self.tree.tables,
+            &mut self.tree.local_overrides,
+            &mut self.tree.root_origins[..present_len],
             row_start,
             row_end,
         );
-        let row_target0 = self.tree.nodes[row_start].target;
-        let [rx, ry] = if row_start < self.paint.drawn.len()
+        if had_deferred {
+            self.commit.eager_scroll_cull.release_gen =
+                self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+        }
+        self.commit.eager_scroll_cull.bump_mutation_gen();
+        let row_target0 = self.node_target(row_start);
+        let drawn_len = self.paint.drawn.len();
+        let (rx, ry, row_sid) = if row_start < drawn_len
             && (self.paint.drawn[row_start][2] > 0.0 || self.paint.drawn[row_start][3] > 0.0)
         {
-            [
+            (
                 self.paint.drawn[row_start][0],
                 self.paint.drawn[row_start][1],
-            ]
+                self.paint.spatial.cur_sid_of(row_start),
+            )
         } else {
             let [dx, dy] = scrolled_delta_f64(
                 &self.tree.nodes[..present_len],
@@ -253,14 +254,16 @@ impl RuntimeCore {
                 &self.commit.virtuals,
                 row_start,
             );
-            [
+            (
                 (f64::from(row_target0[0]) + dx) as f32,
                 (f64::from(row_target0[1]) + dy) as f32,
-            ]
+                0,
+            )
         };
-        let row_local = self.tree.nodes[row_start].local;
-        if row_start < self.paint.drawn.len() {
+        let row_local = self.node_local(row_start);
+        if row_start < drawn_len {
             self.paint.drawn[row_start] = [rx, ry, row_local.w, row_local.h];
+            self.paint.spatial.record_node_sid(row_start, drawn_len, row_sid);
         }
         if self.scene.contains(row_id) {
             self.scene.land_frame(row_id, row_local);
@@ -270,9 +273,10 @@ impl RuntimeCore {
             let has_inline = {
                 let n = &mut self.tree.nodes[j];
                 if let Some(has_inline) = n.text_spec().map(text_layout::needs_inline_placement) {
-                    let ins = self.tree.tables.node_inset(n);
-                    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-                    relayout::lay_out_text(&mut self.text, n, &self.tree.tables, w, scale);
+                    let g = types::NodeGeom::curr(&self.commit.layout, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, &self.tree.root_origins);
+                    let ins = g.inset(n);
+                    let w = (g.w(n) - ins[0] - ins[2]).max(0.0);
+                    relayout::lay_out_text(&mut self.text, n, &self.tree.tables, g, w, scale);
                     has_inline
                 } else {
                     false
@@ -283,25 +287,29 @@ impl RuntimeCore {
                     &mut self.commit.layout,
                     &mut self.text,
                     &mut self.tree.nodes[..present_len],
-                    &mut self.tree.tables,
+                    &self.tree.tables,
+                    &mut self.tree.local_overrides,
+                    &mut self.tree.root_origins[..present_len],
                     j,
                     scale,
                 );
             }
+            let local = self.node_local(j);
+            let target = self.node_target(j);
             let n = &mut self.tree.nodes[j];
             n.epoch = crate::runtime::paint::state::next_epoch();
             let nid = n.id;
-            let local = n.local;
-            let target = n.target;
-            if j < self.paint.drawn.len() {
+            if j < drawn_len {
                 let dx = target[0] - row_target0[0];
                 let dy = target[1] - row_target0[1];
                 self.paint.drawn[j] = [rx + dx, ry + dy, local.w, local.h];
+                self.paint.spatial.record_node_sid(j, drawn_len, row_sid);
             }
             if self.scene.contains(nid) {
                 self.scene.land_frame(nid, local);
             }
         }
+        self.commit.layout.clear_box_written();
         self.paint.record_moved(self.tree.nodes[row_start..row_end].iter().map(|n| n.id));
     }
 
@@ -363,6 +371,10 @@ impl RuntimeCore {
         if !has_live_desc {
             return false;
         }
+        // Bump even on textless rows because setting `DEFERRED_OFFSCREEN` changes `flags.epoch_bits()`.
+        self.commit.eager_scroll_cull.release_gen =
+            self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+        self.commit.eager_scroll_cull.bump_mutation_gen();
         for n in &self.tree.nodes[row_start..row_end] {
             self.commit.layout.clear_slot_cache(n.taffy);
         }
@@ -512,6 +524,7 @@ impl RuntimeCore {
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;
         let mut any_released = false;
+        let mut any_meta_changed = false;
         let epoch_before = self.text.text_epoch();
         let can_park_epoch = self.commit.text_epoch == epoch_before;
 
@@ -522,7 +535,7 @@ impl RuntimeCore {
                 .get(&entry.vp_id)
                 .filter(|&&i| i < present_len)
             else {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             };
             let Some(&list_idx) = self
@@ -531,12 +544,12 @@ impl RuntimeCore {
                 .get(&entry.list_id)
                 .filter(|&&i| i < present_len)
             else {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             };
-            let cur_vp_h = self.tree.nodes[vp_idx].local.h;
+            let cur_vp_h = self.tree.geom(&self.commit.layout).h(&self.tree.nodes[vp_idx]);
             if !cur_vp_h.is_finite() || cur_vp_h <= 0.0 {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             }
             let cur_scroll_y = self
@@ -575,6 +588,7 @@ impl RuntimeCore {
             let (ret_start, ret_end) = row_range(
                 &rows,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 (raw_y0 - ret_pad).max(0.0),
                 (raw_y1 + ret_pad).max(0.0),
             );
@@ -582,9 +596,11 @@ impl RuntimeCore {
                 let band_start = (entry.active_start as usize).min(row_count);
                 let band_end = (entry.active_end as usize).min(row_count).max(band_start);
                 let park = can_park_epoch && self.text.text_epoch() == epoch_before;
+                let prev_rev_len = entry.revealed_rows.len();
                 any_released |= self.prune_revealed_rows(
                     entry, &rows, band_start, band_end, ret_start, ret_end, park,
                 );
+                any_meta_changed |= entry.revealed_rows.len() != prev_rev_len;
                 continue;
             }
 
@@ -598,18 +614,19 @@ impl RuntimeCore {
             let (mand_start, mand_end) = row_range(
                 &rows,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 (raw_y0 - mand_pad).max(0.0),
                 (raw_y1 + mand_pad).max(0.0),
             );
             let (mat_start, mat_end) =
-                row_range(&rows, &self.tree.nodes, mat_y0_target, mat_y1_target);
+                row_range(&rows, &self.tree.nodes, self.tree.geom(&self.commit.layout), mat_y0_target, mat_y1_target);
 
             // Clamp the previous active band to `entry.mat_y0..entry.mat_y1` so any overscan rows
             // previously trimmed at idle rest outside the contiguous band are never treated as live.
             let old_start = (entry.active_start as usize).min(row_count);
             let old_end = (entry.active_end as usize).min(row_count).max(old_start);
             let (prev_mat_start, prev_mat_end) =
-                row_range(&rows, &self.tree.nodes, entry.mat_y0, entry.mat_y1);
+                row_range(&rows, &self.tree.nodes, self.tree.geom(&self.commit.layout), entry.mat_y0, entry.mat_y1);
             let valid_start = old_start.max(prev_mat_start);
             let valid_end = old_end.min(prev_mat_end).max(valid_start);
 
@@ -660,10 +677,11 @@ impl RuntimeCore {
                     (true, false) => true,
                     (false, true) => false,
                     (true, true) => {
-                        let top_node = &self.tree.nodes[rows[band_start - 1].start as usize];
-                        let bot_node = &self.tree.nodes[rows[band_end].start as usize];
-                        let top_dist = (vis_y0 - (top_node.local.y + top_node.local.h)).max(0.0);
-                        let bot_dist = (bot_node.local.y - vis_y1).max(0.0);
+                        let g = self.tree.geom(&self.commit.layout);
+                        let tl = g.local(&self.tree.nodes, rows[band_start - 1].start as usize);
+                        let bl = g.local(&self.tree.nodes, rows[band_end].start as usize);
+                        let top_dist = (vis_y0 - (tl.y + tl.h)).max(0.0);
+                        let bot_dist = (bl.y - vis_y1).max(0.0);
                         top_dist <= bot_dist
                     }
                     (false, false) => break,
@@ -689,13 +707,13 @@ impl RuntimeCore {
                 let y0 = if band_start == 0 {
                     0.0
                 } else {
-                    self.tree.nodes[rows[band_start].start as usize].local.y
+                    self.tree.geom(&self.commit.layout).local(&self.tree.nodes, rows[band_start].start as usize).y
                 };
                 let y1 = if band_end >= row_count {
                     entry.content_h
                 } else {
-                    let last = &self.tree.nodes[rows[band_end - 1].start as usize];
-                    last.local.y + last.local.h
+                    let ll = self.tree.geom(&self.commit.layout).local(&self.tree.nodes, rows[band_end - 1].start as usize);
+                    ll.y + ll.h
                 };
                 (y0, y1)
             } else {
@@ -704,24 +722,39 @@ impl RuntimeCore {
 
             if !entry.revealed_rows.is_empty() {
                 let park_revealed = can_park_epoch && self.text.text_epoch() == epoch_before;
+                let prev_rev_len = entry.revealed_rows.len();
                 any_released |= self.prune_revealed_rows(
                     entry, &rows, band_start, band_end, ret_start, ret_end, park_revealed,
                 );
+                any_meta_changed |= entry.revealed_rows.len() != prev_rev_len;
             }
 
+            let next_has_deferred =
+                has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
+            let next_incomplete =
+                next_has_deferred && (band_start > mat_start || band_end < mat_end);
+            any_meta_changed |= entry.viewport_h.to_bits() != cur_vp_h.to_bits()
+                || entry.scroll_y.to_bits() != cur_scroll_y.to_bits()
+                || entry.mat_y0.to_bits() != new_y0.to_bits()
+                || entry.mat_y1.to_bits() != new_y1.to_bits()
+                || entry.active_start != band_start as u32
+                || entry.active_end != band_end as u32
+                || entry.has_deferred != next_has_deferred
+                || entry.overscan_incomplete != next_incomplete;
             entry.viewport_h = cur_vp_h;
             entry.scroll_y = cur_scroll_y;
             entry.mat_y0 = new_y0;
             entry.mat_y1 = new_y1;
             entry.active_start = band_start as u32;
             entry.active_end = band_end as u32;
-            entry.has_deferred =
-                has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
-            entry.overscan_incomplete =
-                entry.has_deferred && (band_start > mat_start || band_end < mat_end);
+            entry.has_deferred = next_has_deferred;
+            entry.overscan_incomplete = next_incomplete;
         }
 
         self.commit.eager_scroll_cull.viewports = entries;
+        if any_meta_changed {
+            self.commit.eager_scroll_cull.bump_mutation_gen();
+        }
         if any_materialized || any_released {
             if any_materialized {
                 self.scene.present();
@@ -745,6 +778,7 @@ impl RuntimeCore {
         }
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
+        self.commit.eager_scroll_cull.bump_mutation_gen();
         let mut any_materialized = false;
         let epoch_before = self.text.text_epoch();
 

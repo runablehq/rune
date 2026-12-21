@@ -1,9 +1,11 @@
 use super::super::classify::{COMPACT_MAX_STYLES, GlyphStyleKey, classify_glyph_instance};
+use std::ops::Range;
+
+use super::released_spatial::ReleasedSpatial;
 use super::{
-    CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, KIND_GLYPH_BITS, KIND_LAYER_BITS,
-    EFFECTIVE_MIN_RUN, KIND_LAYER_END_BITS, StyleBlockTable,
+    CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, EFFECTIVE_MIN_RUN, StyleBlockTable,
 };
-use crate::Instance;
+use crate::{Instance, Kind};
 
 /// Maximum nested pure in-place `Kind::Layer` scopes admitted into `24 B` compact glyph packing.
 pub(super) const MAX_INLINE_LAYER_DEPTH: usize = 32;
@@ -40,7 +42,8 @@ impl InlineScopeSnap {
 /// so glyphs inside it can safely use the `24 B` compact glyph pipeline.
 #[inline]
 pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
-    inst.params[3] == 0.0
+    inst.spatial_id() == 0
+        && inst.params[3] == 0.0
         && inst.fill[3].clamp(0.0, 1.0) == 1.0
         && inst.layer_blend() == crate::Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
@@ -95,6 +98,8 @@ pub struct CompactGlyphPlan {
     /// Sync basis recorded by `prepare_compact_glyphs` so unchanged gray-only or short-LCD
     /// frames do not repack on every frame while `lcd_pipeline` stays `Unbuilt`.
     sync_basis: CompactSyncBasis,
+    /// Run spatial slots kept across [`Self::release_cpu_payload`]; `Resident` otherwise.
+    released_spatial: ReleasedSpatial,
     /// Lowered `Kind::Shadow` vertex buffer retained across frames under `Uber::FlatCore`.
     #[cfg(not(any(feature = "uber-shaders", test)))]
     pub(crate) flat_shadows: Option<crate::draw::flat_shadows::FlatShadows>,
@@ -113,6 +118,7 @@ impl CompactGlyphPlan {
         self.packed_allow_lcd = false;
         self.has_lcd_runs = false;
         self.sync_basis = CompactSyncBasis::Unset;
+        self.released_spatial = ReleasedSpatial::Resident;
     }
 
     #[inline]
@@ -130,12 +136,35 @@ impl CompactGlyphPlan {
     }
 
     /// Releases the CPU vertex, style, and candidate-key scratch arrays while keeping `runs` and
-    /// `style_blocks` intact for GPU drawing and residency accounting. Subsequent incremental
-    /// [`Self::pack_from_with_lcd`] calls fall back cleanly to [`Self::pack_with_lcd`].
+    /// `style_blocks` intact for GPU drawing and residency accounting, and each run's spatial slot
+    /// (`2 B` per run, `0 B` when no glyph is spatially tagged) for [`Self::spatial_slots_all`].
+    /// Subsequent incremental [`Self::pack_from_with_lcd`] calls fall back cleanly to
+    /// [`Self::pack_with_lcd`].
     pub fn release_cpu_payload(&mut self) {
+        if !self.glyphs.is_empty() {
+            self.released_spatial = ReleasedSpatial::capture(&self.runs, &self.glyphs);
+        }
         self.glyphs = Vec::new();
         self.styles = Vec::new();
         self.cand_keys = Vec::new();
+    }
+
+    /// Whether every compact glyph in `compact` sits in a spatial slot `allows` accepts: checked
+    /// per glyph while the CPU payload is resident and per run after
+    /// [`Self::release_cpu_payload`]. Fails closed for a range neither covers and for a released
+    /// run spanning several slots.
+    pub(crate) fn spatial_slots_all(
+        &self,
+        compact: Range<u32>,
+        mut allows: impl FnMut(u16) -> bool,
+    ) -> bool {
+        if let Some(glyphs) = self.glyphs.get(compact.start as usize..compact.end as usize) {
+            return glyphs.iter().all(|g| allows((g.style_index >> 8) as u16));
+        }
+        self.glyphs.is_empty()
+            && compact.start < compact.end
+            && compact.end as usize <= self.uploaded_glyph_count()
+            && self.released_spatial.all(&self.runs, compact, allows)
     }
 
     #[inline]
@@ -376,7 +405,8 @@ impl CompactGlyphPlan {
             let (mut run_unfaded, mut run_ok) = (true, true);
             for rel in 0..rlen {
                 let (inst, g) = (&instances[ws + rel], self.glyphs[cs + rel]);
-                if inst.params[1].to_bits() != KIND_GLYPH_BITS
+                if inst.kind() != Some(Kind::Glyph)
+                    || inst.spatial_id() != (g.style_index >> 8) as u16
                     || inst.rect.map(f32::to_bits) != g.rect.map(f32::to_bits)
                 {
                     run_ok = false;
@@ -395,7 +425,7 @@ impl CompactGlyphPlan {
                     run_ok = false;
                     break;
                 }
-                let s = g.style_index as usize;
+                let s = (g.style_index & 0xFF) as usize;
                 if let Some(found) = active_tbl.find(key) {
                     if found as usize != s {
                         run_ok = false;
@@ -425,7 +455,7 @@ impl CompactGlyphPlan {
             running_glyphs = cs + rlen;
             prev_run = Some(r);
             last_safe = instances.get(we).is_none_or(|next| {
-                next.params[1].to_bits() != KIND_GLYPH_BITS
+                next.kind() != Some(Kind::Glyph)
                     || classify_glyph_instance(next, Some(r.page))
                         .eligible_style(allow_lcd)
                         .is_none_or(|(_, lcd)| lcd != r.is_lcd)
@@ -457,8 +487,8 @@ impl CompactGlyphPlan {
 
         for (rel, inst) in instances[start_idx..].iter().enumerate() {
             let idx = start_idx + rel;
-            let bits = inst.params[1].to_bits();
-            if bits == KIND_LAYER_BITS {
+            let kind = inst.kind();
+            if kind == Some(Kind::Layer) {
                 if !cand_keys.is_empty() {
                     self.flush_candidate(
                         instances,
@@ -507,7 +537,7 @@ impl CompactGlyphPlan {
                 }
                 continue;
             }
-            if bits == KIND_LAYER_END_BITS {
+            if kind == Some(Kind::LayerEnd) {
                 if !cand_keys.is_empty() {
                     self.flush_candidate(
                         instances,
@@ -532,7 +562,7 @@ impl CompactGlyphPlan {
             if non_inline_depth > 0 {
                 continue;
             }
-            if bits == KIND_GLYPH_BITS
+            if kind == Some(Kind::Glyph)
                 && let Some((key, is_lcd)) =
                     classify_glyph_instance(inst, None).eligible_style(allow_lcd)
             {
@@ -638,7 +668,7 @@ impl CompactGlyphPlan {
                 self.glyphs.push(CompactGlyphInstance {
                     rect: inst.rect,
                     uv_origin: [inst.uv[0] as u16, inst.uv[1] as u16],
-                    style_index: style_idx,
+                    style_index: style_idx | (u32::from(inst.spatial_id()) << 8),
                 });
                 packed += 1;
             }
@@ -704,6 +734,7 @@ impl CompactGlyphPlan {
             + self.glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
             + self.styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
             + self.cand_keys.capacity() * std::mem::size_of::<GlyphStyleKey>()
+            + self.released_spatial.heap_bytes()
     }
 
     pub fn shrink_oversized(&mut self) {

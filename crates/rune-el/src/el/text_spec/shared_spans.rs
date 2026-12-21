@@ -169,7 +169,7 @@ impl SharedSpans {
 
     /// Returns the glyph [`Color`](crate::Color) covering the full UTF-8 byte range `start..end`,
     /// if any, for both full [`Span`]s and compact [`ColorSpan`]s.
-    #[inline] #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
+    #[inline] #[cfg_attr(not(any(feature = "static-html-snapshot", test)), allow(dead_code))]
     #[doc(hidden)] pub fn color_in_range(&self, start: usize, end: usize) -> Option<crate::Color> {
         let a = u32::try_from(start).ok()?;
         let b = u32::try_from(end).ok()?;
@@ -737,6 +737,7 @@ impl crate::El {
             inp.decorations = SharedSpans::from_certified(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            super::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() && (spans.is_sorted_disjoint() || spans_already_flat(&spans))
             {
                 t.spans = SharedSpans::from_certified(spans);
@@ -757,6 +758,7 @@ impl crate::El {
             inp.decorations = SharedSpans::from_color_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            super::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() {
                 t.spans = SharedSpans::from_color_shared(spans);
             } else {

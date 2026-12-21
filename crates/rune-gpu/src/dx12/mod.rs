@@ -3,7 +3,7 @@
 //! Concrete `Dx12*` handles expose Rune's GPU API directly over D3D12/DXGI with:
 //! - System32-only DLL loading (`d3d12.dll`, `dxgi.dll`, lazy `dcomp.dll`, lazy `d3dcompiler_47.dll`)
 //! - Zero-device DXGI adapter enumeration (no sleeping dGPU / WARP wake during enumeration)
-//! - Persistently mapped committed `UPLOAD` / `READBACK` buffers and 4 MiB upload slabs
+//! - Persistently mapped committed `UPLOAD` / `READBACK` buffers and 2 MiB upload slabs
 //! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps
 //! - Exact D3D12 Root Signature ABI matching Rune's precompiled `.dxbc` shaders
 //! - Explicit state machines for swapchain, DirectComposition, command encoding, allocator
@@ -43,7 +43,8 @@ pub use device::{
 pub use pipeline::{
     BindGroupRootInfo, Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupEntry,
     Dx12BindGroupLayout, Dx12BindingResource, Dx12BufferBinding, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor,
+    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12PipelineLayoutDescriptor, PipelineCacheIdentity,
     Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState, Dx12FragmentState,
 };
 pub use readback::{
@@ -87,6 +88,9 @@ pub enum Dx12Error {
     OutOfMemory(String),
     /// Invalid descriptor, size, or usage parameter.
     InvalidArgument(String),
+    /// Adapter reports a D3D12 Resource Binding Tier below Tier 2 (or failed capability query);
+    /// Rune's DX12 root signatures require Tier 2 or higher.
+    UnsupportedResourceBindingTier { adapter: String, tier: i32 },
     /// Underlying Win32 / D3D12 / DXGI HRESULT failure.
     HResult { context: &'static str, message: String },
 }
@@ -129,6 +133,10 @@ impl fmt::Display for Dx12Error {
             Self::DeviceLost(s) => write!(f, "DX12 device lost: {s}"),
             Self::OutOfMemory(s) => write!(f, "DX12 out of memory: {s}"),
             Self::InvalidArgument(s) => write!(f, "DX12 invalid argument: {s}"),
+            Self::UnsupportedResourceBindingTier { adapter, tier } => write!(
+                f,
+                "DX12 adapter {adapter:?} reports Resource Binding Tier {tier}; Tier 2 or higher is required"
+            ),
             Self::HResult { context, message } => write!(f, "DX12 {context}: {message}"),
         }
     }

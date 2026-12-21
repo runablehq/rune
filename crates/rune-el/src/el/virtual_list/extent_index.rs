@@ -123,6 +123,13 @@ impl RowExtentIndex {
         self.mutation_gen = prev.wrapping_add(1);
     }
 
+    /// Restores [`Self::extents_gen`] after a delta rollback reverts every extent mutation back to
+    /// its pre-pass state, keeping retained paint generation checks valid.
+    #[inline]
+    pub(crate) fn set_mutation_gen(&mut self, mutation_gen: u64) {
+        self.mutation_gen = mutation_gen;
+    }
+
     /// Whether any row in the index belongs to an older generation than [`Self::generation`] (`O(1)`).
     #[inline]
     #[doc(hidden)] pub fn has_stale(&self) -> bool {
@@ -221,7 +228,6 @@ impl RowExtentIndex {
     }
 
     /// Fallback extent applied to every default (unmeasured) row, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn default_extent(&self) -> f64 { self.default_extent }
 
@@ -240,7 +246,6 @@ impl RowExtentIndex {
     }
 
     /// Inter-row gap between adjacent rows, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn gap(&self) -> f64 { self.gap }
 
@@ -485,6 +490,14 @@ impl RowExtentIndex {
         self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], self.generation);
     }
 
+    /// Prepends `count` default-height rows tagged as stale (`generation - 1`) while lazy
+    /// reconciliation is pending so the newly prepended rows are reconciled before use.
+    #[doc(hidden)] pub fn prepend_stale(&mut self, count: usize) {
+        if count == 0 { return; }
+        let stale_gen = self.generation.saturating_sub(1);
+        self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], stale_gen);
+    }
+
     fn splice_coalesced_with_gen(&mut self, range: Range<usize>, new_runs: &[Run], target_gen: u32) {
         let len = self.len();
         assert!(
@@ -682,6 +695,17 @@ impl ExtentBuilder {
         }
         push_coalesced(&mut self.runs, Run::from_opt(1, extent));
         self.len = checked_count_add(self.len, 1);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_default_run(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if !self.runs.is_empty() {
+            push_coalesced(&mut self.runs, Run::default_run(count));
+        }
+        self.len = checked_count_add(self.len, count);
     }
 
     #[inline]

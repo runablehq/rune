@@ -31,15 +31,15 @@ use crate::{
 };
 
 /// Minimum uniform buffers per shader stage required by `glyph_compact*.wgsl`
-/// (`g`, `projection`, and `style_block`).
-const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 3;
+/// (`g`, `projection`, `spatial`, and `style_block`).
+const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 4;
 
 const _: () = {
     assert!(COMPACT_STYLE_BLOCK_BYTES >= COMPACT_STYLE_ENTRY_BYTES);
 };
 
 /// Whether `device`'s hardware/WebGL limits support the `24 B` compact gray-glyph pipeline
-/// (2 bind groups, 3 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
+/// (2 bind groups, 4 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
 #[inline]
 pub fn supports_compact_glyphs(device: &rune_gpu::Device) -> bool {
     if rune_gpu::present_policy::dx12_disables_compact_glyphs(&device.adapter_info()) {
@@ -753,7 +753,7 @@ impl CompactGlyphGpu {
                 next_extra_unfaded.push((fmt, u));
             }
         }
-        let next_lcd_gray = if !self.wide_skipped.is_empty() && self.plan.has_lcd_runs() {
+        let next_lcd_gray = if self.has_skipped_wide() && self.has_active_lcd() {
             let include_primary = !matches!(lcd_pipeline, CompactLcdPipeline::Built(_));
             let Some(grays) =
                 Self::try_collect_cached_lcd_gray(device, uber_key, primary, extra, include_primary)
@@ -774,7 +774,7 @@ impl CompactGlyphGpu {
         self.extra_unfaded_pipelines = next_extra_unfaded;
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
-        self.lcd_gray_pipelines = next_lcd_gray;
+        self.lcd_gray_pipelines = next_lcd_gray; self.failed_formats.clear_all();
         true
     }
 }

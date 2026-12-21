@@ -24,6 +24,7 @@ use super::super::pipeline::{
 use super::super::query::{VulkanExternalTexture, VulkanQuerySet};
 use super::super::readback::{MappedLease, MappedLeaseMut, VulkanBuffer};
 use super::command::{BindingResource, BufferBinding};
+use super::shader::ShaderModuleInner;
 
 pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
     match err {
@@ -435,6 +436,12 @@ pub struct TextureView {
 impl TextureView {
     #[inline]
     #[must_use]
+    pub(super) fn from_raw(raw: VulkanTextureView, texture: Texture) -> Self {
+        Self { raw: Some(raw), texture }
+    }
+
+    #[inline]
+    #[must_use]
     pub fn texture(&self) -> &Texture {
         &self.texture
     }
@@ -488,18 +495,13 @@ impl fmt::Debug for PipelineLayout {
 
 #[derive(Clone)]
 pub struct ShaderModule {
-    pub(crate) raw: Option<Arc<VulkanShaderModule>>,
-    pub(crate) wgsl_source: Option<Arc<str>>,
+    pub(crate) inner: Option<Arc<ShaderModuleInner>>,
 }
 impl PartialEq for ShaderModule {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.raw, &other.raw) {
+        match (&self.inner, &other.inner) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => match (&self.wgsl_source, &other.wgsl_source) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            },
+            (None, None) => true,
             _ => false,
         }
     }
@@ -507,10 +509,26 @@ impl PartialEq for ShaderModule {
 impl Eq for ShaderModule {}
 impl fmt::Debug for ShaderModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanExportShaderModule").field("valid", &self.raw.is_some()).finish()
+        f.debug_struct("VulkanExportShaderModule").field("valid", &self.is_valid()).finish()
     }
 }
 impl ShaderModule {
+    #[inline]
+    pub(crate) const fn invalid() -> Self {
+        Self { inner: None }
+    }
+    #[inline]
+    pub(crate) fn from_inner(inner: ShaderModuleInner) -> Self {
+        Self { inner: Some(Arc::new(inner)) }
+    }
+    #[inline]
+    pub(crate) fn from_raw_spv(module: VulkanShaderModule) -> Self {
+        Self::from_inner(ShaderModuleInner::RawSpv(Arc::new(module)))
+    }
+    #[inline]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.inner.as_deref().is_some_and(ShaderModuleInner::is_valid)
+    }
     pub fn get_compilation_info(&self) -> core::future::Ready<CompilationInfo> {
         core::future::ready(CompilationInfo { messages: Vec::new() })
     }

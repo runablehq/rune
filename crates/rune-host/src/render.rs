@@ -166,7 +166,7 @@ pub use rune_render_core::builtin_wgsl_hash;
     CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
     scroll_blit_fits,
 };
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 #[doc(hidden)] pub use rune_render_core::flush_pipeline_cache_async;
 #[cfg(feature = "native-surface")]
 #[doc(hidden)] pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
@@ -235,7 +235,7 @@ pub use layers::scroll_fade_blur::{
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render_core::uber_shader_identity;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::vulkan_shader_fingerprint;
 #[cfg(target_arch = "wasm32")]
@@ -261,7 +261,7 @@ pub use rune_render_core::{
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
-    ShaderError, UploadPrefixProof, affine_bounds, effect_mark,
+    DrawChunkRef, ShaderError, UploadPrefixProof, affine_bounds, effect_mark,
     f16_bits_to_f32,
     homography_bounds_f64, homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3,
     mul_homography_3x3, note_pipeline_compiled, pack_u64_f32, perspective_approx_affine,

@@ -1,6 +1,6 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{cell::{Cell, RefCell}, future::Future, pin::Pin, rc::Rc};
 use rune_window::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
@@ -105,7 +105,18 @@ impl Loss {
 /// `requestAdapter` or `requestDevice` then fails, blocking any WebGL2 fallback on the same
 /// canvas. wgpu's WebGPU backend does not need a surface to request an adapter or device, so
 /// the canvas surface is created only after both succeed.
-pub(super) async fn try_webgpu(
+#[inline(never)]
+pub(super) fn try_webgpu<'a>(
+    canvas: &'a web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(try_webgpu_inner(canvas, features, reject_software, target))
+}
+
+#[inline(never)]
+async fn try_webgpu_inner(
     canvas: &web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     reject_software: bool,
@@ -117,7 +128,12 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let optional_features = features
+        | rune_gpu::Features::DUAL_SOURCE_BLENDING
+        | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+        | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC;
+    let (required_features, experimental_features) =
+        crate::gpu::experimental::resolve(adapter.features(), optional_features);
     let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
@@ -174,7 +190,21 @@ pub(super) async fn try_webgl2(
     Err("WebGL2 backend was retired; WebGPU is required".into())
 }
 
-pub(super) async fn gpu(
+/// Acquires a browser GPU backend in priority order behind a `wasm32`-only `!Send`
+/// `Pin<Box<dyn Future>>` so callers share one state machine.
+#[inline(never)]
+pub(super) fn gpu<'a>(
+    canvas: web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    quitting: &'a std::sync::atomic::AtomicBool,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(gpu_inner(canvas, features, quitting, reject_software, target))
+}
+
+#[inline(never)]
+async fn gpu_inner(
     canvas: web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
@@ -429,7 +459,7 @@ pub(super) fn prepare_gpu_frame(
     let is_loop = looped.is_some();
     let proof = rt.upload_prefix_proof(is_loop);
     rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
-    side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, looped.as_deref(), proof, &rt.instances);
     let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);

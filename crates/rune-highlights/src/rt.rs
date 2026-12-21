@@ -122,10 +122,10 @@ pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> bool {
     disable_embedded_aliases_in_table(table)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 pub use native_rt::{V128, bitmask, lanes, map2};
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 mod native_rt {
     use super::{PAGE, trap};
 
@@ -392,7 +392,7 @@ mod native_rt {
         }
 
         pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
-            if lang.0 == 0 || lang.is_disabled() || (lang.0 as usize) >= crate::langs::NAMES.len() {
+            if lang.0 == 0 || lang.is_disabled() || (lang.0 as usize) >= crate::langs::NAME_COUNT {
                 trap();
             }
             let input = self.input_ptr() as u32 as usize;

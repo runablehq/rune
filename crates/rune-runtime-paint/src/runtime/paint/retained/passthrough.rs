@@ -6,39 +6,19 @@
 use crate::runtime::paint::paint_ext::*;
 
 use rune_motion::{Vec2, prop};
-use rune_paint::Kind;
 
-use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
+use super::keep::CloseIneligibleMemo;
 use super::virtual_window::auto_retained_layer_id;
+use super::wheel_pose::guard::{IMMEDIATE_ARM_BLOCK_ANIM_SOURCES, pose_blocking_anim_sources};
 use super::{stick_bottom_blocks_pose, stick_bottom_eval_y};
-use crate::el::ClipAxes;
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
     PaintedCoverage, RetainedLayerId, RetainedLayerSpec,
 };
-use crate::runtime::RuntimeCore;
-use crate::runtime::motion::props::{P_BRIGHTNESS, P_ROTATE_X, P_ROTATE_Y, P_SCALE};
-use crate::runtime::paint::keep::{
-    RANGE_DROP, RANGE_HELP, RANGE_HITS, RANGE_OVERLAY, RANGE_WHEEL,
-};
-use crate::runtime::rect::intersect;
+use crate::runtime::motion::props::{P_ROTATE_X, P_ROTATE_Y};
+use crate::runtime::{AnimSource, RuntimeCore};
 
-#[inline]
-fn fnv_mix(h: &mut u64, v: u64) {
-    *h ^= v;
-    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-}
-
-#[inline]
-fn scroll_chrome_sibling_tag(key: Option<&str>) -> Option<u64> {
-    match key {
-        Some("scroll-bar") => Some(1),
-        Some("scroll-bar-x") => Some(2),
-        Some("arrow-start") => Some(3),
-        Some("arrow-end") => Some(4),
-        _ => None,
-    }
-}
+mod cold;
 
 /// Identity fallback pose used for stationary real scrollports whose `ScrollState` already bakes
 /// the authoritative scroll offset directly into pass-through paint (never double-applying a
@@ -50,6 +30,92 @@ fn scroll_chrome_sibling_tag(key: Option<&str>) -> Option<u64> {
     force_isolated: false,
     has_active_motion: false,
 };
+
+#[inline]
+pub(super) fn has_close_ineligible_memo(rt: &RuntimeCore, id: RetainedLayerId) -> bool {
+    rt.paint
+        .keep
+        .get()
+        .is_some_and(|k| k.retained.close_ineligible.iter().flatten().any(|m| m.id == id))
+}
+
+#[inline]
+fn viewport_or_ancestor_frame_moving(rt: &RuntimeCore, node_index: usize) -> bool {
+    let store = rt.scene.store();
+    let mut cur = Some(node_index);
+    while let Some(idx) = cur {
+        let Some(node) = rt.tree.nodes.get(idx) else {
+            break;
+        };
+        if store.is_moving(node.id, prop::FRAME) {
+            return true;
+        }
+        cur = node.parent();
+    }
+    false
+}
+
+/// Returns `true` when active `PoseOnly`-blocking motion (a strict subset of
+/// `prepare_pose_arm_staging`'s `IMMEDIATE_ARM_BLOCK_ANIM_SOURCES` veto) ensures a stationary
+/// scrollport cannot arm on this frame, avoiding doomed speculative overscan captures and
+/// `RetainedRetry` second passes.
+///
+/// `step_motion` syncs `AnimSource::LIVE` into `motion.anim_sources()` right before `build()`,
+/// while `AnimSource::TRACKS` is gated on `tracks_moving` so the exact settle frame never stays
+/// blocked on a prior-frame bit. Current-frame `live_size_springs` and moving `prop::FRAME` tracks
+/// on `node_index` or its ancestors are also checked directly (catching frame 1 of panel/layout
+/// springs without suppressing unrelated descendant or sibling tracks unless `close_ineligible_memo`
+/// was just evicted).
+#[inline]
+fn pose_arm_motion_blocks_open(
+    rt: &RuntimeCore,
+    node_index: usize,
+    evicted_close_memo: bool,
+) -> bool {
+    if rt.time_scale <= 0.0 {
+        return false;
+    }
+    let store = rt.scene.store();
+    let tracks_moving = store.running() && store.waiting_until().is_none();
+    if tracks_moving
+        && (rt.frame.live_size_springs || viewport_or_ancestor_frame_moving(rt, node_index))
+    {
+        return true;
+    }
+    let needed = if evicted_close_memo && tracks_moving {
+        IMMEDIATE_ARM_BLOCK_ANIM_SOURCES
+    } else {
+        AnimSource::LIVE
+    };
+    let raw_sources = rt.motion.anim_sources();
+    if (raw_sources & needed) == 0 {
+        return false;
+    }
+    let now_clock = rt.now_clock();
+    let chrome_fade =
+        evicted_close_memo && tracks_moving && (raw_sources & AnimSource::TRACKS) != 0 && {
+        let vp_id = rt.tree.nodes.get(node_index).map(|n| n.id);
+        let armed_or_single = rt.paint.present.as_deref().and_then(|b| {
+            let vp_id = vp_id?;
+            b.pose_state()
+                .armed_or_pending()
+                .filter(|a| a.root_node == vp_id)
+                .and_then(|a| a.scroll_chrome)
+                .or_else(|| {
+                    (b.contents.len() == 1 && b.contents[0].root_node == vp_id)
+                        .then(|| b.contents[0].scroll_chrome)
+                        .flatten()
+                })
+        });
+        armed_or_single.is_some_and(|c| rt.only_chrome_opacity_tracks_active(c))
+            || super::chrome::fade::only_viewport_chrome_opacity_tracks_active(
+                rt, node_index, now_clock,
+            )
+    };
+    let blocking = pose_blocking_anim_sources(rt, now_clock, chrome_fade, true)
+        & IMMEDIATE_ARM_BLOCK_ANIM_SOURCES;
+    (blocking & needed) != 0
+}
 
 impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// Returns `true` when a real scrollport (`node.scroll.is_some()`) has no active presenter
@@ -158,214 +224,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// tracks, and layer-opening visual properties (excluding ancestor epochs so unrelated sibling
     /// commits keep the memo live), and any attached `ScrollChromeDriver` spec + chrome-bar
     /// transient state (lifted/exiting/gliding/motion).
-    fn close_ineligible_memo_env(&self, vp_idx: usize) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let Some(vp_node) = self.tree.nodes.get(vp_idx) else {
-            return h;
-        };
-        fnv_mix(&mut h, u64::from(self.env.scale.to_bits()));
-        fnv_mix(&mut h, u64::from(self.viewport.0.to_bits()));
-        fnv_mix(&mut h, u64::from(self.viewport.1.to_bits()));
-        fnv_mix(&mut h, vp_node.id.0);
-        fnv_mix(&mut h, u64::from(vp_node.epoch));
-        for v in vp_node.target {
-            fnv_mix(&mut h, u64::from(v.to_bits()));
-        }
-        let has_lifted = self.paint.has_lifted_anchors();
-        let driver = vp_node
-            .cold
-            .get()
-            .and_then(|c| c.rare.get())
-            .and_then(|r| r.scroll_chrome.as_ref());
-        let tree_flags = u64::from(self.tree.has_sticky)
-            | (u64::from(self.tree.has_raise) << 1)
-            | (u64::from(self.tree.has_paint_order) << 2)
-            | (u64::from(self.tree.has_above) << 3)
-            | (u64::from(self.tree.has_portal) << 4)
-            | (u64::from(has_lifted) << 5)
-            | (u64::from(has_lifted && self.paint.is_lifted_anchor(vp_idx)) << 6)
-            | (u64::from(self.host.blur_allowed()) << 7)
-            | (u64::from(self.host.backdrop_blur_allowed()) << 8)
-            | (u64::from(driver.is_some()) << 9)
-            | (u64::from(self.subtree_exiting(vp_idx)) << 10);
-        fnv_mix(&mut h, tree_flags);
-        fnv_mix(&mut h, self.motion.flying.len() as u64);
-        // `sync_layer_paint_order` bumps `layer_order_gen` unconditionally when `clear` runs or
-        // `has_above || has_portal` is set, so only mix it when lifted anchors, `paint_order`, or
-        // active flights are present (flight count above also catches `handle_pruned_flights_cold`).
-        if has_lifted || self.tree.has_paint_order || !self.motion.flying.is_empty() {
-            fnv_mix(&mut h, self.paint.layer_order_gen());
-        }
-        let mut anc = vp_node.parent();
-        while let Some(a) = anc {
-            let an = &self.tree.nodes[a];
-            fnv_mix(&mut h, an.id.0);
-            for v in an.target {
-                fnv_mix(&mut h, u64::from(v.to_bits()));
-            }
-            for v in [
-                an.vis.opacity.to_bits(),
-                an.vis.radius.to_bits(),
-                self.scene.get(an.id, prop::OPACITY).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, prop::BLUR).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, prop::PRESENCE).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, prop::PRESENCE_OPACITY).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, prop::SCALE).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, prop::ROTATION).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, P_SCALE).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, P_ROTATE_X).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, P_ROTATE_Y).map_or(u32::MAX, f32::to_bits),
-                self.scene.get(an.id, P_BRIGHTNESS).map_or(u32::MAX, f32::to_bits),
-            ] {
-                fnv_mix(&mut h, u64::from(v));
-            }
-            if let Some(mask) = self.scene.get(an.id, prop::MASK) {
-                fnv_mix(&mut h, 1);
-                for v in mask.0 {
-                    fnv_mix(&mut h, u64::from(v.to_bits()));
-                }
-            } else {
-                fnv_mix(&mut h, 0);
-            }
-            let clip_axes_tag = match an.clip_axes() {
-                None => 0u64,
-                Some(ClipAxes::Both) => 1,
-                Some(ClipAxes::X) => 2,
-                Some(ClipAxes::Y) => 3,
-            };
-            let mut aflags = u64::from(an.hidden())
-                | (u64::from(an.vis_flags.raise()) << 1)
-                | (u64::from(an.vis_flags.cache()) << 2)
-                | (clip_axes_tag << 3)
-                | (u64::from(has_lifted && self.paint.is_lifted_anchor(a)) << 5)
-                | (u64::from(self.motion.has_retreating_shadows(an.id)) << 6)
-                | (u64::from(self.subtree_exiting(a)) << 7);
-            if let Some(vc) = an.vis.cold.get() {
-                aflags |= (u64::from(!vc.blend_mode.is_normal()) << 8)
-                    | (u64::from(!vc.cutouts.is_empty()) << 9)
-                    | (u64::from(vc.mask.is_some()) << 10)
-                    | (u64::from(vc.shader.is_some()) << 11)
-                    | (u64::from(vc.effect.is_some()) << 12)
-                    | (u64::from(an.vis.has_layer_affine()) << 13)
-                    | (u64::from(an.vis.has_3d_static()) << 14)
-                    | (u64::from(vc.clip_corners.is_some()) << 15)
-                    | (u64::from(vc.clip.is_some()) << 16)
-                    | (u64::from(vc.motion_blur.is_some()) << 17)
-                    | (u64::from(vc.clip_fade_while_moving) << 18)
-                    | (u64::from(vc.group_opacity.is_some()) << 19)
-                    | (u64::from(vc.color_matrix.is_some()) << 20)
-                    | (u64::from(vc.alpha_cast != 0) << 21)
-                    | (u64::from(vc.clip_in_scroll) << 22)
-                    | (u64::from(vc.clip_to_content) << 23)
-                    | (u64::from(vc.layer_filter.as_u8()) << 24)
-                    | (u64::from(vc.layer_mips) << 26);
-                fnv_mix(&mut h, u64::from(vc.alpha_cast));
-                for v in [
-                    vc.layer_opacity.to_bits(),
-                    vc.blur.to_bits(),
-                    vc.backdrop_blur.to_bits(),
-                    vc.brightness.to_bits(),
-                    vc.rotate.to_bits(),
-                    vc.slant.to_bits(),
-                    vc.clip_radius.map_or(u32::MAX, f32::to_bits),
-                ] {
-                    fnv_mix(&mut h, u64::from(v));
-                }
-                if let Some(go) = vc.group_opacity {
-                    for v in go {
-                        fnv_mix(&mut h, u64::from(v.to_bits()));
-                    }
-                }
-                if let Some(cm) = vc.color_matrix.as_deref() {
-                    for v in cm.to_array() {
-                        fnv_mix(&mut h, u64::from(v.to_bits()));
-                    }
-                }
-                if let Some(corners) = vc.clip_corners {
-                    for v in corners {
-                        fnv_mix(&mut h, u64::from(v.to_bits()));
-                    }
-                }
-                if let Some(clip) = vc.clip {
-                    for v in clip {
-                        fnv_mix(&mut h, u64::from(v.to_bits()));
-                    }
-                }
-            }
-            fnv_mix(&mut h, aflags);
-            anc = an.parent();
-        }
-        if let Some(driver) = driver {
-            match driver.snapshot_vertical_native(self.now_clock()) {
-                Some(snap) => {
-                    let sp = &snap.spec;
-                    let sflags = 1u64
-                        | (u64::from(snap.visible) << 1)
-                        | (u64::from(snap.overlay) << 2)
-                        | (u64::from(super::chrome::fade::chrome_spec_shows(sp)) << 3)
-                        | (u64::from(sp.gutter) << 4)
-                        | (u64::from(sp.centered) << 5)
-                        | (u64::from(sp.thumb_only) << 6)
-                        | (u64::from(sp.rtl) << 7);
-                    fnv_mix(&mut h, sflags);
-                    // Exclude `max_scroll` when `chrome_spec_shows` is unchanged so streaming
-                    // appends do not churn the memo; hash all other layout-affecting spec fields.
-                    for v in [
-                        sp.viewport_size[0],
-                        sp.viewport_size[1],
-                        sp.strip_width,
-                        sp.thumb_width,
-                        sp.widest_width,
-                        sp.edge_gap,
-                        sp.top_offset,
-                        sp.end_offset,
-                        sp.inset,
-                        sp.min_thumb,
-                        sp.clear_border,
-                        sp.device_pixels,
-                    ] {
-                        fnv_mix(&mut h, u64::from(v.to_bits()));
-                    }
-                }
-                None => fnv_mix(&mut h, 0),
-            }
-            if let Some(outer_idx) = vp_node.parent() {
-                let ps = self.paint.pixel_snap.or_init();
-                let n_nodes = self.tree.nodes.len();
-                let mut vp_end_cache = None;
-                let mut j = outer_idx + 1;
-                while j < n_nodes && self.is_descendant_of(j, outer_idx) {
-                    if j == vp_idx {
-                        j = *vp_end_cache.get_or_insert_with(|| self.tree.subtree_end(vp_idx)) + 1;
-                        continue;
-                    }
-                    let node = &self.tree.nodes[j];
-                    if node.parent() == Some(outer_idx)
-                        && let Some(key_tag) = scroll_chrome_sibling_tag(node.key.as_deref())
-                    {
-                        fnv_mix(&mut h, key_tag | (u64::from(j > vp_idx) << 3));
-                        fnv_mix(&mut h, u64::from(self.subtree_has_transient_layer_motion(j)));
-                        let mut k = j;
-                        while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
-                            let cn = &self.tree.nodes[k];
-                            let cflags = u64::from(has_lifted && self.paint.is_lifted_anchor(k))
-                                | (u64::from(cn.vis_flags.raise()) << 1)
-                                | (u64::from(self.subtree_exiting(k)) << 2)
-                                | (u64::from(ps.node_gliding(cn.id)) << 3)
-                                | (u64::from(i32::from(cn.vis.paint_order) as u32) << 8);
-                            fnv_mix(&mut h, cn.id.0);
-                            fnv_mix(&mut h, cflags);
-                            k += 1;
-                        }
-                        j = k;
-                    } else {
-                        j += 1;
-                    }
-                }
-            }
-        }
-        h
-    }
+    fn close_ineligible_memo_env(&self, vp_idx: usize) -> u64 { cold::close_ineligible_memo_env(self, vp_idx) }
 
     /// Scrollport-scoped structural digest for `vp_idx` combining `scrollport_scoped_digest`
     /// (parent inherited paint state, ancestor `NodeId` chain, and mounted descendant
@@ -373,62 +232,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// attached) sibling `scroll-bar` chrome subtrees (including position relative to `vp_idx` and
     /// key tag) so unrelated sibling commits preserve `close_ineligible_memo` across `nodes_gen`
     /// bumps.
-    fn close_ineligible_memo_digest(&self, vp_idx: usize) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let Some(vp_node) = self.tree.nodes.get(vp_idx) else {
-            return h;
-        };
-        fnv_mix(&mut h, self.scrollport_scoped_digest(vp_idx, vp_idx));
-        let has_lifted = self.paint.has_lifted_anchors();
-        let end = self.tree.subtree_end(vp_idx);
-        for (off, n) in self.tree.nodes[(vp_idx + 1)..=end].iter().enumerate() {
-            for v in n.target {
-                fnv_mix(&mut h, u64::from(v.to_bits()));
-            }
-            if has_lifted && self.paint.is_lifted_anchor(vp_idx + 1 + off) {
-                fnv_mix(&mut h, off as u64);
-            }
-        }
-        let has_scroll_chrome = vp_node
-            .cold
-            .get()
-            .and_then(|c| c.rare.get())
-            .is_some_and(|r| r.scroll_chrome.is_some());
-        if has_scroll_chrome && let Some(outer_idx) = vp_node.parent() {
-            for v in self.tree.nodes[outer_idx].target {
-                fnv_mix(&mut h, u64::from(v.to_bits()));
-            }
-            let n_nodes = self.tree.nodes.len();
-            let mut j = outer_idx + 1;
-            while j < n_nodes && self.is_descendant_of(j, outer_idx) {
-                if j == vp_idx {
-                    j = end + 1;
-                    continue;
-                }
-                let node = &self.tree.nodes[j];
-                if node.parent() == Some(outer_idx)
-                    && let Some(key_tag) = scroll_chrome_sibling_tag(node.key.as_deref())
-                {
-                    fnv_mix(&mut h, key_tag | (u64::from(j > vp_idx) << 3));
-                    let mut k = j;
-                    while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
-                        let cn = &self.tree.nodes[k];
-                        fnv_mix(&mut h, cn.id.0);
-                        fnv_mix(&mut h, u64::from(cn.epoch));
-                        fnv_mix(&mut h, u64::from(has_lifted && self.paint.is_lifted_anchor(k)));
-                        for v in cn.target {
-                            fnv_mix(&mut h, u64::from(v.to_bits()));
-                        }
-                        k += 1;
-                    }
-                    j = k;
-                } else {
-                    j += 1;
-                }
-            }
-        }
-        h
-    }
+    fn close_ineligible_memo_digest(&self, vp_idx: usize) -> u64 { cold::close_ineligible_memo_digest(self, vp_idx) }
 
     /// Returns the cached close-time fallback `(traits, reason)` if `id` previously fell back at
     /// close for a structural/inner-layer reason on the same viewport span and matching
@@ -472,11 +276,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                 self.clear_chrome_memo_key(id);
                 return None;
             }
-            if m.nodes_gen != nodes_gen
-                && let Some(entry) =
-                    &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx]
-            {
+            if m.nodes_gen != nodes_gen && let Some(entry) = &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx] {
                 entry.nodes_gen = nodes_gen;
+                entry.flags = super::fallback::traits::MEMO_FLAG_UNSCANNED;
             }
         } else if m.nodes_gen != nodes_gen {
             return None;
@@ -521,6 +323,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             half_span,
             traits,
             reason,
+            flags: super::fallback::traits::MEMO_FLAG_UNSCANNED,
         });
         let stale_slot = self
             .paint
@@ -564,7 +367,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         let active_scene = self.scene.store().active_len() > 0;
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+            if j > root_idx && self.tree.nodes[j].parent().is_none_or(|p| p < root_idx) {
                 break;
             }
             let id = self.tree.nodes[j].id;
@@ -577,6 +380,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     || store.is_animating(id, prop::BLUR)
                     || store.is_animating(id, prop::PRESENCE)
                     || store.is_animating(id, prop::PRESENCE_OPACITY)
+                    || store.is_animating(id, P_ROTATE_X)
+                    || store.is_animating(id, P_ROTATE_Y)
                 {
                     return true;
                 }
@@ -593,7 +398,6 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         &mut self,
         node_index: usize,
         spec: &RetainedLayerSpec,
-        baked_offset: Vec2,
         stationary_scrollport: bool,
         has_pose_blocking_descendants: bool,
         layer_depth: usize,
@@ -601,13 +405,14 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         detected: LayerTraits,
         early_fallback: Option<FallbackReason>,
         has_baked: bool,
+        close_memo: Option<(LayerTraits, FallbackReason)>,
+        evicted_close_memo: bool,
     ) -> bool {
         let forced_retry = self
             .paint
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
-        let close_memo = self.close_ineligible_memo(spec.id, baked_offset, node_index);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -618,19 +423,33 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             || has_baked
             || !scroll_delta_zero
             || !self.retained_presenter_scroll_idle(spec)
-            || !(early_fallback.is_some()
-                || close_memo.is_some()
-                || forced_retry
-                || has_pose_blocking_descendants
-                || layer_depth > 0
-                || self.scroll_chrome_blocks_open(node_index)
-                || self.scroll_threshold_blocks_open(node_index))
+        {
+            return false;
+        }
+        let structurally_blocked = early_fallback.is_some()
+            || close_memo.is_some()
+            || forced_retry
+            || has_pose_blocking_descendants
+            || layer_depth > 0;
+        let motion_blocks = !structurally_blocked
+            && pose_arm_motion_blocks_open(self, node_index, evicted_close_memo);
+        if !structurally_blocked
+            && !motion_blocks
+            && !self.scroll_chrome_blocks_open(node_index)
+            && !self.scroll_threshold_blocks_open(node_index)
         {
             return false;
         }
         let (traits, reason) = match early_fallback {
             Some(reason) => (detected, reason),
-            None => close_memo.unwrap_or((LayerTraits::SUPPORTED_2D, FallbackReason::StickyOverlap)),
+            None => close_memo.unwrap_or((
+                LayerTraits::SUPPORTED_2D,
+                if motion_blocks {
+                    FallbackReason::LiveReflow
+                } else {
+                    FallbackReason::StickyOverlap
+                },
+            )),
         };
         let bridge = self.ensure_present_bridge_inner(false);
         bridge.frame_captures.push(CapturedLayer::Fallback {
@@ -667,13 +486,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
             let memo_env = self.close_ineligible_memo_env(node_index);
             let memo_digest = self.close_ineligible_memo_digest(node_index);
-            self.record_close_ineligible_memo(
-                cap.spec.id,
-                [cur_scroll.x, cur_scroll.y],
-                half_span,
-                traits,
-                reason,
-            );
+            self.record_close_ineligible_memo(cap.spec.id, [cur_scroll.x, cur_scroll.y], half_span, traits, reason);
+            super::fallback::traits::set_close_ineligible_memo_flags(self, cap.spec.id, node_index);
             self.record_close_memo_digest(cap.spec.id, memo_env, memo_digest);
         }
         let inst_len_before = self.instances.len();
@@ -707,156 +521,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// `BASE_CAPTURE_SLOT` while preserving `rec.keep = true`, leaving clipped, straddling,
     /// inner-clip/layer, hit-shifted, or unpainted nodes fail-closed (`rec.keep = false`).
     #[allow(clippy::too_many_arguments)]
-    fn retag_stationary_passthrough_keep(
-        &mut self,
-        node_index: usize,
-        s: f32,
-        eff_clip_px: [f32; 4],
-        inst_len_before: usize,
-        hits_before: [usize; 5],
-        early_fallback_none: bool,
-    ) {
-        let retry = self
-            .paint
-            .present
-            .as_deref()
-            .is_some_and(|b| b.retry_fallback_build);
-        let intact = !retry
-            && self.instances.len() == inst_len_before
-            && eff_clip_px[2] > eff_clip_px[0]
-            && eff_clip_px[3] > eff_clip_px[1];
-        let mut dropped_mask = 0u8;
-        if self.hit.hits.len() != hits_before[0] {
-            dropped_mask |= RANGE_HITS | RANGE_HELP | RANGE_DROP;
-        }
-        if self.hit.wheel_hits.len() != hits_before[1] {
-            dropped_mask |= RANGE_WHEEL;
-        }
-        if self.hit.overlay_hits.len() != hits_before[2] {
-            dropped_mask |= RANGE_OVERLAY;
-        }
-        if self.hit.help_hits.len() != hits_before[3] {
-            dropped_mask |= RANGE_HELP;
-        }
-        if self.hit.drop_hits.len() != hits_before[4] {
-            dropped_mask |= RANGE_DROP;
-        }
-        let open_unpainted_start = self.paint.keep.or_init().retained.open_unpainted_start;
-        if self.paint.keep.or_init().recording && !self.paint.keep.or_init().in_lifted {
-            let hi = self.paint.keep.or_init().hi.min(self.paint.keep.or_init().recs.len());
-            if intact {
-                let inh_hi = hi.min(self.paint.inh_scratch.len());
-                for k in node_index..inh_hi {
-                    let mut inh = self.paint.inh_scratch[k];
-                    let (old_c, old_pc) = self.paint.inh_clips_of(&inh);
-                    let new_c = intersect(old_c, eff_clip_px);
-                    let new_pc = intersect(old_pc, eff_clip_px);
-                    if new_c != old_c || new_pc != old_pc {
-                        let parent_cid = self.tree.nodes[k]
-                            .parent()
-                            .and_then(|p| self.paint.inh_scratch.get(p))
-                            .map_or(0, |ph| ph.clip_id);
-                        self.paint
-                            .set_inh_clips(&mut inh, parent_cid, new_c, new_pc);
-                        self.paint.inh_scratch[k] = inh;
-                    }
-                }
-            }
-            if let Some(root_rec) = self.paint.keep.or_insert().recs.get_mut(node_index) {
-                root_rec.set_keep(false);
-            }
-            let start_node = node_index.saturating_add(1);
-            if start_node < hi {
-                let unpainted_start = open_unpainted_start
-                    .min(self.paint.keep.or_init().retained.cur_unpainted.len());
-                // Walk in reverse DFS post-order so child failures propagate upward to parents in
-                // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
-                for j in (start_node..hi).rev() {
-                    let rec = self.paint.keep.or_init().recs[j];
-                    if rec.capture_slot() != ACTIVE_CAPTURE_SLOT {
-                        continue;
-                    }
-                    let rec_inst = rec.inst(&self.paint.keep.or_init().rec_extras);
-                    let mut keep_ok = intact
-                        && rec.keep()
-                        && (rec.range_mask & dropped_mask) == 0
-                        && self.paint.seen.get(j).copied().unwrap_or(false)
-                        && rec_inst[0] <= rec_inst[1]
-                        && (rec_inst[1] as usize) <= self.instances.len();
-                    if keep_ok {
-                        let n = &self.tree.nodes[j];
-                        let has_dot = n
-                            .vis
-                            .cold
-                            .get()
-                            .is_some_and(|vc| vc.dot_cycle.is_some());
-                        if n.clip_axes().is_some()
-                            || n.vis.clip_radius.is_some()
-                            || n.vis.clip_corners.is_some()
-                            || n.vis.clip.is_some()
-                            || has_dot
-                            || self.paint.keep.or_init().retained.cur_unpainted[unpainted_start..]
-                                .iter()
-                                .any(|u| u.node as usize == j)
-                        {
-                            keep_ok = false;
-                        } else if let Some(&[x, y, w, h]) = self.paint.drawn.get(j) {
-                            // `PaintState::drawn` stores `[x, y, width, height]` in points.
-                            if !(w > 0.0
-                                && h > 0.0
-                                && x * s >= eff_clip_px[0]
-                                && y * s >= eff_clip_px[1]
-                                && (x + w) * s <= eff_clip_px[2]
-                                && (y + h) * s <= eff_clip_px[3])
-                            {
-                                keep_ok = false;
-                            }
-                        } else {
-                            keep_ok = false;
-                        }
-                    }
-                    if keep_ok {
-                        for q in &self.instances[rec_inst[0] as usize..rec_inst[1] as usize] {
-                            if matches!(
-                                q.kind(),
-                                Some(
-                                    Kind::Layer
-                                        | Kind::LayerEnd
-                                        | Kind::BackdropBlur
-                                        | Kind::Effect
-                                        | Kind::Triangle
-                                )
-                            ) || q.clip != eff_clip_px
-                                || q.fade != [0; 4]
-                                || !(q.rect[2] >= 0.0
-                                    && q.rect[3] >= 0.0
-                                    && q.rect[0] >= eff_clip_px[0]
-                                    && q.rect[1] >= eff_clip_px[1]
-                                    && q.rect[0] + q.rect[2] <= eff_clip_px[2]
-                                    && q.rect[1] + q.rect[3] <= eff_clip_px[3])
-                            {
-                                keep_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    let slot_rec = &mut self.paint.keep.or_insert().recs[j];
-                    slot_rec.set_capture_slot(BASE_CAPTURE_SLOT);
-                    slot_rec.set_keep(keep_ok);
-                    if !keep_ok
-                        && let Some(p) = self.tree.nodes[j].parent()
-                        && p >= start_node
-                    {
-                        self.paint.keep.or_insert().recs[p].set_keep(false);
-                    }
-                }
-            }
-        }
-        let ret = &mut self.paint.keep.or_insert().retained;
-        if early_fallback_none {
-            ret.cur_unpainted.truncate(ret.open_unpainted_start);
-        }
-        ret.open_unpainted_start = ret.cur_unpainted.len();
+    fn retag_stationary_passthrough_keep(&mut self, node_index: usize, s: f32, eff_clip_px: [f32; 4], inst_len_before: usize, hits_before: [usize; 5], early_fallback_none: bool) {
+        cold::retag_stationary_passthrough_keep(self, cold::RetagArgs { node_index, s, eff_clip_px, inst_len_before, hits_before, early_fallback_none });
     }
 
     /// Returns `true` when a just-captured stationary scrollport failed post-paint `PoseOnly`
@@ -878,165 +544,20 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// Returns `true` when any pass-through scrollport fallback in `bridge.frame_captures` belongs
     /// to a structural vertical `virtual_rows` viewport whose OWN virtual list still has deferred
     /// overscan fill in flight (scoping same-gesture rearm strictly to that owning viewport).
-    fn passthrough_scrollport_virtual_filling(
-        &self,
-        bridge: &crate::present::PresentBridge,
-    ) -> bool {
-        for cap in &bridge.frame_captures {
-            let CapturedLayer::Fallback { id, traits, .. } = cap else {
-                continue;
-            };
-            if !traits.is_eligible() {
-                continue;
-            }
-            for idx in 0..self.tree.nodes.len() {
-                if self.node_retained_layer_id(idx) == Some(*id)
-                    && let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(idx)
-                    && v.has_deferred_overscan_fill()
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
+    fn passthrough_scrollport_virtual_filling(&self, bridge: &crate::present::PresentBridge) -> bool { cold::passthrough_scrollport_virtual_filling(self, bridge) }
 
     /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
     /// owns a vertical overlay `scroll_chrome` that is genuinely mid-reveal (active fade-in
     /// animation, or certified `Phase::Hidden` transitioning on an active wheel/ease gesture) —
     /// excluding permanently incompatible bars (2-axis `scroll-bar-x`, arrow buttons, user
     /// `on_scroll_offset`, non-native styles) and settled hidden bars.
-    fn passthrough_scrollport_scroll_chrome_revealing(
-        &self,
-        bridge: &crate::present::PresentBridge,
-    ) -> bool {
-        let now = self.now_clock();
-        for cap in &bridge.frame_captures {
-            let CapturedLayer::Fallback { id, traits, .. } = cap else {
-                continue;
-            };
-            if !traits.is_eligible() {
-                continue;
-            }
-            for (idx, node) in self.tree.nodes.iter().enumerate() {
-                if self.node_retained_layer_id(idx) != Some(*id)
-                    || node.scroll.is_none()
-                    || node.hidden()
-                    || node.inert()
-                    || self.subtree_exiting(idx)
-                    || node
-                        .handlers
-                        .get()
-                        .is_some_and(|h| h.on_scroll_offset.is_some() || h.on_scroll_offset_tx.is_some())
-                {
-                    continue;
-                }
-                let Some(driver) = node
-                    .cold
-                    .get()
-                    .and_then(|c| c.rare.get())
-                    .and_then(|r| r.scroll_chrome.as_ref())
-                else {
-                    continue;
-                };
-                let Some(st) = self.scroll.scrolls.get(&node.id) else {
-                    continue;
-                };
-                if st.slack.height().abs() > 1e-5 {
-                    continue;
-                }
-                if let Some(outer_idx) = node.parent() {
-                    let mut permanent_block = false;
-                    for j in (outer_idx + 1)..self.tree.nodes.len() {
-                        if !self.is_descendant_of(j, outer_idx) {
-                            break;
-                        }
-                        let key = self.tree.nodes[j].key.as_deref();
-                        if (self.tree.nodes[j].parent() == Some(outer_idx)
-                            && key == Some("scroll-bar-x"))
-                            || matches!(key, Some("arrow-start" | "arrow-end"))
-                        {
-                            permanent_block = true;
-                            break;
-                        }
-                    }
-                    if permanent_block {
-                        continue;
-                    }
-                }
-                let animating = self.scroll_chrome_animating(idx);
-                let scrolling =
-                    st.mode.wheel().is_some() || self.scroll.wheel_active_phased(now);
-                if !animating && !scrolling {
-                    continue;
-                }
-                match driver.snapshot_vertical_native(now) {
-                    Some(_) if animating => return true,
-                    Some(snap) if !snap.visible && snap.overlay && scrolling => {
-                        let sp = &snap.spec;
-                        let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
-                        if sp.max_scroll[1].max(0.0) > 0.5 && len >= sp.min_thumb {
-                            return true;
-                        }
-                    }
-                    None if animating => return true,
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
+    fn passthrough_scrollport_scroll_chrome_revealing(&self, bridge: &crate::present::PresentBridge) -> bool { cold::passthrough_scrollport_scroll_chrome_revealing(self, bridge) }
 
     /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
     /// was declined only because a Phase-A vertical `.sticky_top` descendant is currently clamped
     /// (or its overlay `scroll_chrome` is transiently revealing), preserving pending
     /// `same_gesture_rearm` so `PoseOnly` re-arms immediately once settled.
-    fn passthrough_scrollport_sticky_clamped(
-        &self,
-        bridge: &crate::present::PresentBridge,
-    ) -> bool {
-        if self.passthrough_scrollport_scroll_chrome_revealing(bridge) {
-            return true;
-        }
-        if !self.tree.has_sticky {
-            return false;
-        }
-        for cap in &bridge.frame_captures {
-            let CapturedLayer::Fallback { id, traits, .. } = cap else {
-                continue;
-            };
-            if !traits.is_eligible() {
-                continue;
-            }
-            for (idx, node) in self.tree.nodes.iter().enumerate() {
-                if self.node_retained_layer_id(idx) != Some(*id)
-                    || node.scroll.is_none()
-                    || !node.scroll_axes.y()
-                    || node.scroll_axes.x()
-                {
-                    continue;
-                }
-                let Some(st) = self.scroll.scrolls.get(&node.id) else { continue };
-                let drawn_y = (!matches!(st.drawn, crate::runtime::PixelHold::Unseen)).then(|| st.drawn.y());
-                for j in (idx + 1)..self.tree.nodes.len() {
-                    if !self.is_descendant_of(j, idx) {
-                        break;
-                    }
-                    let dn = &self.tree.nodes[j];
-                    if dn.sticky.is_none() || dn.hidden() {
-                        continue;
-                    }
-                    if matches!(
-                        self.sticky_top_phase_for_node(idx, j, st.offset, drawn_y),
-                        Ok(crate::runtime::scroll::sticky::StickyTopPhase::ClampedBoundary)
-                    ) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
+    fn passthrough_scrollport_sticky_clamped(&self, bridge: &crate::present::PresentBridge) -> bool { cold::passthrough_scrollport_sticky_clamped(self, bridge) }
 
     #[inline]
     fn retained_hints(&self) -> RuntimeRetainedHints {
@@ -1065,9 +586,10 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
 
     #[inline]
     fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
-        (self.tree.has_retained_layer || self.paint.present.is_some())
-            .then(|| self.retained_hints().auto_pose_viewport)
-            .flatten()
+        (!crate::runtime::paint::spatial::spatial_nodes_enabled()
+            && (self.tree.has_retained_layer || self.paint.present.is_some()))
+        .then(|| self.retained_hints().auto_pose_viewport)
+        .flatten()
     }
 
     /// Returns the explicit or active implicit auto-pose `RetainedLayerId` for node `idx`.
@@ -1149,39 +671,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     }
 
     /// Classifies why `viewport_id` currently has no armed GPU pose layer.
-    fn classify_unarmed_pose_subreason(
-        &self,
-        viewport_id: rune_motion::NodeId,
-        can_lazy_arm: bool,
-    ) -> rune_present::PoseNoArmedReason {
-        use crate::present::{PoseFastPathState, PresentBridge};
-        use rune_present::PoseNoArmedReason;
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return PoseNoArmedReason::NotCaptured;
-        };
-        if matches!(bridge.pose_state(), PoseFastPathState::Reconcile { .. }) {
-            return PoseNoArmedReason::Reconciling;
-        }
-        if !bridge.has_active_layers() || bridge.contents.is_empty() {
-            return PoseNoArmedReason::NotCaptured;
-        }
-        if can_lazy_arm {
-            return PoseNoArmedReason::NotYetCommitted;
-        }
-        if bridge.consecutive_zero_pose_arms() >= PresentBridge::MAX_ZERO_YIELD_REARMS {
-            return PoseNoArmedReason::Invalidated;
-        }
-        if !bridge.has_base_stream() {
-            return PoseNoArmedReason::NoDirectSurface;
-        }
-        if self.has_continuous_pose_blocker_for(Some(viewport_id)) {
-            return PoseNoArmedReason::Disabled;
-        }
-        if !self.viewport_allows_pose_only_scroll(viewport_id) {
-            return PoseNoArmedReason::NotScrollable;
-        }
-        PoseNoArmedReason::Other
-    }
+    fn classify_unarmed_pose_subreason(&self, viewport_id: rune_motion::NodeId, can_lazy_arm: bool) -> rune_present::PoseNoArmedReason { cold::classify_unarmed_pose_subreason(self, viewport_id, can_lazy_arm) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -1195,7 +685,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     fn close_ineligible_memo(&mut self, id: RetainedLayerId, baked_offset: Vec2, node_index: usize) -> Option<(LayerTraits, FallbackReason)>;
     fn record_close_ineligible_memo(&mut self, id: RetainedLayerId, scroll_offset: [f32; 2], half_span: [f32; 2], traits: LayerTraits, reason: FallbackReason);
     fn subtree_has_transient_layer_motion(&self, root_idx: usize) -> bool;
-    fn try_passthrough_ineligible_scrollport_open(&mut self, node_index: usize, spec: &RetainedLayerSpec, baked_offset: Vec2, stationary_scrollport: bool, has_pose_blocking_descendants: bool, layer_depth: usize, duplicate_id: bool, detected: LayerTraits, early_fallback: Option<FallbackReason>, has_baked: bool) -> bool;
+    fn try_passthrough_ineligible_scrollport_open(&mut self, node_index: usize, spec: &RetainedLayerSpec, stationary_scrollport: bool, has_pose_blocking_descendants: bool, layer_depth: usize, duplicate_id: bool, detected: LayerTraits, early_fallback: Option<FallbackReason>, has_baked: bool, close_memo: Option<(LayerTraits, FallbackReason)>, evicted_close_memo: bool) -> bool;
     fn close_passthrough_ineligible_scrollport(&mut self, cap: OpenRetainedCapture, traits: LayerTraits, reason: FallbackReason, memoize: bool);
     fn retag_stationary_passthrough_keep(&mut self, node_index: usize, s: f32, eff_clip_px: [f32; 4], inst_len_before: usize, hits_before: [usize; 5], early_fallback_none: bool);
     fn should_passthrough_ineligible_scrollport_close(&self, cap: &OpenRetainedCapture, cov: &PaintedCoverage) -> bool;

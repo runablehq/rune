@@ -115,6 +115,8 @@ impl Renderer {
             || self.has_backdrop_blur()
             || self.has_active_surfaces()
             || pose.chrome_resident.iter().any(Option::is_some)
+            || armed.fade_count != 0
+            || pose.fade_resident.iter().any(Option::is_some)
         {
             return None;
         }
@@ -128,18 +130,18 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
+        let (layout, globals, spatial, sampler) = (&self.bind_layout, &self.globals, &self.spatial_buf, &self.image_sampler);
         let outlines = self.uber.outlines();
         let make_pose_bind =
             |atlas: &rune_gpu::Texture, image: &rune_gpu::Texture, is_image: bool, mip: u32| {
                 let target = Some(&projection_buf);
                 if is_image {
                     Self::image_bind_group_mip(
-                        device, layout, globals, outlines, atlas, image, sampler, target, mip,
+                        device, layout, globals, spatial, outlines, atlas, image, sampler, target, mip,
                     )
                 } else {
                     Self::bind_group(
-                        device, layout, globals, outlines, atlas, image, sampler, target,
+                        device, layout, globals, spatial, outlines, atlas, image, sampler, target,
                     )
                 }
             };
@@ -273,7 +275,7 @@ impl PoseLeaseEncoder {
     #[cold]
     #[inline(never)]
     fn encode_to_view_cold(&self, view: &rune_gpu::TextureView, plan: &PosePlan) -> bool {
-        if plan.chrome_count != 0
+        if plan.chrome_count != 0 || plan.fade_count != 0 || self.armed.fade_count != 0
             || plan.layer_id != self.armed.layer_id
             || plan.content_key != self.armed.content_key
             || plan.prefix_end != self.armed.prefix_end

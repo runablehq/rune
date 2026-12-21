@@ -41,6 +41,7 @@ mod jni;
 mod render_error;
 mod saved_state;
 mod selection;
+mod touch;
 
 pub use self::jni::jni_on_load;
 #[cfg(test)]
@@ -51,7 +52,7 @@ pub(super) use self::ime::{PendingImeState, PendingImeSync};
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
-    deliver_user_presence_from_jni,
+    deliver_share_result_from_jni, deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -75,7 +76,9 @@ pub(super) struct ViewBridge {
     cancel_a11y_wake: jmethodID,
     api_level: i32,
     pub(super) start_document_pick: jmethodID,
+    pub(super) start_photo_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
+    pub(super) start_share: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
@@ -153,6 +156,8 @@ impl ViewBridge {
             let set_color_scheme = get_method(c"setColorScheme", c"(I)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+            let start_photo_pick = get_method(c"startPhotoPick", c"(JII)V");
+            let start_share = super::share::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
@@ -184,7 +189,9 @@ impl ViewBridge {
                 cancel_a11y_wake,
                 api_level,
                 start_document_pick,
+                start_photo_pick,
                 start_user_presence,
+                start_share,
                 open_document_fd,
                 update_selection_ui,
                 set_surface_translucent,
@@ -467,20 +474,15 @@ impl Host {
 
     pub(super) fn dispatch_touch_with_perf(
         &mut self,
-        id: u64,
-        phase: crate::TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
+        touch: super::touch::DecodedAndroidTouch,
     ) {
         let now = crate::time::now();
         let present_tid = self.present_worker_tid();
         let was_gesture = self.stack.top_touch_gesture_active();
-        if phase == crate::TouchPhase::Started {
+        if touch.phase == crate::TouchPhase::Started {
             self.perf_hint.on_gesture_wake(now, present_tid);
         }
-        self.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+        self.stack.touch_decoded(touch);
         if !was_gesture && self.stack.top_touch_gesture_active() {
             self.perf_hint.on_gesture_start(now, present_tid);
         }
@@ -542,7 +544,7 @@ pub(super) unsafe fn clear_bound_targets(env: *mut JNIEnv) {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
     static PENDING_RENDER_MODE: RefCell<Option<super::stack::render_error::AndroidRenderMode>> = const { RefCell::new(None) };

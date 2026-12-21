@@ -292,16 +292,16 @@ impl RuntimeCore {
     fn live_touch_handler(&self, path: &str) -> Option<(usize, TouchFn)> {
         let i = self.live_index(path)?;
         if !self.allowed(i) || self.node_disabled(i) { return None; }
-        Some((i, self.tree.nodes[i].handlers.gestures.as_deref()?.touch.clone()?))
+        Some((i, self.tree.node(i).handlers.gestures.as_deref()?.touch.clone()?))
     }
 
     fn node_local_and_size(&self, i: usize, x: f32, y: f32) -> ([f32; 2], [f32; 2]) {
-        let r = self.tree.nodes[i].target;
+        let r = self.node_target(i);
         (self.to_local(i, x, y), [r[2] - r[0], r[3] - r[1]])
     }
 
     fn node_geometry_ready(&self, i: usize) -> bool {
-        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id)
+        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id)
     }
 
     fn queue_raw_touch_cancel(&mut self, c: ClaimedContact, time: f64) {

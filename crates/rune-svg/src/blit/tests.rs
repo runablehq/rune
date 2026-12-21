@@ -25,7 +25,7 @@ use crate::compile::shapes::{
 use crate::compile::style::InheritedStyle;
 use crate::compile::walk::PendingLayer;
 use crate::compile::{DrawCmd, PatternPlan};
-use crate::css::Stylesheet;
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::geom::{Fill, Format, Origin, Point, Transform};
 use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::{Length, XmlDoc};
@@ -246,15 +246,16 @@ fn bounded_dirty_rect_solid_gradient_pattern_crisp_and_clip_preserve_exact_pixel
 
     // 5. apply_rect_clip reuses and re-zeroes mask_buf across partial, shrunken, and offscreen clips.
     let mut clip_buf = Vec::new();
+    let (mut clip_pb, mut clip_path) = (PathBuilder::new(), PathBuf::new());
     let mut pm = Pixmap::new(32, 32).unwrap();
     pm.data_mut().fill(255);
-    apply_rect_clip(&mut pm, [6.0, 8.0, 20.0, 22.0], Transform::IDENTITY, &mut scratch, &mut clip_buf);
+    apply_rect_clip(&mut pm, [6.0, 8.0, 20.0, 22.0], Transform::IDENTITY, &mut scratch, &mut clip_buf, &mut clip_pb, &mut clip_path);
     assert!(clip_buf.iter().all(|&b| b == 0));
     assert_eq!(pixel(pm.data(), 32, 10, 12), [255, 255, 255, 255]);
     assert_eq!(pixel(pm.data(), 32, 5, 8), [0, 0, 0, 0]);
 
     pm.data_mut().fill(255);
-    apply_rect_clip(&mut pm, [10.0, 10.0, 14.0, 14.0], Transform::IDENTITY, &mut scratch, &mut clip_buf);
+    apply_rect_clip(&mut pm, [10.0, 10.0, 14.0, 14.0], Transform::IDENTITY, &mut scratch, &mut clip_buf, &mut clip_pb, &mut clip_path);
     assert!(clip_buf.iter().all(|&b| b == 0));
     assert_eq!(pixel(pm.data(), 32, 12, 12), [255, 255, 255, 255]);
     assert_eq!(pixel(pm.data(), 32, 7, 9), [0, 0, 0, 0]);
@@ -266,6 +267,8 @@ fn bounded_dirty_rect_solid_gradient_pattern_crisp_and_clip_preserve_exact_pixel
         Transform::IDENTITY,
         &mut scratch,
         &mut clip_buf,
+        &mut clip_pb,
+        &mut clip_path,
     );
     assert!(pm.data().iter().all(|&b| b == 0));
     assert!(clip_buf.iter().all(|&b| b == 0));
@@ -809,8 +812,8 @@ fn viewport_diag_gradient_f64_transform_and_shape_guards() {
     assert!(viewport_diag([f32::MAX, f32::MAX]).is_finite());
     assert!(!viewport_diag([f32::INFINITY, 1.0]).is_finite() && !viewport_diag([f32::NAN, 1.0]).is_finite());
     assert!(build_circle(Some("0"), Some("0"), Some("10%"), [1e30, 1e30], 12.0).is_some());
-    let mut props: rune_core::HashMap<Box<str>, Box<str>> = rune_core::HashMap::default();
-    props.insert("stroke-width".into(), "10%".into());
+    let mut props = ResolvedProps::new();
+    props.set_borrowed(PropId::StrokeWidth, "10%");
     let mut style = InheritedStyle::root([0, 0, 0, 255]);
     assert!(!style.apply_props(&props, None, [1e30, 1e30]).display_none);
     assert!(style.stroke_width.is_finite() && (style.stroke_width - 1e29).abs() / 1e29 < 1e-5);
@@ -821,7 +824,8 @@ fn viewport_diag_gradient_f64_transform_and_shape_guards() {
         GradientStop { offset: 1.0, color: [200, 0, 0, 255], is_current_color: false, stop_opacity: 1.0 },
     ]);
     let sample = |def: &GradientDef, vp: [f32; 2], x: u32, y: u32| {
-        GradientSampler::new(def, [0.0, 0.0, 16.0, 16.0], Transform::IDENTITY, 1.0, [0; 4], vp).unwrap().sample(x, y)
+        let mut lut = None;
+        GradientSampler::new(def, [0.0, 0.0, 16.0, 16.0], Transform::IDENTITY, 1.0, [0; 4], vp, &mut lut).unwrap().sample(x, y)
     };
     let mk_lin = |x1, x2| GradientDef::Linear(LinearGradient {
         x1, y1: Length::Number(0.0), x2, y2: Length::Number(0.0),

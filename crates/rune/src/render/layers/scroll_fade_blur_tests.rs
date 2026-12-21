@@ -28,7 +28,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 fn scroll_fade_blur_size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -268,7 +268,7 @@ fn scroll_fade_blur_cpu_fallback_hit_testing_and_captures() {
         (200, 200),
         [0.0, 0.0, 0.0, 1.0],
     )
-    .fade_stops(rt_blur.fade_stops());
+    .fade_stops(rt_blur.fade_stops()).spatial_nodes(rt_blur.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ScrollFadeBlur));
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 200 * 200 * 4];

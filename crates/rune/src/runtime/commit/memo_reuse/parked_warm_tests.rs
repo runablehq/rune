@@ -33,7 +33,7 @@ fn maybe_memo(
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..80 {
-        if !rt.frame(1.0 / 60.0) {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -60,11 +60,11 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -355,6 +355,7 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
 
 #[test]
 fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -565,6 +566,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
 }
 #[test]
 fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,

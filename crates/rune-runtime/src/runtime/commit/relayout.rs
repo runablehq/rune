@@ -67,6 +67,10 @@ use super::*;
     #[doc(hidden)] pub force_full_remount_solve: bool,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub inject_mid_pass_epoch_bump: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_hits: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_seeds: u64,
 }
 
 impl CommitState {
@@ -88,6 +92,7 @@ impl Reuse {
         srgb: bool,
         above_fit_styles: Vec<(usize, CompactStyle)>,
         root_authored_height: Option<Dimension>,
+        relayout_stamp: Option<(u64, u64, usize)>,
     ) {
         self.scale = scale;
         self.window_size = window_size;
@@ -97,7 +102,11 @@ impl Reuse {
         if root_authored_height.is_some() {
             self.root_authored_height = root_authored_height;
         }
-        self.layout_scan = self.pending_relayout_scan.take();
+        self.layout_scan = self.pending_relayout_scan.take().zip(relayout_stamp).and_then(
+            |(s, (commit, nodes_gen, node_count))| {
+                (s.commit == commit && s.node_count == node_count).then_some(RelayoutScanCache { nodes_gen, ..s })
+            },
+        );
     }
 }
 
@@ -346,7 +355,7 @@ impl RuntimeCore {
         if view_reads {
             m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
-            m.shader_status_reads = shader_status_reads;
+            m.shader_status_reads = shader_status_reads; if !m.shader_status_reads.is_empty() { m.shader_reads_epoch.set(crate::runtime::commit::measure::scratch::shader_status_reads_epoch()); }
             m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read; m.blur_allowed_read = blur_allowed_read; m.system_screen_reader_read = system_screen_reader_read;
             m.clock_generation_read = clock_generation_read; m.keyboard_inset_read = keyboard_inset_read;
             m.view_wall_wake = view_wall_wake;
@@ -379,33 +388,25 @@ impl RuntimeCore {
             let has_secure_nodes = self.tree.has_secure_nodes;
             let (commit, nodes_gen_before, node_count) =
                 (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
-            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
-                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
-            });
-            let (m, text) = self.reused_measurement(app, false);
-            let relayout_out = m.relayout(
-                text,
-                &prev_above_fit,
-                prev_root_height,
-                committed_text_epoch,
-                has_secure_nodes,
-                prev_scan,
-                tx,
-            );
-            let nodes_gen_after_measure = self.tree.nodes_gen();
+            let (prev_scan, has_inputs, no_above_or_span_y) =
+                spans::relayout_scan_and_flags(self, commit, nodes_gen_before, node_count);
+            let (mut m, text) = self.reused_measurement(app, false);
+            m.no_above_or_span_y = no_above_or_span_y;
+            let state_unchanged = m.state_unchanged;
+            let relayout_out = m.relayout(text, &prev_above_fit, prev_root_height, committed_text_epoch, has_secure_nodes, has_inputs, prev_scan, tx);
             return match relayout_out {
                 Some((measured, scan)) => {
+                    // `Reuse::built` stamps the post-apply `nodes_gen` after `sync_requested_focus`
+                    // and `nodes_changed()` complete.
                     self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
-                        commit: commit.wrapping_add(1),
-                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
-                        node_count,
-                        ..scan
+                        commit: commit.wrapping_add(1), nodes_gen: 0, node_count, ..scan
                     });
                     Measured { selection, ..measured }
                 }
                 None => {
                     self.commit.reuse.pending_relayout_scan = None;
                     self.commit.reuse.layout_scan = None;
+                    if state_unchanged { self.commit.set_state_unchanged(true); }
                     self.refresh_layout_seen();
                     self.measure(app, tx)
                 }
@@ -416,34 +417,11 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
-                    let _ = inject_bump;
-                    commit::remount::RemountBoundaryEnv {
-                        selection_paths: this.remount_selection_paths(&selection),
-                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
-                            || this.kbd.pending_virtual_focus.is_some()
-                            || this.edit.caret_follow
-                            || this.edit.caret_follow_check.is_some()
-                            || this.edit.app_ime_owner.is_some(),
-                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
-                        has_active_live_sizes: this.frame.live_size_springs
-                            || !this.frame.live_size_patches.is_empty(),
-                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        force_full_solve: this.commit.reuse.force_full_remount_solve,
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        inject_mid_pass_epoch_bump: if inject_bump {
-                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
-                        } else {
-                            false
-                        },
-                    }
-                };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
                 let can_retry = !full_virtual_window;
-                let boundary_env = build_boundary_env(this, true);
+                let boundary_env = spans::remount_boundary_env(this, &selection, true);
                 let (m, text) = this.reused_measurement(app, true);
+                let mut state_unchanged = m.state_unchanged;
                 let outcome = match m.remount_virtuals_pass(
                     text,
                     boundary_env,
@@ -452,18 +430,29 @@ impl RuntimeCore {
                     false,
                 ) {
                     commit::remount::RemountOutcome::Retry if can_retry => {
-                        let retry_env = build_boundary_env(this, false);
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        let retry_env = spans::remount_boundary_env(this, &selection, false);
                         let (m, text) = this.reused_measurement(app, true);
+                        state_unchanged = m.state_unchanged;
                         m.remount_virtuals_pass(text, retry_env, true, false, true)
                     }
                     other => other,
                 };
                 match outcome {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
-                    commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
-                    commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
+                    commit::remount::RemountOutcome::Retry => {
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        this.refresh_layout_seen();
+                        this.measure_retry(app, tx)
+                    }
+                    commit::remount::RemountOutcome::Fallback => {
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
                     commit::remount::RemountOutcome::FallbackBlocked(path, blocker) => {
                         blocker.warn_virtual_fallback(this.commit.watch.cause, &path);
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
                         this.refresh_layout_seen();
                         this.measure(app, tx)
                     }
@@ -473,10 +462,31 @@ impl RuntimeCore {
         if commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
+                let ingress_order = this.commit.retained.drain_live_order();
+                let prev_above_fit = this.commit.reuse.above_fit_styles.clone();
+                let allow_in_place = ingress_order.len() == 1
+                    && this.can_splice_retained_in_place(tx, ingress_order[0], &prev_above_fit);
+                let pre_nodes_gen = this.tree.nodes_gen();
+                let pre_live_layout_gen = this.frame.live_layout_gen;
                 let (m, text) = this.reused_measurement(app, true);
-                match m.splice_retained(text, tx) {
+                match m.splice_retained(text, tx, &prev_above_fit, ingress_order, allow_in_place) {
                     commit::retained::SpliceOutcome::Measured(measured) => {
-                        this.stats.layout_total_nodes = measured.nodes.len();
+                        let after_nodes_gen = this.tree.nodes_gen();
+                        if measured.in_place_retained.is_some()
+                            && after_nodes_gen == pre_nodes_gen.wrapping_add(1)
+                        {
+                            let live_gen = (this.frame.live_layout_gen == pre_live_layout_gen)
+                                .then_some(pre_live_layout_gen);
+                            this.commit.memo_reuse.on_identity_nodes_gen(
+                                pre_nodes_gen,
+                                after_nodes_gen,
+                                live_gen,
+                            );
+                        }
+                        this.stats.layout_total_nodes = measured
+                            .in_place_retained
+                            .as_ref()
+                            .map_or(measured.nodes.len(), |p| p.total_len);
                         this.stats.layout_commit_kind = Some("retained");
                         if this.stats.layout_solver_visits == 0 {
                             this.stats.layout_solver_visits = this.stats.layout_nodes;
@@ -531,10 +541,10 @@ fn finish_text_layout(n: &mut Node, layout: Option<TextLayout>, elided: Option<t
 }
 
 /// Lays `n`'s text out again at the width it was laid out at.
-#[doc(hidden)] pub fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
-    let ins = tables.node_inset(n);
-    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-    lay_out_text_inner(text, n, tables, w, scale, false);
+#[doc(hidden)] pub fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, scale: f32) {
+    let ins = geom.inset(n);
+    let w = (geom.w(n) - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, geom, w, scale, false);
 }
 
 impl RuntimeCore {
@@ -564,7 +574,7 @@ impl RuntimeCore {
             {
                 let id = self.tree.nodes[i].id;
                 if self.motion.wrap_glides.remove(&id).is_some() {
-                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
+                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.geom(&self.commit.layout).w(&self.tree.nodes[i]), live: false });
                     self.tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                     self.paint.record_moved([id]);
                     wrapped = true;
@@ -578,7 +588,7 @@ impl RuntimeCore {
             let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else { return false };
             let moving = scene.store().is_animating(id, prop::FRAME);
             if moving && let Some(f) = scene.get(id, prop::FRAME) {
-                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.geom(&commit.layout).inset(&tree.nodes[p]));
                 glide.sample(f, pad);
             }
             tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
@@ -596,35 +606,36 @@ impl RuntimeCore {
             }
             let moving = scene.store().is_animating(id, prop::FRAME);
             let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
-            let w = frame.map_or(tree.nodes[i].local.w, |f| f.w);
+            let cur_local = tree.geom(&commit.layout).local(&tree.nodes, i);
+            let w = frame.map_or(cur_local.w, |f| f.w);
             if w != last.width || (!moving && last.live) {
+                let geom = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes, &tree.root_origins);
                 let n = &mut tree.nodes[i];
                 if !moving && n.text_spec().is_some_and(|s| s.cold.live.is_none()) {
                     text_layout::release_non_paragraph_layout(n);
                 }
-                let ins = tree.tables.node_inset(n);
+                let ins = geom.inset(n);
                 let width = (w - ins[0] - ins[2]).max(0.0);
-                lay_out_text_inner(text, n, &tree.tables, width, scale, moving);
+                lay_out_text_inner(text, n, &tree.tables, geom, width, scale, moving);
                 n.epoch = crate::runtime::paint::state::next_epoch();
                 paint.record_moved([id]);
                 if tree.nodes[i].text_spec().is_some_and(text_layout::needs_inline_placement)
                     && commit.layout.mounted_node_index(id.0) == Some(i)
                 {
-                    let saved_local = tree.nodes[i].local;
-                    if let Some(f) = frame {
-                        tree.nodes[i].local.w = f.w;
-                        tree.nodes[i].local.h = f.h;
-                    }
+                    let saved = frame.map(|f| types::save_and_override_local(&mut tree.local_overrides, &mut tree.nodes[i], MRect::new(cur_local.x, cur_local.y, f.w, f.h)));
                     inline::place_inline_children_live(
                         &mut commit.layout,
                         text,
                         &mut tree.nodes[..present_len],
-                        &mut tree.tables,
+                        &tree.tables,
+                        &mut tree.local_overrides,
+                        &mut tree.root_origins[..present_len],
                         scene,
                         i,
                         scale,
                     );
-                    tree.nodes[i].local = saved_local;
+                    commit.layout.clear_box_written();
+                    if let Some(s) = saved { types::restore_local_override(&mut tree.local_overrides, &mut tree.nodes[i], s); }
                     inline_placed = true;
                 }
                 *last = tracks::ReflowState { width: w, live: moving };
@@ -641,24 +652,24 @@ impl RuntimeCore {
 
 /// Lays a wrapped, truncated, or line-clamped `live_text` node out at its existing content
 /// width without inserting per-tick layouts or elisions into the shared commit caches.
-#[doc(hidden)] pub fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
-    let ins = tables.node_inset(n);
-    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-    lay_out_text_inner(text, n, tables, w, scale, true);
+#[doc(hidden)] pub fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, scale: f32) {
+    let ins = geom.inset(n);
+    let w = (geom.w(n) - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, geom, w, scale, true);
 }
 
 /// Lays `n`'s live text out at content width `w` without shared cache insertion.
-#[doc(hidden)] pub fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
-    lay_out_text_inner(text, n, tables, w, scale, true);
+#[doc(hidden)] pub fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, geom, w, scale, true);
 }
 
 /// Lays `n`'s text out at its content width `w`.
-#[doc(hidden)] pub fn lay_out_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
-    lay_out_text_inner(text, n, tables, w, scale, false);
+#[doc(hidden)] pub fn lay_out_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, geom, w, scale, false);
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LAY_OUT_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -667,7 +678,7 @@ thread_local! {
     LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
 }
 
-fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32, live: bool) {
+fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, _tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32, live: bool) {
     #[cfg(any(test, feature = "test-helpers"))]
     LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
     n.clear_tabular_layout();
@@ -713,8 +724,9 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         } else {
             (text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec)), None)
         };
-        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
-            .then(|| { let ins = tables.node_inset(n); (n.local.h - ins[1] - ins[3]).max(0.0) * scale });
+        let nh = geom.h(n);
+        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && nh > 0.0)
+            .then(|| { let ins = geom.inset(n); (nh - ins[1] - ins[3]).max(0.0) * scale });
         let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
         return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }

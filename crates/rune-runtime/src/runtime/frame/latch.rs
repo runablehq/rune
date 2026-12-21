@@ -155,6 +155,8 @@ impl RuntimeCore {
         merge(&mut self.frame.pending, one);
         let dirty_changed = changed && !live_only && !retained_only;
         self.commit.dirty |= dirty_changed;
+        if dirty_changed { self.commit.note_state_mutated(); }
+        else if changed && !live_only { self.commit.note_retained_state_mutated(); }
         if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
@@ -624,12 +626,12 @@ impl RuntimeCore {
         let focused_at = self.focused_index();
         let link = focused_at.and_then(|i| {
             let k = self.edit.link_focus()?;
-            self.tree.nodes[i].text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
+            self.tree.node(i).text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
         });
         let decoded;
         let key = if let Some(id) = link {
             id
-        } else if let Some(k) = focused_at.and_then(|i| self.tree.nodes[i].key.as_deref()) {
+        } else if let Some(k) = focused_at.and_then(|i| self.tree.node(i).key.as_deref()) {
             k
         } else {
             let last = path.rsplit('/').next().unwrap_or(path);
@@ -691,7 +693,7 @@ struct TxFocusSlot { runtime_id: u64, path: Option<std::rc::Rc<str>>, focused: O
 impl TxFocusSlot { const EMPTY: Self = Self { runtime_id: 0, path: None, focused: None, link: None }; }
 struct TxFocusCache { slots: [TxFocusSlot; 4], next: usize }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TX_FOCUS_CACHE: std::cell::RefCell<TxFocusCache> = const {
         std::cell::RefCell::new(TxFocusCache { slots: [TxFocusSlot::EMPTY; 4], next: 0 })
     };

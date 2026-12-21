@@ -19,12 +19,16 @@ use super::*;
         timer_frame.no_longer_quiet();
     }
     // App wakes decide after draining/polling whether they changed anything.
+    // Whole-window opacity updates step natively without invalidating the scene,
+    // so they leave `LoopFrame` untouched while still clearing `TimerFrame` quiet.
     if !matches!(
         event,
         WakeEvent::App(_)
             | WakeEvent::DisplayTick(_)
             | WakeEvent::FrameSlot(_, _)
             | WakeEvent::Flash(_, _)
+            | WakeEvent::Opacity(_, _)
+            | WakeEvent::BindOpacity(_, _)
     ) {
         loop_frame.touched();
     }
@@ -37,6 +41,20 @@ use super::*;
     timer_frame: &mut crate::window::surface::TimerFrame,
 ) {
     timer_frame.no_longer_quiet();
+}
+
+/// Restores the pre-wake `LoopFrame` touch after an opacity-only `WakeEvent::Live`, promoting
+/// to `TouchKind::Other` whenever runtime live state or async font fallbacks are pending.
+#[inline]
+#[doc(hidden)] pub const fn resolve_live_wake_touch(
+    prev: crate::window::surface::TouchKind,
+    rt_live_pending: bool,
+) -> crate::window::surface::TouchKind {
+    if rt_live_pending {
+        crate::window::surface::TouchKind::Other
+    } else {
+        prev
+    }
 }
 
 impl Host {
@@ -78,6 +96,12 @@ impl Host {
                     WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
                     WakeEvent::ExcludeFromCapture(_, exclude) => {
                         self.set_exclude_from_capture(exclude)
+                    }
+                    WakeEvent::ClickThrough(_, click_through) => {
+                        self.set_click_through(click_through)
+                    }
+                    WakeEvent::CollectionBehavior(_, behavior) => {
+                        self.set_collection_behavior(behavior)
                     }
                     WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
                     WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
@@ -127,6 +151,7 @@ impl Host {
             self.shell(event_loop);
             return;
         }
+        let prev_touch = self.win.as_ref().map(|w| w.loop_frame.touch);
         if let Some(w) = &mut self.win {
             note_wake_pacing(&event, &mut w.timer_frame, &mut w.loop_frame);
         }
@@ -207,9 +232,12 @@ impl Host {
             }
             WakeEvent::Live(_) => {
                 let opacity_wake = self.handle_opacity_live_wake();
-                let rt_wake = (self.app.rt().live_pending()
-                    || self.app.rt().text.async_fallbacks_ready())
-                    && self.life.uncovered();
+                let rt_live = self.app.rt().live_pending()
+                    || self.app.rt().text.async_fallbacks_ready();
+                if let (Some(prev), Some(w)) = (prev_touch, self.win.as_mut()) {
+                    w.loop_frame.touch = resolve_live_wake_touch(prev, rt_live);
+                }
+                let rt_wake = rt_live && self.life.uncovered();
                 if (opacity_wake || rt_wake) && self.win.is_some() {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_ref() {
@@ -244,6 +272,8 @@ impl Host {
             }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
+            WakeEvent::ClickThrough(_, click_through) => self.set_click_through(click_through),
+            WakeEvent::CollectionBehavior(_, behavior) => self.set_collection_behavior(behavior),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => {
                 #[cfg(target_os = "macos")]

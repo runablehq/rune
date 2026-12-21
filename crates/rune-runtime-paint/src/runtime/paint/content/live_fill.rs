@@ -23,7 +23,7 @@
 #[allow(unused_imports)]
 use std::hash::Hasher;
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT};
+use crate::render::Kind;
 use crate::runtime::paint::keep as retained_keep;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
@@ -177,7 +177,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (node_id, node_epoch, layer_opacity) = (n.id, n.epoch, n.vis.layer_opacity);
         let Some(p) = pending.filter(|p| p.node_idx == i && p.node_id == node_id) else {
             return;
@@ -216,7 +216,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         else {
             return;
         };
-        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) {
+        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) || self.subtree_exiting(i) {
             return;
         }
         if p.abs_idx != rec_inst0 || self.instances.len() as u32 != rec_inst0 + 1 {
@@ -225,7 +225,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         let Some(inst) = self.instances.get(p.abs_idx as usize) else {
             return;
         };
-        if inst.params[1] != KIND_RECT
+        if inst.kind() != Some(Kind::Rect)
             || inst.params[0] != 0.0
             || inst.params[2] != 0.0
             || inst.params[3].to_bits() != p.o.to_bits()
@@ -336,6 +336,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             self.app_root(),
         );
         let host_dots = self.paint.host_dot_cycles();
+        let host_carets = self.paint.host_carets();
         let mut patches = [PendingPatch {
             node_id: NodeId(0),
             abs_idx: 0,
@@ -348,12 +349,13 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             if i == app_root || !self.is_unlifted_shape_leaf(i) {
                 return false;
             }
-            let Some(n) = self.tree.nodes.get(i).filter(|n| n.id == node_id) else {
+            let Some(n) = self.tree.get_node(i).filter(|n| n.id == node_id) else {
                 return false;
             };
             let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
             if !retained_keep::scan::static_ok_ignoring_live(n)
                 || !retained_keep::scan::dynamic_ok(self, i, scan_flags)
+                || self.subtree_exiting(i)
                 || !has_only_direct_fill_bindings(n)
             {
                 return false;
@@ -423,22 +425,23 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 && self
                     .instances
                     .get(abs_idx - 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER)
+                    .is_some_and(|q| q.kind() == Some(Kind::Layer))
                 && self
                     .instances
                     .get(abs_idx + 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                    .is_some_and(|q| q.kind() == Some(Kind::LayerEnd));
             if wrapped_in_layer {
                 return false;
             }
             let q = &self.instances[abs_idx];
-            if q.params[1] != KIND_RECT
+            if q.kind() != Some(Kind::Rect)
                 || q.params[0] != 0.0
                 || q.params[2] != 0.0
                 || q.params[3].to_bits() != slot.o.to_bits()
                 || q.fill.map(f32::to_bits) != slot.painted_fill_bits
                 || instance_non_fill_hash(q) != slot.non_fill_hash
                 || shape_patch::slice_overlaps_host_dot_cycles(std::slice::from_ref(q), host_dots)
+                || shape_patch::slice_overlaps_host_carets(std::slice::from_ref(q), host_carets)
             {
                 return false;
             }

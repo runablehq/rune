@@ -52,6 +52,11 @@ mod session_tests;
 mod tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_host;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", any(test, not(feature = "generated"))))]
+#[cfg_attr(feature = "generated", allow(dead_code))]
+mod wasmi_host;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi"))]
+mod wasmi_host_tests;
 mod web_state;
 #[cfg(test)]
 mod web_state_tests;
@@ -76,10 +81,18 @@ pub use web_state::set_web_highlights_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
 
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(feature = "generated", feature = "wasmi"))))]
+compile_error!(
+    "rune-highlights requires either the `generated` or `wasmi` feature on non-browser targets"
+);
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use wasm_host::Wasm;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", not(feature = "generated")))]
+pub(crate) use wasmi_host::Wasm;
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 include!("generated_highlights.rs.inc");
 
 use std::ops::Range;
@@ -98,25 +111,11 @@ const AUTO_ID: u8 = u8::MAX;
 /// `<[----`, and `marko` (`105`) on `<a ==` followed by FF.
 pub(crate) const DISABLED_LANG_IDS: [u8; 4] = [9, 80, 105, 143];
 
-const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 const _: () = {
-    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[0] as usize].as_bytes(), b"asciidoc"));
-    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"imba"));
-    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[2] as usize].as_bytes(), b"marko"));
-    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[3] as usize].as_bytes(), b"rst"));
+    assert!(langs::name_bytes_eq(DISABLED_LANG_IDS[0], b"asciidoc"));
+    assert!(langs::name_bytes_eq(DISABLED_LANG_IDS[1], b"imba"));
+    assert!(langs::name_bytes_eq(DISABLED_LANG_IDS[2], b"marko"));
+    assert!(langs::name_bytes_eq(DISABLED_LANG_IDS[3], b"rst"));
 };
 
 #[inline]
@@ -150,11 +149,7 @@ impl Lang {
     }
 
     pub fn from_name(name: &str) -> Option<Lang> {
-        let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-        langs::ALIASES
-            .binary_search_by(|(k, _)| k.bytes().cmp(lower()))
-            .ok()
-            .map(|i| langs::ALIASES[i].1)
+        langs::lookup_alias_ignore_ascii_case(name)
             .filter(|&id| !is_disabled_lang_id(id))
             .map(Lang)
     }
@@ -181,21 +176,20 @@ impl Lang {
         if self == Self::AUTO {
             "auto"
         } else {
-            langs::NAMES[self.0 as usize]
+            langs::name(usize::from(self.0))
         }
     }
 
     /// Every language with a lexer, in Highlights' order.
     pub fn all() -> impl Iterator<Item = Lang> {
-        (1..langs::NAMES.len() as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
+        (1..langs::NAME_COUNT as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
     }
 
     /// Every name and alias of a language with a lexer, with its language.
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
-        langs::ALIASES
-            .iter()
-            .filter(|(_, l)| *l != 0 && !is_disabled_lang_id(*l))
-            .map(|&(k, l)| (k, Lang(l)))
+        langs::aliases()
+            .filter(|&(_, l)| l != 0 && !is_disabled_lang_id(l))
+            .map(|(k, l)| (k, Lang(l)))
     }
 }
 
@@ -207,11 +201,11 @@ impl Token {
     /// Text no lexer rule matched; [`Highlighter::highlight`] leaves it out.
     pub const NONE: Token = Token(0);
     /// How many token types there are, [`Token::NONE`] included.
-    pub const COUNT: usize = langs::TOKENS.len();
+    pub const COUNT: usize = langs::TOKEN_COUNT;
 
     /// Zed's capture name (`keyword.control`, `punctuation.bracket`).
     pub fn name(self) -> &'static str {
-        langs::TOKENS[self.0 as usize]
+        langs::token(usize::from(self.0))
     }
 
     /// Its index in [`Token::all`], below [`Token::COUNT`].
@@ -220,7 +214,7 @@ impl Token {
     }
 
     pub fn from_name(name: &str) -> Option<Token> {
-        langs::TOKENS.iter().position(|t| *t == name).map(|i| Token(i as u8))
+        langs::lookup_token(name).map(Token)
     }
 
     pub fn all() -> impl Iterator<Item = Token> {

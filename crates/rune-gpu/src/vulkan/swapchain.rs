@@ -655,6 +655,7 @@ impl VulkanSwapchain {
     }
 
     pub fn present(&self, queue: &VulkanQueue, texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
+        super::sync::flush_pending_writes_for_present(&self.generation.device, &queue.shared);
         self.present_with(queue, texture, |info| {
             let _lock = lock_unpoison(&queue.shared.queue_lock);
             // SAFETY: serialized by `op_lock` and `queue_lock`; `info` and any chained present regions outlive the call.
@@ -797,3 +798,6 @@ impl VulkanSwapchain {
 #[cfg(test)]
 #[path = "swapchain_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "swapchain_preserving_tests.rs"]
+mod preserving_tests;

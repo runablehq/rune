@@ -140,6 +140,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
                 .key("rows")
                 .w_full()
                 .growth(GrowthSpec::default())
+                .virtual_overscan(2.0, 1.75)
                 .virtual_fill(VirtualFill::Budgeted)
                 .virtual_rows(
                     keys.len(),
@@ -182,15 +183,19 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
     // Across all follow-up overscan hydration frames, Two stays at Two.
     let mut policy = DrawableCountPolicy::Two;
     let mut fill_frames = 0usize;
-    while rt.frame(1.0 / 60.0) {
-        fill_frames += 1;
-        assert!(fill_frames < 20, "Budgeted fill must finish promptly");
-        assert_eq!(rt.core().anim_sources(), AnimSource::VIRTUAL_FILL);
-        let active = frame_promotes_drawables(rt.core(), false, false, false, None);
-        let scroll = scroll_promotes_drawables(rt.core(), false);
-        assert!(!active);
-        assert_eq!(policy.settle_frame(active, scroll), None);
-        assert_eq!(policy, DrawableCountPolicy::Two);
+    for _ in 0..32 {
+        if rt.frame(1.0 / 60.0) {
+            fill_frames += 1;
+            assert!(fill_frames < 20, "Budgeted fill must finish promptly");
+            assert_eq!(rt.core().anim_sources(), AnimSource::VIRTUAL_FILL);
+            let active = frame_promotes_drawables(rt.core(), false, false, false, None);
+            let scroll = scroll_promotes_drawables(rt.core(), false);
+            assert!(!active);
+            assert_eq!(policy.settle_frame(active, scroll), None);
+            assert_eq!(policy, DrawableCountPolicy::Two);
+        } else if rt.wake_deadline().is_none() {
+            break;
+        }
     }
     assert!(fill_frames >= 1, "expected at least one follow-up VIRTUAL_FILL frame");
     assert_eq!(policy, DrawableCountPolicy::Two);

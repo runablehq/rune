@@ -3,38 +3,39 @@
 
 #![allow(unsafe_code)]
 
+mod cold;
 mod drain;
 mod pool;
 #[cfg(test)]
 mod callback_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod preamble_tests;
 
 pub use drain::{DRAIN_MARKER_SLOTS, DrainTracker, Dx12Fence, RemovalFence};
 use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
 
 use std::collections::VecDeque;
-use std::iter::Peekable;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune_alloc::{SmallBuf, SmallBufIntoIter, SmallVec};
+use rune_alloc::{SmallBuf, SmallVec};
 
 use crate::win_com::SendCom;
 use crate::win_com::d3d12::*;
 
+use self::cold::build_state_preamble;
 use self::pool::CommandPool;
 use crate::dx12::command::{
     AllocatorTrimState, Dx12CommandBuffer, Dx12EncoderScratch, LazyInitShadow, SubmissionStats,
     build_lazy_init_preamble,
 };
 use crate::dx12::device::Dx12Device;
-use crate::dx12::readback::{
-    BufferMapState, MapAsyncCb, PendingMapState, complete_pending_map_state,
-};
+use crate::dx12::readback::{MapAsyncCb, PendingMapState, complete_pending_map_state};
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
-use crate::dx12::{Dx12Error, borrow_command_list_temporarily, borrow_interface_temporarily};
+use crate::dx12::{Dx12Error, borrow_command_list_temporarily};
 use crate::error_hub::ErrorHub;
 use crate::types;
 
@@ -45,27 +46,10 @@ const INLINE_PREAMBLE_BARRIERS: usize = 12;
 
 type SubmittedBuffers = SmallBuf<Dx12CommandBuffer, INLINE_SUBMIT_BUFFERS>;
 
-pub(crate) fn ensure_buffer_submittable(
-    buf: &Dx12Buffer,
-    upcoming_serial: u64,
-) -> Result<(), Dx12Error> {
-    if !buf.map_state.is_mapped_or_pending() {
-        return Ok(());
-    }
-    match *buf.map_state.lock().unwrap_or_else(|e| e.into_inner()) {
-        BufferMapState::Mapped { .. } => Err(Dx12Error::InvalidArgument(
-            "cannot submit command buffer referencing a mapped buffer".into(),
-        )),
-        BufferMapState::PendingMap { submission, .. } if submission < upcoming_serial => {
-            Err(Dx12Error::InvalidArgument(
-                "cannot submit command buffer referencing a buffer with an in-flight map_async"
-                    .into(),
-            ))
-        }
-        BufferMapState::PendingMap { .. }
-        | BufferMapState::Unmapped
-        | BufferMapState::Destroyed => Ok(()),
-    }
+#[inline]
+pub(crate) fn ensure_buffer_submittable(buf: &Dx12Buffer, upcoming_serial: u64) -> Result<(), Dx12Error> {
+    if !buf.map_state.is_mapped_or_pending() { return Ok(()); }
+    cold::ensure_buffer_submittable_slow(buf, upcoming_serial)
 }
 
 pub(crate) struct PendingWorkCallback {
@@ -125,85 +109,11 @@ fn sort_by_submission<T, const N: usize>(buf: &mut SmallBuf<T, N>, key: fn(&T) -
     rune_core::sort::sort_by_u64_key_stable(buf.make_mut_slice(), key);
 }
 
-/// Re-queues any un-invoked callbacks back into `sync` if a user callback unwinds mid-batch,
-/// preventing deferred map completions (and the staging buffers they own) from being stranded.
-/// On normal completion both queues are empty and `Drop` acquires zero callback mutexes.
-struct PendingDrainGuard<'a> {
-    sync: Option<&'a Dx12SyncState>,
-    maps: Peekable<SmallBufIntoIter<PendingMapCallback, INLINE_CALLBACKS>>,
-    work: Peekable<SmallBufIntoIter<PendingWorkCallback, INLINE_CALLBACKS>>,
-    guard: Option<CallbackRetireGuard<'a>>,
-}
-
-impl Drop for PendingDrainGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(sync) = self.sync {
-            if self.maps.peek().is_some() {
-                let mut mq = sync.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                let before = mq.len();
-                mq.extend(&mut self.maps);
-                sync.pending_callbacks.fetch_add(mq.len() - before, Ordering::Release);
-            }
-            if self.work.peek().is_some() {
-                let mut wq = sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                let before = wq.len();
-                wq.extend(&mut self.work);
-                sync.pending_callbacks.fetch_add(wq.len() - before, Ordering::Release);
-            }
-        }
-        drop(self.guard.take());
-    }
-}
-
 pub(crate) struct ReapedCallbacks<'a> {
     sync: Option<&'a Dx12SyncState>,
     work: SmallBuf<PendingWorkCallback, INLINE_CALLBACKS>,
     maps: SmallBuf<PendingMapCallback, INLINE_CALLBACKS>,
     guard: Option<CallbackRetireGuard<'a>>,
-}
-
-impl ReapedCallbacks<'_> {
-    /// Drops the retirement guard and `sync` back-reference while preserving the sorted callbacks;
-    /// only valid under exclusive `&mut Dx12SyncState` ownership in `Drop`.
-    fn into_untracked(self) -> ReapedCallbacks<'static> {
-        ReapedCallbacks { sync: None, work: self.work, maps: self.maps, guard: None }
-    }
-
-    /// Runs callbacks in ascending submission order (map callbacks before work-done callbacks per
-    /// submission), advancing the retirement tracker as each earlier submission drains. If a
-    /// callback unwinds while `sync` is live, remaining callbacks are re-queued on drop.
-    pub(crate) fn run(self) {
-        let mut drain = PendingDrainGuard {
-            sync: self.sync,
-            maps: self.maps.into_iter().peekable(),
-            work: self.work.into_iter().peekable(),
-            guard: self.guard,
-        };
-        loop {
-            let next = match (
-                drain.maps.peek().map(|c| c.submission),
-                drain.work.peek().map(|c| c.submission),
-            ) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => break,
-            };
-            if let Some(guard) = drain.guard.as_ref() {
-                guard.advance_min_serial(next);
-            }
-            while drain.maps.peek().is_some_and(|c| c.submission == next) {
-                if let Some(cb) = drain.maps.next() {
-                    cb.invoke(Ok(()));
-                }
-            }
-            while drain.work.peek().is_some_and(|c| c.submission == next) {
-                if let Some(cb) = drain.work.next() {
-                    (cb.callback)();
-                }
-            }
-        }
-        drop(drain);
-    }
 }
 
 enum InlineWorkDone<'a, F> {
@@ -246,52 +156,70 @@ pub struct Dx12SyncState {
     /// polls cannot fire a serial's work-done callback before its staged map callbacks exist.
     published_serial: AtomicU64,
     callback_retires: CallbackRetireTracker,
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    last_exec_list_count: AtomicUsize,
+}
+
+struct OpenPreamble {
+    allocator: SendCom<ID3D12CommandAllocator>,
+    trim_state: AllocatorTrimState,
+    list: SendCom<ID3D12GraphicsCommandList>,
+    scratch: Box<Dx12EncoderScratch>,
+    commands: u32,
+}
+
+/// Lazily opened direct-queue preamble command list shared across contiguous submit-time stages
+/// (`flush_staged_copies`, `build_lazy_init_preamble`, and `build_state_preamble`) ahead of the
+/// next non-empty user command buffer.
+///
+/// Dropping an un-finished preamble returns its abandoned open list, backing allocator, and
+/// cleared scratch buffer to [`CommandPool`].
+pub(crate) struct PendingPreamble<'a> {
+    sync: &'a Dx12SyncState,
+    open: Option<OpenPreamble>,
+}
+
+impl<'a> PendingPreamble<'a> {
+    #[inline]
+    pub(crate) fn new(sync: &'a Dx12SyncState) -> Self {
+        Self { sync, open: None }
+    }
+
+    /// Returns the open `(list, scratch)` pair, acquiring one command allocator/list pair and
+    /// scratch buffer from [`CommandPool`] on first use.
+    #[inline]
+    pub(crate) fn get_or_open(
+        &mut self,
+        alloc_context: &'static str,
+        list_context: &'static str,
+    ) -> Result<(&ID3D12GraphicsCommandList, &mut Dx12EncoderScratch), Dx12Error> {
+        if self.open.is_none() { self.open_cold(alloc_context, list_context)?; }
+        let open = self.open.as_mut().expect("preamble opened above");
+        Ok((open.list.as_wrapper(), open.scratch.as_mut()))
+    }
+
+    #[inline]
+    pub(crate) fn add_commands(&mut self, count: u32) {
+        if let Some(open) = self.open.as_mut() {
+            open.commands = open.commands.saturating_add(count);
+        }
+    }
 }
 
 impl Dx12SyncState {
-    pub fn new(
-        device: ID3D12Device,
-        queue: ID3D12CommandQueue,
-        vendor_id: u32,
-        is_software: bool,
-        upload_ring: Arc<UploadRing>,
-        removed: Arc<AtomicBool>,
-    ) -> Result<Self, Dx12Error> {
-        let fence = Dx12Fence::new(&device, Arc::clone(&removed))?;
-        let idle_fence = Dx12Fence::new(&device, Arc::clone(&removed))?;
-        let removal_fence = RemovalFence::new(&device, Arc::clone(&removed))?;
-        let drain = DrainTracker::new(&device, is_software, Arc::clone(&removed));
-        let cmd_pool = CommandPool::new(vendor_id, Arc::clone(&removed));
-        Ok(Self {
-            device,
-            queue,
-            fence,
-            idle_fence,
-            removal_fence,
-            drain,
-            upload_ring,
-            removed,
-            error_hub: ErrorHub::new(),
-            submit_lock: Mutex::new(SubmitScratch::default()),
-            reap_lock: Mutex::new(()),
-            cmd_pool,
-            in_flight: Mutex::new(VecDeque::new()),
-            work_callbacks: Mutex::new(Vec::new()),
-            map_callbacks: Mutex::new(Vec::new()),
-            pending_callbacks: AtomicUsize::new(0),
-            published_serial: AtomicU64::new(0),
-            callback_retires: CallbackRetireTracker::default(),
-        })
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    pub(crate) fn last_exec_list_count_for_test(&self) -> usize {
+        self.last_exec_list_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn register_trim_hooks(sync: &Arc<Self>) {
         pool::register_global_hooks(sync);
     }
 
-    /// Drops all idle pooled command allocators and closed command lists outside pool mutexes
-    /// without touching in-flight GPU submissions.
+    /// Drops idle pooled command handles and excess recycled upload slabs outside mutexes.
     pub(crate) fn trim_unused(&self) {
         self.cmd_pool.trim();
+        self.upload_ring.trim();
     }
 
     pub(crate) fn acquire_allocator(
@@ -352,22 +280,9 @@ impl Dx12SyncState {
     }
 
     fn has_pending_callbacks_le(&self, max_serial: u64) -> bool {
-        if !self.has_pending_callbacks() {
-            return false;
-        }
-        let has_map = self
-            .map_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|c| c.submission <= max_serial);
-        has_map
-            || self
-                .work_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|c| c.submission <= max_serial)
+        if !self.has_pending_callbacks() { return false; }
+        let has_map = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.submission <= max_serial);
+        has_map || self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.submission <= max_serial)
     }
 
     /// Coherently checks under `reap_lock` whether any active callback batch or queued map/work
@@ -383,47 +298,6 @@ impl Dx12SyncState {
     #[inline]
     pub(crate) fn published_serial(&self) -> u64 {
         self.published_serial.load(Ordering::Acquire)
-    }
-
-    /// Claims the single-dispatcher slot to run `callback` inline only when no callback batch is
-    /// active on any thread and no map or work-done callback with `<= target` is queued; otherwise
-    /// queues `callback` at `target` while still holding `reap_lock`.
-    fn try_take_inline_work_done<F: FnOnce() + Send + 'static>(
-        &self,
-        target: u64,
-        callback: F,
-    ) -> InlineWorkDone<'_, F> {
-        // Hold `reap_lock` so a concurrent `reap_completed_inner` cannot sit between popping a
-        // callback and calling `callback_retires.begin()`. Check `callback_retires` BEFORE the
-        // queues so a concurrent `PendingDrainGuard::drop` cannot slip between the two checks.
-        let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let active = self.callback_retires.has_any_active();
-        let has_map = !active
-            && self.has_pending_callbacks()
-            && self
-                .map_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|c| c.submission <= target);
-        if !active && !has_map {
-            let mut wq = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-            if !wq.iter().any(|c| c.submission <= target) {
-                let guard = self.callback_retires.begin(target);
-                return InlineWorkDone::Run(callback, guard);
-            }
-            wq.push(PendingWorkCallback { submission: target, callback: Box::new(callback) });
-            self.pending_callbacks.fetch_add(1, Ordering::Release);
-            return InlineWorkDone::Queued;
-        }
-        // Enqueue while still holding `_reap_guard` (lock order: `reap_lock` -> `work_callbacks`)
-        // so a finishing dispatcher cannot complete its check under `reap_lock` in the gap.
-        self.push_work_callback(PendingWorkCallback {
-            submission: target,
-            callback: Box::new(callback),
-        });
-        drop(_reap_guard);
-        InlineWorkDone::Queued
     }
 
     pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
@@ -464,11 +338,17 @@ impl Dx12SyncState {
         if !self.cmd_pool.needs_reap() {
             return;
         }
-        if self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        let Some(front_serial) = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .map(|s| s.serial)
+        else {
             return;
-        }
+        };
         if let Some(done) = self.fence.reached(&self.device)
-            && done > 0
+            && done >= front_serial
         {
             let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.reap_completed_buffers_locked(&reap_guard, done);
@@ -564,15 +444,6 @@ impl Dx12SyncState {
         self.reap_completed_inner(completed, completed)
     }
 
-    pub(crate) fn fail_pending_maps_on_loss(&self) -> Vec<PendingMapCallback> {
-        self.cmd_pool.trim();
-        let mut cbs = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-        if !cbs.is_empty() {
-            self.pending_callbacks.fetch_sub(cbs.len(), Ordering::AcqRel);
-        }
-        std::mem::take(&mut *cbs)
-    }
-
     /// Reaps completed submissions through `completed` and runs their callbacks outside `reap_lock`
     /// (unbounded by `published_serial`, for teardown, device-loss, and unproven-drain paths).
     pub(crate) fn reap_and_run_callbacks(&self, completed: u64) {
@@ -608,316 +479,6 @@ impl Dx12SyncState {
         published
     }
 
-    /// Drives `Dx12Device::poll`'s callback drain and optional `PollType::Wait` loop. Returns
-    /// `Ok(None)` on device removal (after failing pending map callbacks), `Ok(Some((completed,
-    /// published)))` once done, or `Err(Timeout)` if `deadline` expires.
-    pub(crate) fn drain_for_poll(
-        &self,
-        mut completed: u64,
-        wait_target: Option<u64>,
-        deadline: Option<rune_core::time::Instant>,
-    ) -> Result<Option<(u64, u64)>, types::PollError> {
-        loop {
-            if self.removed.load(Ordering::Acquire) {
-                self.fail_and_run_pending_maps_on_loss();
-                return Ok(None);
-            }
-            let published = self.reap_and_run_published_callbacks(completed);
-            let Some(target) = wait_target else {
-                return Ok(Some((completed, published)));
-            };
-            if target == 0 || self.callback_retires.has_active_on_current_thread() {
-                return Ok(Some((completed, published)));
-            }
-            // If callbacks `<= target` are pending while an active batch at any serial (even
-            // `> target`) holds the single-dispatcher slot, wait for that batch (`u64::MAX`).
-            let cb_cap_now = completed.min(published).min(target);
-            let wait_serial = if self.has_pending_callbacks_le(cb_cap_now)
-                && self.callback_retires.has_any_active()
-            {
-                u64::MAX
-            } else {
-                target
-            };
-            if !self.callback_retires.wait(wait_serial, deadline) {
-                return Err(types::PollError::Timeout);
-            }
-            let Some(now_done) = self.fence.reached(&self.device) else {
-                self.fail_and_run_pending_maps_on_loss();
-                return Ok(None);
-            };
-            completed = completed.max(now_done);
-            let cb_cap = completed.min(self.published_serial()).min(target);
-            if !self.has_pending_or_active_callbacks_le(cb_cap) {
-                return Ok(Some((completed, published)));
-            }
-            if deadline.is_some_and(|end| rune_core::time::now() >= end) {
-                return Err(types::PollError::Timeout);
-            }
-        }
-    }
-
-    /// Drains and fails all pending buffer-map callbacks on device loss outside internal locks.
-    pub(crate) fn fail_and_run_pending_maps_on_loss(&self) {
-        for cb in self.fail_pending_maps_on_loss() {
-            cb.invoke(Err(types::BufferAsyncError));
-        }
-    }
-
-    /// Signals a fresh value on the dedicated `idle_fence` and blocks until the GPU reaches it,
-    /// fencing queue-ordered work outside `Dx12Queue::submit` (such as `Present1`) without
-    /// advancing `self.fence` serials reserved for `map_buffer_on_submit`.
-    ///
-    /// Returns the highest `self.fence` submission serial queued before the idle signal.
-    pub(crate) fn wait_for_queue_idle(&self) -> Result<u64, Dx12Error> {
-        let (submitted, idle_serial) = {
-            let submit_guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if self.removal_fence.is_removed(&self.device) {
-                return Err(Dx12Error::DeviceLost("wait_for_queue_idle on removed device".into()));
-            }
-            let submitted = self.fence.last_submitted();
-            let idle_serial = self.idle_fence.next_serial();
-            // SAFETY: `self.queue` and `self.idle_fence.raw` are live COM objects; `submit_lock`
-            // orders `Signal` after prior submits and keeps `idle_fence` strictly monotonic.
-            if let Err(err) = unsafe { self.queue.Signal(&self.idle_fence.raw, idle_serial) } {
-                let e = Dx12Error::from_win("ID3D12CommandQueue::Signal(idle)", &err);
-                let lost = e.is_device_lost();
-                if lost {
-                    self.removed.store(true, Ordering::Release);
-                }
-                drop(submit_guard);
-                if lost {
-                    self.drain.drain_on_removed();
-                }
-                return Err(e);
-            }
-            (submitted, idle_serial)
-        };
-        let _ = self.idle_fence.wait(&self.device, idle_serial, None)?;
-        Ok(submitted)
-    }
-
-    fn drain_removed_and_reap(&self) {
-        self.removed.store(true, Ordering::Release);
-        self.cmd_pool.trim();
-        self.drain.drain_on_removed();
-        self.reap_and_run_callbacks(self.fence.completed());
-        self.fail_and_run_pending_maps_on_loss();
-    }
-
-    /// Waits for queue idle, reaps completed submissions, and dispatches ready callbacks strictly
-    /// outside internal locks. Returns `Ok(())` when completion is proven or the device is lost;
-    /// on a non-device-loss failure where GPU completion is unproven, reaps strictly through the
-    /// hardware-proven completed serial and invokes `on_unproven` BEFORE running any user callback
-    /// so callers can leak potentially live resources before a panic can unwind and drop them.
-    pub(crate) fn drain_idle_and_reap(&self, on_unproven: impl FnOnce()) -> Result<(), Dx12Error> {
-        match self.wait_for_queue_idle() {
-            Ok(_) => match self.fence.reached(&self.device) {
-                Some(done) => {
-                    self.reap_and_run_published_callbacks(done);
-                    Ok(())
-                }
-                None => {
-                    self.drain_removed_and_reap();
-                    Ok(())
-                }
-            },
-            Err(err) if err.is_device_lost() => {
-                self.drain_removed_and_reap();
-                Ok(())
-            }
-            Err(err) => {
-                let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
-                let reaped = self.reap_completed(done);
-                if self.removed.load(Ordering::Acquire) {
-                    self.drain.drain_on_removed();
-                    reaped.run();
-                    self.fail_and_run_pending_maps_on_loss();
-                    return Ok(());
-                }
-                on_unproven();
-                reaped.run();
-                Err(err)
-            }
-        }
-    }
-
-    /// Reconciles a command buffer's recorded local subresource states against committed shared
-    /// resource states, producing an optional preamble transition command buffer and advancing
-    /// shared resource states to the command buffer's final states.
-    fn build_state_preamble(
-        &self,
-        cb: &Dx12CommandBuffer,
-        lazy_shadow: &mut LazyInitShadow,
-    ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-        let mut transitions: SmallBuf<
-            (&ID3D12Resource, u32, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
-            INLINE_PREAMBLE_BARRIERS,
-        > = SmallBuf::new();
-        let mut scratch: Option<Box<Dx12EncoderScratch>> = None;
-
-        for rec in &cb.scratch.initial_tex_states {
-            let mut shared = rec
-                .texture
-                .subresource_states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            debug_assert_eq!(shared.len(), rec.subs.len());
-            let mut any_needed = false;
-            let mut saved = false;
-            for (sub_idx, opt_pair) in rec.subs.iter().enumerate() {
-                let Some((first_needed, final_state)) = *opt_pair else { continue };
-                let Some(&cur) = shared.get(sub_idx) else { continue };
-                if cur != first_needed {
-                    transitions.push((&rec.texture.resource, sub_idx as u32, cur, first_needed));
-                    any_needed = true;
-                }
-                if cur != final_state {
-                    if !saved {
-                        lazy_shadow.save_tex_state_snapshot(&rec.texture, &shared);
-                        saved = true;
-                    }
-                    shared[sub_idx] = final_state;
-                }
-            }
-            drop(shared);
-            if any_needed {
-                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.textures.push(rec.texture.clone());
-            }
-        }
-
-        for rec in &cb.scratch.initial_buf_states {
-            let (any_needed, cur) = {
-                let mut shared = rec.buffer.state.lock().unwrap_or_else(|e| e.into_inner());
-                let cur = *shared;
-                if cur != rec.final_state {
-                    lazy_shadow.save_buf_state_snapshot(&rec.buffer, cur);
-                    *shared = rec.final_state;
-                }
-                (cur != rec.first_needed, cur)
-            };
-            if any_needed {
-                transitions.push((
-                    &rec.buffer.resource,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    cur,
-                    rec.first_needed,
-                ));
-                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.buffers.push(rec.buffer.clone());
-            }
-        }
-
-        let Some(scratch) = scratch else { return Ok(None); };
-        let (allocator, trim_state, list) = match self.acquire_command_pair(
-            "CreateCommandAllocator(preamble)",
-            "CreateCommandList(preamble)",
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.cmd_pool.release_scratch(scratch);
-                return Err(err);
-            }
-        };
-        let cmd_count = transitions.len() as u32;
-        let raw_barriers: SmallBuf<D3D12_RESOURCE_BARRIER, INLINE_PREAMBLE_BARRIERS> = transitions
-            .iter()
-            .map(|&(res, sub, before, after)| D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: `res` borrows from `cb.scratch` and `retained` keeps it live
-                        // through `ResourceBarrier`.
-                        pResource: unsafe { borrow_interface_temporarily(res) },
-                        Subresource: sub,
-                        StateBefore: before,
-                        StateAfter: after,
-                    }),
-                },
-            })
-            .collect();
-        raw_barriers.with_slice(|barriers| {
-            // SAFETY: valid preamble transition barrier batch on open list; all borrowed
-            // resources stay live in `cb.scratch` and `retained` through the synchronous call.
-            unsafe { list.ResourceBarrier(barriers) };
-        });
-        let drain_marker = self.drain.record(&list);
-        // SAFETY: close preamble command list prior to execution.
-        if let Err(e) = unsafe { list.Close() } {
-            drop(list);
-            self.release_allocator(allocator, trim_state, SubmissionStats::default());
-            self.cmd_pool.release_scratch(scratch);
-            return Err(Dx12Error::from_win("Close(preamble)", &e));
-        }
-        Ok(Some(Dx12CommandBuffer {
-            allocator: Some(allocator),
-            trim_state: Some(trim_state),
-            stats: SubmissionStats { lists: 1, commands: cmd_count },
-            list: Some(list),
-            drain_marker,
-            scratch,
-            pending_maps: Vec::new(),
-            pending_work_done: Vec::new(),
-        }))
-    }
-}
-
-impl Drop for Dx12SyncState {
-    fn drop(&mut self) {
-        if self.removed.load(Ordering::Acquire) {
-            self.drain_removed_and_reap();
-            return;
-        }
-        match self.wait_for_queue_idle() {
-            Ok(_) => {
-                self.reap_and_run_callbacks(self.fence.last_submitted());
-                // Fail any `map_buffer_on_submit` callbacks queued for `> last_submitted` that
-                // never received a subsequent submission before teardown.
-                self.fail_and_run_pending_maps_on_loss();
-            }
-            Err(err) => {
-                // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
-                let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
-                let reaped = self.reap_completed(done).into_untracked();
-                if err.is_device_lost() || self.removed.load(Ordering::Acquire) {
-                    self.removed.store(true, Ordering::Release);
-                    self.drain.drain_on_removed();
-                    reaped.run();
-                    self.fail_and_run_pending_maps_on_loss();
-                } else {
-                    // GPU completion is unproven: leak the WARP drain-marker buffer and detach and
-                    // forget remaining submissions BEFORE dropping or invoking any user callback so
-                    // unwinding cannot unmap or release potentially live GPU resources.
-                    self.drain.leak_marker();
-                    let mut remaining = std::mem::take(
-                        &mut *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                    let (mut staged_work, mut staged_maps) = (Vec::new(), Vec::new());
-                    for sub in &mut remaining {
-                        for cb in &mut sub.buffers {
-                            staged_work.append(&mut cb.pending_work_done);
-                            staged_maps.append(&mut cb.pending_maps);
-                        }
-                    }
-                    std::mem::forget(remaining);
-                    drop((staged_work, staged_maps));
-                    let work: Vec<_> = {
-                        let mut cbs = self
-                            .work_callbacks
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if !cbs.is_empty() {
-                            self.pending_callbacks.fetch_sub(cbs.len(), Ordering::AcqRel);
-                        }
-                        cbs.drain(..).collect()
-                    };
-                    drop(work);
-                    reaped.run();
-                    self.fail_and_run_pending_maps_on_loss();
-                }
-            }
-        }
-    }
 }
 
 /// Concrete zero-vtable DX12 command queue.
@@ -1041,14 +602,17 @@ impl Dx12Queue {
     /// Atomically flushes staged uploads, reconciles per-subresource barrier preambles, executes
     /// each command list strictly once, signals the fence, registers retained resources, and then
     /// drains already-completed callbacks strictly outside internal locks.
-    pub fn submit(
-        &self,
-        command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>,
-    ) -> Result<types::SubmissionIndex, Dx12Error> {
+    #[inline]
+    pub fn submit(&self, command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>) -> Result<types::SubmissionIndex, Dx12Error> {
+        let user_buffers: SmallBuf<Option<Dx12CommandBuffer>, INLINE_USER_BUFFERS> =
+            command_buffers.into_iter().map(Some).collect();
+        self.submit_buffers(user_buffers)
+    }
+
+    #[inline(never)]
+    fn submit_buffers(&self, mut user_buffers: SmallBuf<Option<Dx12CommandBuffer>, INLINE_USER_BUFFERS>) -> Result<types::SubmissionIndex, Dx12Error> {
         // Declared before `submit_guard` so command buffers and captured user callbacks drop
         // strictly outside `submit_lock` on early `Err` (lock order: `submit_lock` -> `surface.inner`).
-        let mut user_buffers: SmallBuf<Option<Dx12CommandBuffer>, INLINE_USER_BUFFERS> =
-            command_buffers.into_iter().map(Some).collect();
         let mut submitted_buffers: SubmittedBuffers = SmallBuf::with_capacity(user_buffers.len());
         self.sync.try_reap_idle_buffers();
         let result = (|| -> Result<types::SubmissionIndex, Dx12Error> {
@@ -1069,32 +633,50 @@ impl Dx12Queue {
             }
             let mut lazy_shadow = submit_guard.lazy_shadow.begin();
             let mut staged_uploads = None;
+            let mut upload_buf_idx = None;
+            // Declared after `lazy_shadow` and `staged_uploads` so an early `Err` closes and
+            // returns any abandoned open preamble while `submit_lock`, rollback state, and staged
+            // upload slices are still live.
+            let mut preamble = PendingPreamble::new(&self.sync);
             if self.sync.upload_ring.has_staged() {
                 self.sync.upload_ring.try_for_each_staged_buffer_destination(|buf| {
                     ensure_buffer_submittable(buf, upcoming_serial)
                 })?;
-                if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
+                staged_uploads = self.sync.upload_ring.flush_staged_copies(
                     &self.sync,
+                    &mut preamble,
                     &mut lazy_shadow,
-                )? {
-                    submitted_buffers.push(up);
-                    staged_uploads = Some(guard);
-                }
+                )?;
             }
             for slot in &mut user_buffers {
                 let Some(cb) = slot.as_ref() else { continue };
-                if cb.list.is_some()
-                    && let Some(init_cb) = build_lazy_init_preamble(
-                        &self.sync, cb, &mut lazy_shadow,
-                    )?
-                {
-                    submitted_buffers.push(init_cb);
+                let has_list = cb.list.is_some();
+                if has_list {
+                    build_lazy_init_preamble(&self.sync, cb, &mut preamble, &mut lazy_shadow)?;
+                    if let Some((zero, needs_init)) =
+                        self.sync.upload_ring.uninit_zero_buffer(&lazy_shadow)
+                    {
+                        if cb.scratch.retained.raw_resources.contains(&zero) {
+                            cold::flush_zero_buffer_preamble(&self.sync, &zero, &needs_init, &mut preamble, &mut lazy_shadow)?;
+                        }
+                    }
                 }
-                if let Some(preamble) = self.sync.build_state_preamble(cb, &mut lazy_shadow)? {
-                    submitted_buffers.push(preamble);
+                build_state_preamble(cb, &mut preamble, &mut lazy_shadow)?;
+                if has_list {
+                    preamble.finish_into(
+                        &mut submitted_buffers,
+                        staged_uploads.is_some(),
+                        &mut upload_buf_idx,
+                    )?;
                 }
                 if let Some(cb) = slot.take() { submitted_buffers.push(cb); }
             }
+            preamble.finish_into(
+                &mut submitted_buffers,
+                staged_uploads.is_some(),
+                &mut upload_buf_idx,
+            )?;
+            drop(preamble);
 
             let mut all_markers: SmallVec<(u32, u32), INLINE_SUBMIT_BUFFERS> = SmallVec::new();
             let mut exec_lists: SmallBuf<
@@ -1111,6 +693,8 @@ impl Dx12Queue {
                     exec_lists.push(unsafe { borrow_command_list_temporarily(list) });
                 }
             }
+            #[cfg(all(test, not(feature = "test-gpu-noop")))]
+            let exec_list_count = exec_lists.len();
             if !exec_lists.is_empty() {
                 if !self.sync.drain.track_submitted(&all_markers) {
                     return Err(Dx12Error::DeviceLost(
@@ -1142,8 +726,15 @@ impl Dx12Queue {
                 });
             }
 
-            lazy_shadow.commit();
-            if let (Some(guard), Some(up)) = (staged_uploads.take(), submitted_buffers.get_mut(0)) {
+            #[cfg(all(test, not(feature = "test-gpu-noop")))]
+            self.sync.last_exec_list_count.store(exec_list_count, Ordering::Release);
+            if let Some(flag) = lazy_shadow.commit() {
+                self.sync.upload_ring.clear_zero_buffer_uninit_if_matches(&flag);
+            }
+            if let Some(guard) = staged_uploads.take() {
+                let up = upload_buf_idx
+                    .and_then(|idx| submitted_buffers.get_mut(idx))
+                    .expect("staged upload guard matches a flushed preamble buffer");
                 guard.commit(&mut up.scratch.retained);
             }
 
@@ -1164,69 +755,17 @@ impl Dx12Queue {
                 .seal_submitted_and_active(&mut submitted_buffers, serial);
             // SAFETY: signals `self.sync.fence` after all executed command lists complete on the GPU.
             if let Err(err) = unsafe { self.sync.queue.Signal(&self.sync.fence.raw, serial) } {
-                let e = Dx12Error::from_win("ID3D12CommandQueue::Signal", &err);
-                if e.is_device_lost() {
-                    self.sync.removed.store(true, Ordering::Release);
-                }
-                // Pin executed command buffers until device-loss drain / Drop teardown!
-                if !submitted_buffers.is_empty() {
-                    self.sync
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_back(InFlightSubmission { serial: u64::MAX, buffers: std::mem::take(&mut submitted_buffers) });
-                }
-                Err(e)
-            } else {
-                // P1-8: bind encoder-staged map & work-done callbacks to this exact submission serial.
-                for cb in &mut submitted_buffers {
-                    if cb.pending_maps.is_empty() {
-                        continue;
-                    }
-                    for m in cb.pending_maps.drain(..) {
-                        // Pass `defer_ready = true` so even already-completed valid maps stay in
-                        // `PendingMap` until the end-of-submit drain (preserving `Err(BufferAsyncError)`
-                        // if the device is lost before drain, and keeping map-before-work ordering).
-                        // Any returned callback is strictly an early `Err(BufferAsyncError)`.
-                        if let Some((map_cb, _res)) = m.buffer.schedule_map_deferred_boxed(
-                            m.mode, m.range, serial, true, m.callback,
-                        ) {
-                            debug_assert!(_res.is_err());
-                            self.sync.push_map_callback(PendingMapCallback {
-                                submission: 0,
-                                kind: PendingMapKind::Failed(map_cb),
-                            });
-                        }
-                    }
-                }
-                let mut work_lock = None;
-                let mut added_work = 0usize;
-                for cb in &mut submitted_buffers {
-                    if cb.pending_work_done.is_empty() {
-                        continue;
-                    }
-                    let wq = work_lock.get_or_insert_with(|| {
-                        self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner())
-                    });
-                    added_work += cb.pending_work_done.len();
-                    for work_cb in cb.pending_work_done.drain(..) {
-                        wq.push(PendingWorkCallback { submission: serial, callback: work_cb });
-                    }
-                }
-                if added_work > 0 {
-                    self.sync.pending_callbacks.fetch_add(added_work, Ordering::Release);
-                }
-                drop(work_lock);
-                if !submitted_buffers.is_empty() {
-                    self.sync
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_back(InFlightSubmission { serial, buffers: std::mem::take(&mut submitted_buffers) });
-                }
-                self.sync.published_serial.fetch_max(serial, Ordering::AcqRel);
-                Ok(types::SubmissionIndex::new(serial))
+                return Err(cold::handle_submit_signal_error(&self.sync, &err, &mut submitted_buffers));
             }
+            if submitted_buffers.iter().any(|cb| !cb.scratch.pending_maps.is_empty() || !cb.scratch.pending_work_done.is_empty()) {
+                cold::register_submitted_callbacks(&self.sync, &mut submitted_buffers, serial);
+            }
+            if !submitted_buffers.is_empty() {
+                self.sync.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+                    .push_back(InFlightSubmission { serial, buffers: std::mem::take(&mut submitted_buffers) });
+            }
+            self.sync.published_serial.fetch_max(serial, Ordering::AcqRel);
+            Ok(types::SubmissionIndex::new(serial))
         })();
         drop(submitted_buffers);
         drop(user_buffers);

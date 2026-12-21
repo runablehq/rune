@@ -5,7 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use std::iter::repeat_n;
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::render::Kind;
 use crate::runtime::paint::keep::cycle::dot_cycle::KeptDotKind;
 
 use super::*;
@@ -71,7 +71,7 @@ fn shift_u32(v: u32, delta: isize) -> u32 {
 
 impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
     fn is_unlifted_shape_leaf(&self, i: usize) -> bool {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return false;
         };
         if n.vis.paint_order != 0
@@ -88,7 +88,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         }
         let mut cur = n.parent();
         while let Some(p) = cur {
-            let Some(pn) = self.tree.nodes.get(p) else {
+            let Some(pn) = self.tree.get_node(p) else {
                 return false;
             };
             if pn.vis_flags.raise() || self.paint.is_lifted_anchor(p) {
@@ -150,7 +150,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else {
+            let Some(n) = self.tree.get_node(i) else {
                 ok = false;
                 break;
             };
@@ -247,12 +247,14 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if (has_loops
-                && self
-                    .paint
-                    .keep.or_init()
-                    .cycles
-                    .shape_conflicts_with_step_slots(i, abs_start, abs_end))
+            // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
+            if self.paint.spatial.cur_sid_of(i) != 0
+                || (has_loops
+                    && self
+                        .paint
+                        .keep.or_init()
+                        .cycles
+                        .shape_conflicts_with_step_slots(i, abs_start, abs_end))
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false;
@@ -277,7 +279,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0)
+                .any(|q| q.kind() == Some(Kind::Glyph) && q.radii[3] > 0.0)
             {
                 ok = false;
                 break;
@@ -294,10 +296,10 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             let wrapped_in_layer = base_start > 0
                 && base_insts
                     .get(base_start - 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER)
+                    .is_some_and(|q| q.kind() == Some(Kind::Layer))
                 && base_insts
                     .get(base_end)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                    .is_some_and(|q| q.kind() == Some(Kind::LayerEnd));
             if new_len != old_len {
                 let out_of_preorder = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order)
                     || self.tree.has_raise
@@ -374,6 +376,9 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             if slice_overlaps_host_dot_cycles(
                 &scratch[scratch_start..scratch_end],
                 self.paint.host_dot_cycles(),
+            ) || slice_overlaps_host_carets(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_carets(),
             ) {
                 ok = false;
                 break;
@@ -568,16 +573,19 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                             rec.shift_inst(&mut k.rec_extras, delta);
                         }
                     }
+                    let mut relocated = false;
                     let mut cur = Some(p.node_idx);
                     while let Some(idx) = cur {
-                        if let Some(rec) = k.recs.get_mut(idx)
-                            && rec.capture_slot() == 0
-                            && rec.inst_end(&k.rec_extras) >= be
-                        {
-                            let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
-                            rec.set_inst_end(&mut k.rec_extras, new_end);
+                        if let Some(rec) = k.recs.get_mut(idx) {
+                            if rec.capture_slot() == 0 && rec.inst_end(&k.rec_extras) >= be {
+                                let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
+                                relocated |= rec.set_inst_end(&mut k.rec_extras, new_end);
+                            }
+                            if relocated {
+                                rec.set_kept_copy(false);
+                            }
                         }
-                        cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+                        cur = self.tree.get_node(idx).and_then(|n| n.parent());
                     }
                     self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
                 } else {
@@ -592,8 +600,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
             if let Some(sb) = self
                 .tree
-                .nodes
-                .get(p.node_idx)
+                .get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {

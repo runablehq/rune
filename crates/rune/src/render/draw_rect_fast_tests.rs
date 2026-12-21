@@ -161,7 +161,7 @@ fn rect_classification_distinguishes_opaque_flat_fast_and_general_uber() {
     for (label, inst) in general_cases {
         assert!(!is_opaque_flat_rect(&inst), "{label} must NOT be opaque flat");
         assert!(!is_fast_rect(&inst), "{label} must NOT be rect_fast");
-        if inst.params[1] == KIND_RECT {
+        if inst.kind() == Some(crate::render::Kind::Rect) {
             let area = inst.rect[2] * inst.rect[3];
             let expected = if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 && area >= LARGE_IMAGE_MIN_AREA {
                 RunKind::RectLarge
@@ -685,6 +685,9 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
         chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
         stationary_span_count: 0,
         stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: rune_present::PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     };
 
     for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {
@@ -750,4 +753,58 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
             "{format:?}: shrunk PoseOnly target must match uber raw readback byte-for-byte",
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_metal_start_pinned_populates_rect_fast_without_validation_errors() {
+    let Some(gpu) = super::Gpu::test_headless() else { return };
+    if !super::metallib::metallib_enabled() || !super::metallib::native(&gpu.device) {
+        return;
+    }
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let mut classic = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic.start_pinned(&gpu.device);
+    classic.wait_pinned();
+    let classic_pipe = classic
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Classic start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+
+    let mut classic_reuse = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic_reuse.start_pinned(&gpu.device);
+    classic_reuse.wait_pinned();
+    let reuse_pipe = classic_reuse
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("second macOS Classic renderer must receive cached PINNED_SLOT_RECT_FAST");
+    assert_eq!(classic_pipe, reuse_pipe, "macOS Classic renderers must share cached PINNED_SLOT_RECT_FAST");
+
+    let mut windfoil = super::Renderer::try_create(&gpu.device, super::OFFSCREEN_FORMAT, false)
+        .expect("windfoil renderer");
+    windfoil.start_pinned(&gpu.device);
+    windfoil.wait_pinned();
+    let windfoil_pipe = windfoil
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Windfoil start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+    if matches!(windfoil.uber, super::variant::Uber::Windfoil { .. }) {
+        assert_ne!(
+            classic_pipe, windfoil_pipe,
+            "Classic and Windfoil pinned entries must not collide in DevicePipelineCache",
+        );
+    }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "macOS PINNED_SLOT_RECT_FAST creation must emit zero Metal validation errors",
+    );
 }

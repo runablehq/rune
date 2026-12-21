@@ -46,6 +46,7 @@ use super::receipt::ApplyLog;
 #[cfg(test)]
 pub(crate) use super::recovery::recover_post_publish_mismatch;
 use super::recovery;
+use super::timing::{CountingDigest, WindowsTiming, tx_mode_label};
 use super::txf::Mode;
 use super::{beside, bundle, plain, receipt};
 
@@ -173,28 +174,37 @@ pub fn run_apply_args_with_digest(
     cfg: &SupervisorConfig,
     digest_provider: &dyn DigestProvider,
 ) -> i32 {
+    run_apply_args_inner(
+        args,
+        cfg,
+        digest_provider,
+        crate::apply::click_epoch_us_from_env(),
+        crate::apply::verify_quick_us_from_env(),
+    )
+}
+
+pub(crate) fn run_apply_args_inner(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
+) -> i32 {
     let mut effective_cfg = cfg.clone();
     effective_cfg.companion_dll =
         infer_companion_dll(&args.staged, &args.exe, cfg.companion_dll.as_deref());
 
-    let log = ApplyLog::new(&args.updates);
+    let helper_age_us = process_age_us();
+    let mut timing = WindowsTiming::new(args, helper_age_us, click_epoch_us, verify_quick_us);
+    let counting = CountingDigest::new(digest_provider);
+    let log = ApplyLog::new_buffered(&args.updates);
     log.line(&format!(
         "installing {} from {} into {} (process age {} us)",
         args.version,
         args.staged.display(),
         args.root.display(),
-        process_age_us()
+        helper_age_us
     ));
-
-    let mut warm_guard = if args.relaunch {
-        bundle::warm_standby_image_pages(
-            &args.staged,
-            &args.exe,
-            effective_cfg.companion_dll.as_deref(),
-        )
-    } else {
-        None
-    };
 
     let old_dir = beside(&args.root, &format!("old-{}", std::process::id()));
     use crate::store::ApplyFailureKind;
@@ -215,7 +225,41 @@ pub fn run_apply_args_with_digest(
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
-                if args.wait == 0 || wait_for_exit(args.wait, wait_ms) {
+                // Pre-acquire before waiting (parent never holds it); retry in `PublishSwap` if busy.
+                if args.wait != 0 && install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    install_lock = crate::tx::InstallLock::acquire(&args.root, false).ok();
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                }
+                timing.pre_wait_us = Some(timing.elapsed_us());
+                // Start chunked standby warming only after `InstallLock` and `pre_wait_us`, and
+                // only when waiting on a parent PID so it overlaps strictly with `WaitOldExit`.
+                let warm_guard = if args.relaunch && args.wait != 0 {
+                    let warm_began = rune_core::time::now();
+                    let guard = bundle::warm_standby_image_pages(
+                        &args.staged,
+                        &args.exe,
+                        effective_cfg.companion_dll.as_deref(),
+                    );
+                    timing.warm_us = Some(crate::apply::elapsed_us_since(warm_began));
+                    guard
+                } else {
+                    None
+                };
+                let exit_began = rune_core::time::now();
+                let exited = args.wait == 0 || wait_for_exit(args.wait, wait_ms);
+                timing.exit_wait_us = if args.wait == 0 {
+                    Some(0)
+                } else {
+                    Some(crate::apply::elapsed_us_since(exit_began))
+                };
+                // Cancel remaining prefetch chunks (and join/close any unmapped `<staged>` handles)
+                // immediately when the wait ends, before `PublishSwap` or `FailBeforeSwap`.
+                if let Some(guard) = warm_guard {
+                    guard.finish();
+                }
+                if exited {
+                    timing.mark("helper.old_exited");
                     log.line(&format!("process {} exited", args.wait));
                     event = HandoffEvent::OldPidExited;
                 } else {
@@ -228,33 +272,35 @@ pub fn run_apply_args_with_digest(
                 }
             }
             HandoffEffect::PublishSwap => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
-                // Hold the exclusive install lock across prior-id capture, publish, verification,
-                // readiness wait, rollback, and verified relaunch until supervisor exit (child
-                // readiness handshakes never acquire `.install.lock`, so this is deadlock-free).
-                match crate::tx::InstallLock::acquire(&args.root, false) {
-                    Ok(lock) => install_lock = Some(lock),
-                    Err(e) => {
-                        let reason = format!("install lock busy or unavailable: {e}");
-                        log.line(&reason);
-                        failure_kind = ApplyFailureKind::MechanismBlocked;
-                        allow_reopen = false;
-                        event = HandoffEvent::PublishFailed {
-                            reason,
-                            status: PublishFailure::Unchanged,
-                        };
-                        continue;
+                // Hold `.install.lock` until exit (child readiness never acquires it).
+                if install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    let res = crate::tx::InstallLock::acquire(&args.root, false);
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                    match res {
+                        Ok(lock) => install_lock = Some(lock),
+                        Err(e) => {
+                            let reason = format!("install lock busy or unavailable: {e}");
+                            log.line(&reason);
+                            failure_kind = ApplyFailureKind::MechanismBlocked;
+                            allow_reopen = false;
+                            event = HandoffEvent::PublishFailed {
+                                reason,
+                                status: PublishFailure::Unchanged,
+                            };
+                            continue;
+                        }
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify_with(
-                    &args.staged,
-                    &args.exe,
-                    dll,
-                    digest_provider,
-                ) {
+                let has_dll = dll.is_some();
+                let staged_began = rune_core::time::now();
+                let before = counting.sha256_calls();
+                let staged_res =
+                    super::stamp::identify_for_swap_with(&args.staged, &args.exe, dll, &counting);
+                timing.identify_staged_us = Some(crate::apply::elapsed_us_since(staged_began));
+                timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                let mut expected = match staged_res {
                     Ok(id) => id,
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
@@ -267,34 +313,80 @@ pub fn run_apply_args_with_digest(
                         continue;
                     }
                 };
+                timing.mark("helper.staged_identified");
                 log.line("staged build identified");
-                let prior_id =
-                    bundle::identify_with(&args.root, &args.exe, dll, digest_provider).ok();
-                match publish_with_retry_for(
+                let prior_began = rune_core::time::now();
+                let before = counting.sha256_calls();
+                let mut prior_id =
+                    super::stamp::identify_for_swap_with(&args.root, &args.exe, dll, &counting)
+                        .ok();
+                timing.identify_prior_us = Some(crate::apply::elapsed_us_since(prior_began));
+                timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                timing.mark("helper.prior_identified");
+                // `Mode::InPlace` moves child entries into the existing pinned `root` (keeping
+                // `root`'s directory `FileIdInfo` and updating each moved file's `ChangeTime`),
+                // so upgrade stamp-only identities to full SHA-256 right before entering the rare
+                // `InPlace` fallback—only while each untouched directory still matches its stamp.
+                let place_began = rune_core::time::now();
+                let mut staged_verify_failed = false;
+                let publish_res = publish_with_retry_for_inner(
                     &args.root,
                     &args.staged,
                     &old_dir,
                     Some(&args.exe),
                     dll,
                     &log,
-                ) {
+                    &mut || {
+                        let before = counting.sha256_calls();
+                        let staged_up =
+                            expected.upgrade_to_full(&args.staged, &args.exe, dll, &counting);
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        match staged_up {
+                            Ok(Some(full)) => expected = full,
+                            Ok(None) => {}
+                            Err(err) => {
+                                staged_verify_failed = true;
+                                return Err(err);
+                            }
+                        }
+                        // Keep `prior_id` upgrade failure non-blocking so an intact staged install
+                        // can still proceed; leaving `prior_id` as an un-upgraded `Stamp` ensures
+                        // any subsequent rollback still fails closed to `Unrestored`.
+                        let before = counting.sha256_calls();
+                        let upgraded_prior = prior_id.as_ref().and_then(|prior| {
+                            prior
+                                .upgrade_to_full(&args.root, &args.exe, dll, &counting)
+                                .ok()
+                                .flatten()
+                        });
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        if let Some(full) = upgraded_prior {
+                            prior_id = Some(full);
+                        }
+                        Ok(())
+                    },
+                );
+                match publish_res {
                     Ok(mode) => {
-                        if !bundle::matches_id_with(
-                            &args.root,
-                            &args.exe,
-                            dll,
-                            &expected,
-                            digest_provider,
-                        ) {
+                        timing.tx_mode = Some(tx_mode_label(mode));
+                        timing.swapped_via = Some(mode.label());
+                        let before = counting.sha256_calls();
+                        let matched = expected.matches(&args.root, &args.exe, dll, &counting);
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
+                        if !matched {
+                            log.flush_and_disable_buffering();
+                            let before = counting.sha256_calls();
                             let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
                                 dll,
                                 prior_id.as_ref(),
                                 effective_cfg.store.as_deref(),
-                                digest_provider,
+                                &counting,
                                 &log,
                             );
+                            timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
                             failure_kind = rec.kind;
                             allow_reopen = rec.relaunch_verified;
                             event = HandoffEvent::PublishFailed {
@@ -303,6 +395,7 @@ pub fn run_apply_args_with_digest(
                             };
                             continue;
                         }
+                        timing.mark("helper.swapped");
                         receipt::clear_apply_failure(&args.updates);
                         log.line(&format!("{} is in place ({})", args.version, mode.label()));
                         event = HandoffEvent::Published(SwapToken {
@@ -311,15 +404,28 @@ pub fn run_apply_args_with_digest(
                         });
                     }
                     Err((err, status)) => {
-                        let diag = format_publish_error(
-                            err.phase, &err.path, &args.root, &args.exe, dll, &err.io,
-                        );
-                        log.line(&format!("couldn't publish {}: {diag}", args.version));
-                        failure_kind = if status == PublishFailure::Unrestored {
-                            ApplyFailureKind::RollbackFailed
+                        timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
+                        let (diag, kind) = if staged_verify_failed {
+                            (
+                                format!(
+                                    "staged bundle verification failed before in-place swap: {}",
+                                    err.io
+                                ),
+                                ApplyFailureKind::VerificationFailed,
+                            )
                         } else {
-                            ApplyFailureKind::MechanismBlocked
+                            let diag = format_publish_error(
+                                err.phase, &err.path, &args.root, &args.exe, dll, &err.io,
+                            );
+                            let kind = if status == PublishFailure::Unrestored {
+                                ApplyFailureKind::RollbackFailed
+                            } else {
+                                ApplyFailureKind::MechanismBlocked
+                            };
+                            (diag, kind)
                         };
+                        log.line(&format!("couldn't publish {}: {diag}", args.version));
+                        failure_kind = kind;
                         event = HandoffEvent::PublishFailed {
                             reason: diag,
                             status,
@@ -329,7 +435,9 @@ pub fn run_apply_args_with_digest(
             }
             HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
                 Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
-                    Ok(child) => {
+                    Ok((child, spawn_us)) => {
+                        timing.spawn_us = Some(spawn_us);
+                        timing.mark("helper.spawned");
                         event = HandoffEvent::Spawned {
                             child,
                             ready_pipe: ready_guard,
@@ -351,14 +459,19 @@ pub fn run_apply_args_with_digest(
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_ready_timeout(&effective_cfg, timeout);
                 let expected_exe = args.root.join(&args.exe);
+                let ready_began = rune_core::time::now();
                 let result = match &mut state {
                     HandoffState::WaitingNewReady {
                         child, ready_pipe, ..
                     } => wait_new_ready(child, &ready_pipe.ready_dir, &expected_exe, ready_budget),
                     _ => Err("missing child handle during WaitNewReady".to_owned()),
                 };
+                timing.ready_wait_us = Some(crate::apply::elapsed_us_since(ready_began));
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
+                        timing.launched_via = Some(outcome.launched_via);
+                        timing.ready_source = outcome.source;
+                        timing.mark("helper.ready_frame");
                         log.line("replacement process ready");
                         event = HandoffEvent::NewReady;
                     }
@@ -370,6 +483,7 @@ pub fn run_apply_args_with_digest(
                         event = HandoffEvent::NewFailedBeforeReady(reason);
                     }
                 }
+                log.flush_and_disable_buffering();
             }
             HandoffEffect::RollbackSwap {
                 failed_child,
@@ -386,6 +500,7 @@ pub fn run_apply_args_with_digest(
                     HandoffState::RollingBack { swap, .. } if swap.mode == Mode::InPlace
                 );
                 log.line(&format!("rolling back {} after: {reason}", args.version));
+                log.flush_and_disable_buffering();
                 match recovery::rollback_published(
                     &args.root,
                     &old_dir,
@@ -397,6 +512,7 @@ pub fn run_apply_args_with_digest(
                     &log,
                 ) {
                     Ok(()) => {
+                        timing.mark("helper.rolled_back");
                         log.line("rollback restored previous install");
                         event = HandoffEvent::RollbackSucceeded;
                     }
@@ -409,6 +525,7 @@ pub fn run_apply_args_with_digest(
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
                 reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
+                timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FinishRollbackFailed {
@@ -419,6 +536,7 @@ pub fn run_apply_args_with_digest(
                 let _ = swap.mode;
                 let msg = format!("{reason}; rollback failed: {rollback_error}");
                 record_fail(ApplyFailureKind::RollbackFailed, &msg);
+                timing.flush_json(false, Some(&msg), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FailBeforeSwap {
@@ -426,9 +544,7 @@ pub fn run_apply_args_with_digest(
                 retire_stage,
                 reopen_old,
             } => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
+                log.flush_and_disable_buffering();
                 if retire_stage {
                     recovery::retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
@@ -440,10 +556,14 @@ pub fn run_apply_args_with_digest(
                     reopen_old && allow_reopen,
                     &log,
                 );
+                timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
+                log.flush_and_disable_buffering();
                 recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
+                timing.mark("helper.finalized");
+                timing.flush_json(true, None, counting.sha256_calls());
                 break 0;
             }
             HandoffEffect::FinalizeRelaunch {
@@ -453,11 +573,15 @@ pub fn run_apply_args_with_digest(
             } => {
                 drop(ready_pipe);
                 drop(child);
+                timing.flush_json(true, None, counting.sha256_calls());
                 recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
+                timing.mark("helper.finalized");
+                timing.flush_json(true, None, counting.sha256_calls());
                 break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {
                 record_fail(ApplyFailureKind::MechanismBlocked, reason);
+                timing.flush_json(false, Some(reason), counting.sha256_calls());
                 break 1;
             }
         }
@@ -494,7 +618,7 @@ pub fn publish_with_retry(
     publish_with_retry_for(root, staged, old, None, None, log).map_err(|(e, s)| (e.io, s))
 }
 
-/// Retries publish with per-operation KTM TxF latching (`os_has_txf_driver`) and automatic
+/// Retries publish with per-operation KTM TxF latching on `tx_not_supported` and automatic
 /// `Mode::InPlace` fallback at `attempt == QUICK_TRIES` when `MoveOldAside` is blocked by a
 /// directory-hold Win32 error while `root` remains intact (`PublishFailure::Unchanged`).
 pub fn publish_with_retry_for(
@@ -505,7 +629,21 @@ pub fn publish_with_retry_for(
     companion_dll: Option<&str>,
     log: &ApplyLog,
 ) -> Result<Mode, (PublishError, PublishFailure)> {
-    let mut try_txf = plain::os_has_txf_driver();
+    publish_with_retry_for_inner(root, staged, old, exe_name, companion_dll, log, &mut || {
+        Ok(())
+    })
+}
+
+pub(crate) fn publish_with_retry_for_inner(
+    root: &Path,
+    staged: &Path,
+    old: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    log: &ApplyLog,
+    on_inplace: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    let mut try_txf = true;
     let mut use_inplace = false;
     let mut last: Option<(PublishError, PublishFailure)> = None;
 
@@ -517,14 +655,14 @@ pub fn publish_with_retry_for(
             }
             last = Some((PublishError::new("move", root, err), PublishFailure::Unchanged));
             if attempt + 1 < RENAME_TRIES {
+                if attempt == 0 {
+                    log.flush_and_disable_buffering();
+                }
                 if fast_sleep {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                        10
-                    } else {
-                        250
-                    }));
+                    let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+                    std::thread::sleep(Duration::from_millis(ms));
                 }
             }
             continue;
@@ -536,6 +674,12 @@ pub fn publish_with_retry_for(
             && root.exists()
             && is_dir_hold_error(&prev_err.io)
         {
+            if let Err(err) = on_inplace() {
+                return Err((
+                    PublishError::new("verify", staged, err),
+                    PublishFailure::Unchanged,
+                ));
+            }
             use_inplace = true;
             log.line("whole-dir rename blocked after quick retries; switching to in-place fallback");
         }
@@ -569,11 +713,11 @@ pub fn publish_with_retry_for(
             }
         }
         if attempt + 1 < RENAME_TRIES {
-            std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                10
-            } else {
-                250
-            }));
+            if attempt == 0 {
+                log.flush_and_disable_buffering();
+            }
+            let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+            std::thread::sleep(Duration::from_millis(ms));
         }
     }
     Err(last.unwrap_or_else(|| {

@@ -167,10 +167,10 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             false
         };
         let block_atlas_glide = next_gliding && next_subpx && rt.text.draws_outline_glides();
-        let (prev_vp, cur_vp) = match rt.paint.retained_capture_cull_px() {
-            Some(cull) => (cull, cull),
-            None => (k.prev_vp, k.vp),
-        };
+        let (prev_vp, cur_vp) = rt.paint.retained_capture_cull_px().map_or_else(
+            || if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) },
+            |cull| (cull, cull),
+        );
         let vp_edges = super::super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
         let clip_edges = super::super::reclip::changed_edges(plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip);
         let (old_group_rect, old_fade_origin, old_paint_fade_origin, old_growth_bottom) = match k.inh.get(k.old[parent] as usize) {
@@ -239,12 +239,12 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || rt.paint.row_dy_at(next) != 0.0
             || rt.paint.row_dy_exact_at(next) != 0.0
             || rt.paint.row_phase_pt_at(next) != 0.0
-            || crate::runtime::commit::inline::is_elided_inline_child(&rt.tree.nodes, next)
+            || crate::runtime::commit::inline::is_elided_inline_child(&rt.tree.nodes, rt.tree.geom(&rt.commit.layout), next)
             || !f64_same(rt.virtual_child_sub_err(next), first_sub_err)
             || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
             || (tree_order && rt.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))
             || k.old[next] as usize != next_o
-            || next_o >= k.prev.len()
+            || next_o >= k.prev.len() || !rt.paint.spatial.can_reuse_keep_node(next, next_o)
         {
             break;
         }
@@ -274,6 +274,11 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         let next_old_h = k.inh[next_o];
         if !f32_same(next_old_h.dy, first_old_h.dy)
             || !f32_same(next_old_h.rigid[1], first_old_h.rigid[1])
+            || (plan.eff_opacity_base_xor != 0
+                && ((sr_next.extra_flags & HAS_EFF_OPACITY_SENSITIVE) != 0
+                    || (sr_next.flags & INNER_GROUP_HIDDEN) != 0
+                    || next_old_h.opacity.to_bits() != first_old_h.opacity.to_bits()
+                    || next_old_h.mod_id != first_old_h.mod_id))
             || (next_old_h.cold != first_old_h.cold
                 && !shift_cold_indices_compatible(&k.inh_cold, first_old_h.cold, next_old_h.cold))
             || (plan.has_scroll_err && (sr_next.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
@@ -401,7 +406,9 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         if slot == 0 {
             let k = rt.paint.keep.or_init();
             rt.instances.extend_from_slice(&k.instances[ilo..ihi]);
-            layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
+                layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            }
             if rt.track_marks {
                 rt.marks.resize(bases[0], 0);
                 let mhi = ihi.min(k.marks.len());
@@ -437,8 +444,11 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
                 sib_o += sib_end - sib;
                 sib = sib_end;
             }
-            layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
+                layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            }
         }
+        rt.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], rt.paint.spatial.cur_sid());
         if found_marker || has_marker {
             rt.paint.has_compositor_markers = true;
         }
@@ -478,6 +488,15 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, sib, parent);
         sib = k.end[sib] as usize;
     }
+    if super::super::bank::ENABLED
+        && !k.swapped_from_bank
+        && !k.has_lifted
+        && k.bank.has_prev_guard()
+        && end > i
+        && merged_plan.origin_rebase_y == 0.0
+    {
+        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
+    }
     k.kept += len;
     #[cfg(any(test, feature = "test-helpers"))]
     note_shifted_sibling_bulk_copy(sib_count);
@@ -485,7 +504,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SHIFTED_SIBLING_BULK_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHIFTED_SIBLING_ABSORBED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

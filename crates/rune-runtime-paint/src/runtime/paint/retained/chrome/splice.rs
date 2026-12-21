@@ -100,6 +100,7 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
             LayerTraits::SUPPORTED_2D,
             FallbackReason::StickyOverlap,
         );
+        super::super::fallback::traits::set_close_ineligible_memo_flags(rt, id, vp_idx);
         rt.record_close_memo_digest(id, memo_env, memo_digest);
         rt.record_chrome_memo_key(id, memo_key);
     }
@@ -129,7 +130,7 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
 #[inline(never)]
 fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> bool {
     let s = rt.env.scale;
-    if !(s.is_finite() && s > 0.0) || !rt.paint.host_dot_cycles.is_empty() {
+    if !(s.is_finite() && s > 0.0) || !rt.paint.host_dot_cycles.is_empty() || !rt.paint.host_carets.is_empty() {
         return false;
     }
     let vp = PresentRect::new(0.0, 0.0, rt.viewport.0, rt.viewport.1);
@@ -164,7 +165,8 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             && content.dpi_scale.to_bits() == s.to_bits()
             && !content.painted_coverage.has_inner_layers_or_effects
             && content.painted_coverage.enclosing_layer_depth == 0
-            && content.painted_coverage.clip_provenance == ClipProvenance::ProvenFixedRect;
+            && content.painted_coverage.clip_provenance == ClipProvenance::ProvenFixedRect
+            && content.scroll_fade.is_none();
         if !stationary {
             return None;
         }
@@ -208,19 +210,22 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             }
         }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-        if !rt.paint.ca_dot_candidates.is_empty() {
+        if !rt.paint.ca_dot_candidates.is_empty() || !rt.paint.ca_caret_candidates.is_empty() {
             let vp_end = get_vp_end();
-            if rt.paint.ca_dot_candidates.iter().any(|cand| {
-                (cand.node > vp_idx && cand.node <= vp_end)
-                    || (cand.retained_slot == 0 && cand.after_instance > z_slot)
-                    || (cand.retained_slot == 1 && cand.after_instance < z_slot)
-                    || cand.retained_slot > 1
-            }) {
+            let blocks = |node: usize, slot: usize, after: usize| {
+                (node > vp_idx && node <= vp_end)
+                    || (slot == 0 && after > z_slot)
+                    || (slot == 1 && after < z_slot)
+                    || slot > 1
+            };
+            if rt.paint.ca_dot_candidates.iter().any(|c| blocks(c.node, c.retained_slot, c.after_instance))
+                || rt.paint.ca_caret_candidates.iter().any(|c| blocks(c.node, c.retained_slot, c.after_instance))
+            {
                 return None;
             }
         }
         #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
-        if !rt.paint.ca_dot_candidates.is_empty() {
+        if !rt.paint.ca_dot_candidates.is_empty() || !rt.paint.ca_caret_candidates.is_empty() {
             return None;
         }
         let eff_clip = content
@@ -516,6 +521,13 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
 
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     for cand in &mut rt.paint.ca_dot_candidates {
+        if cand.retained_slot > 0 {
+            cand.after_instance = cand.after_instance.saturating_add(inserted_insts);
+            cand.retained_slot = 0;
+        }
+    }
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    for cand in &mut rt.paint.ca_caret_candidates {
         if cand.retained_slot > 0 {
             cand.after_instance = cand.after_instance.saturating_add(inserted_insts);
             cand.retained_slot = 0;

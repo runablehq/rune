@@ -130,6 +130,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             && k.on
             && k.recording
             && !k.off_once
+            && !k.swapped_from_bank
             && k.instances.len() == t.prev_keep_len
             && debug_clean
             && self.cert_frame_preconditions()
@@ -640,7 +641,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 lo = lo.min(r_inst[0] as usize);
                 hi = hi.max(r_inst[1] as usize);
             }
-            cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+            cur = self.tree.get_node(idx).and_then(|n| n.parent());
         }
         (lo, hi)
     }

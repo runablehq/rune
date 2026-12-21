@@ -2,9 +2,177 @@
 //! the uber shader reads.
 
 use super::cache;
-use crate::{Globals, Renderer, dxbc, metallib};
+use crate::{Globals, Renderer, SPATIAL_TABLE_BYTES, dxbc, metallib};
+
+/// Whether a layer-composite pipeline should use shipped `PINNED_SLOT_LAYER` (`uber.fs-k8.dxbc`)
+/// instead of the monolithic Windfoil uber fragment shader.
+///
+/// On Windows D3D12 WARP, monolithic Windfoil `uber.fs.dxbc` hits an LLVM JIT register clobber
+/// across `clip_alpha_stops` in `fragment_kind == 8.0`. Non-Windows targets, hardware GPUs (or
+/// renderers with `is_software_adapter == false`), non-WARP software backends (such as Vulkan
+/// Lavapipe), Classic or runtime-compiled shaders, synthetic `Rgba8Snorm` breaker probes, and
+/// explicit `RUNE_PINNED=off` overrides return `false`.
+#[doc(hidden)]
+#[inline]
+pub const fn should_use_warp_pinned_layer_composite(
+    is_windows: bool,
+    is_software_adapter: bool,
+    is_dx12_warp: bool,
+    is_precompiled_windfoil: bool,
+    format: rune_gpu::TextureFormat,
+    pinned_forced: Option<bool>,
+) -> bool {
+    is_windows
+        && is_software_adapter
+        && is_dx12_warp
+        && is_precompiled_windfoil
+        && !matches!(format, rune_gpu::TextureFormat::Rgba8Snorm)
+        && !matches!(pinned_forced, Some(false))
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn warp_pinned_layer_composite_enabled(
+    device: &rune_gpu::Device,
+    uber_key: cache::UberKey,
+    is_software_adapter: bool,
+    format: rune_gpu::TextureFormat,
+) -> bool {
+    #[cfg(feature = "frame-profile")]
+    let pinned_forced = crate::pinned_forced();
+    #[cfg(not(feature = "frame-profile"))]
+    let pinned_forced = None;
+    should_use_warp_pinned_layer_composite(
+        true,
+        is_software_adapter,
+        rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()),
+        matches!(uber_key, cache::UberKey::Windfoil { precompiled: true }),
+        format,
+        pinned_forced,
+    )
+}
+
+/// Validates a `build` result paired with [`rune_gpu::health::ScopeErrors`] (`memory`,
+/// `internal`, `validation`), calling `publish` and returning `Some(pipeline)` only when `build`
+/// returned `Some` and every error scope was clean.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn finish_warp_layer_composite_build<T, E>(
+    built: Option<T>,
+    errors: rune_gpu::health::ScopeErrors<E>,
+    publish: impl FnOnce(&T),
+) -> Option<T> {
+    if errors.memory.is_some() || errors.internal.is_some() || errors.validation.is_some() {
+        return None;
+    }
+    let pipeline = built?;
+    publish(&pipeline);
+    Some(pipeline)
+}
+
+/// Builds (or retrieves from `DevicePipelineCache`'s dedicated WARP composite family) a `"vs"` +
+/// `PINNED_SLOT_LAYER` (`uber.fs-k8.dxbc`) layer-composite pipeline for `(format, blend)` on
+/// Windows D3D12 WARP with precompiled Windfoil.
+///
+/// Wraps `dxbc::uber_pinned_slot` in [`rune_gpu::health::with_error_scopes`] (`Validation`,
+/// `OutOfMemory`, `Internal`) because `dxbc::checked_inner` only catches `Validation` and
+/// `Internal`; on DX12 `E_OUTOFMEMORY`, the invalid `RenderPipeline` is discarded without
+/// publishing into the shared cache. Returns `None` outside Windows DX12 WARP, when
+/// `is_software_adapter` is `false`, for `Rgba8Snorm`, when DXBC is disabled, or when creation
+/// fails or is refused.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+pub fn warp_pinned_layer_composite(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    uber_key: cache::UberKey,
+    is_software_adapter: bool,
+    format: rune_gpu::TextureFormat,
+    label: &str,
+    blend: rune_gpu::BlendState,
+) -> Option<rune_gpu::RenderPipeline> {
+    #[cfg(target_os = "windows")]
+    {
+        if !warp_pinned_layer_composite_enabled(device, uber_key, is_software_adapter, format)
+            || !dxbc::enabled()
+        {
+            return None;
+        }
+        let device_cache = cache::for_device(device);
+        if let Some(cached) = device_cache
+            .as_ref()
+            .and_then(|c| c.get_warp_layer_composite(format, blend))
+        {
+            return Some(cached);
+        }
+        let (built, errors) = rune_gpu::health::with_error_scopes(device, || {
+            dxbc::uber_pinned_slot(device, crate::variant::PINNED_SLOT_LAYER, |shader| {
+                Renderer::pipeline_with(device, layout, shader, format, "vs", label, blend)
+            })
+            .map(|(_, pipeline)| pipeline)
+        });
+        finish_warp_layer_composite_build(built, errors, |pipeline| {
+            if let Some(c) = &device_cache {
+                c.put_warp_layer_composite(format, blend, pipeline.clone());
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
 
 impl Renderer {
+    /// Builds or retrieves the Windows DX12 WARP `PINNED_SLOT_LAYER` layer-composite pipeline for
+    /// `(format, blend)` using this renderer's layout, uber key, and adapter flag.
+    #[doc(hidden)]
+    #[inline]
+    pub fn warp_pinned_layer_composite(
+        &self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        label: &str,
+        blend: rune_gpu::BlendState,
+    ) -> Option<rune_gpu::RenderPipeline> {
+        warp_pinned_layer_composite(
+            device,
+            &self.layout,
+            self.uber_key,
+            self.is_software_adapter,
+            format,
+            label,
+            blend,
+        )
+    }
+
+    /// Whether this renderer routes layer composites for `format` through
+    /// [`Self::warp_pinned_layer_composite`], used to keep pinned-layer PSOs out of
+    /// `DevicePipelineCache`'s full-uber `uber_pipelines` family.
+    #[doc(hidden)]
+    #[inline]
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub fn uses_warp_pinned_layer_composite(
+        &self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            warp_pinned_layer_composite_enabled(
+                device,
+                self.uber_key,
+                self.is_software_adapter,
+                format,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     pub fn pipeline_with(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,
@@ -228,13 +396,14 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
         image_sampler: &rune_gpu::Sampler,
         target: Option<&rune_gpu::Buffer>,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, false, 0)
     }
 
     /// Like [`Self::bind_group`], but binds `@binding(6)` (`images_plain`) through the image
@@ -246,13 +415,14 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
         image_sampler: &rune_gpu::Sampler,
         target: Option<&rune_gpu::Buffer>,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, 0)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, true, 0)
     }
 
     /// Like [`Self::image_bind_group`], selecting a single `mip` level of `images` (used by
@@ -263,6 +433,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
@@ -270,7 +441,7 @@ impl Renderer {
         target: Option<&rune_gpu::Buffer>,
         mip: u32,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, true, mip)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,6 +449,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
@@ -293,6 +465,7 @@ impl Renderer {
         // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
         // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
         debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
+        debug_assert!(spatial.size() >= SPATIAL_TABLE_BYTES as u64);
         let fallback_offset = globals.size() - 16;
         let entries = [
             rune_gpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
@@ -305,13 +478,18 @@ impl Renderer {
             }) },
             rune_gpu::BindGroupEntry { binding: 4, resource: rune_gpu::BindingResource::Sampler(image_sampler) },
             rune_gpu::BindGroupEntry { binding: 6, resource: rune_gpu::BindingResource::TextureView(&image_plain) },
+            rune_gpu::BindGroupEntry { binding: 7, resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                buffer: spatial,
+                offset: 0,
+                size: std::num::NonZeroU64::new(SPATIAL_TABLE_BYTES as u64),
+            }) },
             // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
             rune_gpu::BindGroupEntry {
                 binding: 5,
                 resource: rune_gpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
             },
         ];
-        let count = if outline_view.is_some() { 7 } else { 6 };
+        let count = if outline_view.is_some() { 8 } else { 7 };
         device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 }

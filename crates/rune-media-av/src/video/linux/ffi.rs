@@ -9,7 +9,7 @@
 mod dmabuf;
 mod element;
 
-pub(super) use element::GstElementRef;
+pub(crate) use element::GstElementRef;
 
 use super::abi::{
     GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
@@ -23,7 +23,7 @@ use super::caps::{
 };
 use super::lifecycle::DmabufLifecycle;
 use super::pool::{PlaneBufferPool, PooledByteFrame};
-use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
+use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs, is_gst_not_negotiated};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 /// High-level bus event parsed from a popped `GstMessage`.
 #[derive(Debug)]
-pub(super) enum BusEvent {
+pub(crate) enum BusEvent {
     Eos,
-    Error(String),
+    Error { message: String, not_negotiated: bool },
     AsyncDone,
     DurationChanged,
     StreamCollection { has_audio: bool },
@@ -41,7 +41,7 @@ pub(super) enum BusEvent {
 }
 
 /// Owned reference to a `GstBus`.
-pub(super) struct GstBusRef {
+pub(crate) struct GstBusRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -60,14 +60,14 @@ impl Drop for GstBusRef {
 }
 
 impl GstBusRef {
-    pub(super) fn set_flushing(&self, flushing: bool) {
+    pub(crate) fn set_flushing(&self, flushing: bool) {
         if let Some(set_flushing) = self.api.gst_bus_set_flushing {
             // SAFETY: `self.ptr` is a live `GstBus*`.
             unsafe { set_flushing(self.ptr, c_int::from(flushing)) };
         }
     }
 
-    pub(super) fn pop(&self) -> Option<BusEvent> {
+    pub(crate) fn pop(&self) -> Option<BusEvent> {
         // SAFETY: `self.ptr` is a live `GstBus*`; returned message (if non-null) is transfer-full.
         let msg = unsafe { (self.api.gst_bus_pop)(self.ptr) };
         (!msg.is_null()).then(|| self.parse_and_unref(msg))
@@ -114,7 +114,11 @@ impl GstBusRef {
                     unsafe { (self.api.g_free)(debug.cast::<c_void>()) };
                     Some(s)
                 };
-                BusEvent::Error(format_gst_error(&message, debug_str.as_deref()))
+                let not_negotiated = is_gst_not_negotiated(&message, debug_str.as_deref());
+                BusEvent::Error {
+                    message: format_gst_error(&message, debug_str.as_deref()),
+                    not_negotiated,
+                }
             }
             other => self.parse_extended(msg, other),
         }
@@ -163,7 +167,7 @@ impl GstBusRef {
 }
 
 /// Owned reference to a `GstCaps`.
-pub(super) struct GstCapsRef {
+pub(crate) struct GstCapsRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -179,7 +183,7 @@ impl Drop for GstCapsRef {
 }
 
 impl GstCapsRef {
-    pub(super) fn from_str(api: GstApi, caps: &CStr) -> Result<Self, String> {
+    pub(crate) fn from_str(api: GstApi, caps: &CStr) -> Result<Self, String> {
         // SAFETY: `caps` is NUL-terminated; returned pointer (if non-null) is owned.
         let ptr = unsafe { (api.gst_caps_from_string)(caps.as_ptr()) };
         if ptr.is_null() {
@@ -190,7 +194,7 @@ impl GstCapsRef {
 }
 
 /// Owned reference to a `GstSample` pulled from `appsink`.
-pub(super) struct GstSampleRef {
+pub(crate) struct GstSampleRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -211,7 +215,7 @@ impl Drop for GstSampleRef {
 }
 
 /// Result of unpacking a live `appsink` `GstSampleRef`.
-pub(super) enum SampleUnpack {
+pub(crate) enum SampleUnpack {
     /// Successfully unpacked a zero-copy `Dmabuf` or CPU `ByteFrame`.
     Frame { frame: DecodedFrame, caps: NegotiatedCaps, pts: Option<f64> },
     /// The sample carried invalid/unsupported `DMA_DRM` caps or a non-linear (tiled/compressed)
@@ -239,7 +243,7 @@ impl GstSampleRef {
     ///
     /// Never maps tiled/compressed dmabufs linearly on CPU and never fails fatally on invalid or
     /// unsupported `DMA_DRM` caps: both return [`SampleUnpack::DowngradeDmabufAndSkip`].
-    pub(super) fn unpack_frame(
+    pub(crate) fn unpack_frame(
         self,
         allowed_formats: &[(u32, u64)],
         lifecycle: &Arc<DmabufLifecycle<Self>>,

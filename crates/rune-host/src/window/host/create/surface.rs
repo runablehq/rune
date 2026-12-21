@@ -57,7 +57,10 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         if let Some(w) = self.win.as_mut() {
             #[cfg(target_os = "windows")]
-            w.native.dxgi_present.reset();
+            {
+                w.wait_present_worker();
+                w.native.dxgi_present.reset();
+            }
             #[cfg(target_os = "macos")]
             w.native.slot_wake.detach_surface(w.surface.as_ref());
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -483,6 +486,7 @@ impl Host {
         }
         // The old surface goes first: a DX12 surface takes the visual's content, and the
         // committed tree keeps showing its last frame until the new one commits.
+        w.wait_present_worker();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.damage.reset();
@@ -667,22 +671,12 @@ impl Host {
         }
     }
 
-    /// Gives up the window and the device and surface it drew with, as `hide` does for an app
-    /// that releases its GPU when closed: it leaves the screen as `hide` leaves it, stops input
-    /// and hides the native window (`stop_showing`, `wind_down`), then the window, device and
-    /// surface go. An app sees `window_error` and can `open` the window again.
+    /// Gives up a GPU surface that could not be recovered: on Windows, demotes eligible opaque
+    /// windows in place to `CpuPainter` (`GpuJob::Failed`) and schedules a redraw; otherwise
+    /// tears down the window, device, and surface, records `window_error`, and finishes
+    /// non-`keep_running` (and dynamic) hosts so they exit cleanly instead of lingering headless.
     #[doc(hidden)] pub fn give_up_surface(&mut self, reason: String) -> bool {
-        self.assert_no_live_frame_texture();
-        report_surface_give_up(self.app.rt().window_key(), &reason);
-        self.record_live_window_state();
-        self.stop_showing();
-        self.wind_down();
-        self.release_dropping_gpu();
-        self.app.rt_mut().set_render_tier(None);
-        self.sync_gpu_adapter_info(None);
-        self.idle = true;
-        self.shared.set_window_error(Some(reason));
-        false
+        self.give_up_surface_impl(reason)
     }
 }
 
@@ -753,7 +747,7 @@ impl ReattachError {
 #[doc(hidden)] pub use super::recovery::{
     apply_reattach_failure_render_tier, evict_stale_gpu_pool, install_gpu,
 };
-use super::recovery::{report_software_fallback, report_surface_give_up, report_surface_replace_retry};
+use super::recovery::{report_software_fallback, report_surface_replace_retry};
 
 /// Sets the alpha mode a window's surface takes, given the translucent mode the surface offers:
 /// `alpha_mode` for a transparent window or one with a client-side frame; on Windows, an opaque

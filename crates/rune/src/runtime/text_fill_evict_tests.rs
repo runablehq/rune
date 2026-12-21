@@ -105,7 +105,7 @@ fn auto_64kib_threshold_override_and_struct_sizes() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 104);
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
         assert_eq!(std::mem::size_of::<crate::text::Paragraph>(), 64);
     }
@@ -150,6 +150,7 @@ fn auto_64kib_threshold_override_and_struct_sizes() {
 
 #[test]
 fn scroll_traversal_eviction_coalescing_zero_churn_and_width_vs_scale_parity() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let (doc, starts) = make_doc(4_096, "ok");
     let mut rt = Runtime::with_text(

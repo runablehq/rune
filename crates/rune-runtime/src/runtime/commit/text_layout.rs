@@ -3,6 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod custom_elision;
 #[doc(hidden)] pub mod elision;
 #[doc(hidden)] pub mod leaf_measure;
+#[doc(hidden)] pub mod scratch;
 
 #[doc(hidden)] pub use custom_elision::{
     clamped_custom, clamped_custom_with_limit, custom_first_line_width,
@@ -19,9 +20,11 @@ use super::*;
 use elision::{cut_bounds, has_pill_overlap};
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
-    compute_layout_with_trailing_live, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_secure_placeholder,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_secure_placeholder,
 };
+#[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
@@ -208,11 +211,11 @@ impl Node {
     /// Whether the text shows less than its whole content: cut by `El::truncate` or a line
     /// clamp, or running past its box under `El::truncate_fade`. A fade keeps the whole
     /// content in its layout, so it has no [`Elision`]; it only reads as cut.
-    #[doc(hidden)] pub fn text_cut(&self, tables: &types::NodeTables, scale: f32) -> bool {
+    #[doc(hidden)] pub fn text_cut(&self, geom: types::NodeGeom<'_>, scale: f32) -> bool {
         self.elided.is_some() || {
-            let ins = tables.node_inset(self);
+            let ins = geom.inset(self);
             self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
-                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - ins[0] - ins[2]).max(0.0) * scale + 0.5)
+                && self.text_layout().is_some_and(|l| l.view().full_width() > (geom.w(self) - ins[0] - ins[2]).max(0.0) * scale + 0.5)
         }
     }
 }
@@ -231,11 +234,11 @@ impl Node {
     released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
     released_layouts.clear();
-    let mut sorted_buf: Vec<(usize, usize, bool)> = Vec::new();
+    let mut sorted_buf = scratch::take_sorted_spans();
     let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
     if !ordered {
         sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        rune_core::sort::small_sort_unstable_by(&mut sorted_buf, |a, b| a.0 < b.0);
+        rune_core::sort::small_sort_unstable_by(&mut *sorted_buf, |a, b| a.0 < b.0);
     }
     let span_len = if ordered { reused.len() } else { sorted_buf.len() };
     let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };
@@ -341,15 +344,15 @@ impl Node {
 
 /// Content width `(local.w - inset[0] - inset[2]).max(0.0)` of `n`.
 #[inline]
-#[doc(hidden)] pub fn content_width(n: &Node, tables: &types::NodeTables) -> f32 {
-    let ins = tables.node_inset(n);
-    (n.local.w - ins[0] - ins[2]).max(0.0)
+#[doc(hidden)] pub fn content_width(n: &Node, geom: types::NodeGeom<'_>) -> f32 {
+    let ins = geom.inset(n);
+    (geom.w(n) - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether `spec` uses sequential multi-column layout whose column breaks depend on box height
 /// and that content height changed between `old` and `cur`.
 #[inline]
-#[doc(hidden)] pub fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node, tables: &types::NodeTables) -> bool {
+#[doc(hidden)] pub fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>) -> bool {
     if !(spec.wrap
         && !spec.truncate
         && !spec.truncate_fade
@@ -358,25 +361,26 @@ impl Node {
     {
         return false;
     }
-    let (oi, ci) = (tables.node_inset(old), tables.node_inset(cur));
-    let old_h = (old.local.h > 0.0).then(|| (old.local.h - oi[1] - oi[3]).max(0.0));
-    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - ci[1] - ci[3]).max(0.0));
+    let (oi, ci) = (old_geom.inset(old), new_geom.inset(cur));
+    let (oh, ch) = (old_geom.h(old), new_geom.h(cur));
+    let old_h = (oh > 0.0).then(|| (oh - oi[1] - oi[3]).max(0.0));
+    let new_h = (ch > 0.0).then(|| (ch - ci[1] - ci[3]).max(0.0));
     old_h != new_h
 }
 
 #[inline]
-fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tracks::ReflowState>) -> f32 {
-    let ins = tables.node_inset(old);
-    (reflow.map_or(old.local.w, |r| r.width) - ins[0] - ins[2]).max(0.0)
+fn laid_content_width(old: &Node, old_geom: types::NodeGeom<'_>, reflow: Option<tracks::ReflowState>) -> f32 {
+    let ins = old_geom.inset(old);
+    (reflow.map_or_else(|| old_geom.w(old), |r| r.width) - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
 #[inline]
-#[doc(hidden)] pub fn can_keep_live_text_layout(node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>) -> bool {
+#[doc(hidden)] pub fn can_keep_live_text_layout(node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, w: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
         && !reflow.is_some_and(|r| r.live)
-        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
+        && (!text_width_sensitive(spec) || laid_content_width(old, old_geom, reflow) == w)
 }
 
 /// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
@@ -562,7 +566,7 @@ fn can_carry_single_line_across_rebuild(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn can_keep_reused_text_layout(
-    node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
+    node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if node.input.is_some() {
@@ -580,7 +584,7 @@ fn can_carry_single_line_across_rebuild(
             && !spec.redacted && !node.is_secure() && !node.in_secure()
             && spec.cold.advance_in.is_none()
             && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-            && laid_content_width(old, tables, None) == w
+            && laid_content_width(old, old_geom, None) == w
             && matches!(layout, TextLayout::Paragraphs(p)
                 if p.max_width() == spec.wrap.then_some(w * scale + FIT_SLACK)
                     && p.align() == line_alignment(spec)
@@ -600,11 +604,11 @@ fn can_carry_single_line_across_rebuild(
         || node.in_secure()
         || spec.cold.advance_in.is_some()
         || spec.shape().is_none_or(|(sb, _)| sb != scale.to_bits())
-        || seq_columns_height_changed(spec, old, node, tables)
+        || seq_columns_height_changed(spec, old, node, old_geom, new_geom)
     {
         return false;
     }
-    if laid_content_width(old, tables, reflow) == w {
+    if laid_content_width(old, old_geom, reflow) == w {
         // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
         // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
         // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
@@ -628,26 +632,12 @@ fn can_carry_single_line_across_rebuild(
         && single_line_fits_without_elision(layout, spec, w, scale)
 }
 
-/// Whether a non-memo-reused text node that already carries an un-elided `!spec.wrap` layout
-/// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
-/// leaf measurement) can skip `lay_out_text` at final content width `w`.
+/// Whether a non-memo-reused text node that already carries an un-elided layout (a `!spec.wrap`
+/// layout from `release_kept_layouts` or Taffy leaf measurement, or a wrapped `PerformLayout`
+/// `Single` layout) can skip `lay_out_text` at final content width `w`.
 #[inline]
 #[doc(hidden)] pub fn can_keep_carried_single_line_layout(node: &Node, spec: &TextSpec, w: f32, scale: f32, epoch_stale: bool) -> bool {
-    let Some(layout) = node.text_layout() else { return false };
-    !epoch_stale
-        && !spec.wrap
-        && node.elided.is_none()
-        && node.input.is_none()
-        && !spec.redacted
-        && !node.is_secure()
-        && !node.in_secure()
-        && spec.cold.live.is_none()
-        && spec.cold.advance_in.is_none()
-        && spec.positioned().is_none()
-        && !spec.has_text_path()
-        && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
-        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
+    scratch::can_keep_carried_layout(node, spec, w, scale, epoch_stale)
 }
 
 /// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.

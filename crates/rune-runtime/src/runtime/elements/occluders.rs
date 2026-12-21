@@ -270,10 +270,10 @@ impl RuntimeCore {
         let Some(target_idx) = self.presented_index(key) else {
             return Vec::new();
         };
-        let Some(target_p) = self.scene.presented(self.tree.nodes[target_idx].id) else {
+        let Some(target_p) = self.scene.presented(self.tree.node(target_idx).id) else {
             return Vec::new();
         };
-        let Some(target_box) = self.node_visible_box(target_idx, &target_p, vp) else {
+        let Some(target_box) = self.node_visible_box(target_idx, &target_p, vp, true) else {
             return Vec::new();
         };
         self.drawn_above_node(target_idx, target_box.vis)
@@ -311,8 +311,13 @@ impl RuntimeCore {
         }
         let n_nodes = self.tree.nodes.len();
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { n_nodes } else { order.len() };
-        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
+        let fallback: Vec<usize> = if order.is_empty() {
+            self.tree.walk_present().chain(self.tree.exiting_slots()).collect()
+        } else {
+            Vec::new()
+        };
+        let count = if order.is_empty() { fallback.len() } else { order.len() };
+        let at = |k: usize| if order.is_empty() { fallback[k] } else { order[k] as usize };
         let Some(target_pos) = (0..count).find(|&k| at(k) == target_idx) else {
             return Vec::new();
         };
@@ -323,12 +328,12 @@ impl RuntimeCore {
         for k in (target_pos + 1)..count {
             let i = at(k);
             if i >= n_nodes
-                || (!include_descendants && self.tree.is_descendant(i, target_idx))
+                || (!include_descendants && self.tree.contains_descendant(target_idx, i))
                 || self.subtree_unmounted(i)
             {
                 continue;
             }
-            let Some((occ, cull_radii)) = self.node_occluder(i, vp) else {
+            let Some((occ, cull_radii)) = self.node_occluder(i, vp, true) else {
                 continue;
             };
             let edges = edges_of(occ.rect);
@@ -391,8 +396,8 @@ impl RuntimeCore {
         // Cull inside the preview's isolated outer opacity layer using pre-layer opacity so a
         // solid dragged card at opacity 0.85 collapses its inner children into one occluder.
         let mut local_covers: Vec<([f32; 4], [f32; 4])> = Vec::new();
-        for i in 0..self.tree.nodes.len() {
-            let Some((mut occ, cull_radii)) = self.node_occluder(i, vp) else {
+        for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
+            let Some((mut occ, cull_radii)) = self.node_occluder(i, vp, false) else {
                 continue;
             };
             let edges = edges_of(occ.rect);
@@ -420,12 +425,13 @@ impl RuntimeCore {
         i: usize,
         p: &rune_motion::Presented,
         vp: [f32; 4],
+        apply_spatial: bool,
     ) -> Option<NodeVisibleBox> {
         let s = self.env.scale;
         if !s.is_finite() || s <= 0.0 {
             return None;
         }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         let h = *self.paint.inh_scratch.get(i)?;
         if h.anchor_hidden() {
             return None;
@@ -434,6 +440,7 @@ impl RuntimeCore {
         if !d.iter().all(|v| v.is_finite()) || d[2] <= 0.0 || d[3] <= 0.0 {
             return None;
         }
+        let d = if apply_spatial { self.spatial_offset_xywh(i, d) } else { d };
         let sc = self.paint.drawn_scale_at(i).max(0.0);
         let h_turn = self.paint.inh_mod_of(&h).turn;
         let turned = h_turn != 0;
@@ -447,7 +454,8 @@ impl RuntimeCore {
                 self.motion.flight_clips().drawn_px(n.id, s).unwrap_or(NO_CLIP)
             }
         } else {
-            self.screen_clip_of_parent(n.parent())
+            let c = self.screen_clip_of_parent(n.parent());
+            if apply_spatial { super::spatial_clip_px_from(&self.paint, i, c) } else { c }
         }
         .map(|v| v / s);
 
@@ -491,8 +499,8 @@ impl RuntimeCore {
     /// Computes the surface occluder for node `i`, if it paints a visible filled surface, along
     /// with conservative opaque culling radii when it safely hides anything drawn behind/inside
     /// its rounded rectangle.
-    fn node_occluder(&self, i: usize, vp: [f32; 4]) -> Option<(Occluder, Option<[f32; 4]>)> {
-        let n = self.tree.nodes.get(i)?;
+    fn node_occluder(&self, i: usize, vp: [f32; 4], apply_spatial: bool) -> Option<(Occluder, Option<[f32; 4]>)> {
+        let n = self.tree.get_node(i)?;
         if !n.vis.occludes() {
             return None;
         }
@@ -502,7 +510,7 @@ impl RuntimeCore {
         if !o.is_finite() || o <= ALPHA_EPS {
             return None;
         }
-        let vbox = self.node_visible_box(i, &p, vp)?;
+        let vbox = self.node_visible_box(i, &p, vp, apply_spatial)?;
         let (alpha, color, surface_opaque, resolved_radii) = self.resolve_node_surface(i, n, o, p.radius.0)?;
 
         let uw = (vbox.unclipped[2] - vbox.unclipped[0]).max(0.0);

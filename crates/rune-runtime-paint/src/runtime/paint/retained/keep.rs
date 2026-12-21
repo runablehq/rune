@@ -15,16 +15,15 @@ use rune_motion::NodeId;
 use rune_paint::Instance;
 use rune_present::POSE_MAX_RETAINED_INSTANCES;
 
-use crate::present::{LayerContentKey, OpenRetainedCapture, RetainedLayerId};
+use crate::present::{LayerContentKey, OpenRetainedCapture, PresentBridge, RetainedLayerId};
 
-use super::super::keep::PaintRec;
+use super::super::keep::{PaintKeep, PaintRec};
 use super::super::state::PaintState;
 use crate::runtime::RuntimeCore;
 
 /// `PaintRec::capture_slot` for ordinary base-stream nodes.
 #[doc(hidden)] pub const BASE_CAPTURE_SLOT: u8 = 0;
-/// Temporary `PaintRec::capture_slot` for nodes opened inside an in-progress eligible capture
-/// before `close_open_retained_capture` rebases their ranges.
+/// Temporary `PaintRec::capture_slot` for an in-progress eligible capture before rebasing.
 #[doc(hidden)] pub const ACTIVE_CAPTURE_SLOT: u8 = u8::MAX;
 /// Maximum number of retained layers tracked per frame by compact `u8` slot tags (`1..=254`).
 const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
@@ -44,6 +43,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
     #[doc(hidden)] pub half_span: [f32; 2],
     #[doc(hidden)] pub traits: crate::present::LayerTraits,
     #[doc(hidden)] pub reason: crate::present::FallbackReason,
+    #[doc(hidden)] pub flags: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +99,11 @@ struct RetainedKeepSlot {
 }
 
 impl RetainedKeepState {
+    #[inline]
+    #[doc(hidden)] pub fn has_cur(&self) -> bool { !self.cur_slots.is_empty() }
+    #[inline]
+    #[doc(hidden)] pub fn has_prev(&self) -> bool { !self.prev_slots.is_empty() }
+
     /// Swaps current-frame retained keep metadata into `prev_*` at the start of a new paint.
     #[cold] #[inline(never)] #[doc(hidden)] pub fn swap_impl(&mut self) {
         use std::mem::swap;
@@ -328,11 +333,13 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
 /// validated `was` via `retained_keep_slot_matches` and `retained_keep_can_copy` in the same
 /// frame so `prev_slots`, `bridge.contents`, and all recorded slice ranges are guaranteed in-bounds.
 #[track_caller]
-#[doc(hidden)] pub fn prev_paint_slices<'a>(
-    paint: &'a PaintState,
-    was: PaintRec,
-) -> PrevPaintSlices<'a> {
-    let k = paint.keep.or_init();
+#[doc(hidden)] pub fn prev_paint_slices<'a>(paint: &'a PaintState, was: PaintRec) -> PrevPaintSlices<'a> {
+    prev_paint_slices_in(paint.present.as_deref(), paint.keep.or_init(), was)
+}
+
+#[inline(always)]
+#[track_caller]
+fn prev_paint_slices_in<'a>(present: Option<&'a PresentBridge>, k: &'a PaintKeep, was: PaintRec) -> PrevPaintSlices<'a> {
     let ex = &k.prev_rec_extras;
     let was_inst = was.inst(ex);
     if was.capture_slot() == BASE_CAPTURE_SLOT || !super::latch::used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
@@ -347,7 +354,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
         };
     }
     let slot = &k.retained.prev_slots[(was.capture_slot() - 1) as usize];
-    let content = &paint.present.as_deref().unwrap().contents[slot.content_idx];
+    let content = &present.unwrap().contents[slot.content_idx];
     PrevPaintSlices {
         instances: &content.instances[range_of(was_inst)],
         marks: content
@@ -374,12 +381,13 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     let shift_rect = |rect: [f32; 4], d: [f32; 2]| [rect[0] + d[0], rect[1] + d[1], rect[2] + d[0], rect[3] + d[1]];
     let mut found_marker = false;
     {
-        let prev = prev_paint_slices(&rt.paint, r);
+        let k = rt.paint.keep.or_init();
+        let prev = prev_paint_slices_in(rt.paint.present.as_deref(), k, r);
         rt.instances.extend_from_slice(prev.instances);
         if rt.track_marks {
             rt.marks.resize(inst_base, 0);
             if let Some(copied) = prev.marks {
-                found_marker = rt.paint.keep.or_init().has_marks
+                found_marker = k.has_marks
                     && !rt.paint.has_compositor_markers
                     && copied.iter().any(|&m| m != 0);
                 rt.marks.extend_from_slice(copied);
@@ -395,13 +403,13 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
             rt.hit.overlay_hits.extend_from_slice(prev.overlay);
         }
         if r.capture_slot() == BASE_CAPTURE_SLOT {
-            let prev_range = range_of(r.hits(&rt.paint.keep.or_init().prev_rec_extras));
-            rt.hit.copy_kept_packed_hits(prev_range, rt.paint.keep.or_init().hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
+            let prev_range = range_of(r.hits(&k.prev_rec_extras));
+            rt.hit.copy_kept_packed_hits(prev_range, k.hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
         } else if !prev.hits.is_empty() {
             rt.hit.abort_packed_recording();
         }
         if !prev.help.is_empty() || !prev.drop.is_empty() {
-            let r_hits0 = r.hits(&rt.paint.keep.or_init().prev_rec_extras)[0] as usize;
+            let r_hits0 = r.hits(&k.prev_rec_extras)[0] as usize;
             let seq = |sq: usize| sq + hit_base - r_hits0;
             let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
             rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
@@ -412,23 +420,22 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
         rt.paint.has_compositor_markers = true;
     }
     if super::latch::used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
-        let slot = rt.paint.keep.or_init().retained.prev_slots[(r.capture_slot() - 1) as usize];
+        let (present, keep) = (&mut rt.paint.present, rt.paint.keep.or_insert());
+        let slot = keep.retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)
+            && let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut())
         {
-            let (o, o_end) = (rt.paint.keep.or_init().old[cur_i] as usize, r.end as usize);
-            let (present, keep) = (&mut rt.paint.present, rt.paint.keep.or_insert());
-            if let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) {
-                for idx in slot.unpainted_base..slot.unpainted_base + slot.unpainted_len {
-                    let u = keep.retained.prev_unpainted[idx];
-                    let n = u.node as usize;
-                    if n >= o && n < o_end {
-                        cap.note_unpainted_px(u.rect_px);
-                        keep.retained.cur_unpainted.push(RetainedUnpainted {
-                            node: (cur_i + (n - o)) as u32,
-                            rect_px: u.rect_px,
-                        });
-                    }
+            let (o, o_end) = (keep.old[cur_i] as usize, r.end as usize);
+            for idx in slot.unpainted_base..slot.unpainted_base + slot.unpainted_len {
+                let u = keep.retained.prev_unpainted[idx];
+                let n = u.node as usize;
+                if n >= o && n < o_end {
+                    cap.note_unpainted_px(u.rect_px);
+                    keep.retained.cur_unpainted.push(RetainedUnpainted {
+                        node: (cur_i + (n - o)) as u32,
+                        rect_px: u.rect_px,
+                    });
                 }
             }
         }

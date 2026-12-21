@@ -20,11 +20,12 @@
     app::workspace_at_active() || app::app_ax_active()
 }
 
-/// Whether macOS reports an active screen reader (`NSWorkspace` VoiceOver or Switch Control, or
-/// `AXEnhancedUserInterface`). Returns `false` when only `AXManualAccessibility` is set.
+/// Whether macOS reports an active screen reader (`NSWorkspace.isVoiceOverEnabled`).
+/// Returns `false` for Switch Control, `AXEnhancedUserInterface`, or `AXManualAccessibility`
+/// alone.
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[doc(hidden)] pub fn screen_reader_active() -> bool {
-    app::workspace_at_active() || app::enhanced_ui_active()
+    app::voiceover_active()
 }
 
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
@@ -39,7 +40,7 @@ mod native {
 
     use rune_a11y::macos::{MacEventDiff, MacEventSpec};
     use rune_core::SmallBuf;
-    use rune_runtime::a11y::batch::A11yCommitBatch;
+    use rune_runtime::a11y::batch::{A11yCommitBatch, RecycledBatchBufs};
 
     use super::super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 
@@ -255,7 +256,17 @@ mod native {
             }
         }
 
-        fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+        fn apply_batch(&mut self, queued: QueuedBatch, shutting_down: &AtomicBool) {
+            let mut scratch = RecycledBatchBufs::default();
+            self.apply_batch_recycling(queued, &mut scratch, shutting_down);
+        }
+
+        fn apply_batch_recycling(
+            &mut self,
+            mut queued: QueuedBatch,
+            recycle: &mut RecycledBatchBufs,
+            shutting_down: &AtomicBool,
+        ) {
             queued.batch.expand_deferred();
             let mut commit = MacCommit {
                 promoted: &mut self.promoted,
@@ -263,7 +274,9 @@ mod native {
                 needs_promote: false,
                 diff: MacEventDiff::new(),
             };
-            let outcome = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+            let outcome = queued
+                .batch
+                .commit_to_target_recycling(&mut self.tree, &mut commit, None, Some(recycle));
             let needs_promote = commit.needs_promote;
             let needs_reconcile = !outcome.committed_deferred_ids.is_empty();
             if !shutting_down.load(Ordering::Acquire) {

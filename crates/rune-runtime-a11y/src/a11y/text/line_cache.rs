@@ -296,7 +296,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
 ) -> u64 {
     let mut h = FxHasher::default();
     1u8.hash(&mut h);
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
         round(f64::from(d[1]) + w.shift[1]),
@@ -324,7 +324,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     input: &crate::el::InputSpec,
     h: &mut FxHasher,
 ) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let e = &input.edit;
     let read_only = view.is_node_read_only(i);
     let effective_secure = view.node_is_secure(i);
@@ -379,8 +379,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     {
         return false;
     }
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.is_secure()
         || n.role() == "list-marker"
         || n.vis.grid.is_some()
@@ -389,7 +388,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
             .more
             .as_deref()
             .is_some_and(|m| m.proxy.omit_bounds || m.proxy.scroll_y.is_some())
-        || nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
+        || crate::a11y::has_present_child(view, i)
     {
         return false;
     }
@@ -410,7 +409,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     if !has_sub_print || !text_uses_local_origin(view, i, w, false) {
         return *w;
     }
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
         round(f64::from(d[1]) + w.shift[1]),
@@ -435,7 +434,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     long_field: bool,
     text_content_hash: u64,
 ) -> u64 {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || n.role() == "list-marker" {
         return 0;
     }
@@ -462,7 +461,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     let local_origin = runs && text_uses_local_origin(view, i, w, long_field);
     let mut h = FxHasher::default();
     (2u8, n.input.is_some(), runs, t.redacted, local_origin, text_content_hash).hash(&mut h);
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = if local_origin {
         [0.0, 0.0]
     } else {

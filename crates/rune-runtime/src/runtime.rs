@@ -116,7 +116,7 @@ use node_index::NodeIndex;
 #[doc(hidden)] pub mod paint;
 #[doc(hidden)] pub use paint::state::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
-#[doc(hidden)] pub use paint::HostDotCycleDraw;
+#[doc(hidden)] pub use paint::{HostCaretDraw, HostDotCycleDraw};
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 #[doc(hidden)] pub mod panic_recovery;
@@ -303,7 +303,7 @@ pub use pick::{Pick, Picked};
 #[doc(hidden)] pub use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 #[doc(hidden)] pub use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-#[doc(hidden)] pub use types::{AnimSource, Node};
+#[doc(hidden)] pub use types::{AnimSource, Node, NodeSlot};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use types::NodeKey;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -446,13 +446,11 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        host_hooks::ensure_el_hooks();
-        let mut text = TextSystem::default();
-        // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
-        // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
-        // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
-        text.set_respect_user_font_smoothing(false);
-        Self::with_text(state, view, viewport, env, text)
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, None),
+            state,
+            view,
+        )
     }
 
     /// Creates a standalone runtime with a caller-supplied [`TextSystem`].
@@ -460,12 +458,18 @@ impl<S: 'static> Runtime<S> {
     /// Blends in sRGB-encoded space by default (`srgb_blend() == true`), matching `App` windows
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
-    pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        host_hooks::ensure_el_hooks();
-        rune_core::render_used::mark_layer_effects();
-        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
-        rt.core_mut().host.foreground_lease.arm();
-        rt
+    pub fn with_text(
+        state: S,
+        view: fn(&S, &mut Cx<S>) -> El,
+        viewport: (f32, f32),
+        env: Env,
+        text: TextSystem,
+    ) -> Self {
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, Some(text)),
+            state,
+            view,
+        )
     }
 
     /// Creates a runtime owned by a native window, overlay, popup, or web host without arming

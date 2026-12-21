@@ -74,20 +74,24 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
     let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
-    let hint = debug
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| {
-            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
-                Some("missing GStreamer codec plugin")
-            } else {
-                None
-            }
-        });
-    match hint {
-        Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
-        None => base.to_owned(),
+    let missing = debug.is_some_and(|d| {
+        contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin")
+    });
+    if missing {
+        format!("{base} (missing GStreamer codec plugin; {MISSING_GSTREAMER_HINT})")
+    } else {
+        base.to_owned()
     }
+}
+
+/// Returns `true` when a GStreamer error message or debug string reports failed caps negotiation.
+pub(crate) fn is_gst_not_negotiated(message: &str, debug: Option<&str>) -> bool {
+    let has = |s: &str| {
+        [b"not-negotiated".as_slice(), b"could not negotiate", b"failed to negotiate"]
+            .iter()
+            .any(|n| contains_ascii_ignore_case(s, n))
+    };
+    has(message) || debug.is_some_and(has)
 }
 
 /// `playbin`/`playbin3` `flags` property string for a playback session.
@@ -318,14 +322,14 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
 /// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
 /// exercise both delivery variants on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
-pub(super) struct StubDmabuf {
+pub(crate) struct StubDmabuf {
     pub(super) size: [u32; 2],
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
 }
 
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
-pub(super) enum DecodedFrame {
+pub(crate) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
     #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),

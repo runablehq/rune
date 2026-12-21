@@ -9,6 +9,7 @@ use crate::shape::Shape;
 
 mod cold;
 pub use cold::{VisualCold, VisualRare};
+#[doc(hidden)] pub use cold::VisualRareExtra;
 
 /// Default element-local perspective distance in logical points when `El::perspective` is
 /// unset, non-positive, or non-finite.
@@ -160,7 +161,6 @@ pub struct Visual {
 }
 
 impl Visual {
-    #[inline]
     #[doc(hidden)] pub fn cold_mut(&mut self) -> &mut VisualCold {
         &mut self.cold
     }

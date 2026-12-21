@@ -110,6 +110,13 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
+    /// Whether uncommitted app-state changes may make the retained `RowSource` stale.
+    #[inline]
+    #[doc(hidden)] pub fn prefix_hydration_state_untrusted(&self) -> bool {
+        self.commit.state_dirty || self.commit.row_source_untrusted
+            || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
+    }
+
     /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
     /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -166,7 +173,7 @@ impl RuntimeCore {
             let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
                 return false;
             };
-            if self.tree.nodes[vi].id != armed.root_node {
+            if self.tree.node(vi).id != armed.root_node {
                 return false;
             }
             let Some(raw_y) = r.y else { return false };
@@ -296,7 +303,7 @@ impl RuntimeCore {
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
-        self.commit.dirty = true;
+        self.commit.dirty = true; self.commit.note_state_mutated();
     }
 
     /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
@@ -731,17 +738,7 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        let tracing = self.tracing();
-        self.motion.capture_flights(
-            &self.tree,
-            &mut self.paint,
-            &mut self.text,
-            self.env.scale,
-            self.viewport,
-            self.t,
-            tracing,
-            tx,
-        );
+        self.capture_flights_from_tx(tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => {

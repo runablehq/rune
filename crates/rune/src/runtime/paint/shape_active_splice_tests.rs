@@ -67,7 +67,7 @@ fn assert_bit_identical<S: 'static>(actual: &Runtime<S>, expected: &Runtime<S>, 
 fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_with_bit_parity() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     struct St {
@@ -477,6 +477,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
 
 #[test]
 fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // A. Reorder / add / remove + clipped-offscreen leaf + partially clipped leaf.
     struct TreeSt {
         ls_vis: LiveShape,

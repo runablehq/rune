@@ -127,7 +127,7 @@ fn any_gone_parity_across_streaming_memo_reuse_removal_and_revival() {
         assert_eq!(memo_rt.core().tree.nodes.len(), fresh_rt.core().tree.nodes.len());
         assert_eq!(memo_rt.core().scene.exiting().len(), fresh_rt.core().scene.exiting().len());
         for (a, b) in memo_rt.core().tree.nodes.iter().zip(&fresh_rt.core().tree.nodes) {
-            assert_eq!((a.id, a.parent(), a.local), (b.id, b.parent(), b.local));
+            assert_eq!((a.id, a.parent(), memo_rt.core().node_local_of(a)), (b.id, b.parent(), fresh_rt.core().node_local_of(b)));
         }
     };
 
@@ -209,8 +209,9 @@ fn preserve_unchanged_epochs_skips_same_path_reused_spans_with_exact_parity() {
         same_path: true,
         moved: true,
     }];
-    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_full, &[], &mut scratch, &core.tree.node_index, &[], &core.text);
-    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_fast, &span, &mut scratch, &core.tree.node_index, &[], &core.text);
+    let g = core.geom();
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_full, g, g, &[], &mut scratch, &core.tree.node_index, &[], &core.text);
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_fast, g, g, &span, &mut scratch, &core.tree.node_index, &[], &core.text);
     let epochs = |ns: &[Node]| ns.iter().map(|n| (n.epoch(), n.repainted())).collect::<Vec<_>>();
     assert_eq!(epochs(&nodes_fast), epochs(&nodes_full));
 }
@@ -248,7 +249,7 @@ fn preserve_unchanged_epochs_sparse_released_layouts_matches_and_rejects_wrong_i
     let lid_b = single_id(&mut old_nodes[ib]);
     let released = [(ia, old_nodes[ia].id, lid_a), (ib, old_nodes[ia].id, lid_b)];
     let mut scratch = Vec::new();
-    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes, &[], &mut scratch, &core.tree.node_index, &released, &core.text);
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes, core.geom(), core.geom(), &[], &mut scratch, &core.tree.node_index, &released, &core.text);
     assert_eq!(nodes[ia].epoch, old_nodes[ia].epoch, "matching sparse released layout must preserve epoch");
     assert_ne!(nodes[ib].epoch, old_nodes[ib].epoch, "mismatched NodeId in sparse entry must not preserve epoch");
 }
@@ -584,6 +585,7 @@ fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
     let mut rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let old_nodes = rt.core().tree.nodes.clone();
+    let old_layout = rt.core().commit.layout.clone();
     rt.update(|s, _| *s = true);
     rt.frame(1.0 / 60.0);
     let core = rt.core();
@@ -600,6 +602,7 @@ fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
             &core.tree.nodes,
             &[],
             &core.tree.node_index,
+            &old_layout,
             &core.commit.layout,
             &mut warnings,
             &mut old_u,
@@ -1025,8 +1028,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
         }
         if s.show_panel {
             root = root.child(memo("panel-memo", 0u32, || {
-                el().key("panel")
-                    .size(40.0, 20.0)
+                el().size(40.0, 20.0)
                     .on_mount(|st: &mut State, _| st.mounts += 1)
                     .on_unmount(|st: &mut State, _| st.unmounts += 1)
             }));
@@ -1079,7 +1081,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
     );
     rt.frame(0.0);
     assert_eq!((rt.state.mounts, rt.state.unmounts), (1, 0));
-    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel-memo")).unwrap();
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.mount_nodes, vec![panel_idx0]);
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.unmount_nodes, vec![panel_idx0]);
 

@@ -19,10 +19,11 @@ use crate::growth::GrowTrack;
 use crate::input::key_diagnostics::KeyDiagnostics;
 use crate::runtime::motion::reorder::Reorder;
 use crate::runtime::motion::tracks::MotionState;
+use crate::runtime::types;
 use crate::runtime::types::NodePath;
 use crate::runtime::{
     AppDriver, HashMap, HashSet, Measurement, Node, NodeId, NodeIndex, RuntimeCore, ScrollRequest,
-    ScrollReveal, ScrollState, Stack,
+    ScrollReveal, ScrollState, Stack, ViewDriver,
 };
 
 type Grows = HashMap<NodeId, GrowTrack>;
@@ -31,7 +32,7 @@ type PathIds = HashMap<NodePath, NodeId>;
 type VL = VirtualList;
 
 #[doc(hidden)] pub mod enclosing_growth {
-    use super::{MotionState, Node, Tx, VL};
+    use super::{MotionState, Node, Tx, VL, types};
 
     #[derive(Clone, Copy)]
     pub enum TreeGrowthMode<'a> {
@@ -41,11 +42,13 @@ type VL = VirtualList;
             first: bool,
             reduced_motion: bool,
             viewport: (f32, f32),
+            geom: types::NodeGeom<'a>,
         },
     }
 
     pub fn at_in_tree(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: Option<&MotionState>,
@@ -59,6 +62,7 @@ type VL = VirtualList;
 
     pub fn locate_in_tree(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: Option<&MotionState>,
@@ -72,6 +76,7 @@ type VL = VirtualList;
 
     pub fn has_unsettled_enclosing_growth_for_cert(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: &MotionState,
@@ -137,6 +142,7 @@ pub mod window {
                 _: &mut Grows,
                 _: &mut Scene,
                 _: &[Node],
+                _: crate::runtime::types::NodeGeom<'_>,
                 _: &NodeIndex,
                 _: &mut Scrolls,
             ) -> bool {
@@ -309,6 +315,13 @@ pub mod window {
         _: &mut HashMap<String, Box<InputSpec>>,
     ) {
     }
+    pub fn collect_virtual_focus(
+        _: &El,
+        _: &crate::el::virtual_list::RowKey,
+        _: &crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx<'_>,
+        _: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
+    ) {
+    }
     pub fn set_uniform_grid_cell_h(_: Option<(NodeId, u64, u32)>) {}
     pub fn fixed_uniform_cell_height(_: &El) -> Option<f32> {
         None
@@ -320,6 +333,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn measure_virtuals_matching(
         &mut self,
         _: &[Node],
+        _: &crate::runtime::LayoutEngine,
         _: bool,
         _: Option<&Tx>,
         _: impl FnMut(&str) -> bool,
@@ -343,6 +357,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn has_unhydrated_virtual_prefix(&self) -> bool {
         false
     }
+    #[inline]
+    #[doc(hidden)] pub fn hydrate_virtual_prefix_to(&mut self, _: &dyn ViewDriver, _: &str, _: usize) {}
+    #[inline]
+    #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, _: &dyn ViewDriver) {}
     #[inline]
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_offsets(
         &mut self,
@@ -373,6 +391,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn live_tail(
         &self,
         _: &[Node],
+        _: types::NodeGeom<'_>,
+        _: types::NodeGeom<'_>,
         _: usize,
         _: &Tx,
         _: &mut Stack,
@@ -384,6 +404,7 @@ impl RuntimeCore {
         &self,
         _: &mut Stack,
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: &[usize],
         _: &VL,
         _: &Range<usize>,

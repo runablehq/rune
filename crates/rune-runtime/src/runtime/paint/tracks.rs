@@ -309,12 +309,12 @@ impl LiveColors {
         if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
         {
-            new.vis.cold_mut().shadows[0].color = c;
+            new.vis.cold_mut().shadows.make_mut()[0].color = c;
         }
         for k in 0..2 {
             if self.gradient[k] && let Some(c) = old.vis.gradient.as_deref().map(|g| g[k])
                 && new.vis.gradient.as_deref().is_some_and(|g| g[k] != c)
-                && let Some(g) = new.vis.cold_mut().gradient.as_deref_mut()
+                && let Some(g) = new.vis.cold_mut().gradient.as_mut().map(std::rc::Rc::make_mut)
             {
                 g[k] = c;
             }
@@ -547,6 +547,8 @@ impl LiveColors {
     scene: &Scene,
     motion: &crate::runtime::tracks::MotionState,
     nodes: &[Node],
+    new_geom: types::NodeGeom<'_>,
+    old_geom: types::NodeGeom<'_>,
     i: usize,
     old: Option<usize>,
     scene_rect: MRect,
@@ -554,7 +556,7 @@ impl LiveColors {
     reorder_jump: impl FnOnce() -> f32,
 ) -> bool {
     let Some(o_idx) = old else { return false };
-    let o = &tree.nodes[o_idx];
+    let o = tree.node(o_idx);
     if o.is_moved_stub() {
         return false;
     }
@@ -563,8 +565,9 @@ impl LiveColors {
         return false;
     }
     let plain_cold = |nd: &Node| {
-        nd.cold.get().is_none_or(|c| {
-            c.transition.is_none()
+        !nd.has_inline_cold()
+            && nd.cold.get().is_none_or(|c| {
+                c.transition.is_none()
                 && c.rare.get().is_none_or(|r| {
                     r.matched.is_none()
                         && r.matched_motion.is_none()
@@ -577,16 +580,16 @@ impl LiveColors {
                         && r.frame_motion.is_none()
                         && r.opacity_motion.is_none()
                 })
-        })
+            })
     };
-    n.local == o.local
+    new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
         && n.hidden() == o.hidden()
         && !n.vis_flags.ride_trailing()
         && !o.vis_flags.ride_trailing()
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
-        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.nodes[p].id)
+        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.node(p).id)
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))

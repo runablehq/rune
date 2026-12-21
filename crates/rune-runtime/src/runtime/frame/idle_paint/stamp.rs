@@ -261,7 +261,18 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn compute_caret_blink_stamp(&self) -> u64 {
         let mut bh = rune_motion::Fx::default();
-        bh.write_u64(self.edit.caret_blink.paint_stamp());
+        if self.paint.caret_offloaded()
+            && let Some((target, started)) = self.edit.caret_blink.hard_state()
+        {
+            bh.write_u8(2);
+            target.hash(&mut bh);
+            bh.write_u64(started.to_bits());
+            (self.clock >= started + crate::runtime::selection::blink::IDLE_TIMEOUT_SECS).hash(&mut bh);
+        } else {
+            bh.write_u8(1);
+            bh.write_u64(self.edit.caret_blink.paint_stamp());
+        }
+        self.paint.native_carets.hash(&mut bh);
         self.caret_blink_eligible().hash(&mut bh);
         self.caret_window_focused().hash(&mut bh);
         if let Some(timing) = self.host.system_caret_blink {
@@ -281,7 +292,7 @@ impl RuntimeCore {
         }
         let mut sh = rune_motion::Fx::default();
         for &i in &self.tree.versioned_shape_nodes {
-            if let Some(n) = self.tree.nodes.get(i)
+            if let Some(n) = self.tree.get_node(i)
                 && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
                 && sb.is_active()
             {

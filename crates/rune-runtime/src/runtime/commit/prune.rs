@@ -16,7 +16,8 @@ use self::flags::{
     F_EXPLICIT_CURSOR, F_GROUP_MOTION, F_GROUP_SCALE, F_HOVER_ALONE, F_HOVER_CHANGE, F_HOVER_GROUP,
     F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP, F_LINK_HELP,
     F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER, F_PAINT_ORDER, F_PIXEL_ASPECT,
-    F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP,
+    F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_RIDE_BOTTOM, F_SECURE, F_STICKY,
+    F_TEXT_HELP,
     F_TEXT_HOVER_OFFSET, F_UNMOUNT, classify_node_flags, propagate_secure_flags,
 };
 
@@ -375,6 +376,7 @@ impl RuntimeCore {
 
     fn apply_node_flags(&mut self, bits: u64, fade_stops: Option<[f32; 2]>) -> bool {
         self.tree.has_dissolve = (bits & F_DISSOLVE) != 0;
+        self.tree.has_ride_bottom = (bits & F_RIDE_BOTTOM) != 0;
         self.tree.has_cache = (bits & F_CACHE) != 0;
         self.tree.has_retained_layer = (bits & F_RETAINED_LAYER) != 0;
         self.tree.has_pixel_aspect = (bits & F_PIXEL_ASPECT) != 0;
@@ -585,7 +587,7 @@ impl RuntimeCore {
             );
             remap.clear();
             remap.resize(old_len - old_present_len, None);
-            let mut nodes = std::mem::take(&mut self.tree.nodes);
+            let (mut nodes, mut origins) = (std::mem::take(&mut self.tree.nodes), std::mem::take(&mut self.tree.root_origins));
             types::NodePath::without_retired_tracking(|| {
                 let mut write = old_present_len;
                 for read in old_present_len..old_len {
@@ -603,15 +605,15 @@ impl RuntimeCore {
                         nodes[read].set_parent(new_parent);
                     }
                     if write != read {
-                        nodes.swap(write, read);
+                        nodes.swap(write, read); if read < origins.len() { origins.swap(write, read); }
                         self.tree.node_index.insert(id, write);
                     }
                     remap[read - old_present_len] = Some(write);
                     write += 1;
                 }
-                nodes.truncate(write);
+                nodes.truncate(write); origins.truncate(write);
             });
-            self.tree.nodes = nodes;
+            self.tree.nodes = nodes; self.tree.root_origins = origins;
             self.commit.memo.present_len = old_present_len;
             self.commit.a11y_reused.on_prune_tail(prev_nodes_gen, self.tree.nodes_gen(), old_present_len, &remap);
             self.commit.apply_scratch.prefix_present_scene_gen = Some((self.tree.nodes_gen(), cur_scene_gen));
@@ -646,19 +648,19 @@ impl RuntimeCore {
                     if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
                         present_unchanged = false;
                     }
-                    remap[old_idx] = Some(idx);
+                    remap[old_idx] = Some(idx); if old_idx < self.tree.root_origins.len() && idx != old_idx { self.tree.root_origins[idx] = self.tree.root_origins[old_idx]; }
                     self.tree.node_index.insert(n.id, idx);
                     self.tree.nodes.push(n);
                 }
             });
-            self.tree.spare_nodes = old;
+            self.tree.root_origins.truncate(self.tree.nodes.len()); self.tree.spare_nodes = old;
             self.commit.memo.present_len = remap
                 .get(..old_present_len)
                 .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
             self.commit.memo_reuse.on_prune(&remap);
             self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         }
-        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
+        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len()); self.tree.sync_topo_with_present(self.commit.memo.present_len);
         if tail_only {
             debug_assert!(self.tree.node_index.is_synced_len(self.tree.nodes.len()));
         }
@@ -669,6 +671,7 @@ impl RuntimeCore {
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();
+        self.tree.prune_exiting_boxes();
         if present_unchanged && self.commit.memo.present_len == old_present_len {
             self.commit.apply_scratch.prev_summary.mark_valid(
                 self.tree.nodes_gen(),
@@ -801,7 +804,7 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static PATH_PRUNE_INCREMENTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PATH_PRUNE_FULL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

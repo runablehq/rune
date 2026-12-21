@@ -88,7 +88,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
             | ((self.wayland_blur_materials as u8) << 1)
             | acrylic
             | ((self.native_dot_cycles as u8) << 3)
-            | ((self.suppress_under_punch as u8) << 4)
+            | ((self.suppress_under_punch as u8) << 4) | ((self.native_carets as u8) << 5)
     }
 
     #[inline(always)]
@@ -266,6 +266,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_anchor(
         &mut self,
         _nodes: &[Node],
+        _geom: crate::runtime::types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
         _s: f32,
@@ -282,6 +283,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn note_slide(
         &mut self,
         _nodes: &[Node],
+        _geom: crate::runtime::types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
         _instances_len: usize,
@@ -360,8 +362,8 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_glides(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _reduced_motion: bool, _i: usize) -> bool;
     fn slide_pair(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> bool;
     fn slide_counter_parent(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> Option<usize>;
-    fn slide_anchor(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
-    fn note_slide(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
+    fn slide_anchor(&mut self, _nodes: &[Node], _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
+    fn note_slide(&mut self, _nodes: &[Node], _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
     fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
     fn note_marquee(&mut self, _nodes: &[Node], _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }
@@ -418,7 +420,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) {
         self.paint.node_image = NodeImage::None;
         self.paint.keep.or_insert().node_unquantized_tri = false;
-        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
+        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; fast.node_clip_culled_shape = false; }
     }
 
     #[inline(always)]
@@ -456,16 +458,11 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline(always)]
     fn try_skip_offscreen_subtree(
-        &mut self,
-        _i: usize,
-        _pinh: &Inh,
-        _pinh_clips: ([f32; 4], [f32; 4]),
-        _pcold_buf: Option<&InhCold>,
-        _parent_cold: u32,
-        _parent_clip_id: u16,
-        _vp: [f32; 4],
-        _s: f32,
-        _tree_order: bool,
+        &mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32,
+        _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack,
+        _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>,
+        _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32,
+        _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool,
     ) -> Option<usize> {
         None
     }
@@ -503,10 +500,9 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return None;
         }
-        let node_idx = self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
-            (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i)
-        })?;
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let node_idx = crate::runtime::paint::helpers::iter_all_slots(&self.tree)
+            .find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?;
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 
@@ -554,7 +550,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         &mut self,
         p: cycle::dot_cycle::DotCyclePaint<'_>,
     ) {
-        let Some(spec) = self.tree.nodes[p.i]
+        let Some(spec) = self.tree.node(p.i)
             .vis
             .cold
             .get()
@@ -571,7 +567,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[p.i];
+        let n = self.tree.node(p.i);
         let (node_id, continuous, mirror_x) = (
             n.id,
             n.vis_flags.continuous_corners(),
@@ -617,6 +613,14 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
+        }
+    }
+
+    #[inline]
+    fn resolve_ca_carets(&mut self) {
+        self.paint.in_paint_build.set(false);
+        if let Some(due) = self.paint.caret_blink_wake_due.take() {
+            self.wake_for_caret_blink(due);
         }
     }
 
@@ -830,7 +834,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
     fn keep_end(&mut self);
     fn keep_or_paint(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32, _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, _i: usize, _node_parent: Option<usize>, _vp: [f32; 4], _tree_order: bool) -> Option<usize>;
     fn apply_keep_leaf_splice(&mut self, _i: usize, _delta: isize, _new_insts: &[Instance], _spliced_rev: u64, _shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;
@@ -838,6 +842,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn paint_dot_cycle(&mut self, p: cycle::dot_cycle::DotCyclePaint<'_>);
     fn rebase_retained_dot_cycles(_k: &mut PaintKeep, _start_node: usize, _end_node: usize, _inst_start: usize, _slot: u8);
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
+    fn resolve_ca_carets(&mut self);
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
     fn maybe_open_cycle_layer(&mut self, _info: cycle::CycleLayerOpen);
     fn maybe_record_leaf_cycle(&mut self, _info: cycle::LeafCycleInfo);

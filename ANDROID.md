@@ -24,6 +24,8 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
+  - `RunePhotoPicker` / `RunePhotoPickerState`: drives `Tx::pick_photos` via `MediaStore.ACTION_PICK_IMAGES` (API 33+ and API 30–32 with R extension 2+, requesting ordered selection on API 35+ / R extension 9+) with `Intent.ACTION_OPEN_DOCUMENT` fallback, surviving configuration changes across `RuneActivity`/`RuneView` recreation.
+  - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
   - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
@@ -31,6 +33,9 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
   - Path-based dialogs (`open_file`, `open_files`, `save_file`, `open_folder`) are refused with a `FileDialogError`. Embedding hosts with their own `Activity` set `RuneView.onDocumentPick` and hand the result back via `onDocumentPickActivityResult` or `deliverDocumentPick`.
+- **Photo picker (`Tx::pick_photos`)**:
+  - Uses `MediaStore.ACTION_PICK_IMAGES` on API 33+ and Android 11–12 with R extension version 2+ (requesting ordered multi-select on API 35+ / R extension 9+), falling back to `Intent.ACTION_OPEN_DOCUMENT` on older devices or when the system picker cannot be launched.
+  - `RuneActivity` reserves rotating `startActivityForResult` codes `REQUEST_CODE_PHOTO_PICK` (`0x5260..=0x5267`, 8 slots) and retains pending picks across configuration changes. Picked `content://` URIs arrive as read-only `FileHandle`s in selection order with metadata from `ContentResolver`. Embedding hosts can set `RuneView.onPhotoPick` (falling back to `onDocumentPick` when unset) and forward results via `onPhotoPickActivityResult` or `deliverPhotoPickResult`.
 - **User-presence / biometric prompt (`Tx::request_user_presence`)**:
   - AndroidX-free host helper (`RuneUserPresence`) wired automatically by `RuneActivity`:
     - **API 30+**: `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` when `allow_device_credential` is `true` (omitting `setNegativeButton`, which Android rejects alongside device credentials), or `BIOMETRIC_STRONG` plus `setNegativeButton` otherwise.
@@ -328,6 +333,22 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Outgoing file sharing (`RuneShareProvider`)
+
+Sharing text and URLs via `Tx::share` works out of the box. Selecting a target reports `Ok(Some(component))` (the target `ComponentName`'s flattened short string); dismissing the sheet, picking an in-sheet action such as Copy, or sharing from an embedded `RuneView` without `onShare` wired reports `Ok(None)`.
+
+To also share local files on Android, declare `dev.rune.RuneShareProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary read URI grants enabled):
+
+```xml
+<provider
+    android:name="dev.rune.RuneShareProvider"
+    android:authorities="${applicationId}.rune.share"
+    android:exported="false"
+    android:grantUriPermissions="true" />
+```
+
+When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.share`). `RuneShareProvider` exposes files read-only (`mode == "r"`) behind opaque 128-bit random tokens in a bounded 512-entry FIFO table, keeping entries past `onActivityResult` so receiving apps can finish reading streams. Apps that omit the `<provider>` entry receive `ShareError::Failed` when sharing files without crashing.
 
 ### Biometric authentication (`USE_BIOMETRIC`)
 

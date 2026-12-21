@@ -30,8 +30,8 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local");
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target");
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local");
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target");
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill");
     }
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
@@ -125,7 +125,8 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     assert_same_tree(&rt_m, &rt_f, "unmount-rows");
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2, "4-node and 8-node row memos must both park");
     assert_eq!(rt_m.commit.memo_reuse.parked.total_nodes(), 4 + 8);
-    assert!(rt_m.commit.memo_reuse.parked.all_taffy_sentinels());
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert_eq!(rt_m.commit.layout.parked_count(), 4 + 8);
 
     // Switch back to tab 0 -> both compact row memos splice directly from ParkedSubtrees.
     let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
@@ -724,7 +725,7 @@ fn parked_virtual_window_reuses_on_unrelated_scroll_and_blocks_on_target_or_unsc
     let settle = |rt: &mut Runtime<State>| {
         rt.frame(0.0);
         for _ in 0..80 {
-            if !rt.frame(1.0 / 60.0) {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
                 break;
             }
         }

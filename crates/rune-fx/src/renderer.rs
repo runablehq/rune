@@ -12,7 +12,7 @@ mod blur;
 #[path = "renderer_prepare.rs"]
 mod prepare;
 
-use blur::BlurPyramid;
+use blur::{BlurPyramid, required_blur_mips};
 
 /// Everything one frame of effects needs.
 pub struct FxFrame<'a> {
@@ -242,7 +242,7 @@ pub struct FxRenderer {
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: rune_gpu::BindGroupLayout,
-    /// Made by a frame with a frosted layer, freed by the next frame without one.
+    /// Made by a frame with a surviving frosted layer (sized to its peak blur), freed by the next frame without one.
     blur: Option<BlurPyramid>,
     /// Pyramid attachments already cleared this frame (`blur_load`).
     blur_cleared: u32,
@@ -426,7 +426,7 @@ impl FxRenderer {
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip = Passes::new(device, mip_layout, "fx mip", include_str!("shaders/mip.wgsl"), ["fs"], MaskPyramid::FORMAT, pipeline_cache.clone());
+        let mip = Passes::new(device, mip_layout, "fx mip", crate::wgsl::MIP, ["fs"], MaskPyramid::FORMAT, pipeline_cache.clone());
 
         // Backdrop blur pyramid (frosted glass).
         let blur_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
@@ -443,7 +443,7 @@ impl FxRenderer {
             bind_group_layouts: &[Some(&blur_bgl)],
             immediate_size: 0,
         });
-        let blur_passes = Passes::new(device, blur_layout, "fx blur", include_str!("shaders/blur.wgsl"), ["fs_down", "fs_up"], rune_gpu::TextureFormat::Rgba16Float, pipeline_cache.clone());
+        let blur_passes = Passes::new(device, blur_layout, "fx blur", crate::wgsl::BLUR, ["fs_down", "fs_up"], rune_gpu::TextureFormat::Rgba16Float, pipeline_cache.clone());
         let blur_uniforms = BlurUniforms::Unallocated;
 
         let storage_usage = rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST;
@@ -519,6 +519,12 @@ impl FxRenderer {
     #[doc(hidden)]
     pub fn has_blur_pyramid(&self) -> bool {
         self.blur.is_some()
+    }
+
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn blur_pyramid_mips(&self) -> Option<u32> {
+        self.blur.as_ref().map(BlurPyramid::mips)
     }
 
     #[cfg(test)]

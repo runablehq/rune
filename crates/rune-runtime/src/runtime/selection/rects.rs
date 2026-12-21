@@ -1,5 +1,6 @@
 use super::*;
 use super::layout_read::LayoutSeen;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 #[doc(hidden)] pub use rune_el::runtime::selection_rects::*;
 
 /// Monotonic, non-owning identity of a text field's laid-out text.
@@ -54,7 +55,7 @@ impl FieldLayoutId {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FIELD_SELECTION_RANGE_QUERIES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     static FIELD_SELECTION_BOUNDS_QUERIES: std::cell::Cell<usize> =
@@ -370,14 +371,14 @@ impl RuntimeCore {
     /// runs: reusing a `memo` moves its nodes out of the last commit's, leaving placeholders
     /// the selection can't be found in.
     #[doc(hidden)] pub fn selection_by_path(&self) -> Vec<SelectedRange> {
-        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.to_string(), a, b)).collect()
+        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.node(i).path.to_string(), a, b)).collect()
     }
 
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
     #[doc(hidden)] pub fn selection_boxes_in(&self, nodes: &[Node], ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         for (path, a, b) in ranges {
-            if let Some(j) = nodes.iter().position(|n| n.path == *path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
+            if let Some(j) = find_node_at_path(&self.tree, nodes, path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
         }
         out
     }
@@ -391,7 +392,7 @@ impl RuntimeCore {
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
             let [x, y, w, h] = self.laid_out(nodes, j);
-            let tf = super::selection::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
+            let tf = super::selection::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
             pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
             return;
         }
@@ -403,7 +404,7 @@ impl RuntimeCore {
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let [x, y, w, h] = self.laid_out(nodes, j);
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             let (x0, y0) = (ox + bb.x0 / s, oy + bb.y0 / s);
             out.push([x0, y0, (bb.x1 - bb.x0) / s, (bb.y1 - bb.y0) / s]);
@@ -476,8 +477,8 @@ impl RuntimeCore {
                 if live_tree {
                     Some(held)
                 } else {
-                    let path = &self.tree.nodes[held].path;
-                    nodes.iter().position(|n| n.path == *path)
+                    let path = &self.tree.node(held).path;
+                    find_node_at_path(&self.tree, nodes, path)
                 }
             })?;
         let node = &nodes[i];

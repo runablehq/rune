@@ -154,7 +154,7 @@ impl RuntimeCore {
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
             let to_rect = self.tree.node_index.get(&h.to_id)
-                .and_then(|&i| self.paint.drawn.get(i).copied())
+                .and_then(|&i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
                 .unwrap_or(h.start_rect);
             MatchedHandover {
                 from: h.from_path.clone(),
@@ -193,15 +193,19 @@ impl RuntimeCore {
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
-                self.tree.nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
+                let build = |i: usize| {
+                        let n = self.tree.node(i);
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                        let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
+                        let drawn = self.paint.drawn.get(i).copied().map_or_else(
+                            || {
+                                let fb = [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h];
+                                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+                            },
+                            |d| self.offset_xywh_for_presented(i, d),
+                        );
                         // A flight carries the destination's laid-out text, which can be narrower than
                         // its box. Report the box carried along with it, so the element lands on its own
                         // frame instead of jumping out to it when the flight ends.
@@ -230,10 +234,10 @@ impl RuntimeCore {
                         }
                         // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
                         // status/close swap), for it and what it contains: opacity and transition intent.
-                        let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
-                        if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
-                            let group = up(self.tree.nodes[gi].parent())
-                                .map(|pi| &self.tree.nodes[pi])
+                        let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.node(pi).parent());
+                        if let Some(gi) = up(Some(i)).find(|&j| self.tree.node(j).vis.group_opacity.is_some()) {
+                            let group = up(self.tree.node(gi).parent())
+                                .map(|pi| self.tree.node(pi))
                                 .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
                             if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
                                 live_intent |= 4 | 16;
@@ -259,14 +263,14 @@ impl RuntimeCore {
                                 }
                                 None => at.map_or(v, |at| self.content_to_window(at, v)),
                             };
-                            if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
+                            if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.node(j).id) {
                                 let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
                                 scrolled = [scrolled[0] + x, scrolled[1] + y];
                             }
                             // A launch, and what it carries, leaves under the offsets it launched against
                             // and takes on the scroll's only as it lands.
-                            let id = self.tree.nodes[j].id;
-                            let parent = self.tree.nodes[j].parent();
+                            let id = self.tree.node(j).id;
+                            let parent = self.tree.node(j).parent();
                             let fix = self.motion.launches().carried(&self.scene, id);
                             if fix != [0.0; 2] {
                                 let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
@@ -274,7 +278,7 @@ impl RuntimeCore {
                             }
                             if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
                                 let is_launch = self.motion.launches().launched(id);
-                                let in_place = self.tree.nodes[j].vis.flight_in_place && !is_launch;
+                                let in_place = self.tree.node(j).vis.flight_in_place && !is_launch;
                                 lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
                                     let c = self.paint.inh_cold_of(h);
                                     (if is_launch { c.still.0 } else { c.held.0 }, if in_place { self.paint.inh_mod_of(h).turn } else { 0 })
@@ -283,7 +287,7 @@ impl RuntimeCore {
                             steps += 1;
                             if steps >= self.tree.nodes.len() { break; }
                             let Some(pi) = step_up(&self.tree.nodes, j) else { break };
-                            let p = &self.tree.nodes[pi];
+                            let p = self.tree.node(pi);
                             disabled |= p.a11y.disabled || p.focus.disabled;
                             moving |= animating(p.id)
                                 || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
@@ -317,11 +321,11 @@ impl RuntimeCore {
                             Some([w, h])
                         }).flatten();
                         let layout_info = if !exiting
-                            && i < self.commit.memo.present_len
+                            && self.tree.is_present(i)
                             && self.commit.layout.mounted_node_index(n.id.0).is_some()
                         {
-                            let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
-                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
+                            let parent_node = n.parent().and_then(|pi| self.tree.get_node(pi));
+                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.geom(), self.viewport.0)
                         } else {
                             ([0.0; 4], None)
                         };
@@ -351,7 +355,7 @@ impl RuntimeCore {
                                 None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
                             },
                             rect,
-                            target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
+                            target: { let t = self.node_target(i); [t[0], t[1], t[2] - t[0], t[3] - t[1]] },
                             opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                             layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
                             scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
@@ -380,14 +384,14 @@ impl RuntimeCore {
                                     italic: spec.style.italic,
                                 }
                             }),
-                            inset: self.tree.tables.node_inset(n),
+                            inset: self.node_inset(n),
                             margin: layout_info.0,
                             layout: layout_info.1,
                             memo: inspect::innermost_memo(&self.tree.nodes, i),
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                            text_cut: !secure && n.text_cut(&self.tree.tables, s),
+                            text_cut: !secure && n.text_cut(self.geom(), s),
                             clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                             scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                             raised: n.vis_flags.raise(),
@@ -427,8 +431,12 @@ impl RuntimeCore {
                             virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
-                    })
-                    .collect()
+                };
+                if self.tree.topo_is_synced() {
+                    self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
+                } else {
+                    (0..self.tree.nodes.len()).filter_map(build).collect()
+                }
             });
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
@@ -462,7 +470,7 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let i = self.scroll_viewport_on(key, true, true)?;
         if self.subtree_exiting(i) || self.subtree_unmounted(i) { return None; }
-        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        let st = self.scroll.scrolls.get(&self.tree.node(i).id)?;
         let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
         let max = [st.x.max as f32, st.max as f32];
         Some(self.build_viewport_scroll_pos(i, offset, max, crate::ScrollSource::None))
@@ -499,15 +507,15 @@ impl RuntimeCore {
                 match read {
                     P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
                     P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
-                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
-                    P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
-                    P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
+                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&within, true); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
+                    P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
-                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
-                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
+                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, true); let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
                     P::Anchors { key, limit, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchors(&key, limit); f(app.states(), v, out); },
                     P::ScrollOffset { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.scroll_offset_snapshot(&key); f(app.states(), v, out); },
@@ -516,10 +524,10 @@ impl RuntimeCore {
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);
-            if !ok { ran_shared = true; dirtied = true; break; }
+            if !ok { self.commit.note_state_mutated(); ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
-                else { self.commit.dirty = true; dirtied = true; }
+                else { self.commit.dirty = true; self.commit.note_state_mutated(); dirtied = true; }
                 if !stayed_local { ran_shared = true; }
             }
         }
@@ -544,13 +552,13 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
         let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
-        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
+        sticky::shadow_alpha(stuck)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active
     /// `El::stuck_shadow`s scaled by their current sticky fade, matching paint order.
     #[doc(hidden)] pub fn presented_shadows_at(&self, i: usize) -> Vec<crate::el::Shadow> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
             let mut color = P_SHADOWS.get(k).map_or(sh.color, |&p| self.color(n.id, p, sh.color));
@@ -597,8 +605,8 @@ impl RuntimeCore {
                     let flow = n.text_layout()?.view();
                     let base_px = flow.first_baseline()?;
                     let th = commit::text_layout::text_height(spec, flow, s) / s;
-                    let ins = self.tree.tables.node_inset(n);
-                    let oy = commit::text_layout::text_y(spec, ins[1], n.local.h - ins[3], th);
+                    let ins = self.node_inset(n);
+                    let oy = commit::text_layout::text_y(spec, ins[1], self.node_h(n) - ins[3], th);
                     let b = oy + base_px / s;
                     b.is_finite().then_some(b)
                 })?;
@@ -623,8 +631,9 @@ impl RuntimeCore {
                 return None;
             }
             let flow = n.text_layout()?.view();
-            let ins = self.tree.tables.node_inset(n);
-            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, n.local.w, n.local.h], s);
+            let ins = self.node_inset(n);
+            let (nw, nh) = self.node_size(n);
+            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, nw, nh], s);
             let out = [rect.x, rect.y, rect.w, rect.h];
             (out.into_iter().all(f32::is_finite) && rect.w > 0.0 && rect.h > 0.0)
                 .then(|| (n.path.to_string(), out))
@@ -633,12 +642,12 @@ impl RuntimeCore {
 
     pub fn presented_pose(&self, key: &str) -> Option<Pose> {
         let i = self.presented_index(key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let store = self.scene.store();
         let shadows = self.presented_shadows_at(i);
         let moving = self.rect_springing(i)
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
-                let id = self.tree.nodes[p].id;
+                let id = self.tree.node(p).id;
                 paint_pose_springing(store, id)
                     || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
@@ -659,7 +668,7 @@ impl RuntimeCore {
     /// flight entries).
     pub fn element_details(&self, key: &str) -> Option<ElementDetails> {
         let i = self.presented_index(key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let secure = self.tree.node_is_secure(i);
         let snap = n.cold.get().and_then(|c| c.scroll_snap.as_deref());
         Some(ElementDetails {
@@ -687,7 +696,7 @@ impl RuntimeCore {
     /// follow it, so they flip when the app changes theme itself).
     #[doc(hidden)] pub fn backdrop_dark(&self) -> Option<bool> {
         if self.transparent { return None; }
-        let n = self.tree.nodes.get(self.tree.app_root())?;
+        let n = self.tree.get_node(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
         (c.a > 0.5).then_some(c.luminance() < 0.25)
     }
@@ -696,8 +705,8 @@ impl RuntimeCore {
     /// equals `key_or_path` or whose path contains `key_or_path`, reading `NodeCold` immutably
     /// without triggering CoW clones.
     #[doc(hidden)] pub fn input_snapshot_buffer(&self, key_or_path: &str) -> Option<(usize, usize)> {
-        let present = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.tree.nodes[..present].iter().find_map(|n| {
+        self.tree.walk_present().find_map(|i| {
+            let n = self.tree.node(i);
             let matches =
                 n.key.as_deref() == Some(key_or_path) || n.path.as_str().contains(key_or_path);
             if !matches {
@@ -714,10 +723,58 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+rune_core::tls::thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn count_elements_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
     (out, ELEMENTS_BUILDS.with(|c| c.get()))
+}
+
+/// Applies node `i`'s active flattened spatial-node translation to `[x, y, w, h]` in logical
+/// points using a split `PaintState` borrow (matching [`RuntimeCore::spatial_offset_xywh`]).
+#[inline(always)]
+pub(crate) fn spatial_offset_xywh_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    _scale: f32,
+    i: usize,
+    r: [f32; 4],
+) -> [f32; 4] {
+    if !paint.spatial.is_active() { return r; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return r; }
+    let [dx, dy] = paint.spatial.exact_offset_pt(sid);
+    [r[0] + dx, r[1] + dy, r[2], r[3]]
+}
+
+/// Converts node `i`'s parent clip `clip_px` (`[x0, y0, x1, y1]`, device pixels) into window
+/// device pixels by shifting non-open edges by the parent spatial scope and intersecting the
+/// flattened spatial clip chain (preserving exact `NO_CLIP` sentinels).
+#[inline]
+pub(crate) fn spatial_clip_px_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    i: usize,
+    clip_px: [f32; 4],
+) -> [f32; 4] {
+    let nodes = paint.spatial.nodes();
+    if nodes.is_empty() { return clip_px; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return clip_px; }
+    let shift_sid = paint.spatial.pre_open_owner_parent(sid, i).unwrap_or(sid);
+    let mut clip = if let Some(sn) = (shift_sid != 0).then(|| nodes.get(usize::from(shift_sid))).flatten() {
+        const OPEN: f32 = 9e5;
+        let sh = |v: f32, d: f32| if v.abs() >= OPEN { v } else { v + d };
+        [sh(clip_px[0], sn.offset[0]), sh(clip_px[1], sn.offset[1]), sh(clip_px[2], sn.offset[0]), sh(clip_px[3], sn.offset[1])]
+    } else {
+        clip_px
+    };
+    let mut cur = usize::from(sid);
+    for _ in 0..5 {
+        let Some(sn) = nodes.get(cur) else { break };
+        clip = intersect(clip, sn.clip);
+        let next = ((sn.meta >> 8) & 0xFF) as usize;
+        if next == 0 || next == cur { break; }
+        cur = next;
+    }
+    clip
 }

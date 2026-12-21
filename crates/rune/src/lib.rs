@@ -19,6 +19,9 @@ compile_error!(
 ))]
 extern crate rune_window as winit;
 
+#[doc(hidden)]
+pub use rune_core::tls;
+
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
 mod flat_core;
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
@@ -38,9 +41,6 @@ mod frame;
 mod haptics;
 #[cfg(feature = "full-runtime")]
 mod input;
-#[cfg(test)]
-#[cfg(feature = "full-runtime")]
-mod labels_tests;
 #[cfg(feature = "full-runtime")]
 mod look_up;
 #[cfg(feature = "full-runtime")]
@@ -91,12 +91,7 @@ pub mod clock;
 #[cfg(feature = "full-runtime")]
 pub mod compose;
 #[cfg(feature = "full-runtime")]
-#[cfg(feature = "desktop-shell")]
 pub mod credentials;
-#[cfg(feature = "full-runtime")]
-#[cfg(not(feature = "desktop-shell"))]
-#[allow(unused_imports)]
-pub(crate) use rune_shell::credentials;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;
@@ -440,6 +435,14 @@ pub use frame::stage::RemountFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::StageBoundary;
 #[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodeSample;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodedTiming;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentStatus;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentTiming;
+#[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadRejectCounts;
@@ -678,6 +681,9 @@ pub use platform::android;
 #[doc(hidden)]
 pub use platform::android as __android;
 #[cfg(feature = "full-runtime")]
+#[doc(hidden)]
+pub use platform::web_history as __web_history;
+#[cfg(feature = "full-runtime")]
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
 #[cfg(feature = "full-runtime")]
@@ -826,13 +832,13 @@ pub use compute_module::{
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
-    DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
-    Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, theme, time,
-    tok, tracked,
+    AdapterInfo, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat,
+    DateOrder, DateSep, DecimalSymbols, DeviceType, Diagnostic, DiagnosticCode, DiagnosticGuard,
+    DiagnosticSeverity, DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind,
+    NetworkStatus, Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode,
+    clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle,
+    latest, locale, machine, marks, network, on_diagnostic, prefs, process, selector, sync,
+    tap_diagnostics, theme, time, tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;
@@ -879,7 +885,7 @@ pub use rune_media_av::{
     AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
     AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
-    CallbackPcmSource, Camera, CameraDevice, CameraPosition, ClockError, ClockMode,
+    CallbackPcmSource, Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, ClockError, ClockMode,
     DEFAULT_FALLBACK_GOP_WINDOW, DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket,
     DecodedThumbnail, FakeAudioDevices, FakeAudioDevicesGuard, FakeCamera, FakeCameraGuard,
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,

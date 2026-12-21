@@ -24,7 +24,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     #[inline]
     fn has_dirty_versioned_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
+            self.tree.get_node(i).is_some_and(|n| {
                 n.vis
                     .cold
                     .get()
@@ -42,7 +42,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     #[inline]
     fn has_dirty_active_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
+            self.tree.get_node(i).is_some_and(|n| {
                 n.vis
                     .cold
                     .get()
@@ -64,7 +64,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         retained_range: Option<std::ops::Range<usize>>,
     ) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
+            self.tree.get_node(i).is_some_and(|n| {
                 n.vis
                     .cold
                     .get()
@@ -85,7 +85,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     #[inline]
     fn has_dirty_passive_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
+            self.tree.get_node(i).is_some_and(|n| {
                 n.vis
                     .cold
                     .get()
@@ -125,7 +125,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     fn begin_versioned_shape_frame_cold(&self) {
         let mode = self.paint.passive_shape_mode;
         for &i in &self.tree.versioned_shape_nodes {
-            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+            if let Some(sb) = self.tree.get_node(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
                 sb.begin_paint_frame(mode);
             }
         }
@@ -144,7 +144,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     #[inline(never)]
     fn clear_versioned_shape_frame_revs_cold(&self) {
         for &i in &self.tree.versioned_shape_nodes {
-            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+            if let Some(sb) = self.tree.get_node(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
                 sb.clear_frame_rev();
             }
         }
@@ -173,7 +173,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         // `step_headless` / `frame_snapshot`) from non-consuming per-frame snapshots across every
         // mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(n) = self.tree.get_node(i) else { continue };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
             if !sb.is_versioned() {
                 continue;
@@ -205,8 +205,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self
                 .tree
-                .nodes
-                .get(i)
+                .get_node(i)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
@@ -263,7 +262,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let _ = self.paint.draw_text_flights(
                 self.motion.flights_mut(),
                 &self.tree.nodes,
-                &self.tree.tables,
+                self.tree.geom(&self.commit.layout),
                 &self.scene,
                 &mut self.text,
                 &mut self.images,
@@ -338,7 +337,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(n) = self.tree.get_node(i) else { ok = false; break };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
                 ok = false; break;
             };
@@ -410,7 +409,9 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             ) else {
                 ok = false; break;
             };
+            // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
             if !rec_keep
+                || self.paint.spatial.cur_sid_of(i) != 0
                 || abs_start > abs_end
                 || abs_end > rec_inst[1] as usize
                 || rec_inst[1] as usize > inst_len
@@ -418,8 +419,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 ok = false; break;
             }
             let wrapped_in_layer = abs_start > 0
-                && self.instances.get(abs_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && self.instances.get(abs_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+                && self.instances.get(abs_start - 1).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && self.instances.get(abs_end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd));
             if wrapped_in_layer {
                 ok = false; break;
             }
@@ -436,14 +437,17 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+                .any(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.radii[3] > 0.0);
             if has_outline_glyph || scratch_end - scratch_start != abs_end - abs_start {
                 ok = false; break;
             }
             shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
             let host_dots = self.paint.host_dot_cycles();
+            let host_carets = self.paint.host_carets();
             if shape_patch::slice_overlaps_host_dot_cycles(&self.instances[abs_start..abs_end], host_dots)
                 || shape_patch::slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+                || shape_patch::slice_overlaps_host_carets(&self.instances[abs_start..abs_end], host_carets)
+                || shape_patch::slice_overlaps_host_carets(&scratch[scratch_start..scratch_end], host_carets)
             {
                 ok = false; break;
             }
@@ -495,7 +499,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
-            if let Some(sb) = self.tree.nodes.get(p.node_idx)
+            if let Some(sb) = self.tree.get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
@@ -522,8 +526,11 @@ impl PaintContentShapeCoreExt for RuntimeCore {
 
     #[inline]
     fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
-        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
-        let n = &self.tree.nodes[i];
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.node_unshiftable_shape = false;
+            fast.node_clip_culled_shape = false;
+        }
+        let n = self.tree.node(i);
         if !n.vis.has_shape() && n.vis.pixels.is_none() {
             return;
         }
@@ -560,7 +567,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
         let k_px = sc * s;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let is_versioned = self.tree.has_versioned_shapes()
             && n.vis
@@ -570,28 +577,15 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 .is_some_and(|sb| sb.is_versioned());
         let resolved = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode);
         if resolved.is_some() || is_versioned {
+            let cull_clip = if self.paint.has_open_retained_capture()
+                || self.paint.keep.or_init().cycles.open.is_some()
+                || (self.paint.spatial.cur_sid() != 0 && self.paint.spatial.active_cull_local_rect().is_none())
+            { clip } else { [b.shown_x[0], b.shown[0], b.shown_x[1], b.shown[1]] };
             let emit = shape_patch::ShapeEmitArgs {
-                r,
-                r_exact,
-                origin_pt,
-                shape_size,
-                direct_turn,
-                rigid,
-                rigid_shift,
-                snaps,
-                sc,
-                stroke_sc: b.stroke_sc,
-                o,
-                draw,
-                clip,
-                fade,
-                cover_is_none: cover.is_none(),
-                scale_motion,
-                still_exact,
-                moving_to_one,
-                gliding,
-                pos_gliding,
-                trim: self.scene.get(node_id, P_TRIM),
+                r, r_exact, origin_pt, shape_size, direct_turn, rigid, rigid_shift, snaps, sc,
+                stroke_sc: b.stroke_sc, o, draw, clip, cull_clip, fade,
+                cover_is_none: cover.is_none(), scale_motion, still_exact, moving_to_one,
+                gliding, pos_gliding, trim: self.scene.get(node_id, P_TRIM),
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
@@ -609,6 +603,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         self.paint.fast.or_insert().retained_unshiftable_shape = true;
                     }
                 }
+                if flags.clip_culled { self.paint.fast.or_insert().node_clip_culled_shape = true; }
             }
             if is_versioned {
                 self.paint.fast.or_insert().pending_shape_slot = Some(shape_patch::PendingShapeSlot {
@@ -620,7 +615,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 });
             }
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if w > 0.0 && h > 0.0 && let Some(pixels) = &n.vis.pixels {
             let pixels_fit = n.vis.pixels_fit;
             let surface_place = n.vis.surface_place;

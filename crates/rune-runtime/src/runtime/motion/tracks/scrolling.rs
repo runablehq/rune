@@ -144,7 +144,7 @@ impl RuntimeCore {
     /// Canonical `f64` spacer correction for vertical virtual list node `c`.
     #[inline]
     #[doc(hidden)] pub fn virtual_omitted_extent(&self, c: usize) -> f64 {
-        let n = &self.tree.nodes[c];
+        let n = self.tree.node(c);
         if n.virtual_list() && !self.commit.virtuals.is_empty() {
             self.commit
                 .virtuals
@@ -192,26 +192,25 @@ impl RuntimeCore {
     /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_y(&self, i: usize) -> f32 {
-        self.tree.tables.node_inset(&self.tree.nodes[i])[3].max(0.0)
+        self.node_inset(self.tree.node(i))[3].max(0.0)
     }
 
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
     /// `GrowTrack` heights (negative while content fits).
     #[doc(hidden)] pub fn scroll_layout_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
-        let vp_path = &self.tree.nodes[i].path;
+        let view = self.node_target(i);
+        let vp_path = &self.tree.node(i).path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let extra = if any_corr {
                     virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
                 } else {
                     0.0
                 };
-                f64::from(n.target[3] - view[1]) + extra + end_pad
+                f64::from(self.node_target(c)[3] - view[1]) + extra + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -220,14 +219,13 @@ impl RuntimeCore {
 
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     #[doc(hidden)] pub fn scroll_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
-        let vp_path = &self.tree.nodes[i].path;
+        let view = self.node_target(i);
+        let vp_path = &self.tree.node(i).path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let ext = self.stack_extent(c).unwrap_or_else(|| {
                     let extra = if any_corr {
                         virtual_omitted_under_in(
@@ -245,7 +243,7 @@ impl RuntimeCore {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
                             self.commit.memo.present_len,
-                            &self.commit.layout,
+                            self.geom(),
                             &self.commit.virtuals,
                             &self.motion,
                             |nid| self.is_exiting(nid),
@@ -253,9 +251,10 @@ impl RuntimeCore {
                         )
                         .0
                     };
-                    (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
+                    let nt = self.node_target(c);
+                    (f64::from(nt[3] - nt[1]) + extra - nested_deficit).max(0.0)
                 });
-                f64::from(n.target[1] - view[1]) + ext + end_pad
+                f64::from(self.node_target(c)[1] - view[1]) + ext + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -279,14 +278,14 @@ impl RuntimeCore {
         let mut moving = false;
         let lists = self.node_lists();
         for &i in &lists.scrolls {
-            let Some(sp) = self.tree.nodes[i].scroll else {
+            let Some(sp) = self.tree.node(i).scroll else {
                 continue;
             };
-            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
+            if self.tree.node(i).hidden() || self.subtree_exiting(i) {
                 continue;
             }
-            let id = self.tree.nodes[i].id;
-            let axes = self.tree.nodes[i].scroll_axes;
+            let id = self.tree.node(i).id;
+            let axes = self.tree.node(i).scroll_axes;
             let shared_t_stop = self
                 .scroll
                 .scrolls
@@ -353,7 +352,7 @@ impl RuntimeCore {
                 continue;
             }
             let owned = !self.scroll.requests.is_empty()
-                && self.scroll.requests.owns(&self.tree.nodes[i].path);
+                && self.scroll.requests.owns(&self.tree.node(i).path);
             let held = owned && self.viewport_growing(i);
             let laid = if axes.y() {
                 self.ease_to_shrunk_end(i, overflow)
@@ -361,7 +360,7 @@ impl RuntimeCore {
                 None
             };
             let has_stop =
-                sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
+                sp.stick_bottom && axes.y() && self.tree.node(i).stick_bottom_stop.is_some();
             let mut scrolled_motion = false;
             let Some((was_pinned, was_direct, prev_max, handled_stop)) =
                 self.scroll.scrolls.get_mut(&id).map(|st| {
@@ -398,7 +397,7 @@ impl RuntimeCore {
                 .filter(|st| sp.stick_bottom && st.max > prev_max && st.mode.returning_to_end(st.max))
                 .and_then(|st| {
                     let c = self.scroll_stack(i)?;
-                    let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
+                    let stack = self.motion.stacks.get(&self.tree.node(c).id)?;
                     Some((st.max - prev_max).min(f64::from(stack.grown)))
                 })
                 .unwrap_or_default();

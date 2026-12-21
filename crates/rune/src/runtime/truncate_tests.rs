@@ -33,8 +33,12 @@ fn cut_at(content: &'static str, elide: Elide, marked: Option<(usize, usize)>, w
     rt
 }
 
+fn node_idx<S>(rt: &Runtime<S>) -> usize {
+    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap()
+}
+
 fn node(rt: &Runtime<S>) -> &Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+    &rt.tree.nodes[node_idx(rt)]
 }
 
 /// The string node "t" draws, and its cut.
@@ -49,7 +53,8 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>) {
 
 fn fits(rt: &Runtime<S>) -> bool {
     let n = node(rt);
-    let w = (n.target[2] - n.target[0]) * 2.0;
+    let nt = rt.core().node_target(node_idx(rt));
+    let w = (nt[2] - nt[0]) * 2.0;
     n.text_layout().and_then(crate::text::TextLayout::single).unwrap().full_width() <= w + 0.5
 }
 
@@ -108,7 +113,7 @@ fn cuts_fall_between_graphemes() {
 #[test]
 fn copying_a_cut_text_copies_all_of_it() {
     let mut rt = runtime(PATH, false, 200.0);
-    let r = node(&rt).target;
+    let r = rt.core().node_target(node_idx(&rt));
     let (y, left, right) = ((r[1] + r[3]) / 2.0, r[0] + 0.5, r[2] - 0.5);
 
     // A drag across the ellipsis selects what it hides too.
@@ -246,7 +251,6 @@ fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
 
 #[test]
 fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
-    use crate::render::KIND_GLYPH;
     use crate::row;
 
     type RowState = (&'static str, Elide, f32, bool);
@@ -262,7 +266,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
         // Zero-width box: draws no glyphs or decorations, keeps full a11y text.
         let mut zero = Runtime::new(("Hello world", elide, 0.0, true), row_view, (200.0, 40.0), Env::new(true, scale));
         zero.frame(0.0);
-        let glyphs = zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let glyphs = zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         assert_eq!(glyphs, 0, "{elide:?}: zero-width truncated text must draw no glyphs");
         let want_pill = pill().premul(1.0);
         let deco = zero.instances.iter().filter(|i| i.fill.iter().zip(want_pill).all(|(a, b)| (a - b).abs() < 1e-3)).count();
@@ -273,9 +277,9 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
         // Box narrower than the ellipsis (5 pt < ~11 pt): every glyph and decoration clips to the box.
         let mut narrow = Runtime::new(("Hello world", elide, 5.0, true), row_view, (200.0, 40.0), Env::new(true, scale));
         narrow.frame(0.0);
-        let n = narrow.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
-        let (x0, x1) = (n.target[0] * scale, n.target[2] * scale);
-        let glyph_list: Vec<_> = narrow.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let nt = narrow.core().node_target(node_idx(&narrow));
+        let (x0, x1) = (nt[0] * scale, nt[2] * scale);
+        let glyph_list: Vec<_> = narrow.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyph_list.is_empty(), "{elide:?}: 5 pt box should paint clipped content");
         for g in &glyph_list {
             assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5,
@@ -300,9 +304,10 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     single.frame(0.0);
     let n = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     assert!(n.elided.is_none(), "single grapheme is clipped rather than replaced by an ellipsis");
-    assert!(n.text_cut(&single.tree.tables, scale), "clipped single grapheme still counts as truncated for tooltips");
-    let (x0, x1) = (n.target[0] * scale, n.target[2] * scale);
-    let glyphs: Vec<_> = single.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(n.text_cut(single.geom(), scale), "clipped single grapheme still counts as truncated for tooltips");
+    let nt = single.core().node_target(node_idx(&single));
+    let (x0, x1) = (nt[0] * scale, nt[2] * scale);
+    let glyphs: Vec<_> = single.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!glyphs.is_empty());
     for g in glyphs {
         assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5, "single glyph clip {:?} overflows [{x0}, {x1}]", g.clip);
@@ -584,7 +589,6 @@ fn shrink_by_preserves_min_w_leaves_min_h_and_composes_with_truncate_in_either_o
 #[test]
 fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     use crate::MiddleTruncate;
-    use crate::render::KIND_GLYPH;
 
     const FILE: &str = "quarterly_financial_report_v3.pdf";
     let opts = MiddleTruncate::tail(7).ellipsis("...");
@@ -611,7 +615,8 @@ fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     assert_eq!(&FILE[e.tail..], "_v3.pdf");
     assert!(e.head > 0 && e.head < e.tail, "expected non-empty prefix: {e:?}");
     let lw = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().full_width();
-    assert!(lw <= (n.target[2] - n.target[0]) * 2.0 + 0.5, "drawn width {lw} overflows box");
+    let nt = rt.core().node_target(node_idx(&rt));
+    assert!(lw <= (nt[2] - nt[0]) * 2.0 + 0.5, "drawn width {lw} overflows box");
     let a11y_el = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
     assert_eq!(a11y_el.text.as_deref(), Some(FILE), "accessibility keeps full original string");
 
@@ -640,7 +645,7 @@ fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     // Zero-width box paints no glyphs and keeps full accessibility text.
     rt.set_viewport((0.0, 40.0), 2.0);
     rt.frame(0.4);
-    let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyphs = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     assert_eq!(glyphs, 0);
     let a11y_zero = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
     assert_eq!(a11y_zero.text.as_deref(), Some(FILE));
@@ -698,7 +703,7 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
     single.frame(0.0);
     let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
     assert!(wn.elided.is_none());
-    assert!(wn.text_cut(&single.tree.tables, 2.0));
+    assert!(wn.text_cut(single.geom(), 2.0));
 }
 
 #[test]
@@ -735,7 +740,7 @@ fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
     assert!(bounds.contains(&e.head) && bounds.contains(&e.tail), "split grapheme: {e:?}");
 
     // Drag across the 5-byte custom ellipsis copies the full original string.
-    let r = n.target;
+    let r = rt.core().node_target(node_idx(&rt));
     let (y, left, right) = ((r[1] + r[3]) / 2.0, r[0] + 0.5, r[2] - 0.5);
     rt.pointer_move(left, y);
     rt.pointer_down(left, y);

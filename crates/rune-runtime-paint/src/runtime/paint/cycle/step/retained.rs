@@ -77,7 +77,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         let inside_cap = if sl_window == cap.node_index {
             !cap.fixed_viewport_box
         } else {
-            self.tree.is_descendant(sl_window, cap.node_index)
+            self.tree.contains_descendant(cap.node_index, sl_window)
         };
         if inside_cap {
             self.paint.close_slide(self.instances.len(), self.env.scale);
@@ -114,7 +114,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                             .then_some(ci);
                     }
                 }
-                cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+                cur = self.tree.get_node(idx).and_then(|n| n.parent());
             }
             None
         };
@@ -240,7 +240,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                         return (!fixed_box || node_idx != idx).then_some(ci);
                     }
                 }
-                cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+                cur = self.tree.get_node(idx).and_then(|n| n.parent());
             }
             None
         };
@@ -501,6 +501,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                     content.base_scroll_offset,
                     &content.instances,
                     content.stationary_spans(),
+                    content.scroll_fade.as_ref(),
                 );
                 content.glyph_pages_mask = crate::present::glyph_pages_mask(&content.instances);
             }

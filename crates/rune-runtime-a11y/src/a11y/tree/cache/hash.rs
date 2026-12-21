@@ -56,6 +56,14 @@ impl A11yGauge {
 #[doc(hidden)] pub fn target_cap(len: usize, min_cap: usize) -> usize {
     len.saturating_add(len / 4).max(min_cap)
 }
+/// Whether a `hashbrown` map/set with `cap` usable entries exceeds both `max(live_len * 2,
+/// OVERSIZED_FLOOR)` and `hash_usable_cap(target_cap(live_len, min_cap))`, keeping shrinks
+/// strictly idempotent (e.g. `live_len = 400`, `cap = 896`).
+#[inline]
+#[doc(hidden)] pub fn is_hash_oversized(cap: usize, live_len: usize, min_cap: usize) -> bool {
+    let thresh = live_len.saturating_mul(2).max(super::OVERSIZED_FLOOR);
+    cap > thresh.max(crate::runtime::hash_usable_cap(target_cap(live_len, min_cap)))
+}
 #[inline]
 #[doc(hidden)] pub fn shrink_vec<T>(v: &mut Vec<T>, min_cap: usize) {
     cap_vec(v, target_cap(v.len(), min_cap));
@@ -97,6 +105,7 @@ impl InhFlags {
     const PARENT_HAS_INLINE_WIDGETS: u16 = 1 << 7;
     const PARENT_IS_LEAF_CONTROL: u16 = 1 << 8;
     const ANC_PRESS_DISABLED: u16 = 1 << 9;
+    const ANC_IN_DOCUMENT: u16 = 1 << 10;
     const HASH_MASK: u16 = (1 << 8) - 1;
 
     #[inline]
@@ -134,7 +143,8 @@ impl InhState {
             | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 9)
             | (u32::from(direct_parent) << 17)
             | (u32::from(ordered_list) << 18)
-            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 19);
+            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 19)
+            | (u32::from(self.flags.has(InhFlags::ANC_IN_DOCUMENT)) << 20);
         (bits, parent_role as u8).hash(&mut h);
         // Inside a transform-origin container (`in_transform == true`), every descendant validates
         // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
@@ -167,8 +177,7 @@ impl InhState {
     slots: &[Slot],
     has_exiting: bool,
 ) -> InhState {
-    let nodes = view.nodes();
-    let pn = &nodes[p];
+    let pn = view.node(p);
     let mut cw = Walk {
         flags: post.flags.with(
             WalkFlags::GONE,
@@ -198,7 +207,7 @@ impl InhState {
     let parent_role = parent_slot.role;
     let ordered_list = parent_role == Role::List
         && parent_slot.element.is_some_and(|pe| {
-            nodes[pe]
+            view.node(pe)
                 .a11y
                 .more
                 .as_deref()
@@ -240,6 +249,18 @@ impl InhState {
     }
     if crate::a11y::roles::leaf_control(parent_role) {
         raw |= InhFlags::PARENT_IS_LEAF_CONTROL;
+    }
+    let anc_in_doc = if pn.input.is_some() || pn.is_secure() {
+        false
+    } else {
+        match p_role {
+            Some(Role::Document | Role::RootWebArea) => true,
+            Some(r) if crate::a11y::text::is_non_document_text_scope(r) => false,
+            _ => up.flags.has(InhFlags::ANC_IN_DOCUMENT),
+        }
+    };
+    if anc_in_doc {
+        raw |= InhFlags::ANC_IN_DOCUMENT;
     }
     let mut child = InhState {
         walk: cw,
@@ -287,13 +308,13 @@ impl InhState {
 
 #[inline]
 fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
-    let Some(n) = view.nodes().get(i) else { return };
+    let Some(n) = view.get_node(i) else { return };
     (
-        [n.local.w.to_bits(), n.local.h.to_bits()],
+        { let (w, h_dim) = view.node_size(n); [w.to_bits(), h_dim.to_bits()] },
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(h);
-    if let Some(d) = view.drawn().get(i) {
+    if let Some(d) = view.drawn_get(i) {
         d.map(f32::to_bits).hash(h);
     }
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(h);
@@ -352,11 +373,11 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     )
         .hash(&mut h);
     (
-        [n.local.w.to_bits(), n.local.h.to_bits()],
+        { let (w, h_dim) = view.node_size(n); [w.to_bits(), h_dim.to_bits()] },
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(&mut h);
-    if let Some(&d) = view.drawn().get(i) {
+    if let Some(d) = view.drawn_get(i) {
         let r = super::super::rect(d, entering_shift);
         [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
         if is_tf || in_sticky {
@@ -401,8 +422,8 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         modal_mask.is_none_or(|m| m.visible(i)),
         view.allowed(i),
         modal_mask.is_some() && view.is_scoped_modal(i),
-        n.text_cut(view.node_tables(), view.scale()),
-        n.target == [0.0; 4],
+        n.text_cut(view.geom(), view.scale()),
+        view.geom().target(view.nodes(), i) == [0.0; 4],
         n.hidden(),
         is_tf,
     ])

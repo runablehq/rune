@@ -113,6 +113,7 @@ pub use pose::POSE_CHROME_QUAD_BYTES;
 pub use pose::POSE_MAX_ARMED_LAYERS;
 pub use pose::POSE_MAX_CAPTURE_OVERSCAN_VP;
 pub use pose::POSE_MAX_CHROME_QUADS;
+pub use pose::POSE_MAX_FADE_QUADS;
 pub use pose::POSE_MAX_RETAINED_INSTANCES;
 pub use pose::POSE_MAX_STATIONARY_SPANS;
 pub use pose::POSE_MIN_CAPTURE_OVERSCAN_PT;
@@ -129,6 +130,9 @@ pub use pose::PoseNoArmedReason;
 pub use pose::PoseRejectReason;
 pub use pose::PoseSubmit;
 pub use pose::PoseTelemetry;
+pub use pose::RetainedScrollFadeEdge;
+pub use pose::RetainedScrollFadeSpec;
+pub use pose::ScrollFadeCapture;
 pub use pose::StationaryCapture;
 pub use pose::StationaryTargetSpans;
 pub use pose::VerticalNativeChromeSpec;
@@ -173,6 +177,7 @@ pub use timing::fast_paths::PaintKeepMissReason;
 pub use timing::fast_paths::PoseFastPathSnapshot;
 pub use timing::fast_paths::RemountBlockerCounts;
 pub use timing::fast_paths::RemountFastPathSnapshot;
+pub use timing::fast_paths::SpatialFastPathSnapshot;
 pub use timing::fast_paths::UploadFastPathSnapshot;
 pub use timing::fast_paths::UploadRejectCounts;
 pub use timing::gpu::{
@@ -194,6 +199,9 @@ pub use timing::stall::WorkerSample;
 pub use timing::stall::analyze_stall_trial;
 pub use timing::stall::summarize_arm;
 pub use timing::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
+pub use timing::touch::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
+};
 pub use types::CompositingMode;
 pub use types::DEFAULT_CHANNEL_CAPACITY;
 pub use types::DEFAULT_HISTORY_CAPACITY;

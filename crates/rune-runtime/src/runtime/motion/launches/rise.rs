@@ -34,7 +34,7 @@ const MAX_DELAY: f32 = 96.0;
 
 impl Rise {
     #[doc(hidden)] pub fn new(
-        top: f32, across: f32, below: f32, clearance: f32, nodes: &[Node], i: usize,
+        top: f32, across: f32, below: f32, clearance: f32, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize,
     ) -> Option<Self> {
         if !(clearance > 0.0 && clearance.is_finite()) { return None; }
         // Leave the vertical leg alone. Give a long return more time to bring
@@ -48,7 +48,7 @@ impl Rise {
         let viewport = vertical_viewport(nodes, i);
         // When returning a whole viewport, keep the opening leg upright
         // until it clears anything floating over the bottom edge.
-        if viewport.is_some_and(|v| below + clearance > nodes[v].local.h) {
+        if viewport.is_some_and(|v| below + clearance > geom.h(&nodes[v])) {
             delay = delay.max(3.0);
         }
         if across < -1.0 && let Some(key) = nodes[i].key.as_deref()
@@ -58,10 +58,10 @@ impl Rise {
             })
         {
             preceding = Some(nodes[j].id);
-            room = ((nodes[j].target[0] - nodes[i].target[2]) / -across + 1.0).clamp(0.25, 1.0);
+            room = ((geom.target(nodes, j)[0] - geom.target(nodes, i)[2]) / -across + 1.0).clamp(0.25, 1.0);
         }
         let viewport = viewport.map(|v| nodes[v].id);
-        Some(Self { top, across, end_x: nodes[i].target[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
+        Some(Self { top, across, end_x: geom.target(nodes, i)[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
     }
 
     fn sample(&self, time: f64, scroll: &crate::runtime::scroll::requests::ScrollTables, u: f32, scale: f32, straight: f32, destination: f32, bottom: f32, after: Option<f32>) -> Sample {
@@ -173,9 +173,11 @@ impl Launches {
         let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
         let h = paint.inh_scratch.get(index)?;
         let (clip, painted) = paint.inh_clips_of(h);
+        let clip = crate::runtime::elements::spatial_clip_px_from(paint, index, clip);
+        let painted = crate::runtime::elements::spatial_clip_px_from(paint, index, painted);
         // A retained scrollport opens its inherited clip for capture. Its
         // own drawn rectangle still gives the visible edge in screen points.
-        let [_, y, _, h] = *paint.drawn.get(index)?;
+        let [_, y, _, h] = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, index, *paint.drawn.get(index)?);
         Some(clip[3].min(painted[3]).min((y + h) * scale))
     }
 

@@ -105,7 +105,7 @@ impl RuntimeCore {
             if let Some(b) = drawn_box {
                 return transform_caret_rect([b[0] + lx * z, b[1] + y * z, width_pt, h * z], turn, s);
             }
-            let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+            let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
             return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
         }
         let laid = nodes[i].text_layout()?;
@@ -120,7 +120,7 @@ impl RuntimeCore {
         let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
         if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
             let flow = laid.view();
-            let ins = self.tree.tables.node_inset(&nodes[i]);
+            let ins = self.node_inset(&nodes[i]);
             let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
             if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
                 let prev = self.edit.single_line_scroll(&nodes[i].path);
@@ -143,7 +143,7 @@ impl RuntimeCore {
     /// the composition covers read as one line.
     pub fn text_line(&self, key: &str, byte: usize) -> Option<TextLine> {
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() { return None; }
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let e = &inp.edit;
@@ -215,12 +215,12 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.subtree_unmounted(i) {
             return None;
         }
-        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].is_secure())
+        if std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .any(|k| self.tree.node(k).is_secure())
         {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if live.is_some_and(crate::edit::TextEdit::is_secure) {
             return None;
@@ -415,7 +415,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() {
             return None;
         }
@@ -424,7 +424,7 @@ impl RuntimeCore {
             return None;
         }
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
         } else {
@@ -439,7 +439,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
@@ -473,9 +473,9 @@ impl RuntimeCore {
     /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
-        let n = self.tree.nodes.get(i)?;
+        let _ = self.tree.get_node(i)?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
     }
@@ -490,7 +490,7 @@ impl RuntimeCore {
         y: f32,
         single: bool,
     ) -> Option<super::click::Hit> {
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         let g = n.input.as_deref().and_then(|inp| inp.geometry.as_deref());
         resolve_input_hit(
             edit,
@@ -735,7 +735,7 @@ impl RuntimeCore {
     pub(super) fn focused_field_lines_candidate(&self) -> Option<super::field_lines_lazy::Candidate<'_>> {
         let i = self.focused_index()?;
         if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if n.is_secure() { return None; }
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.is_secure() || inp.single_line || inp.geometry.is_some()
@@ -749,10 +749,10 @@ impl RuntimeCore {
         let crate::text::TextLayout::Paragraphs(pl) = laid else { return None; };
         let layout_stamp = pl.unredacted_geometry_stamp()?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, laid.view(), rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, laid.view(), rect, s, z);
         if !(s.is_finite() && z.is_finite() && zoom.is_finite() && ox.is_finite() && oy.is_finite() && line_px.is_finite()) {
             return None;
         }

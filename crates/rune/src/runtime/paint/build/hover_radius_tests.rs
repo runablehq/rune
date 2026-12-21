@@ -2,9 +2,7 @@
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::S_RADIUS;
-use crate::render::{
-    Instance, KIND_INSET, KIND_LAYER, KIND_RECT, KIND_SHADOW, unpack_clip_radii,
-};
+use crate::render::{Instance, unpack_clip_radii};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse;
 use crate::{
@@ -22,7 +20,7 @@ fn find_rect<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Option<Inst
     rt.instances
         .iter()
         .find(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -34,7 +32,7 @@ fn find_rect_at_all<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Vec<
     rt.instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -89,7 +87,7 @@ fn tab<S: 'static>(rt: &mut Runtime<S>) {
 fn cache_sig<S: 'static>(rt: &Runtime<S>) -> [u32; 4] {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .expect("cached layer marker")
         .uv
         .map(f32::to_bits)
@@ -200,8 +198,8 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
     assert_eq!(find_rect(&rt, 10.0, 10.0, 100.0).unwrap().radii, [0.0; 4]);
     assert_eq!(find_rect(&rt, 10.0, 70.0, 100.0).unwrap().radii, [10.0; 4]);
     assert_eq!(find_rect(&rt, 130.0, 10.0, 80.0).unwrap().radii, [-8.0, 0.0, 0.0, -8.0]);
-    let rest_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let rest_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let rest_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let rest_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(rest_sh.radii, [2.0; 4], 1e-4));
     assert!(approx4(rest_in.radii, [0.0; 4], 1e-4));
 
@@ -266,14 +264,14 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
     // Hover shadow_box: outer and inset shadow caster radii follow hover_radius (inset shrinks by border width).
     rt.pointer_move(170.0, 95.0);
     rt.frame(DT);
-    let hov_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let hov_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let hov_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let hov_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(hov_sh.radii, [14.0; 4], 1e-4), "outer shadow follows hover_radius: {:?}", hov_sh.radii);
     assert!(approx4(hov_in.radii, [12.0; 4], 1e-4), "inset shadow follows hover_radius minus border: {:?}", hov_in.radii);
     rt.pointer_move(340.0, 180.0);
     rt.frame(DT);
-    let back_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let back_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let back_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let back_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(back_sh.radii, [2.0; 4], 1e-4));
     assert!(approx4(back_in.radii, [0.0; 4], 1e-4));
     assert_eq!(rt.stats.commits, commits);
@@ -541,6 +539,6 @@ fn sanitization_memo_equality_and_size_invariants() {
     assert!(!memo_reuse::same_visual(&el().group_radius(6.0).vis, &el().group_radius(12.0).vis));
 
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 }

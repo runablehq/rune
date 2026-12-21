@@ -334,6 +334,7 @@ impl Host {
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else { return };
         if !matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, .. }) { return; }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
+            l.wait_present_worker();
             let Some(surface) = l.surface.as_ref() else { return };
             let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter));
             if ok { l.bump_swap_generation(); }
@@ -420,6 +421,7 @@ impl Host {
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
                 renderer.set_effect_backdrops(rt.effect_backdrops());
+                renderer.set_spatial_nodes(rt.spatial_nodes());
                 renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
                 renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
             }
@@ -502,6 +504,7 @@ impl Host {
                 let committed = if lost { Err("its device was lost".to_owned()) } else if let SurfaceMode::HandingOver { handover, .. } = &w.native.mode { handover.commit() } else { unreachable!() };
                 if let Err(error) = committed { return self.fail_gpu(format!("the GPU couldn't take over the window: {error}"), tries); }
                 let SurfaceMode::HandingOver { cpu, handover, readback, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
+                w.native.font_redraw_pending = false;
                 renderer.set_retain_cpu_for_handover(false);
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
@@ -597,6 +600,7 @@ impl Host {
         w.surface = None;
         w.swap_generation = 0;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
+        w.native.font_redraw_pending = false;
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
         self.recover_wake.disconnect();
@@ -630,7 +634,11 @@ impl Host {
     /// doesn't finish that frame fails; a failed try is made again.
     #[doc(hidden)] pub fn watch_handover(&mut self, now: Instant) {
         if self.poll_gpu_loss() { return; }
-        let input_pending = self.app.rt().has_pending_input();
+        let input_pending = waiting::handover_work_pending(
+            self.app.rt().has_pending_input(),
+            self.app.rt().text.async_fallbacks_ready(),
+            self.win.as_ref().is_some_and(|w| w.native.font_redraw_pending),
+        );
         let Some(w) = self.win.as_mut() else { return };
         match &mut w.native.mode {
             SurfaceMode::Cpu { job: GpuJob::Building { thread, since, raised, ready, .. }, .. } => {

@@ -79,10 +79,8 @@ fn node_height_is_auto<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
 #[test]
 fn animated_size_preserves_el_node_and_tx_sizes() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(
-        std::mem::size_of::<crate::runtime::Node>(),
-        136,
-        "Node must remain 136 bytes"
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104,
+        "Node must remain <= 104 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -499,7 +497,11 @@ fn animated_height_auto_opens_closes_clips_reverses_and_restores_auto() {
         "settled open must clear temporary clip"
     );
 
-    rt.update(|s, _| s.content_h = 200.0);
+    // Bare Runtime defaults to Commit::Animate; land the plain child's growth to verify panel tracks auto.
+    rt.update(|s, tx| {
+        s.content_h = 200.0;
+        tx.instant();
+    });
     assert!(!rt.frame(1.0 / 60.0));
     assert!((rect_of(&rt, "panel")[3] - 200.0).abs() < 1e-2);
     assert!(node_height_is_auto(&rt, "panel"));

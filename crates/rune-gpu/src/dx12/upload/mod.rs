@@ -1,6 +1,6 @@
 //! Zero-`gpu-allocator` DX12 memory manager:
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
-//! - 4 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
+//! - 2 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
 //! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
 //!   with committed fallback on legacy Intel UMA
 
@@ -18,9 +18,10 @@ pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
 pub use texture::{Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use zero::{
-    can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
-    emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
-    zero_buffers_direct, zero_texture_aspects,
+    acquire_zero_buffer, can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
+    copy_zero_buffer_range, emit_non_rtds_zero_subresource, init_zero_buffer_if_needed,
+    prepare_zero_texture_subresource, zero_buffer_uncovered, zero_buffers_direct,
+    zero_texture_aspects,
 };
 
 use std::ops::Range;
@@ -34,7 +35,7 @@ use crate::win_com::dxgi::*;
 
 use super::{Dx12Error, map_texture_format};
 
-/// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
+/// 4 MiB block size for placed `DEFAULT` VRAM heaps.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
 
