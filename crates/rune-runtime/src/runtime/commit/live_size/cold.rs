@@ -32,11 +32,16 @@ pub(super) fn reset_for_epoch_retry(
 
 fn update_grow_row(
     grows: &mut HashMap<NodeId, crate::growth::GrowTrack>, stack: &mut Stack,
-    id: NodeId, h: f32, snap_allowed: bool, multi_stack: bool,
+    id: NodeId, h: f32, snap_allowed: bool, multi_stack: bool, nested: bool,
 ) -> (bool, bool) {
     let Some(g) = grows.get_mut(&id).filter(|g| !g.shut()) else { return (false, false); };
     if (h - g.target).abs() > 1e-4 {
-        let snapped = if snap_allowed {
+        // A live size change inside a row still gliding moves the row by the change alone and
+        // keeps its glide, unless landing moves it less (a target this commit just set).
+        let snapped = if nested && (h - g.target).abs() < (h - g.h).abs() {
+            g.shift_nested_height(f64::from(h - g.target));
+            false
+        } else if snap_allowed {
             *g = g.restarted(h);
             stack.pending_heights.remove(&id);
             stack.slides.land(id);
@@ -190,7 +195,7 @@ impl RuntimeCore {
                     let (id, jt) = (all_nodes[j].id, sg.target(all_nodes, j));
                     let (top, h) = (jt[1] - ctop, jt[3] - jt[1]);
                     if stack.tops.insert(id, top).is_none_or(|old| old != top) { growth_changed = true; }
-                    growth_changed |= update_grow_row(&mut self.motion.grows, stack, id, h, resized || !all_nodes[j].streaming(), multi_stack).0;
+                    growth_changed |= update_grow_row(&mut self.motion.grows, stack, id, h, resized || !all_nodes[j].streaming(), multi_stack, !resized && !all_nodes[j].streaming()).0;
                 }
                 let pad_top = first_row.map_or(stack.pad_top, |j| sg.target(all_nodes, j)[1] - ctop);
                 let pad_bottom = last_row.map_or(ct[3] - ctop - pad_top, |j| ct[3] - sg.target(all_nodes, j)[3]);
@@ -209,7 +214,7 @@ impl RuntimeCore {
                 let (id, jt) = (all_nodes[j].id, sg.target(all_nodes, j));
                 let (top, h) = (jt[1] - ctop, jt[3] - jt[1]);
                 if stack.tops.insert(id, top).is_none_or(|old| old != top) { growth_changed = true; }
-                let (changed, snapped) = update_grow_row(&mut self.motion.grows, stack, id, h, resized || !all_nodes[j].streaming(), multi_stack);
+                let (changed, snapped) = update_grow_row(&mut self.motion.grows, stack, id, h, resized || !all_nodes[j].streaming(), multi_stack, !resized && !all_nodes[j].streaming());
                 growth_changed |= changed;
                 let (mt, mb) = scratch.resolved.get(k).copied().unwrap_or((0.0, 0.0));
                 if mt == 0.0 && mb == 0.0 {
