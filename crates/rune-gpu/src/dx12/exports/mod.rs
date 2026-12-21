@@ -123,7 +123,15 @@ impl Instance {
 
     #[must_use]
     pub fn expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Adapter> {
-        self.raw.as_ref()?.wrap_dxgi_adapter(raw).map(Adapter)
+        self.try_expose_dxgi_adapter(raw).ok()
+    }
+
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn try_expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Result<Adapter, crate::dx12::Dx12Error> {
+        let Some(inst) = &self.raw else {
+            return Err(crate::dx12::Dx12Error::MissingLibrary("DX12 instance unavailable"));
+        };
+        inst.wrap_dxgi_adapter_checked(raw).map(Adapter)
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
@@ -269,6 +277,8 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
     #[must_use] pub fn luid(&self) -> LUID { self.0.luid() }
     #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> { self.0.qualify_tier2() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
@@ -533,7 +543,7 @@ impl Device {
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
             ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(Arc::new(self.0.create_shader_wgsl(desc.label, &src))),
+                raw: Some(Arc::new(super::shader::Dx12ShaderModule::from_wgsl_cow(desc.label, src))),
             },
             _ => {
                 self.0
@@ -594,7 +604,8 @@ impl Device {
             multisample: desc.multisample,
             fragment: frag,
         };
-        match self.0.create_render_pipeline(&raw_desc) {
+        let cache = desc.cache.and_then(|c| c.raw.as_deref());
+        match self.0.create_render_pipeline_cached(&raw_desc, cache) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts, Some(Dx12Live::new(&self.0.counters.render_pipelines))),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -622,7 +633,8 @@ impl Device {
             entry_point: desc.entry_point.unwrap_or("main"),
             constants: desc.compilation_options.constants,
         };
-        match self.0.create_compute_pipeline(&raw_desc) {
+        let cache = desc.cache.and_then(|c| c.raw.as_deref());
+        match self.0.create_compute_pipeline_cached(&raw_desc, cache) {
             Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -631,11 +643,24 @@ impl Device {
         }
     }
 
+    /// Creates an `ID3D12PipelineLibrary`-backed pipeline cache.
+    ///
+    /// Invalid, mismatched, or corrupted `desc.data` is rejected via the `RUNEDXC1` header before
+    /// invoking D3D12 (and falls back cleanly to an empty library on any driver mismatch).
+    ///
     /// # Safety
-    /// DX12 does not advertise `Features::PIPELINE_CACHE`; returns an inert stub.
+    /// `desc.data` must either be `None` or bytes previously returned by
+    /// `PipelineCache::get_data`. Unrecognized or corrupt blobs are rejected before reaching D3D12.
     #[must_use]
-    pub unsafe fn create_pipeline_cache(&self, _desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
-        PipelineCache
+    pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
+        let (cache, rejected) = self.0.create_pipeline_cache(desc.label, desc.data);
+        if rejected && !desc.fallback {
+            let label = desc.label.unwrap_or("PipelineCache");
+            self.0.error_hub.report_validation(format!(
+                "pipeline cache '{label}' initial data was rejected or unsupported on this DX12 device; falling back to empty cache"
+            ));
+        }
+        PipelineCache { raw: cache.is_valid().then(|| Arc::new(cache)) }
     }
 
     #[must_use]

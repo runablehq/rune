@@ -181,6 +181,7 @@ impl PaintKeep {
         let sticky_frames_floor = if idle_rest { 16 } else { headroom_for::<[f32; 8]>(live_side.2, 16) };
         self.sticky_frame.shrink_clear(sticky_node_floor, sticky_frames_floor);
         self.seen.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
+        self.subtree_unfit.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
         shrink_twin_clear(&mut self.scan_flags, live_nodes, 64, idle_rest);
         for v in [&mut self.old, &mut self.end] {
             shrink_twin_clear(v, live_nodes, 64, idle_rest);
@@ -196,6 +197,14 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.cur_virtual_origins, 8);
         shrink_tight_clear(&mut self.prev_virtual_origins, 8);
         shrink_tight_clear(&mut self.stepped_virtual_origins, 8);
+        shrink_tight_clear(&mut self.prev_cache_spans, 8);
+        shrink_tight_clear(&mut self.cur_cache_spans, 8);
+        shrink_tight_clear(&mut self.prev_growth_dirty, if idle_rest { 0 } else { 8 });
+        shrink_tight_clear(&mut self.clean_inst_spans, if idle_rest { 0 } else { 8 });
+        self.prev_instances_stamp = (0, 0, 0, 0);
+        self.prev_cache_overflow = true;
+        self.prev_growth_dirty_overflow = true;
+        self.prev_exiting_start = 0;
         let cur_stamps_live = if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes };
         let prev_stamps_live = if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes };
         shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);
@@ -219,6 +228,12 @@ impl PaintKeep {
             shrink_twin_clear(&mut self.verify, live_nodes, 64, idle_rest);
             shrink_twin_clear(&mut self.verify_shift, live_nodes, 64, idle_rest);
         }
+        if idle_rest {
+            self.bank.clear();
+        }
+        self.bank.shrink_scratch(idle_rest);
+        shrink_live_vec(&mut self.cur_bank_stamps, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_bank_stamps, recs_live, 64, idle_rest);
         self.cycles.rest();
     }
 
@@ -238,10 +253,11 @@ impl PaintKeep {
             + vb(&self.shift) + vb(&self.prev_shift)
             + vb(&self.shift_origins) + vb(&self.prev_shift_origins) + vb(&self.origin_remap)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
-            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
+            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
             + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
+            + vb(&self.prev_cache_spans) + vb(&self.cur_cache_spans) + vb(&self.prev_growth_dirty) + vb(&self.clean_inst_spans)
             + vb(&self.cur_scene_stamps) + vb(&self.prev_scene_stamps)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
@@ -257,6 +273,8 @@ impl PaintKeep {
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.retained.retained_bytes()
             + self.cycles.retained_bytes()
+            + self.bank.retained_bytes()
+            + vb(&self.cur_bank_stamps) + vb(&self.prev_bank_stamps)
             + dbg
     }
 
@@ -319,7 +337,7 @@ impl PaintStateReclipRestExt for PaintState {
         vb(&self.inh_scratch) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + vb(&self.drawn)
             + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
-            + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact)
+            + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact) + vb(&self.growth_dirty_nodes)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
             + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.effect_backdrops) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
@@ -336,7 +354,7 @@ impl PaintStateReclipRestExt for PaintState {
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
-            + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
+            + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles) + vb(&self.ca_caret_candidates) + vb(&self.host_carets)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
             + vb(&self.icon_aprons) + {
                 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
@@ -409,6 +427,8 @@ impl PaintStateReclipRestExt for PaintState {
         self.row_phase_pt = Vec::new();
         self.row_after_phase_pt = Vec::new();
         self.row_dy_exact = Vec::new();
+        self.growth_dirty_nodes = Vec::new();
+        self.growth_dirty_overflow = false;
         self.drawn_scale = Vec::new();
         self.seen = BitVec::new();
         self.turn_scratch = Vec::new();
@@ -457,6 +477,8 @@ impl PaintStateReclipRestExt for PaintState {
         self.native_views = Vec::new();
         self.ca_dot_candidates = Vec::new();
         self.host_dot_cycles = Vec::new();
+        self.ca_caret_candidates = Vec::new();
+        self.host_carets = Vec::new();
         self.wayland_material_blurs = Vec::new();
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
         {
@@ -467,6 +489,7 @@ impl PaintStateReclipRestExt for PaintState {
         self.icon_aprons = Vec::new();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.pixel_probes = None; }
+        self.spatial.release_hidden();
         self.sync_paint_gauge(0, 0);
     }
 }
@@ -509,6 +532,7 @@ impl PaintStateReclipRestExt for PaintState {
     for v in [&mut ps.row_phase_pt, &mut ps.row_after_phase_pt, &mut ps.row_dy_exact] {
         shrink_live_vec(v, 64, idle_rest);
     }
+    shrink_live_vec(&mut ps.growth_dirty_nodes, 64, idle_rest);
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
     ps.seen.shrink_tight(64);
@@ -556,6 +580,8 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_live_vec(&mut ps.native_views, 16, idle_rest);
     shrink_live_vec(&mut ps.ca_dot_candidates, 16, idle_rest);
     shrink_live_vec(&mut ps.host_dot_cycles, 16, idle_rest);
+    shrink_live_vec(&mut ps.ca_caret_candidates, 4, idle_rest);
+    shrink_live_vec(&mut ps.host_carets, 4, idle_rest);
     shrink_live_vec(&mut ps.wayland_material_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.material_fallbacks, 16, idle_rest);
     shrink_live_vec(&mut ps.icon_aprons, 16, idle_rest);
@@ -609,6 +635,7 @@ impl PaintStateReclipRestExt for PaintState {
     if let Some(fast) = ps.fast_mut() {
         fast.rest(idle_rest, tree);
     }
+    ps.spatial.rest(idle_rest);
     if let Some(keep) = ps.keep.get_mut() {
         let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
         keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);

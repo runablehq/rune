@@ -222,6 +222,7 @@ use queue::{handler_name_for, stall_path};
     #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 // `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
@@ -248,6 +249,7 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 192);
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 fn invoke_drag(
@@ -308,10 +310,13 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
-        if res.ran
-            && let Some((note, started)) = timed
-        {
-            self.interaction_ran(note, started);
+        if res.ran {
+            self.commit.note_state_mutated();
+            if let Some((note, started)) = timed {
+                self.interaction_ran(note, started);
+            }
+        } else if res.retained_only {
+            self.commit.note_retained_state_mutated();
         }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
@@ -360,7 +365,8 @@ impl RuntimeCore {
         // paragraphs only on the action's target subtree or focused node. Typing at the caret
         // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
         if reads_text_layout(&action)
-            && (!self.paint.text_rows.is_empty()
+            && (self.tree.has_released_text_layouts
+                || !self.paint.text_rows.is_empty()
                 || self
                     .tree
                     .fresh_input_indices()
@@ -651,21 +657,21 @@ impl RuntimeCore {
         if self.is_node_read_only(i) || self.node_disabled(i) {
             return None;
         }
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
         let len = self.tree.nodes.len();
         let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .or_else(|| self.tree.get_node(j)?.parent())
                 .filter(|&p| p < len)
         })
         .take(len)
-        .any(|j| self.tree.nodes[j].focus.key_preview.is_some());
+        .any(|j| self.tree.node(j).focus.key_preview.is_some());
         let key_route_stable = !has_preview
             && input.key.is_none()
-            && self.tree.nodes[i].focus.physical.is_none()
+            && self.tree.node(i).focus.physical.is_none()
             && !app.has_on_key_capture()
             && !self.kbd.keymap.is_routing_active()
             && self.active_key_layer().is_none()

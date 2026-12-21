@@ -11,6 +11,8 @@
 
 use super::*;
 
+mod cold;
+
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
     taffy.boxes_clean_since_apply()
@@ -168,7 +170,7 @@ impl WebSpanRing {
             return false;
         }
         let oldest = (self.head + WEB_SPAN_RING_CAP - self.len) % WEB_SPAN_RING_CAP;
-        let Some(mut off) = (0..self.len).find(|&o| {
+        let Some(off) = (0..self.len).find(|&o| {
             let s = &self.slots[(oldest + o) % WEB_SPAN_RING_CAP];
             self.resolve_alias(from_gen, s.from_gen) == s.from_gen
         }) else {
@@ -176,29 +178,11 @@ impl WebSpanRing {
         };
         let first = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
         out.extend_from_slice(&first.spans);
-        let mut cur_gen = first.to_gen;
-        off += 1;
+        let cur_gen = first.to_gen;
         if self.resolve_alias(cur_gen, to_gen) == to_gen {
             return true;
         }
-        let mut tmp = Vec::with_capacity(out.len());
-        while off < self.len {
-            let slot = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-            if self.resolve_alias(cur_gen, slot.from_gen) != slot.from_gen {
-                out.clear();
-                return false;
-            }
-            tmp.clear();
-            compose_spans(out, &slot.spans, &mut tmp);
-            std::mem::swap(out, &mut tmp);
-            cur_gen = slot.to_gen;
-            if self.resolve_alias(cur_gen, to_gen) == to_gen {
-                return true;
-            }
-            off += 1;
-        }
-        out.clear();
-        false
+        self.compose_multi_slot(oldest, off + 1, cur_gen, to_gen, out)
     }
 }
 
@@ -231,110 +215,6 @@ fn push_merged(out: &mut Vec<A11yReusedSpan>, span: A11yReusedSpan) {
         return;
     }
     out.push(span);
-}
-
-fn compose_spans(s1: &[A11yReusedSpan], s2: &[A11yReusedSpan], out: &mut Vec<A11yReusedSpan>) {
-    let mut hint = 0usize;
-    for b in s2 {
-        let b_old_start = b.old_start;
-        let b_old_end = b.old_start + b.len;
-        let mut j = if hint < s1.len()
-            && s1[hint].new_start <= b_old_start
-            && (hint == 0 || s1[hint - 1].new_start + s1[hint - 1].len <= b_old_start)
-        {
-            let mut k = hint;
-            while k < s1.len() && s1[k].new_start + s1[k].len <= b_old_start {
-                k += 1;
-            }
-            k
-        } else {
-            s1.partition_point(|a| a.new_start + a.len <= b_old_start)
-        };
-        while j < s1.len() {
-            let a = s1[j];
-            if a.new_start >= b_old_end {
-                break;
-            }
-            let mid_lo = a.new_start.max(b_old_start);
-            let mid_hi = (a.new_start + a.len).min(b_old_end);
-            if mid_hi > mid_lo {
-                push_merged(
-                    out,
-                    A11yReusedSpan {
-                        new_start: b.new_start + (mid_lo - b_old_start),
-                        old_start: a.old_start + (mid_lo - a.new_start),
-                        len: mid_hi - mid_lo,
-                        box_clean: a.box_clean && b.box_clean,
-                        local_xy_clean: a.local_xy_clean && b.local_xy_clean,
-                    },
-                );
-            }
-            if a.new_start + a.len <= b_old_end {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        hint = j;
-    }
-}
-
-fn build_prune_spans(
-    prefix_identity: usize,
-    tail_remap: &[Option<usize>],
-    out: &mut Vec<A11yReusedSpan>,
-) {
-    let mut run_old = 0usize;
-    let mut run_new = 0usize;
-    let mut run_len = prefix_identity;
-    for (k, &mapped) in tail_remap.iter().enumerate() {
-        let old_i = prefix_identity + k;
-        if let Some(new_i) = mapped {
-            if run_len > 0 && old_i == run_old + run_len && new_i == run_new + run_len {
-                run_len += 1;
-            } else {
-                if run_len > 0 {
-                    push_merged(
-                        out,
-                        A11yReusedSpan {
-                            new_start: run_new as u32,
-                            old_start: run_old as u32,
-                            len: run_len as u32,
-                            box_clean: true,
-                            local_xy_clean: true,
-                        },
-                    );
-                }
-                run_old = old_i;
-                run_new = new_i;
-                run_len = 1;
-            }
-        } else if run_len > 0 {
-            push_merged(
-                out,
-                A11yReusedSpan {
-                    new_start: run_new as u32,
-                    old_start: run_old as u32,
-                    len: run_len as u32,
-                    box_clean: true,
-                    local_xy_clean: true,
-                },
-            );
-            run_len = 0;
-        }
-    }
-    if run_len > 0 {
-        push_merged(
-            out,
-            A11yReusedSpan {
-                new_start: run_new as u32,
-                old_start: run_old as u32,
-                len: run_len as u32,
-                box_clean: true,
-                local_xy_clean: true,
-            },
-        );
-    }
 }
 
 impl A11yReusedTracker {
@@ -442,6 +322,8 @@ impl A11yReusedTracker {
         present_len: usize,
         reused: &[ReusedSpan],
         taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         text_epoch_unchanged: bool,
         no_reflow_widths: bool,
     ) {
@@ -489,17 +371,18 @@ impl A11yReusedTracker {
                     }
                     continue;
                 }
+                let nl = new_geom.local(nodes, ni);
+                let ol = old_geom.local(old_nodes, oi);
                 let clean = can_box_clean
                     && new_n.epoch() == old_n.epoch()
                     && !is_box_written(taffy, new_n.taffy)
-                    && new_n.local.w.to_bits() == old_n.local.w.to_bits()
-                    && new_n.local.h.to_bits() == old_n.local.h.to_bits()
-                    && new_n.inset_idx == old_n.inset_idx
-                    && new_n.inset_idx != types::NodeTables::OVERFLOW
-                    && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
+                    && (new_geom.target(nodes, ni) == [0.0; 4]) == (old_geom.target(old_nodes, oi) == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
-                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
-                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
                 if !in_run {
                     run_k = k;
                     run_clean = clean;
@@ -534,8 +417,177 @@ impl A11yReusedTracker {
                 );
             }
         }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    /// `O(|inner_reused|)` variant of [`Self::record_commit`] for a same-size in-place retained
+    /// splice whose exterior prefixes/suffixes (`0..container_idx` and `end..present_len`) stayed
+    /// untouched in `nodes`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn record_in_place_commit(
+        &mut self,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        old_interior: &[Node],
+        container_idx: usize,
+        start: usize,
+        end: usize,
+        nodes: &[Node],
+        present_len: usize,
+        inner_reused: &[ReusedSpan],
+        taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
+        text_epoch_unchanged: bool,
+        no_reflow_widths: bool,
+        exterior_box_clean: bool,
+    ) {
+        let desktop_active =
+            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
+        if !desktop_active && !cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) {
+            self.clear_desktop();
+            return;
+        }
+        let can_box_clean =
+            boxes_clean_since_apply(taffy) && text_epoch_unchanged && no_reflow_widths;
+        let ext_clean = can_box_clean && exterior_box_clean;
+        let new_limit = present_len.min(nodes.len());
+        let cid = container_idx.min(new_limit);
+        let body_end = end.min(new_limit);
+        self.scratch.clear();
+        if cid > 0 {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: 0,
+                    old_start: 0,
+                    len: cid as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        if cid < new_limit && cid < start {
+            let cn = &nodes[cid];
+            let c_clean = can_box_clean
+                && !is_box_written(taffy, cn.taffy)
+                && !cn.text_spec().is_some_and(|t| t.cold.live.is_some());
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: cid as u32,
+                    old_start: cid as u32,
+                    len: 1,
+                    box_clean: c_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        for span in inner_reused {
+            if !span.same_path
+                || span.len == 0
+                || span.old_start < start
+                || span
+                    .old_start
+                    .checked_add(span.len)
+                    .is_none_or(|e| e > body_end || e - start > old_interior.len())
+                || span.new_start.checked_add(span.len).is_none_or(|e| e > new_limit)
+            {
+                continue;
+            }
+            let mut run_k = 0usize;
+            let mut run_clean = false;
+            let mut run_xy = false;
+            let mut in_run = false;
+            for k in 0..span.len {
+                let ni = span.new_start + k;
+                let oi = span.old_start - start + k;
+                let new_n = &nodes[ni];
+                let old_n = &old_interior[oi];
+                if new_n.id != old_n.id {
+                    if in_run {
+                        push_merged(
+                            &mut self.scratch,
+                            A11yReusedSpan {
+                                new_start: (span.new_start + run_k) as u32,
+                                old_start: (span.old_start + run_k) as u32,
+                                len: (k - run_k) as u32,
+                                box_clean: run_clean,
+                                local_xy_clean: run_xy,
+                            },
+                        );
+                        in_run = false;
+                    }
+                    continue;
+                }
+                let nl = new_geom.local(nodes, ni);
+                let old_parent = old_n.parent().and_then(|p| if p >= start { old_interior.get(p - start) } else { nodes.get(p) });
+                let ol = old_geom.local_with_parent(old_n, old_parent);
+                let clean = can_box_clean
+                    && new_n.epoch() == old_n.epoch()
+                    && !is_box_written(taffy, new_n.taffy)
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
+                    && (new_geom.target(nodes, ni) == [0.0; 4]) == (old_geom.target(old_interior, oi) == [0.0; 4])
+                    && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
+                if !in_run {
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                    in_run = true;
+                } else if clean != run_clean || xy_clean != run_xy {
+                    push_merged(
+                        &mut self.scratch,
+                        A11yReusedSpan {
+                            new_start: (span.new_start + run_k) as u32,
+                            old_start: (span.old_start + run_k) as u32,
+                            len: (k - run_k) as u32,
+                            box_clean: run_clean,
+                            local_xy_clean: run_xy,
+                        },
+                    );
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                }
+            }
+            if in_run {
+                push_merged(
+                    &mut self.scratch,
+                    A11yReusedSpan {
+                        new_start: (span.new_start + run_k) as u32,
+                        old_start: (span.old_start + run_k) as u32,
+                        len: (span.len - run_k) as u32,
+                        box_clean: run_clean,
+                        local_xy_clean: run_xy,
+                    },
+                );
+            }
+        }
+        if body_end < new_limit {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: body_end as u32,
+                    old_start: body_end as u32,
+                    len: (new_limit - body_end) as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    fn finish_record(&mut self, prev_nodes_gen: u64, cur_nodes_gen: u64, desktop_active: bool) {
         #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
         self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
+        #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
+        let _ = prev_nodes_gen;
         if !desktop_active {
             self.clear_desktop();
             self.scratch.clear();
@@ -547,11 +599,7 @@ impl A11yReusedTracker {
             self.identity = false;
             self.to_nodes_gen = cur_nodes_gen;
         } else {
-            let mut composed = Vec::with_capacity(self.scratch.len());
-            compose_spans(&self.spans, &self.scratch, &mut composed);
-            self.spans = composed;
-            self.scratch.clear();
-            self.to_nodes_gen = cur_nodes_gen;
+            self.compose_pending(cur_nodes_gen);
         }
     }
 
@@ -574,123 +622,6 @@ impl A11yReusedTracker {
         tail_remap: &[Option<usize>],
     ) {
         self.on_prune_with(prev_nodes_gen, cur_nodes_gen, present_len, tail_remap);
-    }
-
-    fn on_prune_with(
-        &mut self,
-        prev_nodes_gen: u64,
-        cur_nodes_gen: u64,
-        prefix_identity: usize,
-        tail_remap: &[Option<usize>],
-    ) {
-        let desktop_active =
-            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
-        #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-        {
-            self.scratch.clear();
-            build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
-            self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
-        }
-        if !desktop_active {
-            self.clear_desktop();
-            self.scratch.clear();
-            return;
-        }
-        if self.identity {
-            #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
-            {
-                self.scratch.clear();
-                build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
-            }
-            std::mem::swap(&mut self.spans, &mut self.scratch);
-            self.scratch.clear();
-            self.identity = false;
-            self.to_nodes_gen = cur_nodes_gen;
-            return;
-        }
-        let map_idx = |i: usize| -> Option<usize> {
-            if i < prefix_identity {
-                Some(i)
-            } else {
-                tail_remap.get(i - prefix_identity).copied().flatten()
-            }
-        };
-        self.scratch.clear();
-        for &s in &self.spans {
-            if s.len == 0 {
-                continue;
-            }
-            let start = s.new_start as usize;
-            let last = start + s.len as usize - 1;
-            if let (Some(ns), Some(nl)) = (map_idx(start), map_idx(last))
-                && nl + 1 == ns + s.len as usize
-            {
-                push_merged(
-                    &mut self.scratch,
-                    A11yReusedSpan {
-                        new_start: ns as u32,
-                        old_start: s.old_start,
-                        len: s.len,
-                        box_clean: s.box_clean,
-                        local_xy_clean: s.local_xy_clean,
-                    },
-                );
-                continue;
-            }
-            let mut run_k = 0usize;
-            let mut run_new = 0usize;
-            let mut run_len = 0usize;
-            for k in 0..s.len as usize {
-                if let Some(new_i) = map_idx(start + k) {
-                    if run_len > 0 && k == run_k + run_len && new_i == run_new + run_len {
-                        run_len += 1;
-                    } else {
-                        if run_len > 0 {
-                            push_merged(
-                                &mut self.scratch,
-                                A11yReusedSpan {
-                                    new_start: run_new as u32,
-                                    old_start: s.old_start + run_k as u32,
-                                    len: run_len as u32,
-                                    box_clean: s.box_clean,
-                                    local_xy_clean: s.local_xy_clean,
-                                },
-                            );
-                        }
-                        run_k = k;
-                        run_new = new_i;
-                        run_len = 1;
-                    }
-                } else if run_len > 0 {
-                    push_merged(
-                        &mut self.scratch,
-                        A11yReusedSpan {
-                            new_start: run_new as u32,
-                            old_start: s.old_start + run_k as u32,
-                            len: run_len as u32,
-                            box_clean: s.box_clean,
-                            local_xy_clean: s.local_xy_clean,
-                        },
-                    );
-                    run_len = 0;
-                }
-            }
-            if run_len > 0 {
-                push_merged(
-                    &mut self.scratch,
-                    A11yReusedSpan {
-                        new_start: run_new as u32,
-                        old_start: s.old_start + run_k as u32,
-                        len: run_len as u32,
-                        box_clean: s.box_clean,
-                        local_xy_clean: s.local_xy_clean,
-                    },
-                );
-            }
-        }
-        std::mem::swap(&mut self.spans, &mut self.scratch);
-        self.scratch.clear();
-        self.to_nodes_gen = cur_nodes_gen;
     }
 }
 

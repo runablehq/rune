@@ -27,7 +27,7 @@
 include!("uber/metallib_hash.rs");
 
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
+pub use super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES as UBER_NATIVE_METALLIB;
 
 pub const UBER_VERTEX_ATTRS: [rune_gpu::VertexAttribute; 8] = rune_gpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
@@ -61,11 +61,16 @@ pub fn uber_wgsl_hash(wgsl: &str) -> rune_core::blake3::Hash {
     rune_core::blake3::hash(wgsl.as_bytes())
 }
 
-pub const fn uber_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 6] {
+pub const fn uber_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 7] {
     let uniform = rune_gpu::BindingType::Buffer {
         ty: rune_gpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
+    };
+    let spatial = rune_gpu::BindingType::Buffer {
+        ty: rune_gpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: std::num::NonZeroU64::new(super::SPATIAL_TABLE_BYTES as u64),
     };
     let atlas = rune_gpu::BindingType::Texture {
         sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
@@ -86,6 +91,8 @@ pub const fn uber_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 6] {
         rune_gpu::BindGroupLayoutEntry { binding: 4, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
         // The image atlas's plain `Rgba8Unorm` view (`images_plain`).
         rune_gpu::BindGroupLayoutEntry { binding: 6, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: images, count: None },
+        // Static 256-entry `SpatialNode` table (`12,288 B`, slot 0 = identity).
+        rune_gpu::BindGroupLayoutEntry { binding: 7, visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT, ty: spatial, count: None },
     ]
 }
 

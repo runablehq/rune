@@ -34,7 +34,8 @@ impl RuntimeCore {
             .filter(|h| h.inside())
             .map(|h| h.path.as_str());
 
-        for (i, n) in nodes.iter().enumerate() {
+        for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
+            let n = self.tree.node(i);
             let Some(p) = self.scene.presented(n.id) else {
                 continue;
             };
@@ -43,17 +44,22 @@ impl RuntimeCore {
                 .flights()
                 .iter()
                 .find(|fl| fl.lands(&n.path, n.key.as_deref()));
-            let drawn = self.offset_xywh_for_presented(
-                i,
-                self.paint.drawn.get(i).copied().unwrap_or_else(|| {
-                    [
+            let drawn = match self.paint.drawn.get(i).copied() {
+                Some(d) => self.offset_xywh_for_presented(i, d),
+                None => {
+                    let fb = [
                         p.rect.x,
                         p.rect.y + self.root_y_offset(),
                         p.rect.w,
                         p.rect.h,
-                    ]
-                }),
-            );
+                    ];
+                    if self.paint.has_active_retained_layers() {
+                        self.offset_xywh_for_presented(i, fb)
+                    } else {
+                        fb
+                    }
+                }
+            };
             let rect = flight.map_or(drawn, |fl| {
                 let (d, c) = (fl.destination, fl.presented);
                 let (zx, zy) = (c.w / d.w.max(1e-3), c.h / d.h.max(1e-3));

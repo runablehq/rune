@@ -6,13 +6,12 @@
 use rune_core::fx::FxHashMap;
 
 use super::Scene;
-use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};
+use super::cache::{CacheKey, CacheRef, LayerCache};
 use super::shade::{Clip, has_sides, is_slanted, sides_inner};
-use rune_paint::{
-    Instance, Kind, NO_CLIP, corner_extent, is_scissor_clip, shader_consts, unpack_u64_f32,
-};
+use rune_paint::{Instance, Kind, SpatialNode, corner_extent, shader_consts};
 
 mod bounds;
+mod cold;
 mod cutout;
 mod patch;
 #[cfg(test)]
@@ -21,6 +20,7 @@ mod tests;
 
 use bounds::BarrierScratch;
 pub(super) use bounds::{Barrier, ScopeMarks};
+pub(crate) use cold::quarter;
 use cutout::detect_inline_cutouts;
 pub(super) use cutout::{InlineCutoutSpec, layer_counts};
 pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
@@ -100,6 +100,8 @@ struct OpenLayer {
     turn: Option<([f32; 2], [f32; 2])>,
     free: bool,
     frame: [f32; 4],
+    sp_off: [f32; 2],
+    sp_unrotated: bool,
 }
 
 /// How a layer scope draws, as `Renderer::prepare_layers` decides.
@@ -154,40 +156,10 @@ pub struct Turn {
     pub pivot: [f32; 2],
     /// The upright contents' pixels `[x0, y0, x1, y1)`, which may reach outside the window.
     pub target: [i32; 4],
-}
-
-/// How far from a multiple of 90° a turn may be and still count as one.
-const QUARTER_EPS: f32 = 1e-4;
-const RAD_EPS: f64 = QUARTER_EPS as f64 * std::f64::consts::FRAC_PI_2;
-
-/// The cosine, sine and pivot of layer record `i`'s turn, when this painter draws it: a multiple
-/// of 90° of a scope that is neither cached nor plus-lighter. Any other turn needs the GPU.
-pub(crate) fn quarter(i: &Instance) -> Option<([f32; 2], [f32; 2])> {
-    if i.is_affine_layer() || i.is_perspective_layer() { return None; }
-    let (angle, pivot) = (i.border[1], [i.border[2], i.border[3]]);
-    if angle == 0.0 || !angle.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite()
-        || i.params[3] == 1.0 || i.layer_blend() == rune_core::Blend::PlusLighter
-    {
-        return None;
-    }
-    let (s, c) = f64::from(angle).sin_cos();
-    let cs = if s.abs() <= RAD_EPS { [if c >= 0.0 { 1.0 } else { -1.0 }, 0.0] }
-        else if c.abs() <= RAD_EPS { [0.0, if s >= 0.0 { 1.0 } else { -1.0 }] }
-        else { return None };
-    Some((cs, pivot))
-}
-
-/// The upright bounds of `r` (`[x0, y0, x1, y1]`) turned by `cs` about `p`, clockwise as
-/// `base_vs` turns a layer's quad (`[c, -s]` turns it back).
-pub(crate) fn turn_rect(r: [f32; 4], cs: [f32; 2], p: [f32; 2]) -> [f32; 4] {
-    let [c, s] = cs;
-    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
-        let (dx, dy) = (x - p[0], y - p[1]);
-        let (qx, qy) = (p[0] + c * dx - s * dy, p[1] + s * dx + c * dy);
-        out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
-    }
-    out
+    /// Window-space `SpatialNode::offset` applied when compositing this offscreen layer.
+    pub(crate) offset: [f32; 2],
+    /// `true` when prerendered solely for a non-zero spatial offset (`border[1] == 0.0`).
+    pub(crate) unrotated: bool,
 }
 
 /// `Renderer::prepare_layers`' planning walk, for the layers this painter draws (no blur, turns
@@ -211,163 +183,36 @@ fn plan_layers_into(
     plans: &mut Vec<Layer>, scope: &mut FxHashMap<u32, u32>, open: &mut Vec<OpenLayer>,
 ) {
     let mut marks = Vec::new();
-    plan_layers_inner(instances, viewport, plans, open, &mut marks);
+    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, plans, open, &mut marks);
     scope.clear();
     scope.extend(marks);
 }
 
 #[inline(never)]
 fn plan_layers_inner(
-    instances: &[Instance], viewport: (u32, u32),
+    instances: &[Instance], spatial_nodes: &[SpatialNode], viewport: (u32, u32),
     plans: &mut Vec<Layer>, open: &mut Vec<OpenLayer>, marks: &mut Vec<(u32, u32)>,
 ) {
-    // `free`: the scope is turned or inside one that is, so the window doesn't bound its
-    // contents (the turn may bring any of them into it); `frame` does: the window and the clips
-    // of it and its turned ancestors, turned back into its coordinates (the GPU's `frame`).
     plans.clear();
     open.clear();
     marks.clear();
-    let union = |e: &mut [f32; 4], x0: f32, y0: f32, x1: f32, y1: f32| {
-        if x1 <= x0 || y1 <= y0 { return; }
-        e[0] = e[0].min(x0);
-        e[1] = e[1].min(y0);
-        e[2] = e[2].max(x1);
-        e[3] = e[3].max(y1);
-    };
+    let mut state = cold::PlanState { spatial_nodes, viewport, plans, open, marks };
     for (index, i) in instances.iter().enumerate() {
         match i.kind() {
-        Some(Kind::Layer) => {
-            let parent = open.last().map(|o| o.at);
-            // Inside a turned scope, its frame bounds what a layer holds, not its ancestors' clips.
-            let parent_free = open.last().is_some_and(|p| p.free);
-            let limit = match open.last() {
-                Some(p) if !p.free => [p.clip[0].max(p.limit[0]), p.clip[1].max(p.limit[1]), p.clip[2].min(p.limit[2]), p.clip[3].min(p.limit[3])],
-                _ => NO_CLIP,
-            };
-            let opacity = if i.fill[3].is_nan() { 0.0 } else { i.fill[3].clamp(0.0, 1.0) };
-            let hidden = opacity == 0.0
-                || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
-                || i.layer_transform().is_some_and(rune_paint::LayerTransform::is_singular)
-                || parent.is_some_and(|p| plans[p].show == Show::Hidden);
-            let cache = i.params[3] == 1.0;
-            let additive = i.layer_blend() == rune_core::Blend::PlusLighter;
-            let blend_mode = i.layer_blend_mode();
-            let isolated = i.layer_isolated();
-            let additive_parent = parent.is_some_and(|p| plans[p].additive);
-            let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
-                && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
-            let turn = if hidden { None } else { quarter(i) };
-            let free = turn.is_some() || parent_free;
-            let frame = if free {
-                let outer = match open.last() {
-                    Some(p) if parent_free => p.frame,
-                    _ => [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
-                };
-                let shown = [outer[0].max(i.clip[0]), outer[1].max(i.clip[1]), outer[2].min(i.clip[2]), outer[3].min(i.clip[3])];
-                match turn {
-                    _ if !(shown[2] > shown[0] && shown[3] > shown[1]) => [0.0; 4],
-                    Some((cs, pivot)) => turn_rect(shown, [cs[0], -cs[1]], pivot),
-                    None => shown,
-                }
-            } else { NO_CLIP };
-            let hidden = hidden || (free && !(frame[2] > frame[0] && frame[3] > frame[1]));
-            let show = if hidden { Show::Hidden } else if flat && turn.is_none() { Show::Flat } else { Show::Render };
-            let cache_key = cache.then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
-            let plan_id = plans.len() as u32;
-            marks.push((index as u32, plan_id));
-            open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: i.clip, limit, cache, turn, free, frame });
-            plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false });
-        }
-        Some(Kind::LayerEnd) => {
-            let Some(o) = open.pop() else { continue };
-            marks.push((index as u32, o.at as u32));
-            let e = o.edges;
-            if let Some((cs, pivot)) = o.turn {
-                let f = o.frame;
-                let raw_t = [e[0].max(f[0]), e[1].max(f[1]), e[2].min(f[2]), e[3].min(f[3])];
-                let l = &mut plans[o.at];
-                l.end = index as u32;
-                if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
-                let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
-                if !t.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
-                let turned = turn_rect(t, cs, pivot);
-                let (c, raw_s) = if let Some(p) = open.last().filter(|p| p.free) {
-                    let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
-                    (c, [turned[0].max(c[0]), turned[1].max(c[1]), turned[2].min(c[2]), turned[3].min(c[3])])
+            Some(Kind::Layer) => cold::open_layer(&mut state, index, i),
+            Some(Kind::LayerEnd) => cold::close_layer(&mut state, index),
+            _ => if let Some(o) = state.open.last_mut() && !o.cache {
+                let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
+                    bounds::spatial_layer_bounds(state.spatial_nodes, i)
                 } else {
-                    let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
-                    (c, [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0), turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)])
+                    i.layer_bounds_non_scope()
                 };
-                if !(c[2] > c[0] && c[3] > c[1] && raw_s[2] > raw_s[0] && raw_s[3] > raw_s[1]) {
-                    l.show = Show::Hidden; continue;
-                }
-                let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
-                if !shown.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
-                l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
-                l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32] });
-                let child_blends = !l.blend_mode.is_normal();
-                if let Some(p) = open.last_mut() {
-                    if !p.cache { union(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }
-                    if child_blends && plans[p.at].show == Show::Flat { plans[p.at].show = Show::Render; }
-                }
-                continue;
-            }
-            let raw_vis = if plans[o.at].show == Show::Hidden {
-                [0.0; 4]
-            } else if o.free {
-                let f = o.frame;
-                if f[2] > f[0] && f[3] > f[1] { [e[0].max(f[0]), e[1].max(f[1]), e[2].min(f[2]), e[3].min(f[3])] } else { [0.0; 4] }
-            } else {
-                let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
-                if c[2] > c[0] && c[3] > c[1] {
-                    [e[0].max(c[0]).max(0.0), e[1].max(c[1]).max(0.0), e[2].min(c[2]).min(viewport.0 as f32), e[3].min(c[3]).min(viewport.1 as f32)]
-                } else { [0.0; 4] }
-            };
-            let vis = if raw_vis[2] > raw_vis[0] && raw_vis[3] > raw_vis[1] {
-                [raw_vis[0].floor(), raw_vis[1].floor(), raw_vis[2].ceil(), raw_vis[3].ceil()]
-            } else { [0.0; 4] };
-            let edges = if o.cache {
-                if e[2] > e[0] && e[3] > e[1] { [e[0].floor(), e[1].floor(), e[2].ceil(), e[3].ceil()] } else { [0.0; 4] }
-            } else { vis };
-            let l = &mut plans[o.at];
-            l.end = index as u32;
-            // A cached scope's target holds all of it; the window shows the part inside it.
-            let shown = [edges[0].max(0.0), edges[1].max(0.0), edges[2].min(viewport.0 as f32), edges[3].min(viewport.1 as f32)];
-            l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
-            let vis_shown = [vis[0].max(0.0), vis[1].max(0.0), vis[2].min(viewport.0 as f32), vis[3].min(viewport.1 as f32)];
-            l.vis = [vis_shown[0] as i32, vis_shown[1] as i32, vis_shown[2] as i32, vis_shown[3] as i32];
-            if o.cache {
-                if edges.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) {
-                    l.edges = [edges[0] as i32, edges[1] as i32, edges[2] as i32, edges[3] as i32];
-                } else {
-                    l.cache = None;
-                }
-            } else {
-                l.edges = l.bounds;
-            }
-            if edges[2] <= edges[0] || edges[3] <= edges[1] || (o.cache && (vis[2] <= vis[0] || vis[3] <= vis[1])) { l.show = Show::Hidden; }
-            if l.show == Show::Hidden { l.bounds = [0; 4]; l.vis = [0; 4]; }
-            let child_visible = l.show != Show::Hidden;
-            let child_blends = child_visible && !l.blend_mode.is_normal();
-            if child_visible && let Some(p) = open.last_mut() {
-                if !p.cache { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
-                if child_blends && plans[p.at].show == Show::Flat { plans[p.at].show = Show::Render; }
-            }
-        }
-        _ => if let Some(o) = open.last_mut() {
-            if o.cache { continue; }
-            let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
-            union(&mut o.edges, x0, y0, x1, y1);
-        }
+                cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+            },
         }
     }
-    // A layer that was never closed draws nothing: its scope runs to the frame's end.
-    let last = instances.len().saturating_sub(1) as u32;
-    for o in open.drain(..) {
-        let l = &mut plans[o.at];
-        l.show = Show::Hidden;
-        l.end = last;
+    if !state.open.is_empty() {
+        cold::close_unclosed_layers(state.plans.as_mut_slice(), state.open, instances.len().saturating_sub(1) as u32);
     }
 }
 
@@ -430,8 +275,12 @@ impl Bins {
         let tiles = (cols * rows) as usize;
         self.cols = cols;
         self.rows = rows;
-        plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
-        detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
+        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
+        if scene.has_active_spatial_nodes() {
+            self.inline_cutouts.clear();
+        } else {
+            detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
+        }
         let layer_has_effect = bounds::mark_cpu_effect_layers(scene, &mut self.layers);
         let wide = match cache {
             Some((layer_cache, stamps, wide)) => {
@@ -465,60 +314,21 @@ impl Bins {
         let marks = self.scope.as_slice();
         while n < count {
             while mark_cur < marks.len() && (marks[mark_cur].0 as usize) < n { mark_cur += 1; }
-            let inside = scratch.stack.last().map(|s| s.0);
-            let within_val = scratch.stack.last().map_or(TOP, |s| s.1);
             if let Some(&(mark_idx, p)) = marks.get(mark_cur) && mark_idx as usize == n {
                 mark_cur += 1;
-                self.within[n] = within_val;
-                let l = &self.layers[p as usize];
-                if scene.instances[n].kind() == Some(Kind::Layer) {
-                    match l.show {
-                        Show::Hidden => {
-                            let end = (l.end as usize).clamp(n, count - 1);
-                            n = end + 1;
-                            continue;
-                        }
-                        Show::Flat => {
-                            let i = &scene.instances[n];
-                            let scissor = if i.clip == NO_CLIP {
-                                inside.unwrap_or([0, 0, w as i32, h as i32])
-                            } else {
-                                let (cx0, cy0) = (i.clip[0].max(0.0), i.clip[1].max(0.0));
-                                let (cx1, cy1) = (i.clip[2].min(w as f32), i.clip[3].min(h as f32));
-                                let s = if cx1 > cx0 && cy1 > cy0 {
-                                    [cx0.floor().clamp(0.0, w as f32) as i32, cy0.floor().clamp(0.0, h as f32) as i32,
-                                     cx1.ceil().clamp(0.0, w as f32) as i32, cy1.ceil().clamp(0.0, h as f32) as i32]
-                                } else { [0; 4] };
-                                inside.map_or(s, |o| cut(s, o))
-                            };
-                            scratch.stack.push((scissor, within_val));
-                        }
-                        // Turned, cached, and inline leaf cutout scopes draw only at their `LayerEnd`.
-                        Show::InlineCutout(_) => {
-                            let end = l.end as usize;
-                            self.bounds[end] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
-                            self.within[end] = within_val;
-                            n = end + 1; continue;
-                        }
-                        Show::Render if l.turn.is_some() || l.cache_ref.is_some() || l.cpu_effect => {
-                            let (end, rect) = (l.end as usize, if l.turn.is_some() || l.cpu_effect { l.bounds } else { l.vis });
-                            self.bounds[end] = inside.map_or(rect, |o| cut(rect, o));
-                            self.within[end] = within_val;
-                            n = end + 1; continue;
-                        }
-                        Show::Render => {
-                            self.bounds[n] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
-                            scratch.stack.push((self.bounds[n], p));
-                        }
-                    }
-                } else {
-                    let popped = scratch.stack.pop();
-                    self.bounds[n] = if l.show == Show::Render { popped.map_or([0; 4], |s| s.0) } else { [0; 4] };
-                    self.within[n] = scratch.stack.last().map_or(TOP, |s| s.1);
-                }
-                n += 1;
+                let mut walk = cold::ScopeWalk {
+                    instances: scene.instances,
+                    layers: &self.layers,
+                    size: (w, h),
+                    stack: &mut scratch.stack,
+                    bounds: &mut self.bounds,
+                    within: &mut self.within,
+                };
+                n = cold::step_scope_mark(&mut walk, n, p);
                 continue;
             }
+            let inside = scratch.stack.last().map(|s| s.0);
+            let within_val = scratch.stack.last().map_or(TOP, |s| s.1);
             let run_end = marks.get(mark_cur).map_or(count, |&(m, _)| m as usize);
             scratch.runs.push(bounds::BoundsRun {
                 start: n as u32,
@@ -542,6 +352,7 @@ impl Bins {
         for &n_u32 in &scratch.full_tile {
             let n = n_u32 as usize;
             let i = &scene.instances[n];
+            if i.spatial_id() != 0 { continue; }
             let b = self.bounds[n];
             if let Some(solid) = opaque_box_for(i, scene.cpu_effects) {
                 let clip = Clip::of(i);
@@ -618,11 +429,15 @@ fn non_scope_bounds(scene: &Scene<'_>, idx: usize, i: &Instance, w: i32, h: i32,
     if scene.cpu_effects && i.kind() == Some(Kind::Effect) {
         return bounds::effect_slot_bounds(scene, idx as u32, (w as u32, h as u32), inside);
     }
-    let b = pixel_bounds(i, w, h);
-    let b = if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
-        fb.pixel_bounds(w, h)
+    let b = if i.spatial_id() != 0 {
+        bounds::spatial_pixel_bounds(scene, i, w, h)
     } else {
-        b
+        let b = pixel_bounds(i, w, h);
+        if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
+            fb.pixel_bounds(w, h)
+        } else {
+            b
+        }
     };
     inside.map_or(b, |o| cut(b, o))
 }
@@ -717,6 +532,7 @@ pub(super) fn intersect(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 
 /// Where on row `y` the clip is whole (`clip_alpha` is 1).
 pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
+    if clip.has_spatial() { return EMPTY; }
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) { return EMPTY; }
     let inset = clip.inset();
@@ -736,6 +552,7 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
 /// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`).
 #[inline]
 pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
+    if clip.has_spatial() { return (EMPTY, 0.0); }
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) {
         return (EMPTY, 0.0);
@@ -765,6 +582,9 @@ pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
 /// packed fallback never culls backdrop pixels underneath an active CPU effect hook.
 #[inline]
 pub(super) fn opaque_box_for(i: &Instance, cpu_effects: bool) -> Option<Solid> {
+    if i.spatial_id() != 0 {
+        return None;
+    }
     if i.kind() == Some(Kind::Rect) {
         return (i.fill[3] >= 1.0).then(|| interior(i)).flatten();
     }

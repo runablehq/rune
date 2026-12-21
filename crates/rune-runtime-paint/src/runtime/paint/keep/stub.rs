@@ -15,6 +15,8 @@
 };
 use super::*;
 
+#[path = "chunks.rs"]
+#[doc(hidden)] pub mod chunks;
 #[path = "stub/cycle.rs"]
 #[doc(hidden)] pub mod cycle;
 #[path = "stub/runtime.rs"]
@@ -29,6 +31,9 @@ use super::*;
 #[doc(hidden)] pub const RANGE_HELP: u8 = 1 << 3;
 #[doc(hidden)] pub const RANGE_DROP: u8 = 1 << 4;
 
+
+#[inline(always)]
+#[doc(hidden)] pub fn clear_kept_copy_chain(_nodes: &[Node], _recs: &mut [PaintRec], _start: usize) {}
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
@@ -73,6 +78,8 @@ impl PaintRec {
     #[inline(always)]
     #[doc(hidden)] pub fn set_keep(&mut self, _keep: bool) {}
     #[inline(always)]
+    #[doc(hidden)] pub fn set_kept_copy(&mut self, _kept: bool) {}
+    #[inline(always)]
     #[doc(hidden)] pub fn has_marker(self) -> bool {
         false
     }
@@ -84,12 +91,14 @@ impl PaintRec {
     #[doc(hidden)] pub fn inst(self, _extras: &[[u32; 2]]) -> [u32; 2] {
         [0, 0]
     }
+    #[must_use]
     #[inline(always)]
     #[doc(hidden)] pub fn set_inst_end(
         &mut self,
         _extras: &mut Vec<[u32; 2]>,
         _new_end: u32,
-    ) {
+    ) -> bool {
+        false
     }
     #[inline(always)]
     #[doc(hidden)] pub fn shift_inst(
@@ -354,6 +363,8 @@ impl PaintKeep {
     ) -> Option<usize> {
         None
     }
+    #[inline(always)]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, _from: usize) {}
     #[inline(always)]
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.off_once = true;

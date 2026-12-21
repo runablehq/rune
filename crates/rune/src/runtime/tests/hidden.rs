@@ -31,7 +31,7 @@ fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -197,6 +197,7 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
             .key("vlist")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 80,
                 30.0,

@@ -40,7 +40,7 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
             // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
             // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
             assert_eq!(
@@ -80,39 +80,20 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
     );
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
+        let (la, lb) = (a.node_local(idx), b.node_local(idx));
+        assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x mismatch at {}", na.path);
+        assert_eq!(la.y.to_bits(), lb.y.to_bits(), "{label}: local.y mismatch at {}", na.path);
+        assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w mismatch at {}", na.path);
+        assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h mismatch at {}", na.path);
         assert_eq!(
-            na.local.x.to_bits(),
-            nb.local.x.to_bits(),
-            "{label}: local.x mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.y.to_bits(),
-            nb.local.y.to_bits(),
-            "{label}: local.y mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.w.to_bits(),
-            nb.local.w.to_bits(),
-            "{label}: local.w mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.h.to_bits(),
-            nb.local.h.to_bits(),
-            "{label}: local.h mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(idx).map(f32::to_bits),
+            b.node_target(idx).map(f32::to_bits),
             "{label}: target mismatch at {}",
             na.path
         );
         assert_eq!(
-            a.tree.tables.node_inset(na).map(f32::to_bits),
-            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            a.node_inset(na).map(f32::to_bits),
+            b.node_inset(nb).map(f32::to_bits),
             "{label}: inset mismatch at {}",
             na.path
         );
@@ -187,6 +168,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
                     .w_full()
                     .gap(4.0)
                     .virtual_grid_cols(6)
+                    .virtual_overscan(2.0, 1.75)
                     .virtual_grid(
                         120,
                         (96.0, 32.0),
@@ -293,12 +275,18 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     assert_full_parity(&rt, &fresh_sz, "grid-size-pad-mutation");
 
     rt.set_viewport((420.0, 360.0), 2.0);
-    rt.frame(4.0 / 60.0);
+    if rt.frame(4.0 / 60.0) || rt.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
     assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    if fresh_rsz.frame(0.0) {
-        for _ in 0..12 {
-            if !fresh_rsz.frame(1.0 / 60.0) {
+    if fresh_rsz.frame(0.0) || fresh_rsz.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !fresh_rsz.frame(1.0 / 60.0) && fresh_rsz.wake_deadline().is_none() {
                 break;
             }
         }
@@ -537,11 +525,12 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
     // Perturb later coalesced sibling `s-3`'s resting Scene frame without changing `local`:
     // `clean_apply_spans` must NOT skip `s-3` even though `s-1` (span root) is resting.
     let s3_id = core.tree.nodes[s3].id;
+    let s3_local = core.node_local(s3);
     let shifted = crate::runtime::MRect::new(
-        core.tree.nodes[s3].local.x + 12.0,
-        core.tree.nodes[s3].local.y,
-        core.tree.nodes[s3].local.w,
-        core.tree.nodes[s3].local.h,
+        s3_local.x + 12.0,
+        s3_local.y,
+        s3_local.w,
+        s3_local.h,
     );
     core.scene.set(s3_id, rune_motion::prop::FRAME, shifted);
 
@@ -552,6 +541,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         &core.motion,
         &empty_live,
         &nodes,
+        core.geom(),
         &coalesced,
         true,
         |_| 0.0,
@@ -568,7 +558,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
 
     // Also verify `VirtualList::replaced_view()` blocks EVERY coalesced sibling root (not only `s-1`).
     core.scene
-        .set(s3_id, rune_motion::prop::FRAME, core.tree.nodes[s3].local);
+        .set(s3_id, rune_motion::prop::FRAME, s3_local);
     let list_idx = core
         .tree
         .nodes
@@ -593,6 +583,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         &core.motion,
         &empty_live,
         &nodes_v,
+        core.geom(),
         &coalesced,
         true,
         |_| 0.0,

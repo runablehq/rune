@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, SubtreeCapture};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, SpatialNode, SubtreeCapture};
 use rune_text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =
@@ -286,6 +286,16 @@ impl<'a> Scene<'a> {
     }
 
     pub fn font_smoothing(self, _mode: FontSmoothing) -> Self {
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn spatial_nodes(self, _nodes: &'a [SpatialNode]) -> Self {
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_outlines(self, _outlines: &'a rune_text::outline::OutlineStore) -> Self {
         self
     }
 

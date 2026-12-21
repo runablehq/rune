@@ -16,13 +16,108 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[track_caller]
+    #[doc(hidden)] pub fn node(self, i: usize) -> &'a Node {
+        self.core.tree.node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn get_node(self, i: usize) -> Option<&'a Node> {
+        self.core.tree.get_node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn root_slot(self) -> Option<usize> {
+        self.core.tree.root_slot()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_present(self, i: usize) -> bool {
+        self.core.tree.is_present(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_slot_exiting(self, i: usize) -> bool {
+        self.core.tree.is_exiting(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_slots(self) -> std::ops::Range<usize> {
+        self.core.tree.exiting_slots()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn contains_descendant(self, ancestor: usize, candidate: usize) -> bool {
+        self.core.tree.contains_descendant(ancestor, candidate)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn next_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.next_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn prev_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.prev_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children(self, parent: usize) -> crate::runtime::types::ChildrenIter<'a> {
+        self.core.tree.children(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children_rev(
+        self,
+        parent: usize,
+    ) -> crate::runtime::types::ChildrenRevIter<'a> {
+        self.core.tree.children_rev(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_present(self) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_present()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_preorder(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder_skip(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderCursor<'a> {
+        self.core.tree.walk_preorder_skip(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo_is_synced(self) -> bool {
+        self.core.tree.topo_is_synced()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn node_tables(self) -> &'a crate::runtime::types::NodeTables {
         &self.core.tree.tables
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn node_inset(self, n: &Node) -> [f32; 4] {
-        self.core.tree.tables.node_inset(n)
+        self.core.node_inset(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn node_size(self, n: &Node) -> (f32, f32) {
+        self.core.node_size(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn geom(self) -> crate::runtime::types::NodeGeom<'a> {
+        self.core.geom()
     }
 
     #[inline(always)]
@@ -33,6 +128,21 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn drawn(self) -> &'a [[f32; 4]] {
         &self.core.paint.drawn
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn drawn_at(self, i: usize) -> [f32; 4] {
+        self.core.spatial_offset_xywh(i, self.core.paint.drawn[i])
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn drawn_get(self, i: usize) -> Option<[f32; 4]> {
+        self.core.paint.drawn.get(i).copied().map(|d| self.core.spatial_offset_xywh(i, d))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_spatial_nodes(self) -> bool {
+        self.core.paint.spatial.is_active()
     }
 
     #[inline(always)]
@@ -207,6 +317,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn presence_gen(self) -> u64 {
+        self.core.scene.presence_gen()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn has_exiting(self) -> bool {
         !self.core.scene.exiting().is_empty()
     }
@@ -324,6 +439,11 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn can_focus(self, i: usize) -> bool {
         self.core.can_focus(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn textbox_input(self, i: usize) -> Option<usize> {
+        self.core.textbox_input(i)
     }
 
     #[inline(always)]

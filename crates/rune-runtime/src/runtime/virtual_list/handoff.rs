@@ -27,6 +27,8 @@ impl types::TreeState {
         scene: &Scene,
         grows: &HashMap<NodeId, GrowTrack>,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
+        old_geom: types::NodeGeom<'_>,
         stack: usize,
         viewport: usize,
         row: &str,
@@ -34,29 +36,31 @@ impl types::TreeState {
     ) -> Option<Handoff> {
         let (r, panel) = nodes.iter().enumerate().find(|(_, n)| n.named(room))?;
         let view = &nodes[viewport];
-        let old = |id| self.nodes.iter().find(|n| n.id == id);
-        let (a, b) = (old(view.id)?.target, old(panel.id)?.target);
+        let old = |id| self.nodes.iter().position(|n| n.id == id);
+        let (a, b) = (old_geom.target(&self.nodes, old(view.id)?), old_geom.target(&self.nodes, old(panel.id)?));
+        let (vt, pt) = (geom.target(nodes, viewport), geom.target(nodes, r));
         let close = |x: f32, y: f32| (x - y).abs() < 1.0 / 64.0;
-        if panel.target[1] <= b[1] || !close(a[3], b[1]) || !close(view.target[3], panel.target[1])
-            || !close(panel.target[3], b[3]) || a[..3] != view.target[..3] { return None; }
+        if pt[1] <= b[1] || !close(a[3], b[1]) || !close(vt[3], pt[1])
+            || !close(pt[3], b[3]) || a[..3] != vt[..3] { return None; }
         let row = nodes.iter().find(|n| n.parent() == Some(stack) && n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
         let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| nodes[j].parent());
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
         let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent() >= Some(r)).count();
         let frames: Box<[_]> = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
-            || (n.parent() == panel.parent() && old(n.id).is_some_and(|o| o.target == n.target)))
+            || (n.parent() == panel.parent() && old(n.id).is_some_and(|oi| old_geom.target(&self.nodes, oi) == geom.target(nodes, *k))))
             .filter_map(|(_,n)| {
                 if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;
-                let (dy, dh) = (was.y - n.local.y, was.h - n.local.h);
-                (dy != 0.0 || dh != 0.0).then_some((n.id, n.local, dy, dh))
+                let nl = geom.local_of(nodes, n);
+                let (dy, dh) = (was.y - nl.y, was.h - nl.h);
+                (dy != 0.0 || dh != 0.0).then_some((n.id, nl, dy, dh))
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
         // progress too: independent whole-row and fold springs land at different tolerances.
         let rows: Box<[_]> = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
-                (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
+                let nh = geom.h(n); (from != nh).then_some((n.id, from, nh)) }).collect();
         Some(Handoff::Growing(Box::new(GrowingHandoff { row: row.id, viewport: view.id, frames, rows })))
     }
 }
@@ -78,7 +82,7 @@ impl Handoff {
         }
     }
 
-    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
+    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], geom: types::NodeGeom<'_>, index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
         let Self::Growing(g) = self else { return false };
         let GrowingHandoff { row, viewport, frames, rows } = g.as_ref();
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));
@@ -90,8 +94,9 @@ impl Handoff {
         for &(id, target, dy, dh) in frames.iter() {
             let Some(n) = index.get(&id).map(|&k| &nodes[k]) else { continue };
             // A later measurement (e.g. typing or a resize) owns its new geometry.
-            if n.local.y != target.y || n.local.h != target.h { continue; }
-            scene.set(id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..n.local });
+            let nl = geom.local_of(nodes, n);
+            if nl.y != target.y || nl.h != target.h { continue; }
+            scene.set(id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
         }
         if left == 0.0 { *self = Self::Idle; }
         true

@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::runtime::commit::inline::is_elided_inline_child;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 use crate::runtime::layout_read::SelectedRange;
 use crate::runtime::selectable::virtual_selection::{OrderStep, TreeOrder, VirtualEnd};
 use crate::runtime::selection::positioned::PositionedTransform;
@@ -26,11 +27,11 @@ fn node_read_only_in(nodes: &[Node], i: usize) -> bool {
             .any(|k| nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only()))
 }
 
-fn node_hidden_in(nodes: &[Node], i: usize) -> bool {
+fn node_hidden_in(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
     let mut cur = Some(i);
     let mut layer_opacity = 1.0_f32;
     while let Some(j) = cur {
-        if is_elided_inline_child(nodes, j) {
+        if is_elided_inline_child(nodes, geom, j) {
             return true;
         }
         let n = &nodes[j];
@@ -165,7 +166,7 @@ impl RuntimeCore {
         let rect = self.node_box_in(nodes, i);
         let s = self.env.scale;
         let flow = laid.view();
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path);
         }
@@ -306,7 +307,7 @@ impl RuntimeCore {
                 });
                 let mut content: Option<[f32; 4]> = None;
                 for (path, a, b) in ranges {
-                    if let Some(j) = nodes.iter().position(|n| n.path == *path) {
+                    if let Some(j) = find_node_at_path(&self.tree, nodes, path) {
                         let clip = self.node_visible_clip_in(nodes, j, None);
                         self.for_each_selectable_box_in(nodes, j, *a, *b, |r| {
                             content = union_rect(content, intersect(r, clip));
@@ -343,11 +344,11 @@ impl RuntimeCore {
         {
             let row_idx = v.index_of(&end.row_key)?;
             let full = end.full_path();
-            if let Some(i) = nodes.iter().position(|n| n.path == full) {
+            if let Some(i) = find_node_at_path(&self.tree, nodes, &full) {
                 let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
                 return Some((Some(i), ord));
             }
-            let list_node = nodes.iter().position(|n| n.path == end.list_path)?;
+            let list_node = find_node_at_path(&self.tree, nodes, &end.list_path)?;
             let order_in_row = v
                 .selection
                 .pins
@@ -363,13 +364,13 @@ impl RuntimeCore {
             );
             return Some((None, ord));
         }
-        if let Some(i) = nodes.iter().position(|n| n.path == path) {
+        if let Some(i) = find_node_at_path(&self.tree, nodes, path) {
             let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
             return Some((Some(i), ord));
         }
         for (list_path, v) in &self.commit.virtuals {
             if let Some(t) = v.selection.pins.texts().iter().find(|t| t.path == path) {
-                let list_node = nodes.iter().position(|n| n.path == *list_path)?;
+                let list_node = find_node_at_path(&self.tree, nodes, list_path)?;
                 let row_idx = v.index_of(&t.row_key).unwrap_or(t.row_index);
                 let ord = self.build_tree_order_in(
                     nodes,
@@ -391,7 +392,7 @@ impl RuntimeCore {
         affinity: crate::text::Affinity,
         live_tree: bool,
     ) -> HandleAnchor {
-        if if live_tree { self.is_text_hidden(i) } else { node_hidden_in(nodes, i) } {
+        if if live_tree { self.is_text_hidden(i) } else { node_hidden_in(nodes, self.geom(), i) } {
             return HandleAnchor::hidden();
         }
         let n = &nodes[i];
@@ -404,7 +405,7 @@ impl RuntimeCore {
         }
         let clip = self.node_visible_clip_in(nodes, i, None);
         if let Some(pt) = spec.positioned() {
-            let tf = PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, 1.0);
+            let tf = PositionedTransform::from_window_box(self.node_inset(n), pt, rect, 1.0);
             let Some(c) = pt.caret(byte.min(pt.len())) else {
                 return HandleAnchor::hidden();
             };
@@ -419,7 +420,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
@@ -451,7 +452,7 @@ impl RuntimeCore {
             if a >= b {
                 return;
             }
-            let tf = PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, 1.0);
+            let tf = PositionedTransform::from_window_box(self.node_inset(n), pt, rect, 1.0);
             pt.for_each_range_box(a, b, |r| {
                 let [x, y, w, h] = tf.rect_xywh(r);
                 f([x, y, x + w, y + h]);
@@ -467,7 +468,7 @@ impl RuntimeCore {
         }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
                 ox + bb.x0 / s,

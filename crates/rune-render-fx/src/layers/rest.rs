@@ -103,6 +103,7 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     fn drop_layer_pipelines_impl(&mut self, targets: bool) {
+        self.layers.core_composites.clear();
         if let Some(fx) = self.layers.fx.layers_mut() {
             fx.pipelines.clear();
             fx.blend_pipelines.clear();
@@ -170,6 +171,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     fn invalidate_layer_format(&mut self, old_layer_fmt: rune_gpu::TextureFormat) {
         self.disarm_pose();
+        self.layers.core_composites.clear();
         if let Some(h) = super::hooks::get() {
             (h.invalidate_layer_format_layers)(self);
         }
@@ -431,7 +433,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     fn release_pipeline_cache(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.release_disk_cache();
         }

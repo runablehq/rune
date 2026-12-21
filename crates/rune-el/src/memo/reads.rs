@@ -340,7 +340,7 @@ impl ReadsPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static READS_POOL: std::cell::RefCell<ReadsPool> = std::cell::RefCell::new(ReadsPool {
         bufs: Vec::new(),
         rcs: Vec::new(),
@@ -488,6 +488,11 @@ fn recycle_reads_rc(mut rc: Rc<Reads>) {
         });
     }
     b
+}
+
+/// Whether [`reads_heap_bytes`] for `r` includes any `Rc::strong_count`-divided payload.
+#[inline] pub(super) fn reads_has_shared_rc(r: &Reads) -> bool {
+    r.cx.iter().any(|read| matches!(read, Read::Caret(..) | Read::Layout(..) | Read::LayoutWith(..) | Read::AnchorPlacement(..) | Read::FieldSelection(..) | Read::Selection(..)))
 }
 
 impl Reads {

@@ -10,7 +10,7 @@ use super::*;
 #[path = "keep_scan/records.rs"]
 #[doc(hidden)] pub mod records;
 
-#[doc(hidden)] pub use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
+#[doc(hidden)] pub use invalidation::{PaintStateKeepScanExt, mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
 #[doc(hidden)] pub use records::{classify_unfit_node, unmark_after};
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
@@ -50,15 +50,20 @@ fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTa
     h.finish()
 }
 
+#[inline(always)]
+fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
+    shift::contain::mix_growth_bottom(c.growth_bottom)
+        ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr)
+        ^ inh::mix_eff_opacity(p.opacity, m.hit_opacity)
+}
+
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, m, c, is_default_cold, clips);
-    if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
-    let xor_mix = shift::contain::mix_growth_bottom(c.growth_bottom)
-        ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr);
-    let mut base = fold_layer_snap(inh_base ^ xor_mix, pixel_snap, c.snap_layer);
+    if !has_sticky && c.snap_layer == 0 { return inh_keys(p, m, c, is_default_cold, clips); }
+    let xor_mix = inh_xor_mix(p, m, c);
+    let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky {
         base = fold_sticky_band(base, nodes, sticky_frame, i);
     }
@@ -126,11 +131,8 @@ impl InhBaseKey {
         match *cache {
             Some((k, base)) if k == key => base,
             _ => {
-                let (_, base) = inh_keys(p, pmod, pcold, is_default, clips);
-                let xor_mix = if has_sticky || pcold.snap_layer != 0 {
-                    shift::contain::mix_growth_bottom(pcold.growth_bottom)
-                        ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
-                } else { 0 };
+                let base = inh::inh_base_key(p, pmod, pcold, is_default);
+                let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
                 let base = (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix;
                 *cache = Some((key, base));
@@ -138,11 +140,8 @@ impl InhBaseKey {
             }
         }
     } else {
-        let xor_mix = if has_sticky || pcold.snap_layer != 0 {
-            shift::contain::mix_growth_bottom(pcold.growth_bottom)
-                ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
-        } else { 0 };
-        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ xor_mix, pixel_snap, pcold.snap_layer);
+        let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
+        let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
         (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
@@ -156,6 +155,7 @@ impl InhBaseKey {
 /// touching empty maps, inactive modal scopes or cold `Node` fields.
 #[doc(hidden)] pub struct ScanCtx {
     has_dissolve: bool,
+    has_cache: bool,
     #[doc(hidden)] pub has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
@@ -167,17 +167,21 @@ impl InhBaseKey {
     has_unresolved_hold: bool,
     has_unresolved_fold_header: bool,
     has_exits: bool,
+    #[doc(hidden)] pub exiting_start: usize,
     #[doc(hidden)] pub any_per_node_dynamic: bool,
+    #[doc(hidden)] pub has_sparse_growth_dirty: bool,
     #[doc(hidden)] pub plain_own: Option<u64>,
 }
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
 /// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
-/// retreating shadows, sparse loops/reveals, held sticky headers, and fold headers — and builds
-/// [`ScanCtx`] for the remaining per-node checks.
+/// retreating shadows, sparse loops/reveals, held sticky headers, fold headers, active growth or
+/// rigid-glide roots, and sparse exiting roots — and builds [`ScanCtx`] for the remaining
+/// per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     const SPARSE_DYNAMIC_LIMIT: usize = 64;
     let n = rt.tree.nodes.len();
+    invalidation::mark_row_pose_ancestors(rt);
     let collapsed_caret = rt
         .edit
         .selectable
@@ -250,26 +254,93 @@ impl InhBaseKey {
     }
 
     let has_dissolve = rt.tree.has_dissolve;
+    let has_cache = rt.tree.has_cache;
     let has_modal = rt.active_modal().is_some();
     let has_versioned_shape = rt.tree.has_versioned_shapes();
-    let has_active_growth = rt.motion.has_active_growth;
-    let has_active_rigid = rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid());
-    let has_exits = !rt.scene.exiting().is_empty();
-    let has_row_mask = !rt.paint.row_mask.is_empty();
-    let plain_own = (!has_dissolve
-        && !rt.tree.has_cache
-        && rt.paint.row_dy.is_empty()
-        && rt.paint.row_h.is_empty()
-        && rt.paint.row_phase_pt.is_empty()
-        && !has_row_mask)
-        .then(|| {
-            let mut h = rune_motion::Fx::default();
-            bits(&mut h, &[0.0, -1.0, -1.0]);
-            h.write_u64(0);
-            h.write_u8(1 << 1);
-            h.finish()
-        });
+    let mut has_active_growth = rt.motion.has_active_growth;
+    if has_active_growth && rt.motion.stacks.len() <= SPARSE_DYNAMIC_LIMIT {
+        let tree = &rt.tree;
+        let flags = &mut rt.paint.keep.or_insert().scan_flags;
+        for (&id, stack) in &rt.motion.stacks {
+            if (stack.moving || stack.growing || stack.slides.shifts().next().is_some())
+                && let Some(&i) = tree.node_index.get(&id)
+                && i < n
+                && tree.node(i).growth.is_some()
+            {
+                flags[i] |= SCAN_DYNAMIC_EXCL;
+            }
+        }
+        has_active_growth = false;
+    }
+    let mut has_active_rigid = false;
+    if rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid()) {
+        let tree = &rt.tree;
+        let state::PaintState { pixel_snap, keep, .. } = &mut rt.paint;
+        if let Some(snap) = pixel_snap.get() {
+            let flags = &mut keep.or_insert().scan_flags;
+            let mut marked_rigid = 0usize;
+            snap.for_each_active_or_snapped_rigid(|id| {
+                if has_active_rigid {
+                    return;
+                }
+                if let Some(&i) = tree.node_index.get(&id)
+                    && i < n
+                    && tree.node(i).growth.is_some()
+                {
+                    if marked_rigid >= SPARSE_DYNAMIC_LIMIT {
+                        has_active_rigid = true;
+                    } else {
+                        flags[i] |= SCAN_DYNAMIC_EXCL;
+                        marked_rigid += 1;
+                    }
+                }
+            });
+        }
+    }
+    let mut has_exits = !rt.scene.exiting().is_empty();
+    let mut exiting_start = if has_exits { 0 } else { n };
+    if has_exits && rt.tree.topo_is_synced() {
+        rt.begin_exit_mask();
+        let tree = &rt.tree;
+        let exiting = rt.scene.exiting();
+        if exiting.len() <= (n / 4).max(SPARSE_DYNAMIC_LIMIT) {
+            let flags = &mut rt.paint.keep.or_insert().scan_flags;
+            has_exits = false;
+            exiting_start = n;
+            for &id in exiting {
+                let Some(&root) = tree.node_index.get(&id).filter(|&&i| i < n) else {
+                    has_exits = true;
+                    exiting_start = 0;
+                    break;
+                };
+                flags[root] |= SCAN_DYNAMIC_EXCL;
+                exiting_start = exiting_start.min(root);
+            }
+        }
+    }
+    let mut has_row_mask = !rt.paint.row_mask.is_empty();
+    let mut has_row_pose = !rt.paint.row_dy_exact.is_empty() || !rt.paint.row_phase_pt.is_empty();
+    let growth_empty = growth_rows_empty(&rt.paint);
+    let mut has_sparse_growth_dirty = false;
+    if !growth_empty && growth_rows_tracked_sparse(rt) {
+        if has_row_mask {
+            let state::PaintState { row_mask, growth_dirty_nodes, keep, .. } = &mut rt.paint;
+            let flags = &mut keep.or_insert().scan_flags;
+            for &idx_u32 in growth_dirty_nodes.iter() {
+                let i = idx_u32 as usize;
+                if i < n && row_mask[i] >= 0.0 {
+                    flags[i] |= SCAN_DYNAMIC_EXCL;
+                }
+            }
+            has_row_mask = false;
+        }
+        has_row_pose = false;
+        has_sparse_growth_dirty = true;
+    }
+    let plain_own = (!has_dissolve && (growth_empty || has_sparse_growth_dirty))
+        .then(|| default_plain_own_with(false));
     let any_per_node_dynamic = has_row_mask
+        || has_row_pose
         || has_reveals
         || has_loops
         || has_active_growth
@@ -279,6 +350,7 @@ impl InhBaseKey {
         || has_exits;
     ScanCtx {
         has_dissolve,
+        has_cache,
         has_modal,
         has_versioned_shape,
         passive_shape_mode: rt.paint.passive_shape_mode,
@@ -290,25 +362,51 @@ impl InhBaseKey {
         has_unresolved_hold,
         has_unresolved_fold_header,
         has_exits,
+        exiting_start,
         any_per_node_dynamic,
+        has_sparse_growth_dirty,
         plain_own,
     }
+}
+
+#[inline]
+#[doc(hidden)] pub fn growth_rows_empty(p: &state::PaintState) -> bool {
+    p.row_dy.is_empty()
+        && p.row_dy_exact.is_empty()
+        && p.row_h.is_empty()
+        && p.row_phase_pt.is_empty()
+        && p.row_mask.is_empty()
+}
+
+#[inline]
+fn growth_rows_tracked_sparse(rt: &RuntimeCore) -> bool {
+    let p = &rt.paint;
+    let n = rt.tree.nodes.len();
+    !p.growth_dirty_overflow
+        && !p.growth_dirty_nodes.is_empty()
+        && p.growth_dirty_nodes.len() <= state::SPARSE_GROWTH_DIRTY_LIMIT
+        && (p.row_dy.is_empty() || p.row_dy.len() == n)
+        && (p.row_h.is_empty() || p.row_h.len() == n)
+        && (p.row_mask.is_empty() || p.row_mask.len() == n)
+        && (p.row_dy_exact.is_empty() || p.row_dy_exact.len() == n)
+        && (p.row_phase_pt.is_empty() || p.row_phase_pt.len() == n)
+}
+
+#[inline]
+fn default_plain_own_with(exiting: bool) -> u64 {
+    let mut h = rune_motion::Fx::default();
+    bits(&mut h, &[0.0, -1.0, -1.0]);
+    h.write_u64(0);
+    h.write_u8((1 << 1) | ((exiting as u8) << 5));
+    h.finish()
 }
 
 /// Computes `ScanCtx::plain_own` on first-paint frames (`!k.on`) so the next `same_id_topo`
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
-    (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
-        && rt.paint.row_dy.is_empty()
-        && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
-        && rt.paint.row_mask.is_empty())
-        .then(|| {
-            let mut h = rune_motion::Fx::default();
-            bits(&mut h, &[0.0, -1.0, -1.0]);
-            h.write_u64(0);
-            h.write_u8(1 << 1);
-            h.finish()
-        })
+    let growth_ok = growth_rows_empty(&rt.paint) || growth_rows_tracked_sparse(rt);
+    (!rt.tree.has_dissolve && rt.active_modal().is_none() && rt.scene.exiting().is_empty() && growth_ok)
+        .then(|| default_plain_own_with(false))
 }
 
 /// Same-topology commit metadata proven in `finalize_apply` so `keep_begin` reuses `k.old`,
@@ -434,6 +532,8 @@ impl PaintKeep {
     }
 }
 
+const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
+
 /// Bulk-fills `own_at` and updates `scan_flags` across a proven unchanged-epoch clean span
 /// `[s..e)` without reading `Node` or `PaintRec` memory.
 #[doc(hidden)] pub fn finish_clean_span_fast(rt: &mut RuntimeCore, ctx: &ScanCtx, s: usize, e: usize, default_own: u64) {
@@ -443,16 +543,16 @@ impl PaintKeep {
         let k = rt.paint.keep.or_init();
         let flags = k.scan_flags[idx];
         let r = &k.prev[idx];
-        let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
+        let up = rt.tree.node(idx).parent().map_or(0, |p| (idx - p) as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
-        debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
+        debug_assert_eq!(r.epoch, rt.tree.node(idx).epoch, "clean span epoch mismatch at node {idx}");
         if (flags & SCAN_LIFTED_EXCL) == 0 {
             debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
             debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
         }
         debug_assert_eq!(
             dbg_fit,
-            (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS,
+            (flags & FIT_MASK) == SCAN_FITS,
             "clean span fit mismatch at node {idx}"
         );
     }
@@ -463,7 +563,7 @@ impl PaintKeep {
     for f in &mut k.scan_flags[s..e] {
         let flags = *f;
         let mut next = flags & !SCAN_LAYOUT_CAND;
-        if (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+        if (flags & FIT_MASK) == SCAN_FITS {
             next |= SCAN_KEEP;
             if (flags & SCAN_LAYOUT_CAND) == 0 {
                 next |= SCAN_LAYOUT_CAND;
@@ -509,20 +609,22 @@ impl PaintKeep {
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
 /// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
 #[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
+    invalidation::mark_row_pose_ancestors(rt);
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
-    let nodes = &rt.tree.nodes;
+    let tree = &rt.tree;
     let update_node = |k: &mut PaintKeep, i: usize| {
         let o = k.old[i];
-        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == nodes[i].epoch) {
+        let node = tree.node(i);
+        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == node.epoch) {
             Some(r) => r.fits(),
-            None => static_ok(&nodes[i]),
+            None => static_ok(node),
         };
         if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
-        if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
-        if nodes[i].virtual_list() { k.virtual_list_nodes.push(i as u32); }
+        if node.vis.screen_box() { k.prev_any_screen_box = true; }
+        if node.virtual_list() { k.virtual_list_nodes.push(i as u32); }
     };
     k.virtual_list_nodes.clear();
     if reuse_clean_fits {
@@ -533,9 +635,9 @@ impl PaintKeep {
             for i in cur..cs { update_node(k, i); }
             #[cfg(debug_assertions)]
             for i in cs..ce {
-                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
-                debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
-                debug_assert!(!nodes[i].virtual_list(), "clean span contained virtual_list at node {i}");
+                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(tree.node(i)), "preserved SCAN_FITS mismatch at node {i}");
+                debug_assert!(!tree.node(i).vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+                debug_assert!(!tree.node(i).virtual_list(), "clean span contained virtual_list at node {i}");
             }
             cur = ce;
         }
@@ -543,6 +645,16 @@ impl PaintKeep {
     } else {
         k.prev_any_screen_box = false;
         for i in 0..n { update_node(k, i); }
+    }
+    k.subtree_unfit.clear();
+    let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(tree);
+    while let Some(i) = rev.next(tree) {
+        if ((k.scan_flags[i] & SCAN_FITS) == 0 || k.subtree_unfit.get(i).copied().unwrap_or(false))
+            && let Some(p) = tree.node(i).parent()
+        {
+            if k.subtree_unfit.len() != n { k.subtree_unfit.clear_and_resize(n); }
+            k.subtree_unfit.set(p, true);
+        }
     }
     k.fits_stamp = Some(stamp);
 }
@@ -552,7 +664,7 @@ impl PaintKeep {
 /// `last_anchor_targets` mutated during paint), plus `dot_cycle`, `native_view`, and `ime_cursor`.
 #[inline]
 fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     n.vis_flags.hit()
         || n.vis_flags.raise()
         || n.handlers.get().is_some()
@@ -596,20 +708,25 @@ fn own_key_with(
     bits(&mut h, &[rt.paint.row_dy_at(i), rt.paint.row_h_at(i), rt.paint.row_mask_at(i)]);
     let row_phase_pt = rt.paint.row_phase_pt_at(i);
     h.write_u64(if row_phase_pt == 0.0 { 0 } else { row_phase_pt.to_bits() });
-    if rt.tree.nodes[i].virtual_list() {
+    let row_dy_exact = rt.paint.row_dy_exact_at(i);
+    if row_dy_exact != 0.0 {
+        h.write_u64(row_dy_exact.to_bits());
+    }
+    if rt.tree.node(i).virtual_list() {
         h.write_u64(rt.virtual_growth_origin(i).to_bits());
     }
     let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
     let additive_parent = has_dissolve
-        && rt.tree.nodes[i]
+        && rt.tree.node(i)
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
-    let screen_box = rt.tree.nodes[i].vis.screen_box();
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
+    let screen_box = rt.tree.node(i).vis.screen_box();
+    let exiting_sub = !rt.scene.exiting().is_empty() && rt.subtree_exiting(i);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5));
     if has_versioned_shape
-        && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+        && let Some(sb) = rt.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
     {
         h.write_u64(rev_override.unwrap_or_else(|| sb.effective_rev(passive_shape_mode)));
@@ -619,17 +736,23 @@ fn own_key_with(
 
 #[inline]
 #[doc(hidden)] pub fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
-    const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
     let is_versioned =
         ctx.has_versioned_shape && rt.tree.versioned_shape_nodes.binary_search(&i).is_ok();
+    let in_cached =
+        ctx.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
+    let is_growth_dirty = ctx.has_sparse_growth_dirty
+        && u32::try_from(i).is_ok_and(|idx| rt.paint.growth_dirty_nodes.binary_search(&idx).is_ok());
+    let in_exiting = i >= ctx.exiting_start && rt.subtree_exiting(i);
     let own = match ctx.plain_own {
         Some(default_own)
             if !is_versioned
+                && !in_cached
+                && !is_growth_dirty
                 && !(ctx.has_modal && node_may_read_modal(rt, i))
-                && !rt.tree.nodes[i].virtual_list()
-                && !rt.tree.nodes[i].vis.screen_box() =>
+                && !rt.tree.node(i).virtual_list()
+                && !rt.tree.node(i).vis.screen_box() =>
         {
-            default_own
+            if in_exiting { default_plain_own_with(true) } else { default_own }
         }
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
@@ -645,7 +768,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops {
-        let id = rt.tree.nodes[i].id;
+        let id = rt.tree.node(i).id;
         if (ctx.has_reveals && rt.motion.reveal_fading(id))
             || (ctx.has_loops && rt.motion.has_loop(id))
         {
@@ -653,22 +776,22 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         }
     }
     if (ctx.has_active_growth || ctx.has_active_rigid)
-        && rt.tree.nodes[i].growth.is_some()
-        && rt.growth_rigid_active(rt.tree.nodes[i].id)
+        && rt.tree.node(i).growth.is_some()
+        && rt.growth_rigid_active(rt.tree.node(i).id)
     {
         return false;
     }
-    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.node(i).path).is_some())
         || (ctx.has_unresolved_fold_header
             && rt
                 .motion
                 .fold_headers
                 .values()
-                .any(|p| p == &rt.tree.nodes[i].path))
+                .any(|p| p == &rt.tree.node(i).path))
     {
         return false;
     }
-    if ctx.has_exits && rt.subtree_exiting(i) {
+    if ctx.has_exits && rt.is_exiting(rt.tree.node(i).id) {
         return false;
     }
     true
@@ -680,7 +803,14 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     let k = rt.paint.keep.or_init();
     let flags = k.scan_flags[i];
     if !k.on {
-        return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dynamic_ok(rt, i, flags));
+        let dyn_ok = dynamic_ok(rt, i, flags);
+        #[cfg(any(test, feature = "test-helpers"))]
+        debug_assert!(
+            (!invalidation::has_descendant_row_pose(rt, i) || (flags & SCAN_DYNAMIC_EXCL) != 0)
+                && ((flags & SCAN_DYNAMIC_EXCL) == 0 || !dyn_ok),
+            "paint keep: node {i} SCAN_DYNAMIC_EXCL diverged from dynamic_ok on recording-only frame",
+        );
+        return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dyn_ok);
     }
     let found = (k.own_at[i], (flags & SCAN_KEEP) != 0);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -735,7 +865,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 }
 
 /// What the runtime holds for a node besides it: selection and marks (`SCAN_RANGED`),
-/// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
+/// reveals, loops, scales settling, sticky holds, exiting roots and folds.
 #[doc(hidden)] pub fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
     if (flags & SCAN_RANGED) != 0
         || (rt.paint.keep.or_init().has_lifted && (flags & SCAN_LIFTED_EXCL) != 0)
@@ -744,305 +874,22 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     {
         return false;
     }
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     (!rt.motion.reveal_fading(id))
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && rt.paint.static_scales.get().is_none_or(|scales| !scales.contains_key(&id))
         && !rt.motion.has_retreating_shadows(id)
-        && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
-        && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.tree.node(i).growth.is_none() || !rt.growth_rigid_active(id))
+        && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.node(i).path).is_none())
         && (rt.motion.fold_headers.is_empty()
-            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
-        && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
-}
-
-/// Releases excess scratch and cache capacity on `PaintState` when a window or overlay rests.
-impl PaintStateKeepScanExt for state::PaintState {
-    #[inline]
-    fn idle_paint_state_ready(&self) -> bool {
-        self.keep.get().is_none_or(|keep| keep.moved.is_empty())
-            && self.idle_paint_state_ready_ignoring_moved()
-    }
-
-    #[inline]
-    fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        (self.keep.get().is_none_or(|keep| !keep.off_once)
-            || self.fast.get().is_some_and(|fast| fast.headless_step && fast.headless_geom_only))
-            && self.paint_rank.is_none()
-            && self.layer_motion_blurs.is_empty()
-            && self
-                .element_shaders
-                .iter()
-                .all(|d| d.textures.iter().all(|t| t.page.is_none()))
-            && self.scale_frame.is_none()
-            && self.pixel_snap.get().is_none_or(|snap| !snap.easing())
-    }
-
-    #[inline]
-    fn material_flags_bits(&self) -> u8 {
-        #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
-        let acrylic = (self.windows_acrylic_materials as u8) << 2;
-        #[cfg(not(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material"))))]
-        let acrylic = 0;
-        (self.native_materials as u8)
-            | ((self.wayland_blur_materials as u8) << 1)
-            | acrylic
-            | ((self.native_dot_cycles as u8) << 3)
-            | ((self.suppress_under_punch as u8) << 4)
-    }
-
-    /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
-    #[inline]
-    fn keep_off_once(&self) -> bool {
-        self.keep.get().is_some_and(|keep| keep.off_once)
-    }
-
-    /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
-    /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
-    #[inline]
-    fn advance_keep_frame(&mut self) {
-        self.keep.or_insert().frame += 1;
-    }
-
-    #[inline]
-    fn record_idle_skip_hits(&mut self, node_count: usize) {
-        let keep = self.keep.or_insert();
-        keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
-        keep.frame_misses = 0;
-    }
-
-    #[inline] fn clear_web_images(&mut self) { self.web_images.clear(); }
-    #[inline] fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) { self.web_images.push(draw); }
-    #[inline] fn web_images(&self) -> &[crate::web_image::WebImageDraw] { &self.web_images }
-    #[inline] fn clear_native_views(&mut self) { self.native_views.clear(); }
-    #[inline] fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
-    #[inline] fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
-    #[inline] fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
-
-    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
-        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
-            return false;
-        }
-        if self.unresolved_anchor_warnings.len() >= state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
-            return false;
-        }
-        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
-        self.element_shaders.push(draw);
-    }
-}
-
-#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-#[doc(hidden)] pub trait PaintStateKeepScanExt {
-    fn idle_paint_state_ready(&self) -> bool;
-    fn idle_paint_state_ready_ignoring_moved(&self) -> bool;
-    fn material_flags_bits(&self) -> u8;
-    fn keep_off_once(&self) -> bool;
-    fn advance_keep_frame(&mut self);
-    fn record_idle_skip_hits(&mut self, node_count: usize);
-    fn clear_web_images(&mut self);
-    fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw);
-    fn web_images(&self) -> &[crate::web_image::WebImageDraw];
-    fn clear_native_views(&mut self);
-    fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw);
-    fn native_views(&self) -> &[crate::native_view::NativeViewDraw];
-    fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw];
-    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool;
-    #[cfg(any(test, feature = "test-helpers"))]
-    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw);
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.node(i).path))
+        && (rt.scene.exiting().is_empty() || !rt.is_exiting(id))
+        && invalidation::row_pose_ancestor_ok(rt, i, flags)
 }
 
 #[path = "build/upload_prefix.rs"]
 #[doc(hidden)] pub mod upload_prefix;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
-
-    #[test]
-    fn note_same_id_topo_splits_clean_spans_around_live_nodes() {
-        let mut keep = PaintKeep::default();
-        keep.cur_nodes_gen = Some(1);
-        keep.same_topo.text_fill_gen_at_paint = 7;
-
-        let reused = [
-            ReusedSpan { new_start: 0, old_start: 0, len: 10, same_path: true, moved: true },
-            ReusedSpan { new_start: 10, old_start: 10, len: 5, same_path: true, moved: true },
-            ReusedSpan { new_start: 16, old_start: 16, len: 4, same_path: true, moved: true },
-            ReusedSpan { new_start: 21, old_start: 21, len: 1, same_path: true, moved: true },
-        ];
-        let skip = [
-            CleanApplySpan { new_start: 0, old_start: 0, len: 10 },
-            CleanApplySpan { new_start: 10, old_start: 10, len: 5 },
-            CleanApplySpan { new_start: 16, old_start: 16, len: 4 },
-            CleanApplySpan { new_start: 21, old_start: 21, len: 1 },
-        ];
-        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[], &[0, 3, 4, 9, 21], 7);
-        assert_eq!(keep.same_topo.clean_spans, vec![(1, 3), (5, 9), (10, 15), (16, 20)]);
-
-        // Adjacent spans coalesce when no live node sits on the boundary.
-        keep.note_same_id_topo(1, 2, 24, true, &skip[..2], &reused, &[], &[5], 7);
-        assert_eq!(keep.same_topo.clean_spans, vec![(0, 5), (6, 15)]);
-
-        // A virtual list inside a span still excludes only that span.
-        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[2], &[18], 7);
-        assert_eq!(keep.same_topo.clean_spans, vec![(10, 15), (16, 18), (19, 20), (21, 22)]);
-    }
-
-    fn span(start: usize, len: usize) -> ReusedSpan {
-        ReusedSpan { new_start: start, old_start: start, len, same_path: true, moved: true }
-    }
-
-    fn clean(new_start: usize, old_start: usize, len: usize) -> CleanApplySpan {
-        CleanApplySpan { new_start, old_start, len }
-    }
-
-    fn fresh_keep() -> PaintKeep {
-        let mut keep = PaintKeep::default();
-        keep.cur_nodes_gen = Some(1);
-        keep.same_topo.text_fill_gen_at_paint = 7;
-        keep
-    }
-
-    #[test]
-    fn note_same_id_topo_accepts_contiguous_in_place_reuse_spans_and_declines_invalid() {
-        let mut keep = fresh_keep();
-
-        // Split-sibling retained-splice layout: 6 in-place reuse spans around one dirty node (11).
-        let six = [span(0, 1), span(1, 1), span(2, 8), span(10, 1), span(12, 8), span(20, 2)];
-        let both = [clean(0, 0, 11), clean(12, 12, 10)];
-        keep.note_same_id_topo(1, 2, 22, true, &both, &six, &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(0, 11), (12, 22)]);
-
-        // Multiple intervals sharing a single reuse span and crossing into a shared second span.
-        let shared = [span(0, 5), span(5, 15)];
-        keep.note_same_id_topo(1, 2, 20, true, &[clean(2, 2, 6), clean(10, 10, 5)], &shared, &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(2, 8), (10, 15)]);
-        keep.note_same_id_topo(1, 2, 20, true, &[clean(2, 2, 3), clean(10, 10, 5)], &[span(0, 20)], &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(2, 5), (10, 15)]);
-
-        // Zero-length reuse spans between valid adjacent spans are ignored.
-        let with_zero = [
-            span(0, 5),
-            ReusedSpan { new_start: 5, old_start: 99, len: 0, same_path: false, moved: false },
-            span(5, 5),
-        ];
-        keep.note_same_id_topo(1, 2, 12, true, &[clean(0, 0, 10)], &with_zero, &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(0, 10)]);
-
-        // Invalidating only the second reuse span declines the first interval while preserving a
-        // later independent interval.
-        let two_skip = [clean(0, 0, 10), clean(12, 12, 4)];
-        let bad_cases: [(&str, &[ReusedSpan]); 7] = [
-            ("changed-path", &[span(0, 5), ReusedSpan { same_path: false, ..span(5, 5) }, span(12, 4)]),
-            ("not-moved", &[span(0, 5), ReusedSpan { moved: false, ..span(5, 5) }, span(12, 4)]),
-            ("shifted-plus", &[span(0, 5), ReusedSpan { old_start: 6, ..span(5, 5) }, span(12, 4)]),
-            ("shifted-minus", &[span(0, 5), ReusedSpan { old_start: 4, ..span(5, 5) }, span(12, 4)]),
-            ("hole", &[span(0, 5), span(6, 4), span(12, 4)]),
-            ("missing-tail", &[span(0, 5), span(12, 4)]),
-            ("missing-head", &[span(1, 4), span(5, 5), span(12, 4)]),
-        ];
-        for (label, reused) in bad_cases {
-            keep.note_same_id_topo(1, 2, 16, true, &two_skip, reused, &[], &[], 7);
-            assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)], "{label}");
-        }
-
-        // Immediately adjacent independent interval after a rejected interval still survives.
-        let adj_after_bad = [span(0, 5), ReusedSpan { moved: false, ..span(5, 5) }, span(10, 6)];
-        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 10), clean(10, 10, 6)], &adj_after_bad, &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(10, 16)]);
-
-        // Overlapping, unsorted, or overflowing reuse spans fail closed for the whole frame,
-        // including when the first span already covers the requested clean interval.
-        let zero_at_10 = ReusedSpan { new_start: 10, old_start: 99, len: 0, same_path: false, moved: false };
-        let disordered_cases: [(&str, &[CleanApplySpan], &[ReusedSpan]); 8] = [
-            ("overlap-mid", &two_skip, &[span(0, 5), span(4, 6), span(12, 4)]),
-            ("trailing-overlap", &[clean(0, 0, 10)], &[span(0, 10), span(5, 10)]),
-            ("trailing-overlap-prefix", &[clean(0, 0, 5)], &[span(0, 10), span(5, 10)]),
-            ("trailing-overlap-after-zero", &[clean(0, 0, 10)], &[span(0, 10), zero_at_10, span(5, 10)]),
-            ("trailing-unsorted-nonadjacent", &[clean(0, 0, 10)], &[span(0, 10), span(12, 4), span(5, 5)]),
-            ("unsorted-full", &[clean(0, 0, 10)], &[span(5, 5), span(0, 5)]),
-            ("unsorted-trailing", &[clean(5, 5, 5)], &[span(5, 5), span(0, 5)]),
-            ("trailing-overflow", &[clean(0, 0, 10)], &[span(0, 10), span(usize::MAX, 1)]),
-        ];
-        for (label, skip, reused) in disordered_cases {
-            keep.note_same_id_topo(1, 2, 20, true, skip, reused, &[], &[], 7);
-            assert!(keep.same_topo_clean_spans().is_empty(), "{label}");
-        }
-
-        // Shifted clean intervals are declined even when reuse spans share the same nonzero delta,
-        // and mismatched-delta adjacent clean intervals do not merge.
-        let shifted = [
-            ReusedSpan { new_start: 0, old_start: 1, len: 5, same_path: true, moved: true },
-            ReusedSpan { new_start: 5, old_start: 6, len: 5, same_path: true, moved: true },
-        ];
-        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 1, 10)], &shifted, &[], &[], 7);
-        assert!(keep.same_topo_clean_spans().is_empty());
-        let mixed_delta = [span(0, 5), ReusedSpan { old_start: 6, ..span(5, 5) }];
-        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 5), clean(5, 6, 5)], &mixed_delta, &[], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(0, 5)]);
-
-        // Virtual list on the boundary or inside the second span rejects only that interval; live
-        // node on the span boundary splits cleanly without merging across it.
-        let ok = [span(0, 5), span(5, 5), span(12, 4)];
-        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[5], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)]);
-        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[7], &[], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(12, 16)]);
-        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[], &[5], 7);
-        assert_eq!(keep.same_topo_clean_spans(), &[(0, 5), (6, 10), (12, 16)]);
-
-        // Epoch, text_fill_gen, length, and overflow guards remain intact.
-        keep.note_same_id_topo(1, 2, 16, false, &two_skip, &ok, &[], &[], 7);
-        assert!(keep.same_topo_clean_spans().is_empty());
-        keep.note_same_id_topo(1, 2, 16, true, &two_skip, &ok, &[], &[], 8);
-        assert!(keep.same_topo_clean_spans().is_empty());
-        keep.note_same_id_topo(1, 2, 9, true, &[clean(0, 0, 10)], &ok, &[], &[], 7);
-        assert!(keep.same_topo_clean_spans().is_empty());
-        let overflow_reused = [span(usize::MAX, 1)];
-        keep.note_same_id_topo(1, 2, 16, true, &[clean(usize::MAX, usize::MAX, 1), clean(0, 0, 5)], &overflow_reused, &[], &[], 7);
-        assert!(keep.same_topo_clean_spans().is_empty());
-    }
-
-    #[test]
-    fn covered_by_in_place_reused_rejects_empty_inverted_and_trailing_overlap() {
-        let valid = [span(0, 10), span(10, 10)];
-        for (start, end) in [(0, 0), (5, 5), (20, 20), (10, 5), (1, 0), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
-            let mut ri = 1usize;
-            assert!(!records::covered_by_in_place_reused(&valid, &mut ri, start, end), "({start}, {end})");
-            assert_eq!(ri, 1, "({start}, {end}) must not advance cursor");
-        }
-
-        let trailing_bad: [(&str, &[ReusedSpan], usize, usize); 6] = [
-            ("overlap-exact", &[span(0, 10), span(5, 10)], 0, 10),
-            ("overlap-prefix", &[span(0, 10), span(5, 10)], 0, 5),
-            ("overlap-duplicate", &[span(0, 10), span(0, 10)], 0, 10),
-            ("unsorted-trailing", &[span(5, 5), span(0, 5)], 5, 10),
-            ("multi-span-trailing-overlap", &[span(0, 5), span(5, 5), span(8, 4)], 0, 10),
-            ("overflow-trailing", &[span(0, 10), span(usize::MAX, 1)], 0, 10),
-        ];
-        for (label, reused, start, end) in trailing_bad {
-            let mut ri = 0usize;
-            assert!(!records::covered_by_in_place_reused(reused, &mut ri, start, end), "{label}");
-        }
-
-        let mut ri = 0usize;
-        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 0, 10));
-        assert_eq!(ri, 0);
-        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 10, 20));
-        assert_eq!(ri, 1);
-
-        // Full-slice ordering helper accepts sorted disjoint spans (ignoring zero-length ones) and
-        // rejects overlapping, unsorted, or overflowing spans.
-        assert!(records::reused_spans_ordered_disjoint(&[]));
-        assert!(records::reused_spans_ordered_disjoint(&[span(0, 5), span(5, 0), span(5, 5), span(12, 3)]));
-        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(5, 10)]));
-        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(10, 0), span(5, 10)]));
-        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(12, 4), span(5, 5)]));
-        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(usize::MAX, 1)]));
-    }
-}
+#[path = "keep_scan/tests.rs"]
+mod tests;

@@ -184,27 +184,20 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
 fn place_interior_node(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     i: usize,
 ) {
     let mut l = taffy.box_layout(nodes[i].taffy);
-    if let Some(p) = nodes[i]
+    let rtl_parent = nodes[i]
         .parent()
-        .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-    {
-        l.x = nodes[p].local.w - l.x - l.w;
+        .is_some_and(|p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing);
+    if rtl_parent && let Some(p) = nodes[i].parent() {
+        l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
     }
-    if nodes[i].flow() == Flow::Rtl {
-        l.inset.swap(0, 2);
-    }
-    nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-    let (px, py) = nodes[i]
-        .parent()
-        .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-    let x = px + l.x;
-    let y = py + l.y;
-    nodes[i].target = [x, y, x + l.w, y + l.h];
-    tables.set_node_inset(&mut nodes[i], l.inset);
+    types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
+    let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| origins[p]);
+    origins[i] = [px + l.x, py + l.y];
 }
 
 /// Places `(start + 1)..end`, copying clean reused interior spans verbatim without per-node
@@ -215,20 +208,25 @@ fn place_interior_subtree(
     taffy: &LayoutEngine,
     old_nodes: &[Node],
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    prev_overrides: &HashMap<NodeId, MRect>,
+    old_geom: types::NodeGeom<'_>,
+    next_overrides: &mut HashMap<NodeId, MRect>,
+    old_origins: &[[f32; 2]],
+    next_origins: &mut [[f32; 2]],
     reused: &[memo_reuse::ReusedSpan],
     start: usize,
     end: usize,
     text_check: Option<(u64, u32)>,
-) -> (usize, Vec<(usize, usize, bool)>) {
+    clean_text_spans: &mut Vec<(usize, usize, bool)>,
+) -> usize {
     let can_fast_span = boxes_clean_since_apply(taffy);
-    let mut clean_text_spans: Vec<(usize, usize, bool)> = Vec::new();
+    clean_text_spans.clear();
     let mut cur_clean: Option<(usize, usize, bool)> = None;
     let mut span_idx = 0usize;
     let mut placed_count = 0usize;
     let mut i = start + 1;
     while i < end {
-        place_interior_node(taffy, nodes, tables, i);
+        place_interior_node(taffy, nodes, next_overrides, next_origins, i);
         placed_count += 1;
         while span_idx < reused.len()
             && reused[span_idx].new_start + reused[span_idx].len <= i
@@ -243,27 +241,29 @@ fn place_interior_subtree(
             && span.old_start + span.len <= old_nodes.len()
             && span.new_start + span.len <= end
             && nodes[i].flow() != Flow::Rtl
-            && nodes[i].local.w > 0.0
-            && nodes[i].local.h > 0.0
+            && { let (w, h) = types::NodeGeom::with_overrides(taffy, next_overrides).size(&nodes[i]); w > 0.0 && h > 0.0 }
             && !nodes[i]
                 .text_spec()
                 .is_some_and(text_layout::needs_inline_placement)
         {
             let old_root = &old_nodes[span.old_start];
+            let new_g = types::NodeGeom::with_overrides(taffy, next_overrides).with_origins(next_origins);
+            let (nw, nh) = new_g.size(&nodes[i]);
+            let (ow, oh) = old_geom.size(old_root);
             let root_sized_same = nodes[i].id != NodeId(0)
                 && nodes[i].id == old_root.id
                 && nodes[i].taffy == old_root.taffy
-                && nodes[i].local.w.to_bits() == old_root.local.w.to_bits()
-                && nodes[i].local.h.to_bits() == old_root.local.h.to_bits()
-                && nodes[i].same_inset_bits(old_root);
+                && nw.to_bits() == ow.to_bits()
+                && nh.to_bits() == oh.to_bits()
+                && types::inset_bits_eq(new_g.inset(&nodes[i]), old_geom.inset(old_root));
             if root_sized_same {
                 let same_target =
-                    nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
+                    new_g.target(nodes, i).map(f32::to_bits) == old_geom.target(old_nodes, span.old_start).map(f32::to_bits);
                 let root_parent_inline = nodes[i].parent().is_some_and(|p| {
                     nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement)
                 });
                 let root_text_clean = text_check.filter(|_| !root_parent_inline).and_then(|(te, sb)| {
-                    super::text_spans::remount_node_text_clean_in_span(&nodes[i], old_root, te, sb)
+                    super::text_spans::remount_node_text_clean_in_span(&nodes[i], old_root, types::NodeGeom::with_overrides(taffy, next_overrides), te, sb)
                 });
                 let mut interior_text_clean = text_check.is_some();
                 let mut interior_has_text = false;
@@ -290,19 +290,17 @@ fn place_interior_subtree(
                         break;
                     }
                     let p = parent.unwrap();
-                    nodes[ni].local = old.local;
+                    types::copy_geom_from(next_overrides, prev_overrides, &mut nodes[ni], old);
                     if same_target {
-                        nodes[ni].target = old.target;
+                        next_origins[ni] = old_origins[oi];
                     } else {
-                        let x = nodes[p].target[0] + old.local.x;
-                        let y = nodes[p].target[1] + old.local.y;
-                        nodes[ni].target = [x, y, x + old.local.w, y + old.local.h];
+                        let ol = old_geom.local(old_nodes, oi);
+                        next_origins[ni] = [next_origins[p][0] + ol.x, next_origins[p][1] + ol.y];
                     }
-                    nodes[ni].copy_inset_from(old);
                     if interior_text_clean
                         && let Some((te, sb)) = text_check
                     {
-                        match super::text_spans::remount_node_text_clean_in_span(&nodes[ni], old, te, sb) {
+                        match super::text_spans::remount_node_text_clean_in_span(&nodes[ni], old, types::NodeGeom::with_overrides(taffy, next_overrides), te, sb) {
                             Some(has_text) => interior_has_text |= has_text,
                             None => interior_text_clean = false,
                         }
@@ -312,21 +310,21 @@ fn place_interior_subtree(
                         let expected = taffy.box_layout(nodes[ni].taffy);
                         debug_assert!(
                             rect_bits_eq(
-                                nodes[ni].local,
+                                types::NodeGeom::with_overrides(taffy, next_overrides).local(nodes, ni),
                                 MRect::new(expected.x, expected.y, expected.w, expected.h)
                             ),
                             "remount interior reused span local mismatch at node {ni}"
                         );
-                        let ex = nodes[p].target[0] + expected.x;
-                        let ey = nodes[p].target[1] + expected.y;
+                        let ex = next_origins[p][0] + expected.x;
+                        let ey = next_origins[p][1] + expected.y;
                         let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
                         debug_assert_eq!(
-                            nodes[ni].target.map(f32::to_bits),
+                            types::NodeGeom::with_overrides(taffy, next_overrides).with_origins(next_origins).target(nodes, ni).map(f32::to_bits),
                             expected_target.map(f32::to_bits),
                             "remount interior reused span target mismatch at node {ni}"
                         );
                         debug_assert_eq!(
-                            tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                            types::NodeGeom::with_overrides(taffy, next_overrides).inset(&nodes[ni]).map(f32::to_bits),
                             expected.inset.map(f32::to_bits),
                             "remount interior reused span inset mismatch at node {ni}"
                         );
@@ -369,15 +367,16 @@ fn place_interior_subtree(
                 return None;
             }
             let old = old_nodes.get(span.old_start + (i - span.new_start))?;
-            if n.local.w.to_bits() != old.local.w.to_bits()
-                || n.local.h.to_bits() != old.local.h.to_bits()
-                || !n.same_inset_bits(old)
+            let new_g = types::NodeGeom::with_overrides(taffy, next_overrides);
+            if new_g.w(n).to_bits() != old_geom.w(old).to_bits()
+                || new_g.h(n).to_bits() != old_geom.h(old).to_bits()
+                || !types::inset_bits_eq(new_g.inset(n), old_geom.inset(old))
                 || n.text_spec().is_some_and(text_layout::needs_inline_placement)
                 || n.parent().is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement))
             {
                 return None;
             }
-            super::text_spans::remount_node_text_clean_in_span(n, old, te, sb)
+            super::text_spans::remount_node_text_clean_in_span(n, old, new_g, te, sb)
         });
         match (cur_clean, node_clean) {
             (Some((rs, re, rh)), Some(ht)) if re == i => cur_clean = Some((rs, i + 1, rh || ht)),
@@ -397,7 +396,7 @@ fn place_interior_subtree(
     if let Some(run) = cur_clean {
         clean_text_spans.push(run);
     }
-    (placed_count, clean_text_spans)
+    placed_count
 }
 
 impl Measurement<'_> {
@@ -579,34 +578,45 @@ impl Measurement<'_> {
             return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
         }
 
+        self.next_overrides.clear();
+        self.next_origins.clear();
+        self.next_origins.resize(nodes.len(), [0.0; 2]);
         for span in reused {
             let span_end = span.new_start + span.len;
             if span_end <= new_scroll_idx + 1 || span.new_start >= new_scroll_end {
+                self.next_origins[span.new_start..span_end]
+                    .copy_from_slice(&self.prev_origins[span.old_start..span.old_start + span.len]);
                 for k in 0..span.len {
                     let old = &self.nodes[span.old_start + k];
                     let n = &mut nodes[span.new_start + k];
-                    n.local = old.local;
-                    n.target = old.target;
-                    n.copy_inset_from(old);
+                    types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, n, old);
                 }
             }
         }
         let text_check = (text.text_epoch() == start_text_epoch
             && self.reflow_widths.is_none_or(|m| m.is_empty()))
             .then_some((start_text_epoch, scale.to_bits()));
-        let (placed_count, clean_text_spans) = place_interior_subtree(
+        let old_geom = types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
+        let mut clean_text_spans = text_layout::scratch::take_sorted_spans();
+        let placed_count = place_interior_subtree(
             taffy,
             self.nodes,
             nodes,
-            self.tables,
+            self.prev_overrides,
+            old_geom,
+            &mut self.next_overrides,
+            self.prev_origins,
+            &mut self.next_origins,
             reused,
             new_scroll_idx,
             new_scroll_end,
             text_check,
+            &mut clean_text_spans,
         );
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
             nodes,
+            self.curr_geom(taffy),
             &projected_new_lists,
             &self.layout_reads,
             &self.layout_seen,
@@ -676,7 +686,7 @@ impl Measurement<'_> {
         super::overlay::validate_exterior_overlay_targets_geometry(
             taffy,
             nodes,
-            self.tables,
+            self.curr_geom(taffy),
             &emit_boundary.exterior_overlay_targets,
         )
         .map_err(|blocker| (blocker, Some(new_scroll_idx)))?;

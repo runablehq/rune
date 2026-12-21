@@ -3,6 +3,8 @@
 //! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
 //! 160 bytes without extra heap indirection.
 
+use rune_motion::{Anim, Transition};
+
 use super::RowLayout;
 use crate::OptionAsAlt;
 use crate::el::{Flow, Pin};
@@ -100,8 +102,13 @@ impl NodeFlags {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub const fn epoch_bits(self) -> u32 {
+        self.0 & !Self::EPOCH_IGNORE
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
-        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+        self.epoch_bits() == other.epoch_bits()
     }
 
     #[inline(always)]
@@ -170,14 +177,31 @@ impl NodeFlags {
     }
 }
 
-/// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` at flatten time so
-/// retired or post-compaction nodes never dereference unmounted Taffy slots.
+/// Bit-packed layout-axis metadata (bits `0..=1`), inline zero-argument [`Transition`] preset tag
+/// (bits `2..=3`), and inline [`Anim::INSTANT`] `frame_motion` / `opacity_motion` flags (bits
+/// `4..=5`) captured at flatten time so retired nodes never dereference unmounted Taffy slots and
+/// common presets allocate `0 B` of `NodeExtra` / `NodeCold` / `NodeRare`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[doc(hidden)] pub struct NodeLayoutFlags(u8);
 
 impl NodeLayoutFlags {
     #[doc(hidden)] pub const STACKS_VERTICALLY: u8 = 1 << 0;
     #[doc(hidden)] pub const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
+    const TRANSITION_SHIFT: u8 = 2;
+    const TRANSITION_MASK: u8 = 0b11 << Self::TRANSITION_SHIFT;
+    #[doc(hidden)] pub const TRANSITION_COLD: u8 = 0;
+    #[doc(hidden)] pub const TRANSITION_NONE: u8 = 1;
+    #[doc(hidden)] pub const TRANSITION_IDENTITY: u8 = 2;
+    #[doc(hidden)] pub const TRANSITION_OPACITY: u8 = 3;
+    #[doc(hidden)] pub const INSTANT_FRAME_MOTION: u8 = 1 << 4;
+    #[doc(hidden)] pub const INSTANT_OPACITY_MOTION: u8 = 1 << 5;
+    /// Off-screen text node whose `TextLayout` was released at idle rest while keeping its
+    /// committed `BoxLayout` geometry intact; cleared whenever `set_text_layout` or
+    /// `set_deferred_offscreen(true)` runs.
+    #[doc(hidden)] pub const LAYOUT_RELEASED: u8 = 1 << 6;
+    const INLINE_MOTION_MASK: u8 = Self::INSTANT_FRAME_MOTION | Self::INSTANT_OPACITY_MOTION;
+    const INLINE_COLD_MASK: u8 = Self::TRANSITION_MASK | Self::INLINE_MOTION_MASK;
+    const EPOCH_IGNORE: u8 = Self::LAYOUT_RELEASED;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -205,5 +229,160 @@ impl NodeLayoutFlags {
     #[inline(always)]
     #[doc(hidden)] pub const fn stacks_forward_vertically(self) -> bool {
         self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
+    }
+
+    /// Encodes a zero-argument [`Transition`] preset into its 2-bit inline tag using bit-exact
+    /// equality (so signed zero and `NaN` stay custom), or [`Self::TRANSITION_COLD`] otherwise.
+    #[inline]
+    #[doc(hidden)] pub fn encode_transition(t: &Transition) -> u8 {
+        match crate::el::ElColdSlot::transition_preset_tag(t) {
+            1 => Self::TRANSITION_NONE,
+            2 => Self::TRANSITION_IDENTITY,
+            3 => Self::TRANSITION_OPACITY,
+            _ => Self::TRANSITION_COLD,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_inline_transition(t: &Transition) -> bool {
+        Self::encode_transition(t) != Self::TRANSITION_COLD
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_transition_tag(self, tag: u8) -> Self {
+        Self((self.0 & !Self::TRANSITION_MASK) | ((tag & 0b11) << Self::TRANSITION_SHIFT))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn without_transition(self) -> Self {
+        Self(self.0 & !Self::TRANSITION_MASK)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_transition(self) -> bool {
+        (self.0 & Self::TRANSITION_MASK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn inline_transition(self) -> Option<Transition> {
+        match (self.0 & Self::TRANSITION_MASK) >> Self::TRANSITION_SHIFT {
+            Self::TRANSITION_NONE => Some(Transition::none()),
+            Self::TRANSITION_IDENTITY => Some(Transition::identity()),
+            Self::TRANSITION_OPACITY => Some(Transition::opacity()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `a` is bit-identical to [`Anim::INSTANT`] and can be stored inline.
+    #[inline]
+    #[doc(hidden)] pub const fn is_inline_instant_anim(a: &Anim) -> bool {
+        crate::el::ElColdSlot::anim_eq_instant_bits(a)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_inline_motion(self, instant_frame: bool, instant_opacity: bool) -> Self {
+        let bits = if instant_frame { Self::INSTANT_FRAME_MOTION } else { 0 }
+            | if instant_opacity { Self::INSTANT_OPACITY_MOTION } else { 0 };
+        Self((self.0 & !Self::INLINE_MOTION_MASK) | bits)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_inline_cold_bits(self, bits: u8) -> Self {
+        Self((self.0 & !Self::INLINE_COLD_MASK) | (bits & Self::INLINE_COLD_MASK))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn without_inline_cold(self) -> Self {
+        Self(self.0 & !Self::INLINE_COLD_MASK)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_cold_bits(self) -> u8 {
+        self.0 & Self::INLINE_COLD_MASK
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_cold(self) -> bool {
+        (self.0 & Self::INLINE_COLD_MASK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_frame_motion(self) -> bool {
+        (self.0 & Self::INSTANT_FRAME_MOTION) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_opacity_motion(self) -> bool {
+        (self.0 & Self::INSTANT_OPACITY_MOTION) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_frame_motion(self) -> Option<Anim> {
+        if self.has_inline_frame_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_opacity_motion(self) -> Option<Anim> {
+        if self.has_inline_opacity_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn layout_released(self) -> bool {
+        (self.0 & Self::LAYOUT_RELEASED) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) {
+        if on {
+            self.0 |= Self::LAYOUT_RELEASED;
+        } else {
+            self.0 &= !Self::LAYOUT_RELEASED;
+        }
+    }
+
+    /// Whether `self` carries no inline transition and its inline instant motion bits exactly
+    /// match a plain or cached instant-motion-only [`crate::el::ElColdSlot`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn plain_motion_matches(self, cold: &crate::el::ElColdSlot) -> bool {
+        !self.has_inline_transition()
+            && cold.plain_instant_motion().is_some_and(|(frame, opacity)| {
+                self.has_inline_frame_motion() == frame && self.has_inline_opacity_motion() == opacity
+            })
+    }
+}
+
+/// Bit-packed per-node geometry-source flags replacing `Node::inset_idx` (0 extra bytes).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[doc(hidden)] pub struct NodeGeomFlags(#[doc(hidden)] pub u8);
+
+impl NodeGeomFlags {
+    #[doc(hidden)] pub const EMPTY: Self = Self(0);
+    #[doc(hidden)] pub const HAS_LOCAL_OVERRIDE: u8 = 1 << 0;
+    #[doc(hidden)] pub const RTL_MIRRORED_PARENT: u8 = 1 << 1;
+    #[doc(hidden)] pub const EXITING: u8 = 1 << 2;
+    #[doc(hidden)] pub const ZERO_BOX: u8 = 1 << 3;
+    #[doc(hidden)] pub const HIDDEN_BOX: u8 = 1 << 4;
+    #[doc(hidden)] pub const ZERO_TARGET: u8 = 1 << 5;
+    #[doc(hidden)] pub const ZERO: Self = Self(Self::ZERO_BOX);
+
+    const NON_RAW_SIZE_MASK: u8 =
+        Self::HAS_LOCAL_OVERRIDE | Self::EXITING | Self::ZERO_BOX | Self::HIDDEN_BOX;
+
+    #[inline(always)] #[doc(hidden)] pub const fn is_empty(self) -> bool { self.0 == 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has_local_override(self) -> bool { self.0 & Self::HAS_LOCAL_OVERRIDE != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_rtl_mirrored_parent(self) -> bool { self.0 & Self::RTL_MIRRORED_PARENT != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_exiting(self) -> bool { self.0 & Self::EXITING != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_zero_box(self) -> bool { self.0 & Self::ZERO_BOX != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_hidden_box(self) -> bool { self.0 & Self::HIDDEN_BOX != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_zero_target(self) -> bool { self.0 & Self::ZERO_TARGET != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has_non_raw_size(self) -> bool { self.0 & Self::NON_RAW_SIZE_MASK != 0 }
+    #[inline(always)] #[doc(hidden)] pub fn set(&mut self, bit: u8, on: bool) {
+        if on { self.0 |= bit; } else { self.0 &= !bit; }
     }
 }

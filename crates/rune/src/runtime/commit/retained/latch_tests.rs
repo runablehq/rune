@@ -88,6 +88,7 @@ fn empty_virtual_splice_checkpoint_methods_are_noops() {
     let mut touch = None;
     let mut resize = measure::ResizeProportions::default();
     let mut inputs = HashMap::default();
+    let mut virtual_focus = None;
     let mut culled = HashSet::default();
     cp.rollback(
         &mut virtuals,
@@ -97,10 +98,12 @@ fn empty_virtual_splice_checkpoint_methods_are_noops() {
         &mut touch,
         &mut resize,
         &mut inputs,
+        &mut virtual_focus,
         &mut culled,
     );
     assert!(virtuals.is_empty());
     assert!(scrolls.is_empty());
+    assert!(virtual_focus.is_none());
     assert!(culled.is_empty());
 
     drop(VirtualSpliceCheckpoint::empty());
@@ -387,9 +390,11 @@ fn retained_splice_reuses_nested_memo_nodes_taffy_and_text_layout() {
     assert_eq!(memo_builds.get(), 1);
     assert_eq!(rt.retained_stats().splices, 1);
     assert_eq!(rt.retained_stats().fallbacks, 0);
+    // In-place retained splice leaves untouched exterior root + host in place without
+    // clearing their `REBUILT` flag; only the 3 moved nested memo nodes count as reused.
     assert!(
-        rt.core().commit.memo_reuse.last_reused_nodes >= 5,
-        "expected root + host + 3 nested memo nodes reused, got {}",
+        rt.core().commit.memo_reuse.last_reused_nodes >= 3,
+        "expected 3 nested memo nodes reused (root + host stay in place), got {}",
         rt.core().commit.memo_reuse.last_reused_nodes,
     );
     let (memo_id1, memo_slot1, memo_rebuilt1, _) = find(&rt, "cached-block");
@@ -726,8 +731,8 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
     let iso_nodes = &rt_iso.core().tree.nodes;
     let full_nodes = &rt_full.core().tree.nodes;
     assert_eq!(iso_nodes.len(), full_nodes.len());
-    for (a, b) in iso_nodes.iter().zip(full_nodes.iter()) {
-        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits));
+    for i in 0..iso_nodes.len() {
+        assert_eq!(rt_iso.node_target(i).map(f32::to_bits), rt_full.node_target(i).map(f32::to_bits));
     }
 }
 

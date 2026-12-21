@@ -97,7 +97,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let inp = n.input.as_deref()?;
         n.text_spec()?;
         if !inp.edit.focused || inp.edit.preedit().is_some() {
@@ -124,7 +124,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
@@ -136,7 +136,7 @@ impl RuntimeCore {
             return None;
         }
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, Some(rect));
         let zoom = self.host.zoom.k;
@@ -157,7 +157,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let s = self.env.scale;
         let flow = laid.view();
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
@@ -418,7 +418,7 @@ impl RuntimeCore {
         if self.is_text_hidden(i) {
             return HandleAnchor::hidden();
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
@@ -426,12 +426,12 @@ impl RuntimeCore {
         if valid && self.paint.drawn.get(i).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
             return HandleAnchor::hidden();
         }
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, None);
         let zoom = self.host.zoom.k;
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             let Some(c) = pt.caret(byte.min(pt.len())) else {
                 return HandleAnchor::hidden();
             };
@@ -446,7 +446,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
@@ -462,16 +462,16 @@ impl RuntimeCore {
     }
 
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             pt.for_each_range_box(a, b, |r| {
                 let [x, y, w, h] = tf.rect_xywh(r);
                 f([x, y, x + w, y + h]);
@@ -485,7 +485,7 @@ impl RuntimeCore {
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
                 ox + (bb.x0 / s) * z,
@@ -575,9 +575,9 @@ impl RuntimeCore {
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
             && !self.node_disabled(i)
-            && self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
+            && self.tree.node(i).input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
         {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), anchor, None) else {
                 return false;
             };

@@ -22,7 +22,8 @@ pub const MAX_AMBIENT_LOOP_DEFER: f64 = 0.15;
 /// Transient animation sources that remain eligible for bounded lazy pose arming across a gesture
 /// (`has_continuous_pose_blocker` stays `false`), yet immediately veto `PoseOnly` whenever active
 /// at arm time unless exempted by [`pose_blocking_anim_sources`] (such as overlay scrollbar fade).
-const IMMEDIATE_ARM_BLOCK_ANIM_SOURCES: u16 = AnimSource::TRACKS | AnimSource::LIVE;
+pub(in crate::runtime::paint::retained) const IMMEDIATE_ARM_BLOCK_ANIM_SOURCES: u16 =
+    AnimSource::TRACKS | AnimSource::LIVE;
 
 /// Returns `true` when `raw_loop_wake` is due solely for recorded paced ambient loops, a
 /// `PoseOnly` scroll layer is armed or requesting lazy arming for an unattempted stream revision
@@ -79,16 +80,36 @@ pub fn can_defer_ambient_loop_wake(rt: &RuntimeCore, now_clock: f64) -> bool {
     {
         return false;
     }
-    rt.paint
-        .keep
-        .get()
-        .is_some_and(|k| k.cycles.has_deferrable_ambient_loops())
+    let Some(keep) = rt.paint.keep.get() else {
+        return false;
+    };
+    if !keep.cycles.has_deferrable_ambient_loops() {
+        return false;
+    }
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    if rt.time_scale > 0.0 {
+        let store = rt.scene.store();
+        if keep.cycles.drawn_loops.iter().any(|&i| {
+            rt.tree.get_node(i).is_some_and(|n| {
+                store.node_time_scale(n.id) > 0.0
+                    && rt.motion.loop_track(n.id).is_some_and(|tr| {
+                        matches!(tr.spec().kind, rune_motion::LoopKind::Sequence(_))
+                            && !tr.held(rt.reduced_motion)
+                            && tr.pending_start(store.node_time(n.id)).is_some()
+                    })
+            })
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns the active `AnimSource` bitmask that vetoes a `PoseOnly` frame at `now_clock`.
 ///
-/// Shared between `can_pose_only_frame_with_options` and `prepare_pose_arm_staging` so arm-time
-/// gating and frame-time admission never drift (including overlay scroll-chrome opacity fades).
+/// Shared between `can_pose_only_frame_with_options`, `prepare_pose_arm_staging`, and
+/// `try_passthrough_ineligible_scrollport_open` so open-time pass-through, arm-time gating,
+/// and frame-time admission never drift (including overlay scroll-chrome opacity fades).
 #[inline]
 pub(in crate::runtime::paint::retained) fn pose_blocking_anim_sources(
     rt: &RuntimeCore,

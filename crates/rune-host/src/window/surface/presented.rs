@@ -151,6 +151,7 @@ fn same_element_shader(
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
         && rt.paint.host_dot_cycles().is_empty()
+        && rt.paint.host_carets().is_empty()
         && rt.paint.wayland_material_blurs().is_empty()
         && !rt.paint.videos_active()
         && !rt.paint.animated_icons()
@@ -246,6 +247,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub materials: Vec<rune_el::runtime_pods::system_material::MaterialDraw>,
     #[doc(hidden)] pub native_views: Vec<NativeViewStamp>,
     #[doc(hidden)] pub host_dot_cycles: Vec<crate::runtime::HostDotCycleDraw>,
+    #[doc(hidden)] pub host_carets: Vec<crate::runtime::HostCaretDraw>,
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
@@ -273,7 +275,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub has_compositor_markers: bool,
     atlas_rasterized: u64,
     atlas_resets: u64,
-    outlines_gen: u64,
+    outlines_gen: u64, spatial_hash: u64,
 }
 
 impl PresentedMeta {
@@ -301,7 +303,7 @@ impl PresentedMeta {
             has_compositor_markers: rt.paint.has_compositor_markers(),
             atlas_rasterized: rt.text.atlas.rasterized(),
             atlas_resets: rt.text.atlas.resets(),
-            outlines_gen: rt.text.atlas.outlines.generation(),
+            outlines_gen: rt.text.atlas.outlines.generation(), spatial_hash: rt.paint.spatial.content_hash(),
         }
     }
 }
@@ -343,29 +345,18 @@ impl Presented {
     /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
     /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    #[doc(hidden)] pub fn runtime_idle(
-        rt: &RuntimeCore,
-        moving: bool,
-        next_tick: Option<crate::time::Instant>,
-    ) -> bool {
-        !(moving
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.keys_queued()
-            || rt.drag_ends_pending()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready()
-            || rt.host.window_frame.is_some()
-            || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || rt.tooltip_fading()
-            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    #[inline] #[doc(hidden)] pub fn runtime_idle(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>) -> bool {
+        Self::runtime_idle_with_opacity(rt, moving, next_tick, true)
+    }
+    /// Like [`Self::runtime_idle`], optionally ignoring `rt.host.window_opacity`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] #[doc(hidden)] pub fn runtime_idle_with_opacity(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>, include_opacity: bool) -> bool {
+        !(moving || rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending()
+            || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || (include_opacity && rt.host.window_opacity.is_some()) || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active() || rt.paint.videos_active() || rt.paint.animated_icons()
+            || rt.tooltip_fading() || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
     #[inline]
@@ -375,6 +366,7 @@ impl Presented {
         self.materials.clear();
         self.native_views.clear();
         self.host_dot_cycles.clear();
+        self.host_carets.clear();
         self.element_shaders.clear();
         self.layer_masks.clear();
         self.layer_motion_blurs.clear();
@@ -630,6 +622,7 @@ impl Presented {
             materials: Vec::new(),
             native_views: Vec::new(),
             host_dot_cycles: Vec::new(),
+            host_carets: Vec::new(),
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
@@ -659,6 +652,8 @@ impl Presented {
                 .extend(rt.native_views().iter().map(NativeViewStamp::from_draw));
             p.host_dot_cycles
                 .extend_from_slice(rt.paint.host_dot_cycles());
+            p.host_carets
+                .extend_from_slice(rt.paint.host_carets());
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
             p.layer_motion_blurs
@@ -829,6 +824,7 @@ impl Presented {
             && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
+            && self.host_carets.as_slice() == rt.paint.host_carets()
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| shown.matches(draw))
             && {

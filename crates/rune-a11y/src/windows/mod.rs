@@ -36,6 +36,8 @@ mod nvda_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
+mod shortcut_tests;
+#[cfg(test)]
 mod structure_tests;
 #[cfg(test)]
 mod table_tests;
@@ -43,6 +45,8 @@ mod table_tests;
 mod document_tests;
 #[cfg(test)]
 mod document_slice2_tests;
+#[cfg(test)]
+mod embedded_move_tests;
 #[cfg(test)]
 mod embedded_tests;
 #[cfg(test)]

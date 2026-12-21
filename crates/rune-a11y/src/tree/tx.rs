@@ -10,7 +10,8 @@ use rune_core::fx::FxHashMap;
 use crate::model::{Node, NodeId, UpdateKind};
 use crate::roles::Role;
 
-use super::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeEntry, NodeRef, NodeStats, TreeView};
+use super::{A11yTree, BridgeChangeHandler, ChangeFlags, HandlerRef, NodeEntry, NodeRef, NodeStats, TreeView};
+mod patch;
 
 /// How detached child subtrees are pruned during [`A11yTree::transact`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,26 @@ pub struct UpsertOutcome {
     pub moved: bool,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+mod rev {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use super::{NodeId, NodeRef, TreeView};
+    #[derive(Debug)] pub(super) struct StructuralRev(u64);
+    fn next() -> u64 { static NEXT: AtomicU64 = AtomicU64::new(1); NEXT.fetch_add(1, Ordering::Relaxed) }
+    impl Default for StructuralRev { fn default() -> Self { Self(next()) } }
+    impl StructuralRev { pub(super) fn bump(&mut self) { self.0 = next(); } }
+    impl NodeRef<'_> {
+        #[inline] pub(crate) fn table_cache_key(&self) -> Option<(u64, NodeId, bool)> {
+            match self.tree { TreeView::Live(t) => Some((t.tx.structural_rev.0, t.focus_id, t.is_host_focused)), TreeView::Delta { .. } => None }
+        }
+    }
+}
+#[cfg(not(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux"))))]
+mod rev {
+    #[derive(Default, Debug)] pub(super) struct StructuralRev;
+    impl StructuralRev { pub(super) fn bump(&mut self) {} }
+}
+
 /// Persistent reusable transaction buffers stored on [`A11yTree`] so steady-state incremental
 /// updates allocate zero delta maps or child-list clones.
 #[derive(Default, Debug)]
@@ -49,22 +70,19 @@ pub(super) struct TxScratch {
     detach_queue: VecDeque<NodeId>,
     cur_child_pos: FxHashMap<NodeId, usize>,
     link_stack: Vec<NodeId>,
+    structural_rev: rev::StructuralRev,
 }
 
 impl TxScratch {
     pub(super) fn clear(&mut self) {
         self.old_overrides.clear();
         self.old_parent_overrides.clear();
-        self.added.clear();
-        self.removed.clear();
         self.updated.clear();
-        self.updated_idx.clear();
-        self.relink_parents.clear();
         self.old_children_to_prune.clear();
-        self.child_ids.clear();
         self.detach_queue.clear();
-        self.cur_child_pos.clear();
-        self.link_stack.clear();
+        for m in [&mut self.updated_idx, &mut self.cur_child_pos] { m.clear(); }
+        for v in [&mut self.added, &mut self.removed, &mut self.relink_parents, &mut self.child_ids, &mut self.link_stack] { v.clear(); }
+        self.structural_rev.bump();
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -86,42 +104,15 @@ impl TxScratch {
     pub(super) fn shrink_if_oversized(&mut self) {
         const MAP_CAP: usize = 64;
         const VEC_CAP: usize = 128;
-        if self.old_overrides.capacity() > MAP_CAP {
-            self.old_overrides.shrink_to(MAP_CAP);
-        }
-        if self.old_parent_overrides.capacity() > MAP_CAP {
-            self.old_parent_overrides.shrink_to(MAP_CAP);
-        }
-        if self.updated_idx.capacity() > MAP_CAP {
-            self.updated_idx.shrink_to(MAP_CAP);
-        }
-        if self.cur_child_pos.capacity() > MAP_CAP {
-            self.cur_child_pos.shrink_to(MAP_CAP);
-        }
-        if self.added.capacity() > VEC_CAP {
-            self.added.shrink_to(VEC_CAP);
-        }
-        if self.removed.capacity() > VEC_CAP {
-            self.removed.shrink_to(VEC_CAP);
-        }
-        if self.updated.capacity() > VEC_CAP {
-            self.updated.shrink_to(VEC_CAP);
-        }
-        if self.relink_parents.capacity() > VEC_CAP {
-            self.relink_parents.shrink_to(VEC_CAP);
-        }
-        if self.old_children_to_prune.capacity() > VEC_CAP {
-            self.old_children_to_prune.shrink_to(VEC_CAP);
-        }
-        if self.child_ids.capacity() > VEC_CAP {
-            self.child_ids.shrink_to(VEC_CAP);
-        }
-        if self.detach_queue.capacity() > VEC_CAP {
-            self.detach_queue.shrink_to(VEC_CAP);
-        }
-        if self.link_stack.capacity() > VEC_CAP {
-            self.link_stack.shrink_to(VEC_CAP);
-        }
+        fn cap_map<V>(m: &mut FxHashMap<NodeId, V>) { if m.capacity() > MAP_CAP { m.shrink_to(MAP_CAP); } }
+        fn cap_vec<T>(v: &mut Vec<T>) { if v.capacity() > VEC_CAP { v.shrink_to(VEC_CAP); } }
+        cap_map(&mut self.old_overrides);
+        cap_map(&mut self.old_parent_overrides);
+        for m in [&mut self.updated_idx, &mut self.cur_child_pos] { cap_map(m); }
+        for v in [&mut self.added, &mut self.removed, &mut self.relink_parents, &mut self.child_ids, &mut self.link_stack] { cap_vec(v); }
+        cap_vec(&mut self.updated);
+        cap_vec(&mut self.old_children_to_prune);
+        if self.detach_queue.capacity() > VEC_CAP { self.detach_queue.shrink_to(VEC_CAP); }
     }
 }
 
@@ -366,17 +357,22 @@ impl Drop for ScratchClearGuard<'_> {
     }
 }
 
+const _: Option<&dyn BridgeChangeHandler> = None;
 impl A11yTree {
     /// Executes an in-place transaction on `self` using reusable [`TxScratch`] buffers and
     /// delivers all `BridgeChangeHandler` callbacks over the pre/post views before clearing the
     /// scratch buffers in place.
-    pub fn transact<H: BridgeChangeHandler + ?Sized>(
-        &mut self,
-        kind: UpdateKind,
-        detach_mode: DetachMode,
-        focus: NodeId,
-        body: impl FnOnce(&mut TreeTx<'_>),
-        handler: &mut H,
+    #[inline] pub fn transact<H: BridgeChangeHandler + ?Sized>(
+        &mut self, kind: UpdateKind, detach_mode: DetachMode, focus: NodeId,
+        body: impl FnOnce(&mut TreeTx<'_>), handler: &mut H,
+    ) {
+        let mut body = Some(body);
+        let mut run = |tx: &mut TreeTx<'_>| if let Some(f) = body.take() { f(tx); };
+        self.transact_inner(kind, detach_mode, focus, &mut run, &mut HandlerRef(handler));
+    }
+    #[inline(never)] fn transact_inner(
+        &mut self, kind: UpdateKind, detach_mode: DetachMode, focus: NodeId,
+        body: &mut dyn FnMut(&mut TreeTx<'_>), handler: &mut dyn BridgeChangeHandler,
     ) {
         self.tx.clear();
         let old_root = self.root_id;
@@ -468,10 +464,10 @@ impl A11yTree {
                         handler.node_updated(&old_node, &new_node, flags);
                     }
                 }
-                emit_focus_change(
+                emit_focus_change_inner(
                     old_view,
                     new_view,
-                    |id| {
+                    &|id: NodeId| {
                         self.tx.updated_idx.contains_key(&id)
                             || matches!(self.tx.old_overrides.get(&id), Some(None))
                             || !self.nodes.contains_key(&id)
@@ -641,11 +637,11 @@ fn prune_detached(
     }
 }
 
-pub(super) fn emit_focus_change<H: BridgeChangeHandler + ?Sized>(
-    old_view: TreeView<'_>,
-    new_view: TreeView<'_>,
-    already_emitted: impl Fn(NodeId) -> bool,
-    handler: &mut H,
+#[inline] pub(super) fn emit_focus_change<H: BridgeChangeHandler + ?Sized>(
+    old_view: TreeView<'_>, new_view: TreeView<'_>, already_emitted: impl Fn(NodeId) -> bool, handler: &mut H,
+) { emit_focus_change_inner(old_view, new_view, &already_emitted, &mut HandlerRef(handler)); }
+#[inline(never)] fn emit_focus_change_inner(
+    old_view: TreeView<'_>, new_view: TreeView<'_>, already_emitted: &dyn Fn(NodeId) -> bool, handler: &mut dyn BridgeChangeHandler,
 ) {
     let (old_focus, new_focus) = (old_view.focus(), new_view.focus());
     let (old_id, new_id) = (

@@ -1697,6 +1697,7 @@ test('--help documents --opt-level, --opt-by, and --split and rejects invalid fl
             [['demo', '--opt-level', '2'], /invalid --opt-level: 2/],
             [['demo', '--opt-by', 'gzip'], /invalid --opt-by: gzip/],
             [['demo', '--opt-by', 'brotli', '--opt-level', 'z'], /--opt-by brotli cannot be combined with --opt-level/],
+            [['demo', '--opt-by', 'raw', '--opt-level', 'z'], /--opt-by raw cannot be combined with --opt-level/],
             [['demo', '--split', '--dev'], /--split is release-only and cannot be combined with --dev/],
             [['demo', '--webgl-lto', 'full'], /invalid --webgl-lto: full/],
             [['demo', '--keep-chunks', '-1'], /invalid --keep-chunks: -1/],
@@ -2282,8 +2283,8 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             2,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
@@ -2295,11 +2296,11 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             5,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
-            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
-            ...encodeStr('__rune_shared'), ...encodeStr('shared_double'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('m'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('h'), ...encodeStr('shared_double'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),
@@ -2366,7 +2367,7 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
     };
 
     const fetchCounts = new Map();
-    let failFirstSettings = true;
+    let failFirstSettings = false;
     const mockFetch = async (url, init) => {
         fetchCounts.set(url, (fetchCounts.get(url) ?? 0) + 1);
         if (url.endsWith('hung_headers.444444444444.wasm')) {
@@ -2412,11 +2413,16 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
     });
     assert.equal(typeof fakeWindow.__runeSplitLoad, 'function');
 
-    // 1) Stalled mainReady (before bindMain is ever called) settles with SplitLoadError(TIMEOUT)
+    // 1) Stalled mainReady (before bindMain is ever called) fetches settings + shared eagerly and settles with SplitLoadError(TIMEOUT)
     await assert.rejects(
         () => fakeWindow.__runeSplitLoad('settings', { timeoutMs: 40 }),
         (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
     );
+    assert.equal(fetchCounts.get('https://example.test/app/settings.222222222222.wasm'), 1);
+    assert.equal(fetchCounts.get('https://example.test/app/shared.111111111111.wasm'), 1);
+    loader.reset();
+    fetchCounts.clear();
+    failFirstSettings = true;
 
     // 2) compileMain + bindMain with matching main rune_build_id publishes __runeBuildId
     const mainModule = await loader.compileMain('https://example.test/app/app_bg.wasm');
@@ -2649,11 +2655,14 @@ PY
         const cleanEnv = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
         delete cleanEnv.CARGO_PROFILE_RELEASE_LTO;
 
-        const jsonOut = execFileSync(
+        const buildRes = spawnSync(
             'bash',
             [SCRIPT, 'demo', '--split', '--dual-gpu', '--report-json', '--out', ws.out],
-            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8' },
         );
+        assert.equal(buildRes.status, 0, buildRes.stderr);
+        assert.match(buildRes.stderr, /--dual-gpu is deprecated/);
+        const jsonOut = buildRes.stdout;
 
         // 1. Default --webgl-lto is thin under --split --dual-gpu while WebGPU stays fat.
         const ltoLines = readFileSync(ltoLog, 'utf8').trim().split(/\r?\n/);
@@ -2685,9 +2694,58 @@ PY
         assert.equal(stamped.webgpu.manifest, sha256_16(join(ws.out, 'split-manifest.json')));
         assert.equal(stamped.webgl.manifest, sha256_16(join(ws.out, 'split-manifest-webgl.json')));
 
-        // 4. index.html boots via bootRune() (not raw single-variant split script).
+        // 4. index.html boots via bootRune() (not raw single-variant split script) and preloads loader, chunk-loader, and predicted variant only (no chunks).
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        const loaderHash = sha256_16(join(ws.out, 'loader.js'));
         assert.match(html, /bootRune\(\)/);
+        assert.ok(html.includes(`<link rel="modulepreload" href="./loader.js?v=${loaderHash}">`), html);
+        assert.ok(html.includes(`<link rel="modulepreload" href="./chunk-loader.js?v=${stamped.chunkLoader}">`), html);
+        assert.ok(!html.includes(gpuMan.shared.file), 'dual-gpu split index.html must not preload shared chunk');
+        assert.ok(!html.includes(gpuMan.chunks[0].file), 'dual-gpu split index.html must not preload feature chunks');
+        assert.ok(!html.includes(glMan.shared.file), 'dual-gpu split index.html must not preload webgl shared chunk');
+        assert.ok(!html.includes(glMan.chunks[0].file), 'dual-gpu split index.html must not preload webgl feature chunks');
+
+        const inlineMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(inlineMatch, 'dual-gpu split index.html must emit inline preload script');
+        const runInline = (env) => {
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                env.WebAssembly,
+                env.location ?? { search: '' },
+                env.navigator ?? {},
+                env.sessionStorage,
+                env.localStorage,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return links;
+        };
+        const validSplitWasm = { validate: () => true, compile: async () => ({}), instantiate: async () => ({}), Module: class {} };
+        assert.deepEqual(runInline({ WebAssembly: undefined }), []);
+        assert.deepEqual(
+            runInline({ WebAssembly: validSplitWasm, navigator: { gpu: { requestAdapter: () => {} } } }),
+            [
+                { rel: 'modulepreload', href: `./app.js?v=${stamped.webgpu.js}` },
+                { rel: 'preload', href: `./app_bg.wasm?v=${stamped.webgpu.wasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                { rel: 'preload', href: `./split-manifest.json?v=${stamped.webgpu.manifest}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
+        assert.deepEqual(
+            runInline({
+                WebAssembly: validSplitWasm,
+                navigator: { gpu: { requestAdapter: () => {} } },
+                localStorage: { getItem: (k) => (k === 'rune:last-gpu-variant' ? 'webgl' : null) },
+            }),
+            [
+                { rel: 'modulepreload', href: `./app-webgl.js?v=${stamped.webgl.js}` },
+                { rel: 'preload', href: `./app-webgl_bg.wasm?v=${stamped.webgl.wasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                { rel: 'preload', href: `./split-manifest-webgl.json?v=${stamped.webgl.manifest}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
 
         // 5. --report-json includes both WebGPU top-level split and top-level webgl.split!
         const report = JSON.parse(jsonOut);
@@ -3699,6 +3757,1117 @@ exit 1
         const metaRf = readFileSync(metaEnvLog, 'utf8');
         assert.ok(!metaRf.includes('immediate-abort'), `cargo metadata must not inherit immediate-abort: ${metaRf}`);
         assert.ok(!metaRf.includes('location-detail=none'), `cargo metadata must not inherit location-detail: ${metaRf}`);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('default --size/--split compares 1x wasm-opt -Oz by transfer size, supports --opt-by raw, gzip fallback, and --size-report stripping', async () => {
+    const { measureBrotliSize, measureGzipSize, stripNameSection } = await import('./wasm-size-report.mjs');
+    const ws = makeStubWorkspace();
+    try {
+        const encodeU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+            return out;
+        };
+        const encodeStr = (s) => {
+            const b = [...new TextEncoder().encode(s)];
+            return [...encodeU32(b.length), ...b];
+        };
+        const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+        const encodeNameSection = (entries) => {
+            const sub = [...encodeU32(entries.length)];
+            for (const [idx, nm] of entries) {
+                sub.push(...encodeU32(idx), ...encodeStr(nm));
+            }
+            return encodeSec(0, [...encodeStr('name'), 1, ...encodeU32(sub.length), ...sub]);
+        };
+        const makeCodeAndData = (dataPayload) => new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSec(10, [1, ...encodeU32(48), ...new Array(48).fill(0x01)]),
+            ...encodeSec(11, dataPayload),
+        ]);
+        const withNames = (wasm, entries) => new Uint8Array([...wasm, ...encodeNameSection(entries)]);
+        const highEntropy = (len, seed) => {
+            const out = new Array(len);
+            let s = seed >>> 0;
+            for (let i = 0; i < len; i++) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                out[i] = (s >>> 24) & 0xff;
+            }
+            return out;
+        };
+
+        const rawGood = makeCodeAndData(new Array(300).fill(0x41));
+        const ozBad = makeCodeAndData(highEntropy(220, 22));
+        const rawBad = makeCodeAndData(highEntropy(280, 55));
+        const ozGood = makeCodeAndData(new Array(260).fill(0x42));
+        const ozBiggerRaw = makeCodeAndData(new Array(340).fill(0x43));
+
+        assert.ok(ozBad.length < rawGood.length, 'fixture: -Oz is smaller raw than rawGood');
+        assert.ok(measureBrotliSize(ozBad) > measureBrotliSize(rawGood), 'fixture: -Oz grows brotli');
+        assert.ok(measureGzipSize(ozBad) > measureGzipSize(rawGood), 'fixture: -Oz grows gzip');
+        assert.ok(measureBrotliSize(ozGood) < measureBrotliSize(rawBad), 'fixture: ozGood beats rawBad in brotli');
+        assert.ok(ozBiggerRaw.length > rawGood.length, 'fixture: ozBiggerRaw is larger raw than rawGood');
+
+        const bulkyNames = Array.from({ length: 40 }, (_, i) => [
+            i,
+            i === 0
+                ? '_ZN10kept_crate4draw17h0123456789abcdefE'
+                : `rune::sym_${i}_${((i * 2654435761) >>> 0).toString(16)}_${((i * 1597334677) >>> 0).toString(36)}`,
+        ]);
+        const tinyOptNames = [[0, '_ZN9opt_crate4draw17h0123456789abcdefE']];
+        const rawNamed = withNames(rawGood, bulkyNames);
+        const ozNamed = withNames(ozBad, tinyOptNames);
+        assert.ok(measureBrotliSize(rawNamed) > measureBrotliSize(ozNamed), 'fixture: unstripped name section skews brotli');
+        assert.ok(
+            measureBrotliSize(stripNameSection(rawNamed)) < measureBrotliSize(stripNameSection(ozNamed)),
+            'fixture: stripped unoptimized wins brotli',
+        );
+
+        let tieSmall = null;
+        let tieLarge = null;
+        for (let n = 180; n <= 400; n++) {
+            const a = makeCodeAndData(new Array(n).fill(0x41));
+            const b = makeCodeAndData(new Array(n + 1).fill(0x41));
+            if (measureBrotliSize(a) === measureBrotliSize(b)) {
+                tieSmall = a;
+                tieLarge = b;
+                break;
+            }
+        }
+        assert.ok(tieSmall && tieLarge, 'fixture: expected brotli-tie payload pair');
+        const tieSmallNamed = withNames(tieSmall, bulkyNames);
+        const tieLargeNamed = withNames(tieLarge, tinyOptNames);
+        assert.ok(tieSmallNamed.length > tieLargeNamed.length, 'fixture: unstripped tieSmallNamed is larger than tieLargeNamed');
+        assert.equal(measureBrotliSize(stripNameSection(tieSmallNamed)), measureBrotliSize(stripNameSection(tieLargeNamed)));
+        assert.ok(stripNameSection(tieSmallNamed).length < stripNameSection(tieLargeNamed).length);
+
+        const rawPath = join(ws.dir, 'raw.wasm');
+        const ozPath = join(ws.dir, 'oz.wasm');
+        const osPath = join(ws.dir, 'os.wasm');
+        const o3Path = join(ws.dir, 'o3.wasm');
+        const chunkOzPath = join(ws.dir, 'chunk-oz.wasm');
+        const optLog = join(ws.dir, 'wasm-opt.log');
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+cp "${toPosix(rawPath)}" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+level=""; out_file=""; in_file=""
+while (($#)); do
+    case "$1" in
+        -Oz|-Os|-O3) level="$1"; shift ;;
+        -o) out_file="$2"; shift 2 ;;
+        -*) shift ;;
+        *) in_file="$1"; shift ;;
+    esac
+done
+base=$(basename "$in_file")
+printf '%s %s\\n' "$base" "$level" >> "${toPosix(optLog)}"
+if [[ "$base" == settings.* && -f "${toPosix(chunkOzPath)}" ]]; then
+    cp "${toPosix(chunkOzPath)}" "$out_file"
+    exit 0
+fi
+case "$level" in
+    -Oz) cp "${toPosix(ozPath)}" "$out_file" ;;
+    -Os) cp "${toPosix(osPath)}" "$out_file" ;;
+    -O3) cp "${toPosix(o3Path)}" "$out_file" ;;
+    *) echo "unexpected opt level: $level" >&2; exit 1 ;;
+esac
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        const cleanEnv = { ...ws.env };
+        for (const k of Object.keys(cleanEnv)) {
+            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS') delete cleanEnv[k];
+        }
+
+        const runBuild = (args, env = cleanEnv, bashBin = 'bash') => {
+            writeFileSync(optLog, '');
+            const res = spawnSync(bashBin, [SCRIPT, 'demo', ...args, '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env,
+                encoding: 'utf8',
+            });
+            return {
+                ...res,
+                optCalls: readFileSync(optLog, 'utf8').trim() ? readFileSync(optLog, 'utf8').trim().split(/\r?\n/) : [],
+            };
+        };
+
+        // 1) Default --size when -Oz shrinks raw but grows Brotli: 1x -Oz, keeps unoptimized, emits stderr note.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        let res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.match(
+            res.stderr,
+            new RegExp(
+                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz grew brotli size from ${measureBrotliSize(rawGood)} to ${measureBrotliSize(ozBad)} bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz\\)`,
+            ),
+        );
+        assert.equal(existsSync(join(ws.out, 'app_bg.wasm.opt.wasm')), false);
+
+        // 2) Default --size when -Oz is byte-identical: keeps unoptimized silently.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, rawGood);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 3) Default --size when -Oz wins Brotli: keeps -Oz.
+        writeFileSync(rawPath, rawBad);
+        writeFileSync(ozPath, ozGood);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozGood);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 4) Default --size when -Oz ties Brotli bytes but grows raw bytes: keeps unoptimized with truthful note.
+        writeFileSync(rawPath, tieSmall);
+        writeFileSync(ozPath, tieLarge);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), tieSmall);
+        assert.match(
+            res.stderr,
+            new RegExp(
+                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz kept brotli size at ${measureBrotliSize(tieSmall)} bytes but grew raw size from ${tieSmall.length} to ${tieLarge.length} bytes; pass --opt-level z to force -Oz\\)`,
+            ),
+        );
+
+        // 5) --size --opt-by raw keeps -Oz when raw shrinks (even when Brotli grows).
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        res = runBuild(['--size', '--opt-by', 'raw']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozBad);
+        assert.match(res.stderr, new RegExp(`opt-by raw: app_bg\\.wasm -> -Oz \\(${ozBad.length} bytes raw\\)`));
+
+        // 6) --size --opt-by raw keeps unoptimized when -Oz grows raw.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBiggerRaw);
+        res = runBuild(['--size', '--opt-by=raw']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.match(res.stderr, new RegExp(`opt-by raw: app_bg\\.wasm -> none \\(${rawGood.length} bytes raw\\)`));
+
+        // 7) --size --opt-level z forces -Oz unconditionally.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        res = runBuild(['--size', '--opt-level', 'z']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozBad);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 8) --size --report-json compares stripped bytes, keeps stdout pure JSON, and attributes kept unoptimized wasm.
+        writeFileSync(rawPath, rawNamed);
+        writeFileSync(ozPath, ozNamed);
+        res = runBuild(['--size', '--report-json']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.match(res.stderr, /note: app_bg\.wasm: keeping unoptimized wasm/);
+        const report = JSON.parse(res.stdout);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.equal(report.sizes.raw, rawGood.length);
+        assert.equal(report.has_name_section, true);
+        assert.equal(report.crates[0].crate, 'kept_crate');
+        assert.equal(existsSync(join(ws.out, '.wasm-size-report.named.wasm')), false);
+
+        // 9) --opt-by brotli --report-json breaks Brotli tie using stripped raw size (not unstripped name section).
+        writeFileSync(rawPath, tieSmallNamed);
+        writeFileSync(ozPath, tieLargeNamed);
+        writeFileSync(osPath, tieLargeNamed);
+        writeFileSync(o3Path, tieLargeNamed);
+        res = runBuild(['--opt-by', 'brotli', '--report-json']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz', 'app_bg.wasm -Os', 'app_bg.wasm -O3']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), tieSmall);
+        assert.match(res.stderr, /opt-by brotli: app_bg\.wasm -> none/);
+        assert.equal(JSON.parse(res.stdout).crates[0].crate, 'kept_crate');
+
+        // 10) Default --split --report-json runs 1x -Oz per artifact, keeps unoptimized main, keeps winning chunk, stdout pure JSON.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        writeFileSync(chunkOzPath, ozGood);
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift
+finalize_dir=; out_dir=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then
+    python3 - "$finalize_dir" <<'PY'
+import hashlib, json, os, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+mpath = stage / "split-manifest.json"
+m = json.loads(mpath.read_text(encoding="utf-8"))
+bid = "0123456789abcdef"
+m["build_id"] = bid
+main_p = stage / m["main"]["file"]
+sec = b"\\x0drune_build_id" + bid.encode()
+main_b = main_p.read_bytes() + b"\\x00" + bytes([len(sec)]) + sec
+main_p.write_bytes(main_b)
+m["main"]["raw_bytes"] = len(main_b)
+for ent in m.get("chunks") or []:
+    p = stage / ent["file"]
+    b = p.read_bytes()
+    d12 = hashlib.sha256((ent["name"] + "\\0").encode() + b).hexdigest()[:12]
+    nf = f"{ent['name']}.{d12}.wasm"
+    if nf != ent["file"]:
+        os.replace(p, stage / nf)
+        ent["file"] = nf
+    ent["raw_bytes"] = len(b)
+mpath.write_text(json.dumps(m, indent=2) + "\\n", encoding="utf-8")
+PY
+    exit 0
+fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" <<'PY'
+import base64, json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+main_b = base64.b64decode("${Buffer.from(rawGood).toString('base64')}")
+chunk_b = base64.b64decode("${Buffer.from(rawBad).toString('base64')}")
+cf = "settings.000000000002.wasm"
+(out / "main.wasm").write_bytes(main_b)
+(out / cf).write_bytes(chunk_b)
+man = {
+    "build_id": "0000000000000001",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(main_b), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [{"name": "settings", "file": cf, "hash": "2"*64, "raw_bytes": len(chunk_b), "brotli_bytes": None, "imports": ["main"], "split_points": ["__rune_split_impl_settings"]}],
+}
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+        res = runBuild(['--split', '--report-json'], { ...cleanEnv, RUNE_CLI: toPosix(fakeRune) });
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz', 'settings.000000000002.wasm -Oz']);
+        assert.match(res.stderr, /note: app_bg\.wasm: keeping unoptimized wasm/);
+        assert.doesNotMatch(res.stderr, /settings\.000000000002\.wasm: keeping unoptimized wasm/);
+        const splitReport = JSON.parse(res.stdout);
+        const shippedMain = new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm')));
+        assert.deepEqual(shippedMain.subarray(0, rawGood.length), rawGood);
+        const shippedChunk = new Uint8Array(readFileSync(join(ws.out, splitReport.split.chunks[0].file)));
+        assert.deepEqual(shippedChunk, ozGood);
+
+        // 11) Python-only PATH without node/bun/brotli falls back to gzip-9, and missing wasm-opt fails --opt-by raw.
+        if (process.platform !== 'win32') {
+            const realPy = spawnSync('bash', ['-c', 'python3 -c "import sys; print(sys.executable)"'], {
+                encoding: 'utf8',
+            }).stdout.trim();
+            if (realPy && realPy.startsWith('/')) {
+                const pyBin = join(ws.dir, 'py-only-bin');
+                const noBrotliDir = join(ws.dir, 'no-brotli');
+                mkdirSync(pyBin, { recursive: true });
+                mkdirSync(noBrotliDir, { recursive: true });
+                writeFileSync(join(noBrotliDir, 'brotli.py'), 'raise ImportError("brotli disabled")\n');
+                for (const tool of ['cargo', 'wasm-bindgen', 'wasm-opt']) {
+                    symlinkSync(join(ws.dir, 'bin', tool), join(pyBin, tool));
+                }
+                writeFileSync(
+                    join(pyBin, 'python3'),
+                    `#!/usr/bin/env bash\nexport PYTHONPATH="${toPosix(noBrotliDir)}\${PYTHONPATH:+:$PYTHONPATH}"\nexec "${toPosix(realPy)}" "$@"\n`,
+                );
+                chmodSync(join(pyBin, 'python3'), 0o755);
+                for (const tool of [
+                    'bash', 'sh', 'env', 'basename', 'dirname', 'cp', 'mv', 'rm', 'mkdir', 'cat',
+                    'wc', 'tr', 'sed', 'grep', 'sort', 'find', 'mktemp', 'date', 'chmod', 'ls',
+                    'head', 'tail', 'cut', 'uname', 'touch', 'sleep', 'readlink', 'realpath', 'awk',
+                ]) {
+                    const found = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
+                    if (found.startsWith('/') && !existsSync(join(pyBin, tool))) {
+                        try { symlinkSync(found, join(pyBin, tool)); } catch { /* ignore */ }
+                    }
+                }
+                if (existsSync(join(pyBin, 'bash'))) {
+                    writeFileSync(rawPath, rawGood);
+                    writeFileSync(ozPath, ozBad);
+                    const pyEnv = { ...cleanEnv, PATH: pyBin };
+                    res = runBuild(['--size'], pyEnv, join(pyBin, 'bash'));
+                    assert.equal(res.status, 0, res.stderr);
+                    assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+                    assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+                    assert.match(
+                        res.stderr,
+                        new RegExp(`grew gzip size from ${measureGzipSize(rawGood)} to ${measureGzipSize(ozBad)} bytes`),
+                    );
+
+                    rmSync(join(pyBin, 'wasm-opt'));
+                    res = runBuild(['--opt-by', 'raw'], pyEnv, join(pyBin, 'bash'));
+                    assert.notEqual(res.status, 0);
+                    assert.match(res.stderr, /wasm-opt not found on PATH; --opt-by raw requires binaryen's wasm-opt/);
+                }
+            }
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and inline preload script matches predictGpuVariant', async () => {
+    const { LAST_VARIANT_STORAGE_KEY, FALLBACK_STORAGE_KEY, predictGpuVariant } = await import('./web-loader.mjs');
+    const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
+    assert.match(help, /--dual-gpu, --split-webgl\r?\n\s+\[deprecated\]/);
+    assert.match(help, /--webgl-feature FEATURE\r?\n\s+\[deprecated\]/);
+    assert.match(help, /--webgl-lto fat\|thin\s+\[deprecated\]/);
+
+    const ws = makeStubWorkspace();
+    try {
+        const res = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stderr, /--dual-gpu is deprecated/);
+        assert.doesNotMatch(res.stdout, /deprecated/i);
+
+        const loaderHash = sha256_16(join(ws.out, 'loader.js'));
+        const gpuJs = sha256_16(join(ws.out, 'app.js'));
+        const gpuWasm = sha256_16(join(ws.out, 'app_bg.wasm'));
+        const glJs = sha256_16(join(ws.out, 'app-webgl.js'));
+        const glWasm = sha256_16(join(ws.out, 'app-webgl_bg.wasm'));
+
+        const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(html.includes(`<link rel="modulepreload" href="./loader.js?v=${loaderHash}">`), html);
+        assert.ok(!html.includes('chunk-loader.js'), 'non-split --dual-gpu must not preload chunk-loader.js');
+        assert.ok(html.includes(`import { bootRune } from './loader.js?v=${loaderHash}';`), html);
+        assert.ok(html.includes('await bootRune();'), html);
+
+        const inlineMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(inlineMatch, 'non-split --dual-gpu index.html must emit inline preload script');
+        const execInline = (env) => {
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                env.WebAssembly,
+                { search: env.search ?? '' },
+                env.navigator,
+                env.sessionStorage,
+                env.localStorage,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return links;
+        };
+
+        // Guarded by WebAssembly APIs, minimal-module compile (CSP), and exact feature probes:
+        // no links emitted and zero reads of location.search, sessionStorage, localStorage, or navigator.gpu.
+        const { WASM_FEATURE_PROBES } = await import('./web-loader.mjs');
+        const makeValidWasm = (overrides = {}) => ({
+            validate: () => true,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+            Module: class MockModule {},
+            ...overrides,
+        });
+        const sameBytes = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+        const runBlocked = (wasmObj) => {
+            let touches = 0;
+            const spyStore = { getItem() { touches += 1; return null; } };
+            const spyLocation = { get search() { touches += 1; return '?renderer=webgpu'; } };
+            const spyNav = { get gpu() { touches += 1; return { requestAdapter: () => {} }; } };
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                wasmObj,
+                spyLocation,
+                spyNav,
+                spyStore,
+                spyStore,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return { links, touches };
+        };
+        const cspError = new WebAssembly.CompileError("Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source");
+        for (const blockedWasm of [
+            undefined,
+            null,
+            {},
+            { validate: () => true },
+            makeValidWasm({ compile: undefined }),
+            makeValidWasm({ instantiate: undefined }),
+            makeValidWasm({ Module: undefined }),
+            makeValidWasm({ validate: () => false }),
+            makeValidWasm({ validate: () => { throw new Error('validate boom'); } }),
+            makeValidWasm({ validate: (bytes) => !sameBytes(bytes, WASM_FEATURE_PROBES['bulk-memory']) }),
+            makeValidWasm({ Module: class { constructor() { throw cspError; } } }),
+        ]) {
+            assert.deepEqual(runBlocked(blockedWasm), { links: [], touches: 0 });
+        }
+        // Real host WebAssembly object passes all default baseline probes and minimal-module compile.
+        assert.deepEqual(
+            execInline({ WebAssembly: globalThis.WebAssembly, navigator: { gpu: { requestAdapter: () => {} } } }),
+            [
+                { rel: 'modulepreload', href: `./app.js?v=${gpuJs}` },
+                { rel: 'preload', href: `./app_bg.wasm?v=${gpuWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
+
+        const mkStore = (entries = {}) => {
+            const map = new Map(Object.entries(entries));
+            return {
+                getItem: (k) => (map.has(k) ? map.get(k) : null),
+                removeItem: (k) => { map.delete(k); },
+                snapshot: () => Object.fromEntries(map),
+            };
+        };
+        const throwStore = { getItem() { throw new Error('blocked'); } };
+        const gpuNav = { gpu: { requestAdapter: () => {} } };
+
+        const cases = [
+            { search: '?renderer=webgpu', navigator: {}, session: { [FALLBACK_STORAGE_KEY]: '1' }, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgl' } },
+            { search: '?renderer=webgl2', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: { [FALLBACK_STORAGE_KEY]: '1' }, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: {}, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: { gpu: {} }, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgl' } },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: {}, local: {} },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'bogus' } },
+            { search: '', navigator: gpuNav, throwing: true },
+        ];
+        for (const c of cases) {
+            const ss = c.throwing ? throwStore : mkStore(c.session);
+            const ls = c.throwing ? throwStore : mkStore(c.local);
+            const expected = predictGpuVariant({
+                search: c.search,
+                navigator: c.navigator,
+                storage: ss,
+                localStorage: ls,
+            });
+            const links = execInline({
+                WebAssembly: makeValidWasm(),
+                search: c.search,
+                navigator: c.navigator,
+                sessionStorage: ss,
+                localStorage: ls,
+            });
+            const wantLinks = expected === 'webgl'
+                ? [
+                    { rel: 'modulepreload', href: `./app-webgl.js?v=${glJs}` },
+                    { rel: 'preload', href: `./app-webgl_bg.wasm?v=${glWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                ]
+                : [
+                    { rel: 'modulepreload', href: `./app.js?v=${gpuJs}` },
+                    { rel: 'preload', href: `./app_bg.wasm?v=${gpuWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                ];
+            assert.deepEqual(links, wantLinks, JSON.stringify(c));
+            if (!c.throwing && c.session[FALLBACK_STORAGE_KEY] === '1') {
+                assert.equal(ss.snapshot()[FALLBACK_STORAGE_KEY], '1', 'inline preload must not consume fallback marker');
+            }
+        }
+
+        // Optional scanned target_features (e.g. +simd128) are also probed in the inline --dual-gpu script.
+        const simdWasm = makeWasmWithTargetFeatures([['+', 'simd128']]);
+        const simdPath = join(ws.dir, 'simd.wasm');
+        writeFileSync(simdPath, simdWasm);
+        const origCargo = readFileSync(join(ws.dir, 'bin', 'cargo'), 'utf8');
+        const patchedCargo = origCargo.replace(
+            "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"",
+            `cp "${toPosix(simdPath)}" "$artifact_dir/demo.wasm"`,
+        );
+        assert.notEqual(patchedCargo, origCargo, 'expected cargo stub to contain demo.wasm write');
+        writeFileSync(join(ws.dir, 'bin', 'cargo'), patchedCargo);
+        chmodSync(join(ws.dir, 'bin', 'cargo'), 0o755);
+        const simdOut = join(ws.dir, 'out-simd');
+        const simdRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', simdOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(simdRes.status, 0, simdRes.stderr);
+        const simdHtml = readFileSync(join(simdOut, 'index.html'), 'utf8');
+        const simdInline = simdHtml.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(simdInline);
+        let simdTouches = 0;
+        const simdLinks = [];
+        new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', simdInline[1])(
+            makeValidWasm({ validate: (bytes) => !sameBytes(bytes, WASM_FEATURE_PROBES.simd128) }),
+            { get search() { simdTouches += 1; return ''; } },
+            { get gpu() { simdTouches += 1; return { requestAdapter: () => {} }; } },
+            { getItem() { simdTouches += 1; return null; } },
+            { getItem() { simdTouches += 1; return null; } },
+            { head: { appendChild(el) { simdLinks.push(el); } }, createElement() { return {}; } },
+            URLSearchParams,
+        );
+        assert.deepEqual(simdLinks, []);
+        assert.equal(simdTouches, 0);
+        writeFileSync(join(ws.dir, 'bin', 'cargo'), origCargo);
+        chmodSync(join(ws.dir, 'bin', 'cargo'), 0o755);
+
+        // --report-json stdout stays pure JSON even with the deprecation note on stderr.
+        const jsonRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--report-json', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(jsonRes.status, 0, jsonRes.stderr);
+        assert.match(jsonRes.stderr, /--dual-gpu is deprecated/);
+        assert.doesNotThrow(() => JSON.parse(jsonRes.stdout));
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('web-build strips CR from python3 and wasm-bindgen stdout and preserves a python3 shell function (#10290)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const realPy = spawnSync('bash', ['-c', 'command -v python3'], {
+            encoding: 'utf8',
+            env: ws.env,
+        }).stdout.trim();
+        assert.ok(realPy, 'expected python3 on PATH');
+
+        const bin = join(ws.dir, 'bin');
+        const target = join(ws.dir, 'target');
+        const cargoArgsPath = join(ws.dir, 'cargo-args');
+        const bindgenArgsPath = join(ws.dir, 'bindgen-args');
+
+        const writeCrlfCargo = (packages) => {
+            const meta = JSON.stringify({
+                workspace_root: ws.dir,
+                target_directory: target,
+                packages,
+            });
+            const cargoPath = join(bin, 'cargo');
+            writeFileSync(
+                cargoPath,
+                `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+    cat <<'JSON' | awk '{ printf "%s\\r\\n", $0 }'
+${meta}
+JSON
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then
+    printf '%s\\n' "$@" >> "${toPosix(cargoArgsPath)}"
+    printf -- '---\\n' >> "${toPosix(cargoArgsPath)}"
+    profile=release
+    for ((i = 1; i <= $#; i++)); do
+        if [[ "\${!i}" == "--profile" ]]; then
+            next=$((i + 1))
+            profile="\${!next}"
+        fi
+    done
+    artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}"
+    mkdir -p "$artifact_dir"
+    printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/demo.wasm"
+    : > "$artifact_dir/demo.d"
+    exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 1
+`,
+            );
+            chmodSync(cargoPath, 0o755);
+        };
+
+        const bindgenPath = join(bin, 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then
+    printf 'wasm-bindgen 0.2.129\\r\\n'
+    exit 0
+fi
+printf '%s\\n' "$@" >> "${toPosix(bindgenArgsPath)}"
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const pyPath = join(bin, 'python3');
+        writeFileSync(
+            pyPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+"${toPosix(realPy)}" "$@" | tr -d '\\r' | awk '{ printf "%s\\r\\n", $0 }'
+`,
+        );
+        chmodSync(pyPath, 0o755);
+
+        // 1) --dev with transitive workspace path dependencies and a bin target (verifies kind/name/root/target/members/version).
+        writeCrlfCargo([
+            {
+                name: 'demo',
+                manifest_path: join(ws.dir, 'Cargo.toml'),
+                dependencies: [
+                    { name: 'dep-a', path: join(ws.dir, 'dep-a'), kind: null },
+                    { name: 'dep-dev', path: join(ws.dir, 'dep-dev'), kind: 'dev' },
+                    { name: 'ext-crate', path: null, kind: null },
+                ],
+                targets: [{ name: 'demo', kind: ['bin'], crate_types: ['bin'] }],
+            },
+            {
+                name: 'dep-a',
+                manifest_path: join(ws.dir, 'dep-a', 'Cargo.toml'),
+                dependencies: [{ name: 'dep-b', path: join(ws.dir, 'dep-b'), kind: null }],
+                targets: [{ name: 'dep_a', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+            {
+                name: 'dep-b',
+                manifest_path: join(ws.dir, 'dep-b', 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'dep_b', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+            {
+                name: 'dep-dev',
+                manifest_path: join(ws.dir, 'dep-dev', 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'dep_dev', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+        ]);
+
+        const devRes = spawnSync('bash', [SCRIPT, 'demo', '--dev', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(devRes.status, 0, devRes.stderr);
+        assert.equal(devRes.stdout.includes('\r'), false, 'dev stdout must not contain CR bytes');
+
+        const cargoArgsBuf = readFileSync(cargoArgsPath);
+        assert.equal(cargoArgsBuf.includes(0x0d), false, 'cargo args must not contain CR bytes');
+        const cargoArgs = cargoArgsBuf.toString('utf8').split('\n');
+        assert.ok(cargoArgs.includes('--bin'), 'expected --bin target selection');
+        assert.ok(cargoArgs.includes('demo'), 'expected demo binary name');
+        assert.deepEqual(
+            cargoArgs.filter((a) => a.startsWith('profile.web-dev.package.')),
+            [
+                'profile.web-dev.package."*".opt-level=1',
+                'profile.web-dev.package."dep-a".opt-level=1',
+                'profile.web-dev.package."dep-b".opt-level=1',
+            ],
+        );
+
+        const bindgenArgsBuf = readFileSync(bindgenArgsPath);
+        assert.equal(bindgenArgsBuf.includes(0x0d), false, 'wasm-bindgen args must not contain CR bytes');
+        assert.ok(
+            bindgenArgsBuf.toString('utf8').split('\n').some((a) => a.endsWith('/wasm32-unknown-unknown/web-dev/demo.wasm')),
+            'expected wasm-bindgen to receive the web-dev demo.wasm artifact path',
+        );
+        const devHtmlBuf = readFileSync(join(ws.out, 'index.html'));
+        assert.equal(devHtmlBuf.includes(0x0d), false, 'index.html must not contain CR bytes');
+
+        // 2) Release build keeps print_wasm_sizes stdout and cache-busting hashes free of CR bytes.
+        const relOut = join(ws.dir, 'out-rel');
+        const relRes = spawnSync('bash', [SCRIPT, 'demo', '--out', relOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(relRes.status, 0, relRes.stderr);
+        assert.equal(relRes.stdout.includes('\r'), false, 'release stdout must not contain CR bytes');
+        const relHtml = readFileSync(join(relOut, 'index.html'), 'utf8');
+        assert.equal(relHtml.includes('\r'), false, 'release index.html must not contain CR bytes');
+        assert.ok(relHtml.includes(`./app.js?v=${sha256_16(join(relOut, 'app.js'))}`));
+        assert.ok(relHtml.includes(`./app_bg.wasm?v=${sha256_16(join(relOut, 'app_bg.wasm'))}`));
+
+        // 3) Sourcing with a caller-defined CRLF python3() function and no workspace deps must use the function and emit no blank/CR package --config.
+        writeCrlfCargo([
+            {
+                name: 'demo',
+                manifest_path: join(ws.dir, 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] }],
+            },
+        ]);
+        rmSync(cargoArgsPath);
+        writeFileSync(
+            pyPath,
+            '#!/usr/bin/env bash\necho "shadowed python3 binary was invoked" >&2\nexit 99\n',
+        );
+        chmodSync(pyPath, 0o755);
+
+        const fnOut = join(ws.dir, 'out-fn');
+        const fnRes = spawnSync(
+            'bash',
+            [
+                '-c',
+                '__test_real_py=$1; __test_script=$2; __test_out=$3; python3() { "$__test_real_py" "$@" | tr -d \'\\r\' | awk \'{ printf "%s\\r\\n", $0 }\'; }; source "$__test_script" demo --dev --out "$__test_out"',
+                'bash',
+                toPosix(realPy),
+                toPosix(SCRIPT),
+                toPosix(fnOut),
+            ],
+            { cwd: ws.dir, env: ws.env, encoding: 'utf8' },
+        );
+        assert.equal(fnRes.status, 0, fnRes.stderr);
+        const fnCargoBuf = readFileSync(cargoArgsPath);
+        assert.equal(fnCargoBuf.includes(0x0d), false, 'cargo args must not contain CR bytes with python3 shell function');
+        assert.deepEqual(
+            fnCargoBuf.toString('utf8').split('\n').filter((a) => a.startsWith('profile.web-dev.package.')),
+            ['profile.web-dev.package."*".opt-level=1'],
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSplitLoad hook', async () => {
+    const { createSplitLoader, installSplitLoader } = await import('./web-chunk-loader.mjs');
+    const idA = '0123456789abcdef';
+    const idB = 'fedcba9876543210';
+
+    // 1) Destroying an older loader with the same build ID leaves the replacement's build ID intact.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const b = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const active = target.__runeSplitLoad;
+        a.destroy();
+        assert.equal(target.__runeSplitLoad, active);
+        assert.equal(target.__runeBuildId, idA);
+        b.destroy();
+        assert.equal('__runeSplitLoad' in target, false);
+        assert.equal('__runeBuildId' in target, false);
+    }
+
+    // 2) Late bindMain() from a superseded loader cannot overwrite the active loader's build ID.
+    {
+        const target = {};
+        const a = createSplitLoader({ global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const b = installSplitLoader({}, { global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        a.bindMain({});
+        assert.equal(target.__runeBuildId, idB);
+        a.destroy();
+        assert.equal(target.__runeBuildId, idB);
+        b.destroy();
+        assert.equal('__runeBuildId' in target, false);
+    }
+
+    // 3) Replacing a loader clears its stale build ID before the replacement binds, but keeps an unrelated value.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        assert.equal(target.__runeBuildId, idA);
+        const b = createSplitLoader({ global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        assert.equal('__runeBuildId' in target, false);
+        b.bindMain({});
+        assert.equal(target.__runeBuildId, idB);
+        target.__runeBuildId = 'custom-external';
+        const c = createSplitLoader({ global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        assert.equal(target.__runeBuildId, 'custom-external');
+        a.destroy();
+        b.destroy();
+        c.destroy();
+        assert.equal(target.__runeBuildId, 'custom-external');
+    }
+
+    // 4) Non-writable __runeSplitLoad leaves the previous hook and its build ID intact.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const active = target.__runeSplitLoad;
+        Object.defineProperty(target, '__runeSplitLoad', { value: active, writable: false, configurable: true });
+        const b = createSplitLoader({ global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        assert.equal(target.__runeSplitLoad, active);
+        assert.equal(target.__runeBuildId, idA);
+        b.destroy();
+        a.destroy();
+    }
+});
+
+test('--split strips internal split-bridge declarations using exact generated names while preserving colliding public exports and non-split builds', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const uleb = (n) => {
+            const out = [];
+            do {
+                let b = n & 0x7f;
+                n >>>= 7;
+                if (n) b |= 0x80;
+                out.push(b);
+            } while (n);
+            return out;
+        };
+        const encodeSec = (id, payload) => [id, ...uleb(payload.length), ...payload];
+        const encodeStr = (s) => {
+            const b = [...Buffer.from(s, 'utf8')];
+            return [...uleb(b.length), ...b];
+        };
+        const buildExportWasm = (exports) => {
+            const expPayload = [...uleb(exports.length)];
+            for (const [name, kind, idx] of exports) {
+                expPayload.push(...encodeStr(name), kind, ...uleb(idx));
+            }
+            return Buffer.from([
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                ...encodeSec(1, [0x01, 0x60, 0x00, 0x00]),
+                ...encodeSec(3, [0x02, 0x00, 0x00]),
+                ...encodeSec(4, [0x01, 0x70, 0x00, 0x01]),
+                ...encodeSec(5, [0x01, 0x00, 0x01]),
+                ...encodeSec(6, [0x02, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x0b]),
+                ...encodeSec(7, expPayload),
+                ...encodeSec(10, [0x02, 0x02, 0x00, 0x0b, 0x02, 0x00, 0x0b]),
+            ]);
+        };
+        const preWasm = join(ws.dir, 'pre-split.wasm');
+        const mainWasm = join(ws.dir, 'main-split.wasm');
+        const publicExports = [
+            ['memory', 2, 0],
+            ['start', 0, 0],
+            ['a}b', 0, 0],
+            ['_mHsiBWzYr', 0, 0],
+            ['_myHandler', 0, 0],
+            ['_getStatus', 0, 0],
+            ['_s9Z8y7X6w', 0, 0],
+        ];
+        writeFileSync(
+            preWasm,
+            buildExportWasm([...publicExports, ['__rune_split_guard_alpha_deadbeef', 3, 1]]),
+        );
+        writeFileSync(
+            mainWasm,
+            buildExportWasm([
+                ...publicExports,
+                ['_mHsiBWzYr_1', 0, 1],
+                ['_m0A1b2C3d', 0, 1],
+                ['_g1a2B3c4D', 3, 1],
+                ['__indirect_function_table', 1, 0],
+                ['__stack_pointer', 3, 0],
+                ['__rune_host_0', 0, 0],
+                ['__rune_gen_5', 0, 0],
+                ['__rune_main_fn_4', 0, 0],
+            ]),
+        );
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const splitBranch = `if [[ "\${1:-}" == "run" ]]; then
+    while (($#)) && [[ "$1" != "split" ]]; do shift; done
+    shift
+    if [[ "\${1:-}" == "--finalize-manifest" ]]; then
+        exit 0
+    fi
+    out_dir=""
+    while (($#)); do
+        case "$1" in
+            --out-dir) out_dir="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    mkdir -p "$out_dir"
+    cp "${toPosix(mainWasm)}" "$out_dir/main.wasm"
+    cat > "$out_dir/split-manifest.json" <<'MANIFEST'
+{
+  "build_id": "0123456789abcdef",
+  "main": { "file": "main.wasm", "hash": "0000000000000000000000000000000000000000000000000000000000000000", "raw_bytes": 8, "brotli_bytes": null },
+  "shared": null,
+  "chunks": []
+}
+MANIFEST
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then`;
+        const patchedCargo = origCargo
+            .replace('if [[ "${1:-}" == "build" ]]; then', splitBranch)
+            .replace(
+                "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"",
+                `cp "${toPosix(preWasm)}" "$artifact_dir/demo.wasm"`,
+            );
+        assert.ok(patchedCargo.includes(toPosix(preWasm)), 'cargo stub must copy pre-split wasm');
+        writeFileSync(cargoPath, patchedCargo);
+        chmodSync(cargoPath, 0o755);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'let wasm;\nexport default async function init() { return wasm; }\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+cat <<'DTS' > "$out_dir/\${out_name}.d.ts"
+export class Widget {
+  readonly __stack_pointer: number;
+}
+export interface InitOutput {
+  readonly memory: WebAssembly.Memory;
+  readonly __indirect_function_table: WebAssembly.Table;
+  readonly __stack_pointer: WebAssembly.Global;
+  readonly _mHsiBWzYr: () => void;
+  readonly _mHsiBWzYr_1: () => void;
+  readonly _myHandler: () => void;
+  readonly _getStatus: () => void;
+  readonly _s9Z8y7X6w: () => void;
+  readonly "a}b": number;
+  // } decoy line-comment brace
+  /*
+  } decoy block-comment brace
+  */
+  readonly _m0A1b2C3d: (a: number) => number;
+  readonly _g1a2B3c4D: WebAssembly.Global;
+  readonly __rune_main_legacy: () => void;
+  readonly "__rune_main_core::ptr": () => void;
+  readonly __rune_shared_legacy: () => void;
+  readonly __rune_host_0: () => void;
+  readonly __rune_gen_5: () => void;
+  readonly __rune_split_guard_alpha_deadbeef: WebAssembly.Global;
+  readonly start: () => void;
+  readonly _myHelper: () => void;
+}
+export default function init(): Promise<InitOutput>;
+DTS
+cat <<'BGDTS' > "$out_dir/\${out_name}_bg.wasm.d.ts"
+export const memory: WebAssembly.Memory;
+export const __indirect_function_table: WebAssembly.Table;
+export const __stack_pointer: WebAssembly.Global;
+export function _mHsiBWzYr(): void;
+export function _mHsiBWzYr_1(): void;
+export function _myHandler(): void;
+export function _getStatus(): void;
+export function _s9Z8y7X6w(): void;
+export function _m0A1b2C3d(a: number): number;
+export const _g1a2B3c4D: WebAssembly.Global;
+export function __rune_host_0(): void;
+export function __rune_gen_5(): void;
+export function __rune_main_fn_4(): void;
+export function start(): void;
+export function _myHelper(): void;
+BGDTS
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+        const bgDts = readFileSync(join(ws.out, 'app_bg.wasm.d.ts'), 'utf8');
+        const initOutput = dts.slice(dts.indexOf('export interface InitOutput'));
+        for (const forbidden of [
+            '_mHsiBWzYr_1', '_m0A1b2C3d', '_g1a2B3c4D',
+            '__rune_main_', '__rune_shared_', '__rune_host_', '__rune_gen_', '__rune_split_guard_',
+            '__indirect_function_table', '__stack_pointer',
+        ]) {
+            assert.ok(!initOutput.includes(forbidden), `InitOutput must strip ${forbidden}:\n${dts}`);
+            assert.ok(!bgDts.includes(forbidden), `app_bg.wasm.d.ts must strip ${forbidden}:\n${bgDts}`);
+        }
+        assert.ok(dts.includes('readonly __stack_pointer: number;'), 'class fields outside InitOutput must stay untouched');
+        assert.ok(initOutput.includes('readonly "a}b": number;'), 'quoted brace export inside InitOutput must be preserved');
+        for (const kept of ['memory', 'start', '_mHsiBWzYr', '_myHandler', '_getStatus', '_s9Z8y7X6w', '_myHelper']) {
+            const re = new RegExp(`\\b${kept}\\b`);
+            assert.match(initOutput, re, `InitOutput must keep ${kept}:\n${dts}`);
+            assert.match(bgDts, re, `app_bg.wasm.d.ts must keep ${kept}:\n${bgDts}`);
+        }
+        assert.ok(dts.includes('export function releaseInstance(): void;'));
+        assert.ok(!bgDts.includes('releaseInstance'));
+
+        // Malformed pre-split Wasm (truncated trailing section or invalid UTF-8 export name) falls
+        // back to an empty diff set so neither `_myHandler` nor diff-only `_m0A1b2C3d` is stripped.
+        const validPre = readFileSync(preWasm);
+        const badUtf8Pre = Buffer.concat([
+            Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            Buffer.from(encodeSec(7, [0x01, 0x02, 0xff, 0xfe, 0x00, 0x00])),
+        ]);
+        for (const [label, badBytes] of [
+            ['truncated', Buffer.concat([validPre, Buffer.from([0x00, 0x05, 0x01])])],
+            ['bad-utf8', badUtf8Pre],
+        ]) {
+            writeFileSync(preWasm, badBytes);
+            const badOut = join(ws.dir, `bad-${label}`);
+            execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', badOut], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            const badDts = readFileSync(join(badOut, 'app.d.ts'), 'utf8');
+            const badBgDts = readFileSync(join(badOut, 'app_bg.wasm.d.ts'), 'utf8');
+            assert.match(badDts, /\b_myHandler\b/, `${label}: app.d.ts must keep _myHandler`);
+            assert.match(badBgDts, /\b_myHandler\b/, `${label}: app_bg.wasm.d.ts must keep _myHandler`);
+            assert.match(badDts, /\b_m0A1b2C3d\b/, `${label}: app.d.ts must keep _m0A1b2C3d`);
+            assert.match(badBgDts, /\b_m0A1b2C3d\b/, `${label}: app_bg.wasm.d.ts must keep _m0A1b2C3d`);
+        }
+        writeFileSync(preWasm, validPre);
+
+        // Non-split builds leave `.d.ts` declarations untouched aside from appending releaseInstance().
+        const singleOut = join(ws.dir, 'single-out');
+        execFileSync('bash', [SCRIPT, 'demo', '--opt-level', 'none', '--no-html', '--out', singleOut], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const singleDts = readFileSync(join(singleOut, 'app.d.ts'), 'utf8');
+        assert.ok(singleDts.includes('__indirect_function_table'));
+        assert.ok(singleDts.includes('_mHsiBWzYr_1'));
+        assert.ok(singleDts.includes('memory'));
+        assert.ok(singleDts.includes('export function releaseInstance(): void;'));
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

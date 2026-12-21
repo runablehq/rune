@@ -26,15 +26,15 @@ impl RuntimeCore {
                 if !self.allowed(i) || self.node_disabled(i) {
                     return None;
                 }
-                let hd = self.tree.nodes[i].handlers.get()?;
+                let hd = self.tree.node(i).handlers.get()?;
                 let handler = hd.on_pressing_change.clone()?;
                 Some((
-                    self.tree.nodes[i].id,
+                    self.tree.node(i).id,
                     h.link,
-                    self.tree.nodes[i].path.clone(),
+                    self.tree.node(i).path.clone(),
                     h.activation,
                     handler,
-                    self.tree.nodes[i].pressing_tracks_bounds(),
+                    self.tree.node(i).pressing_tracks_bounds(),
                 ))
             });
         let Some((node_id, link, node_path, activation, handler, tracks_bounds)) = target else {
@@ -147,7 +147,7 @@ impl RuntimeCore {
             }
             action::merge(&mut out, one);
         }
-        if dirty { self.commit.dirty = true; }
+        if dirty { self.commit.dirty = true; self.commit.note_state_mutated(); }
         if shared_dirty { app.notify_state_changed(); }
         self.latch_requests(app, &mut out);
         self.schedule_tx_wakes(&mut out);
@@ -200,7 +200,7 @@ impl RuntimeCore {
             && self.allowed(i)
             && !self.node_disabled(i)
         {
-            if let Some(fresh) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone())
+            if let Some(fresh) = self.tree.node(i).handlers.get().and_then(|h| h.on_pressing_change.clone())
                 && let Some(obs) = self.pointer.pressing_observer.as_deref_mut()
             {
                 obs.handler = fresh;

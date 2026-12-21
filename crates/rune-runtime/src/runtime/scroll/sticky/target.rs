@@ -17,7 +17,7 @@ fn ancestors_through(
 /// ancestors strictly below `s`.
 pub(super) fn sticky_horizontal_axis(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     (a, p, s): (usize, usize, usize),
     (edge, inset): (StickyEdge, f32),
@@ -27,19 +27,22 @@ pub(super) fn sticky_horizontal_axis(
         .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.x.shift() as f32))
         .sum::<f32>()
         - anc_dx;
-    let st_x = nodes[s].target[0];
-    let band_w = nodes[s].target[2] - st_x;
+    let st = geom.target(nodes, s);
+    let st_x = st[0];
+    let band_w = st[2] - st_x;
     let (box_left, box_right) = if p == s {
         (f32::NEG_INFINITY, f32::INFINITY)
     } else {
-        let pins = tables.node_inset(&nodes[p]);
+        let pins = geom.inset(&nodes[p]);
+        let pt = geom.target(nodes, p);
         (
-            nodes[p].target[0] - st_x - ox + pins[0],
-            nodes[p].target[2] - st_x - ox - pins[2],
+            pt[0] - st_x - ox + pins[0],
+            pt[2] - st_x - ox - pins[2],
         )
     };
-    let left = nodes[a].target[0] - st_x - ox;
-    let right = nodes[a].target[2] - st_x - ox;
+    let at = geom.target(nodes, a);
+    let left = at[0] - st_x - ox;
+    let right = at[2] - st_x - ox;
     let frame = [
         f32::NEG_INFINITY,
         f32::INFINITY,
@@ -63,7 +66,7 @@ pub(super) fn sticky_horizontal_axis(
 /// strictly below `s`.
 pub(super) fn sticky_vertical_axis(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     (a, p, s): (usize, usize, usize),
@@ -82,8 +85,9 @@ pub(super) fn sticky_vertical_axis(
         })
         .sum::<f64>()
         - f64::from(anc_dy);
-    let st_y = nodes[s].target[1];
-    let band_h = nodes[s].target[3] - st_y;
+    let st = geom.target(nodes, s);
+    let st_y = st[1];
+    let band_h = st[3] - st_y;
     let p_origin = if p == s {
         0.0
     } else {
@@ -95,12 +99,12 @@ pub(super) fn sticky_vertical_axis(
     } else if let Some((v, row_idx, depth, sec_start, sec_end)) =
         virtual_sticky_section(nodes, virtuals, a, p, edge)
     {
-        let pins = tables.node_inset(&nodes[p]);
+        let pins = geom.inset(&nodes[p]);
         let base =
-            f64::from(nodes[p].target[1] - st_y) + f64::from(pins[1] - v.taffy_before()) + p_origin;
+            f64::from(geom.target(nodes, p)[1] - st_y) + f64::from(pins[1] - v.taffy_before()) + p_origin;
         if depth > 0 {
             band_top = virtual_sticky_stack_inset(nodes, None, v, a, p, row_idx, depth, |an| {
-                nodes[an].local.h
+                geom.h(&nodes[an])
             });
         }
         (
@@ -108,7 +112,7 @@ pub(super) fn sticky_vertical_axis(
             (base + (sec_end - oy)) as f32,
         )
     } else {
-        let pins = tables.node_inset(&nodes[p]);
+        let pins = geom.inset(&nodes[p]);
         let p_extra = if nodes[p].virtual_list() {
             virtuals
                 .get(nodes[p].path.as_str())
@@ -120,9 +124,10 @@ pub(super) fn sticky_vertical_axis(
         } else {
             0.0
         };
+        let pt = geom.target(nodes, p);
         (
-            (f64::from(nodes[p].target[1] - st_y + pins[1]) + (p_origin - oy)) as f32,
-            (f64::from(nodes[p].target[3] - st_y - pins[3]) + (p_origin + p_extra - oy)) as f32,
+            (f64::from(pt[1] - st_y + pins[1]) + (p_origin - oy)) as f32,
+            (f64::from(pt[3] - st_y - pins[3]) + (p_origin + p_extra - oy)) as f32,
         )
     };
     let origin = p_origin
@@ -133,8 +138,8 @@ pub(super) fn sticky_vertical_axis(
         } else {
             0.0
         };
-    let top = (f64::from(nodes[a].target[1] - st_y) + (origin - oy)) as f32;
-    let bottom = top + nodes[a].local.h;
+    let top = (f64::from(geom.target(nodes, a)[1] - st_y) + (origin - oy)) as f32;
+    let bottom = top + geom.h(&nodes[a]);
     let frame = [
         band_top,
         band_h,
@@ -160,7 +165,7 @@ pub(super) fn sticky_vertical_axis(
 #[doc(hidden)]
 pub fn target_shift(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
@@ -187,7 +192,7 @@ pub fn target_shift(
                 let anc_dx = p_shift[0] - chain[si].1[0];
                 cur[0] += sticky_horizontal_axis(
                     nodes,
-                    tables,
+                    geom,
                     scrolls,
                     (a, p, chain[si].0),
                     (edge, inset),
@@ -204,7 +209,7 @@ pub fn target_shift(
                 let anc_dy = p_shift[1] - chain[si].1[1];
                 cur[1] += sticky_vertical_axis(
                     nodes,
-                    tables,
+                    geom,
                     scrolls,
                     virtuals,
                     (a, p, chain[si].0),

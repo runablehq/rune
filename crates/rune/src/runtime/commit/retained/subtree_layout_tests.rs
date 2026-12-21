@@ -20,23 +20,25 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
     );
     for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
+        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local rect mismatch at node {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.local,
-            b.local,
+            la,
+            lb,
         );
+        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            ta.map(f32::to_bits),
+            tb.map(f32::to_bits),
             "{label}: target rect mismatch at node {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.target,
-            b.target,
+            ta,
+            tb,
         );
-        let (a_ins, b_ins) = (rt_iso.core().tree.tables.node_inset(a), rt_full.core().tree.tables.node_inset(b));
+        let (a_ins, b_ins) = (rt_iso.core().node_inset(a), rt_full.core().node_inset(b));
         assert_eq!(
             a_ins.map(f32::to_bits),
             b_ins.map(f32::to_bits),
@@ -346,11 +348,11 @@ fn non_definite_percentage_and_shrink_containers_fall_back_to_root_solve_safely(
         root
     }
 
-    for (label, mode, init_w, init_h, next_w, next_h, expect_fallback) in [
-        ("shrink-wrap same height", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 180.0, 30.0, false),
-        ("shrink-wrap grows", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 120.0, 64.0, true),
-        ("percentage width", ContainerMode::PercentageWidth, 120.0, 20.0, 220.0, 24.0, false),
-        ("flex-shrink short column", ContainerMode::FlexShrinkNarrowParent, 200.0, 60.0, 200.0, 20.0, true),
+    for (label, mode, init_w, init_h, next_w, next_h, expect_subtree, expect_fallback) in [
+        ("shrink-wrap same height", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 180.0, 30.0, true, false),
+        ("shrink-wrap grows", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 120.0, 64.0, false, true),
+        ("percentage width", ContainerMode::PercentageWidth, 120.0, 20.0, 220.0, 24.0, true, false),
+        ("flex-shrink short column", ContainerMode::FlexShrinkNarrowParent, 200.0, 60.0, 200.0, 20.0, false, true),
     ] {
         let make = || {
             let mut rt = Runtime::new(
@@ -385,11 +387,11 @@ fn non_definite_percentage_and_shrink_containers_fall_back_to_root_solve_safely(
         rt_iso.frame(DT);
         rt_full.frame(DT);
 
-        assert_eq!(
-            rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
-            "{label}: non-independent container must run full root solve"
-        );
+        if expect_subtree && rt_iso.core().commit.layout.supports_subtree_layout() {
+            assert!(rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16, "{label}: expected subtree solve, got {}", rt_iso.stats.layout_nodes);
+        } else {
+            assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len(), "{label}: container must run full root solve");
+        }
         if expect_fallback {
             assert_eq!(
                 rt_iso.retained_stats().last_fallback,
@@ -969,13 +971,13 @@ fn retained_splice_keeps_node_index_exact_across_same_size_grow_shrink_and_fallb
         }
     }
 
-    // Non-independent container takes `self.solve` fallback; growing height triggers full rebuild.
+    // Auto-height definite-width container takes optimistic subtree solve at constant height; growing height triggers full rebuild.
     rt_iso.stats.layout_nodes = 0;
     rt_iso.update_retained(|s, tx| { s.fb_keys = &["f1", "f3"]; tx.instant(); s.fb.invalidate(); });
     rt_full.update(|s, tx| { s.fb_keys = &["f1", "f3"]; tx.instant(); });
     rt_iso.frame(DT);
     rt_full.frame(DT);
-    assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len());
+    assert!(rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16);
     assert!(!rt_iso.core().tree.node_index.contains_key(&f2_id));
     assert_node_index_exact(&rt_iso, "root-solve fallback same height");
     assert_layout_parity(&rt_iso, &rt_full, "root-solve fallback same height");

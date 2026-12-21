@@ -40,25 +40,54 @@ impl WindowFrame<'_> {
             let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
+            let caret_draws = rt.paint.host_carets();
             let transparent = rt.transparent;
             let color_space = self.host.macos_window.color_space;
+            let mut need_reacquire = false;
+            let mut caret_failed = false;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| {
-                    let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
-                        color_space,
-                        wide_color: crate::window::is_wide_color_config(&l.config),
-                    };
-                    l.native
-                        .materials
-                        .update_draws(transparent, draws, scale, &l.window, surface)
-                        | l.native
-                            .native_views
-                            .update_draws(nv_draws, scale, &l.window, surface)
-                        | l.native
-                            .dot_cycles
-                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
-                })
+                && let Some(surface) = l.surface.as_ref()
             {
+                let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                    color_space,
+                    wide_color: crate::window::is_wide_color_config(&l.config),
+                };
+                let caret_was_failed = l.native.carets.setup_failed();
+                need_reacquire = l.native
+                    .materials
+                    .update_draws(transparent, draws, scale, &l.window, surface)
+                    | l.native
+                        .native_views
+                        .update_draws(nv_draws, scale, &l.window, surface)
+                    | l.native
+                        .dot_cycles
+                        .update_draws(dc_draws, scale, dc_color, &l.window, surface)
+                    | l.native
+                        .carets
+                        .update_draws(caret_draws, scale, dc_color, &l.window, surface);
+                caret_failed = !caret_was_failed && l.native.carets.setup_failed();
+            }
+            if caret_failed {
+                let rt = self.host.app.rt_mut();
+                rt.paint.set_native_carets(false);
+                if !rt.paint.host_carets().is_empty() {
+                    self.state.ran_loop_step = false;
+                    self.state.looped = None;
+                    let more = self.host.app.frame(0.0);
+                    info.runtime_animating |= more;
+                    info.animating |= more;
+                    if let Some(l) = self.host.win.as_mut()
+                        && let Some(surface) = l.surface.as_ref()
+                    {
+                        let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                            color_space,
+                            wide_color: crate::window::is_wide_color_config(&l.config),
+                        };
+                        need_reacquire |= l.native.dot_cycles.update_draws(self.host.app.rt().paint.host_dot_cycles(), scale, dc_color, &l.window, surface);
+                    }
+                }
+            }
+            if need_reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }
@@ -173,10 +202,12 @@ impl WindowFrame<'_> {
         if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
-        // Windows DX12 only: dropping an unpresented `VulkanSurfaceTexture` forces swapchain
-        // recreation, while DX12 retains its permit via `SlotState::Claimed` and `on_drop_unpresented`.
+        // Windows DX12 only: `acquire()` already drained `PresentWorker`, and dropping an
+        // unpresented `Dx12SurfaceTexture` calls `on_drop_unpresented` without rotating the
+        // swapchain or calling `Present1` (preserving the displayed front buffer under
+        // `FLIP_DISCARD` and backbuffer state under `FLIP_SEQUENTIAL`, and keeping `SlotState::Claimed`).
         #[cfg(target_os = "windows")]
-        if self.can_drop_unchanged_post_step(info) {
+        if self.can_drop_unchanged_post_step() {
             if let Some(l) = self.host.win.as_mut() { l.unclaim_pacing(); }
             return PostStepCheck::Unchanged;
         }
@@ -184,9 +215,9 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(target_os = "windows")]
-    fn can_drop_unchanged_post_step(&self, info: &StepInfo) -> bool {
+    fn can_drop_unchanged_post_step(&self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
-        if !Presented::is_valid(&l.presented) { return false; }
+        if !Presented::has_shown(&l.presented) { return false; }
         let (h, s, rt) = (&self.host, &self.state, self.host.app.rt());
         let dx12_ready = gpu.backend() == rune_gpu::Backend::Dx12 && !gpu.is_lost() && !renderer.async_pipelines_pending();
         let frame_blocked = s.hidden || s.quiet_step.is_some() || s.urgent_admitted;
@@ -195,11 +226,12 @@ impl WindowFrame<'_> {
         let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
             || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
             || rt.stale() || !self.quiet_surface_matches_window(l);
-        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some();
+        let now = s.now.unwrap_or_else(crate::time::now);
+        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some() || l.native.under_alpha.opaque_due(now);
         let rebinding = matches!(l.native.mode, crate::window::win32::handover::SurfaceMode::Rebinding { .. });
         post_step_unchanged_allowed(
             dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy, pending_dcomp, rebinding,
-        ) && self.quiet_is_unchanged(info)
+        ) && self.check_shown_unchanged(l, renderer, false)
     }
 
     #[doc(hidden)] pub fn prepare_reacquire_inner(
@@ -502,6 +534,7 @@ impl WindowFrame<'_> {
         };
         #[cfg(target_os = "macos")]
         if !self.state.hidden
+            && self.state.drawable.is_some()
             && (self.host.app.rt().has_pending_after_presented()
                 || self.host.app.rt().wants_present_feedback())
             && l.native.present.is_some()

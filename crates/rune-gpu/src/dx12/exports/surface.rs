@@ -87,9 +87,13 @@ impl Queue {
         }
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: SmallBuf<Dx12CommandBuffer, 4> =
-            command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+        self.submit_batch(command_buffers.into_iter().filter_map(|cb| cb.raw).collect())
+    }
+
+    #[inline(never)]
+    fn submit_batch(&self, cbs: SmallBuf<Dx12CommandBuffer, 4>) -> SubmissionIndex {
         match self.0.submit(cbs) {
             Ok(index) => index,
             Err(err) => {
@@ -183,6 +187,7 @@ impl SurfaceTexture {
                         queue.submit([cb])
                     });
                 if let Err(err) = transition_res {
+                    st.mark_present_count_untracked();
                     drop(st);
                     self.report_transition_error(&err);
                     return;
@@ -281,6 +286,20 @@ impl<'window> Surface<'window> {
 
     pub fn set_present_rects(&self, rects: &[RECT]) {
         self.raw.set_present_rects(rects);
+    }
+
+    pub fn set_prefer_flip_discard(&self, prefer: bool) {
+        self.raw.set_prefer_flip_discard(prefer);
+    }
+
+    #[must_use]
+    pub fn take_present_count_untracked(&self) -> bool {
+        self.raw.take_present_count_untracked()
+    }
+
+    #[must_use]
+    pub fn uses_composition_swapchain(&self) -> bool {
+        self.raw.uses_composition_swapchain()
     }
 
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {

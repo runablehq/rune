@@ -33,6 +33,9 @@ use crate::types::{
     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
+#[path = "framebuffer_cache.rs"]
+pub(crate) mod framebuffer_cache;
+
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageAccessState {
@@ -116,11 +119,13 @@ pub struct VulkanDeviceShared {
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
     pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) framebuffers: framebuffer_cache::FramebufferCache,
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) encoder_scratch: EncoderScratchPool,
     pub(crate) descriptor_arena: DescriptorArena,
     pub(crate) upload_ring: UploadRing,
     pub(crate) pending_init_textures: Mutex<Vec<Weak<VulkanTextureInner>>>,
+    pub(crate) pending_writes: super::sync::PendingWritesSlot,
     pub(crate) sync: VulkanSync,
 }
 
@@ -174,9 +179,10 @@ impl Drop for VulkanDeviceShared {
         self.upload_ring.destroy_all(&self.raw, &self.allocator);
         self.descriptor_arena.destroy_all(&self.raw);
         self.command_pools.destroy_all(&self.raw);
+        self.framebuffers.destroy_all(&self.raw);
         let rps: Vec<vk::RenderPass> = lock_unpoison(&self.render_pass_cache).drain().map(|(_, rp)| rp).collect();
         for rp in rps {
-            // SAFETY: all pipelines and command pools are already destroyed.
+            // SAFETY: all pipelines, framebuffers, and command pools are already destroyed.
             unsafe { self.raw.destroy_render_pass(rp) };
         }
         self.allocator.destroy_all(&self.raw);
@@ -367,11 +373,13 @@ impl VulkanDevice {
             submit_lock: Mutex::new(()),
             allocator,
             render_pass_cache: Mutex::new(FxHashMap::default()),
+            framebuffers: framebuffer_cache::FramebufferCache::new(),
             command_pools: CommandPoolRecycler::default(),
             encoder_scratch: EncoderScratchPool::default(),
             descriptor_arena: DescriptorArena::new(),
             upload_ring: UploadRing::new(),
             pending_init_textures: Mutex::new(Vec::new()),
+            pending_writes: super::sync::PendingWritesSlot::default(),
             sync,
         });
 
@@ -402,6 +410,7 @@ impl VulkanDevice {
     }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
+        super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
@@ -751,24 +760,22 @@ impl VulkanDevice {
         self.shared.error_hub.fire_pending_destroy_on_poll();
         match poll_type {
             PollType::Poll => {
+                if self.shared.is_hardware_lost() {
+                    super::sync::discard_pending_writes_shared(&self.shared);
+                } else if self.shared.pending_writes.has_pending() {
+                    let _ = super::sync::flush_pending_writes_shared(&self.shared)?;
+                }
                 let completed = self.shared.sync.poll_completed(&self.shared)?;
-                if completed >= self.shared.sync.last_submitted_serial() {
+                if completed >= self.shared.sync.last_submitted_serial() && !self.shared.pending_writes.has_pending() {
                     Ok(PollStatus::QueueEmpty)
                 } else {
                     Ok(PollStatus::Poll)
                 }
             }
             PollType::Wait { submission_index, timeout } => {
-                let last = self.shared.sync.last_submitted_serial();
-                let target = match submission_index {
-                    Some(req) if req > last => {
-                        return Err(VulkanError::WrongSubmissionIndex { requested: req, last });
-                    }
-                    Some(req) => req,
-                    None => last,
-                };
+                let target = super::sync::resolve_wait_target(&self.shared, submission_index)?;
                 if self.shared.sync.wait_for_serial(&self.shared, target, timeout)? {
-                    if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial() {
+                    if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial() && !self.shared.pending_writes.has_pending() {
                         Ok(PollStatus::QueueEmpty)
                     } else {
                         Ok(PollStatus::WaitSucceeded)

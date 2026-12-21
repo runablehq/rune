@@ -110,7 +110,7 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
     let z = core.paint.drawn_scale.get(idx).copied().unwrap_or(1.0).max(1e-4);
     let px = s / z;
     let rect = core.drawn_box(idx);
-    let [ox, oy] = super::super::links::origin(core.tree.tables.node_inset(node), spec, flow, rect, s, z);
+    let [ox, oy] = super::super::links::origin(core.node_inset(node), spec, flow, rect, s, z);
     let (bb, _) = flow
         .range_boxes(start, end, false)
         .into_iter()
@@ -457,7 +457,7 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
         assert!(sec_node.cold.get().is_none_or(|c| !c.a11y.secure));
         assert!(sec_node.in_secure());
         assert!(sec_node.text().is_some_and(|t| t.redacted && t.cold.secure_revealed));
-        let sec_target = sec_node.target;
+        let sec_target = core.node_target(sec_idx);
         // Clear `sec_child`'s own `IN_SECURE` and `redacted` bits on a cloned prefix so the
         // `*_in` slice helpers also exercise ancestor-only `node_is_secure_in` walking.
         let mut prefix = core.tree.nodes[..=sec_idx].to_vec();

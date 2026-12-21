@@ -24,6 +24,7 @@ use super::*;
     /// `El::help`.
     #[doc(hidden)] pub help: Option<Box<str>>,
     #[doc(hidden)] pub focus: crate::cold::Cold<crate::el::FocusSpec>,
+    /// Non-preset `El::transition` (zero-argument presets live inline in `Node::layout_flags`).
     #[doc(hidden)] pub transition: Option<Box<Transition>>,
     /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
     #[doc(hidden)] pub static_scale: f32,
@@ -156,8 +157,6 @@ impl NodeCold {
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
-    /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
-    #[doc(hidden)] pub inset_overflow: Option<[f32; 4]>,
     /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
@@ -167,9 +166,9 @@ impl NodeCold {
 }
 
 /// Maximum recycled `Rc<NodeCold>` allocations retained in TLS (`<= 160 B` payload + `16 B` `Rc`
-/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 184 KiB` on 64-bit; drained to `0 B` on idle
+/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 736 KiB` on 64-bit; drained to `0 B` on idle
 /// `rest()`).
-const MAX_NODE_COLD_POOL_LEN: usize = 1_024;
+const MAX_NODE_COLD_POOL_LEN: usize = 4_096;
 
 /// Warm floor kept on active `trim_unused` (`register_thread_trim_hook`), matching `NodeExtraPool`.
 const TRIM_KEEP_NODE_COLD: usize = 64;
@@ -206,7 +205,7 @@ impl NodeColdPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static NODE_COLD_POOL: std::cell::RefCell<NodeColdPool> =
         const { std::cell::RefCell::new(NodeColdPool::new()) };
 }
@@ -337,6 +336,19 @@ impl crate::cold::Empty for NodeCold {
         *slot = Self::EMPTY.clone();
         park_node_cold_rc(rc);
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 impl crate::cold::Empty for NodeRare {
@@ -405,12 +417,23 @@ impl crate::cold::Empty for NodeRare {
         ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None,
         hover_within_overflow: None,
-        inset_overflow: None,
         lang_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 #[inline]
@@ -442,25 +465,10 @@ impl NodeCold {
             .saturating_add(cow_owned_bytes(self.label.as_ref()))
             .saturating_add(self.help.as_deref().map_or(0, str::len))
             .saturating_add(opt_box_bytes(&self.transition));
-        if let Some(m) = self.a11y.more.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(m))
-                .saturating_add(cow_owned_bytes(m.description.as_ref()))
-                .saturating_add(cow_owned_bytes(m.role_description.as_ref()))
-                .saturating_add(cow_owned_bytes(m.labelled_by.as_ref()))
-                .saturating_add(cow_owned_bytes(m.described_by.as_ref()))
-                .saturating_add(m.value.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.shortcut.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.active.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.href.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.controls.as_deref().map_or(0, str::len))
-                .saturating_add(m.owns.as_deref().map_or(0, str::len))
-                .saturating_add(m.test_id.as_deref().map_or(0, str::len))
-                .saturating_add(
-                    m.settle_announce
-                        .as_deref()
-                        .map_or(0, |a| size_of_val(a).saturating_add(a.text.capacity())),
-                );
+        if let Some(m) = self.a11y.more.as_ref()
+            && (m.strong_count() == 1 || (!memo_active && seen.insert(m.rc_addr())))
+        {
+            bytes = bytes.saturating_add(m.heap_bytes());
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1
@@ -675,8 +683,6 @@ mod pool_tests {
                 handlers: Default::default(),
                 cold: NodeColdSlot::NONE,
                 vis: Visual::default(),
-                target: [0.0; 4],
-                local: MRect::ZERO,
                 taffy: rune_layout::SlotId::default(),
                 epoch: 1,
                 flags: NodeFlags::default(),
@@ -685,7 +691,7 @@ mod pool_tests {
                 vis_flags: crate::el::VisualFlags::default(),
                 hover_within_idx: NodeTables::NO_HOVER_WITHIN,
                 motion_idx: NodeTables::DEFAULT_MOTION,
-                inset_idx: NodeTables::ZERO_INSET,
+                geom_flags: NodeGeomFlags::ZERO,
                 layout_flags: NodeLayoutFlags::default(),
                 lang_idx: NodeTables::NO_LANG,
             }
@@ -756,7 +762,7 @@ mod pool_tests {
         let (len, retained, lease) = node_cold_pool_stats();
         assert_eq!(len, MAX_NODE_COLD_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert!(retained <= 256 * 1024);
+        assert!(retained <= 1024 * 1024);
         if procwatch::gauges_enabled() {
             assert_eq!(lease, retained);
         }
@@ -770,5 +776,50 @@ mod pool_tests {
 
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(node_cold_pool_stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn retained_bytes_deduplicates_shared_a11y_more() {
+        let base = NodeCold::EMPTY.clone();
+        let mut seen = HashSet::default();
+        let base_bytes = base.retained_bytes(&mut seen, false);
+
+        let el_item = crate::el::el().position_in_set(2, 9);
+        let a11y_bytes = el_item.cold.a11y.heap_bytes();
+        assert!(a11y_bytes > 0 && a11y_bytes <= 64);
+        let addr = el_item.cold.a11y.more.as_ref().unwrap().rc_addr();
+
+        let mut nc_a = NodeCold::EMPTY.clone();
+        nc_a.a11y = el_item.cold.a11y.clone();
+        let mut nc_b = NodeCold::EMPTY.clone();
+        nc_b.a11y = el_item.cold.a11y.clone();
+        assert_eq!(nc_a.a11y.more.as_ref().unwrap().strong_count(), 3);
+
+        // Unseeded `seen` counts shared `a11y.more` once across two `NodeCold`s.
+        seen.clear();
+        assert_eq!(
+            nc_a.retained_bytes(&mut seen, false),
+            base_bytes + a11y_bytes
+        );
+        assert_eq!(nc_b.retained_bytes(&mut seen, false), base_bytes);
+
+        // Pre-seeded `seen` (memo-owned) skips the shared `a11y.more`.
+        seen.clear();
+        seen.insert(addr);
+        assert_eq!(nc_a.retained_bytes(&mut seen, false), base_bytes);
+
+        // `memo_active = true` fallback skips shared `a11y.more`.
+        seen.clear();
+        assert_eq!(nc_a.retained_bytes(&mut seen, true), base_bytes);
+
+        // Dropping sibling owners drops strong count to 1 and counts it even when `memo_active`.
+        drop(el_item);
+        drop(nc_b);
+        assert_eq!(nc_a.a11y.more.as_ref().unwrap().strong_count(), 1);
+        seen.clear();
+        assert_eq!(
+            nc_a.retained_bytes(&mut seen, true),
+            base_bytes + a11y_bytes
+        );
     }
 }

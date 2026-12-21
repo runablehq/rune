@@ -1,12 +1,12 @@
 //! Runtime static HTML/CSS first-frame snapshot matching CLI `--html` (`[data-rune-static]`),
 //! with strict escaping, unconditional `El::secure` redaction, and safe output size bounds.
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 use crate::runtime::RuntimeCore;
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 use super::{css, page_with_limit};
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
 
@@ -17,7 +17,7 @@ pub use crate::runtime::web::hooks::dispatch_static_html_snapshot;
 #[doc(hidden)]
 pub use crate::runtime::web::hooks::static_html_snapshot_hook_registered;
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[cold]
 #[inline(never)]
 pub(crate) fn register_static_html_snapshot_hook() {
@@ -26,7 +26,7 @@ pub(crate) fn register_static_html_snapshot_hook() {
     );
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[allow(dead_code)]
 #[doc(hidden)]
 pub trait WebExportSnapshotCoreExt {
@@ -36,7 +36,7 @@ pub trait WebExportSnapshotCoreExt {
     ) -> Result<StaticHtmlSnapshot, StaticHtmlError>;
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 impl WebExportSnapshotCoreExt for RuntimeCore {
     /// Captures the current laid-out frame as a static `[data-rune-static]` HTML + CSS snapshot
     /// without mutating layout, viewport, scroll, or animations.
@@ -99,30 +99,27 @@ impl WebExportSnapshotCoreExt for RuntimeCore {
     }
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 trait WebExportSnapshotHelpers {
     fn snapshot_scroll_x(&self) -> Vec<(String, f32)>;
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 impl WebExportSnapshotHelpers for RuntimeCore {
     fn snapshot_scroll_x(&self) -> Vec<(String, f32)> {
         if self.host.page.is_none() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut i = 0usize;
-        while i < self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            let end = self.subtree_end(i);
+        let mut step = |i: usize| -> bool {
+            let n = self.tree.node(i);
             if !self.modal_member(i)
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || n.vis.opacity <= 0.01
                 || n.is_secure()
             {
-                i = end;
-                continue;
+                return false;
             }
             if n.scroll_axes == crate::el::ScrollAxes::X
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
@@ -132,7 +129,22 @@ impl WebExportSnapshotHelpers for RuntimeCore {
                     out.push((n.path.to_string(), x));
                 }
             }
-            i += 1;
+            true
+        };
+        if self.tree.topo_is_synced() {
+            if let Some(root) = self.tree.root_slot() {
+                let (rp, mut cur) = (self.tree.is_present(root), self.tree.walk_preorder_skip(root));
+                while let Some(i) = cur.next() {
+                    if (rp && self.tree.is_exiting(i)) || !step(i) {
+                        cur.skip_subtree(i);
+                    }
+                }
+            }
+        } else {
+            let mut i = 0usize;
+            while i < self.tree.nodes.len() {
+                i = if step(i) { i + 1 } else { self.subtree_end(i) };
+            }
         }
         out
     }

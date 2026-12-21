@@ -115,19 +115,17 @@ mod flat_core_stub {
     );
 
     pub(crate) const RECT_FAST: &str = lean_native_select!(
-        lean => "b3:591be0db217dfe18a0ef550ffd96ac60d251fa4202b8ab960d8d5046d11a3875",
+        lean => "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff",
         full => include_str!("shaders/rect_fast.wgsl"),
     );
 
     pub(crate) const GLYPH_COMPACT_UNFADED: &str = lean_native_select!(
-        lean => "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00",
+        lean => "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676",
         full => include_str!("shaders/glyph_compact_unfaded.wgsl"),
     );
 
     #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
-    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
+    pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
 
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [""; 7];
@@ -191,6 +189,9 @@ pub const CLASSIC_BLAKE3: &str = "";
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
 pub const WINDFOIL_BLAKE3: &str = "";
+#[cfg(all(not(any(feature = "uber-shaders", test)), target_os = "macos", feature = "metal-backend"))]
+#[doc(hidden)]
+pub static UBER_NATIVE_METALLIB_BYTES: &[u8] = &[];
 
 /// Fast solid and circular-rounded `Kind::Rect` shader source (or `"b3:<hex>"` sentinel on
 /// WGSL-compiler-free native builds) used when `Uber::FlatCore` boots without `uber-shaders`.
@@ -463,7 +464,7 @@ pub fn glyph_lcd_atlas() -> &'static str {
 
 /// Build-time digest covering only the Classic and Windfoil uber shaders so the startup-critical
 /// Vulkan uber pipeline cache (`vku-*.bin`) stays small and survives unrelated auxiliary shader edits.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_uber_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     #[cfg(not(any(feature = "uber-shaders", test)))]
@@ -479,7 +480,7 @@ pub fn vulkan_uber_shader_fingerprint() -> String {
 
 /// Build-time digest covering Rune's 14 non-uber built-in WGSL shaders so the auxiliary Vulkan
 /// pipeline cache (`vk-*.bin`) rotates automatically when any secondary or effect shader changes.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     let mut feed = |part: &str| {

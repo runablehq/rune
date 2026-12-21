@@ -367,6 +367,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn slide_anchor(
         &mut self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
         s: f32,
@@ -381,7 +382,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
         let n = &nodes[i];
         let ow = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let ow = [ow.x, ow.y];
-        let here = Anchor { node: n.id, rect, offset: ow, k, s, size: [grid(n.local.w, s), grid(n.local.h, s)], y: [r[1], r[3]] };
+        let here = Anchor { node: n.id, rect, offset: ow, k, s, size: { let (w, h) = geom.size(n); [grid(w, s), grid(h, s)] }, y: [r[1], r[3]] };
         let c = &mut self.keep.or_insert().cycles;
         let kept = c.anchors.iter().copied().find(|a| a.node == here.node && (a.k, a.s, a.size, a.y) == (here.k, here.s, here.size, here.y)
             && { let p = pose_rect(a, ow); [0, 2].iter().all(|&e| (p[e] - exact[e]).abs() <= 1.0 / 64.0 + 1e-4) });
@@ -398,6 +399,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn note_slide(
         &mut self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
         instances_len: usize,
@@ -474,7 +476,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
                 snap_disabled,
                 can_update_drawn,
                 counter_has_rewind_target,
-                size: [grid(n.local.w, s), grid(n.local.h, s)],
+                size: { let (w, h) = geom.size(n); [grid(w, s), grid(h, s)] },
                 own: n.vis.clip_axes.mask_fade(f).map(|v| (v * sc * s).clamp(-65504.0, 65504.0)),
                 axes: n.child_clip_axes(),
             },
@@ -502,6 +504,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) -> Result<(usize, usize, [f32; 4]), &'static str> {
         let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
+        if self.spatial.has_open() { return Err("a slide in a spatial scope"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
@@ -590,6 +593,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn slide_poses(
         &mut self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
         instances: &[Instance],
@@ -610,7 +614,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
             }
             let [x, y] = motion.loop_offset(n.id, time, reduced_motion).ok_or("a slide stopped")?;
             let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
-            Ok([x * n.local.w, y * n.local.h])
+            let (nw, nh) = geom.size(n); Ok([x * nw, y * nh])
         };
         let count = self.keep.or_init().cycles.slides.len();
         self.keep.or_insert().cycles.slide_poses.clear();
@@ -654,13 +658,12 @@ impl PaintStateSlideExt for paint_state::PaintState {
         if let Some(ok) = sl.checked { return ok; }
         let range = sl.instances.clone();
         let ok = range.end <= instances.len() && match sl.kind {
-            SlideKind::Counter { .. } => {
-                Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
-                    let here = &instances[range.clone()];
-                    here.iter().all(|q| q.clip == clip && q.fade == fade && q.params[1] != crate::render::KIND_LAYER && q.params[1] != crate::render::KIND_LAYER_END)
-                        && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
-                })
-            }
+            SlideKind::Counter { .. } => Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
+                let here = &instances[range.clone()];
+                // Spatial-tagged instances use content-local coords while `sl.vp` is in window space.
+                here.iter().all(|q| q.spatial_id() == 0 && q.clip == clip && q.fade == fade && !matches!(q.kind(), Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd)))
+                    && here.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
+            }),
             SlideKind::Marquee { fade_exact, fade_text, .. } => {
                 marquee::checked(sl, &instances[range], &c.slide_glyphs[sl.glyphs.clone()], fade_exact, fade_text)
             }
@@ -698,6 +701,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn apply_slides(
         &mut self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         scene: &Scene,
         instances: &mut [Instance],
         patched: &mut Vec<u32>,
@@ -745,7 +749,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
                             *anchor_to_x,
                             *unscaled_2d,
                             *snap_disabled,
-                            nodes[sl.window].local.w,
+                            geom.w(&nodes[sl.window]),
                             sl.s,
                         );
                         if drawn[sl.window][0].to_bits() != dx0.to_bits()
@@ -766,6 +770,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
                         applied_snap,
                         scene_x,
                         nodes,
+                        geom,
                         scene,
                         instances,
                         &mut keep.recs,
@@ -792,13 +797,13 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn slide_pair(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> bool;
     fn slide_counter_parent(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> Option<usize>;
     fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32);
-    fn slide_anchor(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, s: f32, reduced_motion: bool, i: usize, rect: [f32; 4], exact: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4];
-    fn note_slide(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), reduced_motion: bool, root_inh: Inh, i: usize, outer: [[f32; 4]; 3], rect: [f32; 4], r: [f32; 4], scales: (f32, f32));
+    fn slide_anchor(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, s: f32, reduced_motion: bool, i: usize, rect: [f32; 4], exact: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4];
+    fn note_slide(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), reduced_motion: bool, root_inh: Inh, i: usize, outer: [[f32; 4]; 3], rect: [f32; 4], r: [f32; 4], scales: (f32, f32));
     fn slide_fits(&self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, root_inh: Inh, i: usize, r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> Result<(usize, usize, [f32; 4]), &'static str>;
     fn close_slide(&mut self, len: usize, s: f32);
     fn counter_pose(sl: &Slide, shown: &[([f32; 4], bool)], glyphs: &[([f32; 4], bool)], glyph_outer: &[bool], ow: [f32; 2]) -> Option<([f32; 4], [u32; 4])>;
-    fn slide_poses(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances: &[Instance], now_t: f64, reduced_motion: bool, rewind_active: bool, t: f64) -> Result<(), &'static str>;
+    fn slide_poses(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances: &[Instance], now_t: f64, reduced_motion: bool, rewind_active: bool, t: f64) -> Result<(), &'static str>;
     fn slide_checked(&mut self, k: usize, instances: &[Instance]) -> bool;
     fn predict_slides(&self, predicted: &mut [Instance]);
-    fn apply_slides(&mut self, nodes: &[Node], scene: &Scene, instances: &mut [Instance], patched: &mut Vec<u32>, scene_offset_current: bool);
+    fn apply_slides(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, instances: &mut [Instance], patched: &mut Vec<u32>, scene_offset_current: bool);
 }

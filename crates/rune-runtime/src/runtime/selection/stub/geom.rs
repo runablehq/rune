@@ -190,10 +190,10 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if is_elided_inline_child(&self.tree.nodes, j) {
+            if is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
                 return true;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -232,14 +232,14 @@ impl RuntimeCore {
                 }
                 if n.vis.group_opacity.is_some() {
                     let parent_group =
-                        std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
+                        std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
                             .find(|&k| {
-                                let an = &self.tree.nodes[k];
+                                let an = self.tree.node(k);
                                 an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                             })
                             .map_or(0.0, |k| {
                                 self.scene
-                                    .get(self.tree.nodes[k].id, P_HOVER)
+                                    .get(self.tree.node(k).id, P_HOVER)
                                     .unwrap_or(0.0)
                                     .clamp(0.0, 1.0)
                             });
@@ -303,7 +303,7 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let ins = self.tree.tables.node_inset(n);
+                        let ins = self.node_inset(n);
                         let cw = pw - ins[0] - ins[2];
                         let ch = ph - ins[1] - ins[3];
                         let empty_auto_width = cw <= 0.0
@@ -354,7 +354,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return Vec::new();
         };
@@ -369,7 +369,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let single_line = n.input.as_deref().is_some_and(|input| input.single_line);
         let scroll_x = if single_line { self.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
@@ -454,7 +454,7 @@ impl RuntimeCore {
         let Some(spec) = n.text() else {
             return Vec::new();
         };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -494,7 +494,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn text_index_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         let z = self
             .paint
@@ -504,7 +504,7 @@ impl RuntimeCore {
             .unwrap_or(1.0)
             .max(1e-4);
         let (rect, x, y) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(x, y)?;
@@ -531,7 +531,7 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if n.is_secure() || self.tree.node_is_secure(i) || n.input.is_some() {
             return None;
         }
@@ -551,7 +551,7 @@ impl RuntimeCore {
             .unwrap_or(1.0)
             .max(1e-4);
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(ux, uy)?;
@@ -619,7 +619,7 @@ impl RuntimeCore {
             if offset.is_some() && (self.node_disabled(i) || !self.allowed(i)) {
                 return None;
             }
-            self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone()
+            self.tree.node(i).text_spec()?.cold.on_hover_offset.clone()
         });
         let exiting = || {
             offset
@@ -627,7 +627,7 @@ impl RuntimeCore {
                 .then(|| {
                     self.tree
                         .find_path(path, |_| true)
-                        .and_then(|i| self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone())
+                        .and_then(|i| self.tree.node(i).text_spec()?.cold.on_hover_offset.clone())
                 })
                 .flatten()
         };

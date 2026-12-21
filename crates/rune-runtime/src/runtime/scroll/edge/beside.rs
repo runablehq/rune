@@ -95,15 +95,15 @@ impl RuntimeCore {
             return false;
         }
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.x()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -147,15 +147,15 @@ impl RuntimeCore {
         let has_top = (mask & 1) != 0;
         let has_bottom = (mask & 2) != 0;
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.y()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -250,15 +250,15 @@ impl RuntimeCore {
         if cold_in.paint_fade[0] == 0.0 && cold_in.paint_fade[2] == 0.0 {
             return;
         }
-        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.nodes[a].parent())
+        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.node(a).parent())
             .find(|&a| {
-                let nd = &self.tree.nodes[a];
+                let nd = self.tree.node(a);
                 nd.scroll.is_some() && nd.scroll_axes.x()
             })
         else {
             return;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return;
@@ -318,7 +318,7 @@ impl RuntimeCore {
                         && p.transform.rotate == 0.0
                         && !has_presented_3d(&self.scene, n)
                         && !n.vis.has_layer_affine()
-                        && presented_press_scale_xy(&self.scene, n).is_none();
+                        && presented_press_scale_xy(&self.scene, n, self.node_target(c)).is_none();
                     let [snapped_left, _, snapped_right, _] =
                         if snap_base && (im.scale - 1.0).abs() <= 1e-5 {
                             let mut rigid = inh.rigid;
@@ -428,7 +428,7 @@ impl RuntimeCore {
             let patch_right = band_right.is_some();
             for (idx, inst) in self.instances[first_instance..].iter_mut().enumerate() {
                 let abs = first_instance + idx;
-                if inst.params[1] == crate::render::KIND_LAYER_END
+                if inst.kind() == Some(crate::render::Kind::LayerEnd)
                     || faded_slot.is_some_and(|at| abs == at || abs == at + 1)
                 {
                     continue;

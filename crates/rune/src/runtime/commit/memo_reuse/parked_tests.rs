@@ -23,7 +23,7 @@ fn maybe_memo(
     }
 }
 
-fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
         memo_rt.commit.memo.present_len,
@@ -44,15 +44,15 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
-            a.target, b.target,
+            memo_rt.node_target(idx), fresh_rt.node_target(idx),
             "{step}: node[{idx}] target ({})",
             a.path
         );
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -85,7 +85,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
 }
 
-fn step_both<S: 'static>(
+pub(super) fn step_both<S: 'static>(
     a: &mut Runtime<S>,
     b: &mut Runtime<S>,
     dt: f64,
@@ -101,12 +101,12 @@ fn step_both<S: 'static>(
 }
 
 #[derive(Clone)]
-struct TabState {
-    use_memo: bool,
-    active_tab: usize,
-    tab_outer_ver: u32,
-    tick: u32,
-    inert: bool,
+pub(super) struct TabState {
+    pub(super) use_memo: bool,
+    pub(super) active_tab: usize,
+    pub(super) tab_outer_ver: u32,
+    pub(super) tick: u32,
+    pub(super) inert: bool,
 }
 
 fn build_tab_body(tab: usize, use_memo: bool) -> El {
@@ -149,7 +149,7 @@ fn build_tab_body(tab: usize, use_memo: bool) -> El {
         .children(rows)
 }
 
-fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
+pub(super) fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
     let tab = s.active_tab;
     let body = maybe_memo(
         s.use_memo,
@@ -196,10 +196,8 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         rt_m.commit.memo_reuse.parked.total_nodes() >= MIN_PARK_LEN,
         "parked node count reflects detached subtree"
     );
-    assert!(
-        rt_m.commit.memo_reuse.parked.all_taffy_sentinels(),
-        "parked nodes must hold sentinel Taffy slots"
-    );
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert_eq!(rt_m.commit.layout.parked_count(), rt_m.commit.memo_reuse.parked.total_nodes());
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 0);
 
     // Switch back Tab 1 -> Tab 0: warm remount splices Tab 0 linearly from `ParkedSubtrees`

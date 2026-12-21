@@ -3608,3 +3608,133 @@ test('scheduleIdleTask cancel and disposeAllIdleTasks are idempotent and prevent
         else delete globalThis.cancelIdleCallback;
     }
 });
+
+test('scheduleIdleTask cancels pre-install handles on the original clock after a mid-flight clock swap', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+
+    const makeClock = (startId) => {
+        let nextId = startId;
+        const idle = new Map();
+        const timers = new Map();
+        const clearedIdle = [];
+        const clearedTimers = [];
+        return {
+            idle,
+            timers,
+            clearedIdle,
+            clearedTimers,
+            install() {
+                globalThis.requestIdleCallback = (fn) => { const id = nextId++; idle.set(id, fn); return id; };
+                globalThis.cancelIdleCallback = (id) => { clearedIdle.push(id); idle.delete(id); };
+                globalThis.setTimeout = (fn) => { const id = nextId++; timers.set(id, fn); return id; };
+                globalThis.clearTimeout = (id) => { clearedTimers.push(id); timers.delete(id); };
+            },
+        };
+    };
+
+    try {
+        const nativeClock = makeClock(1);
+        const fakeClock = makeClock(1_000_000_000_001);
+        nativeClock.install();
+
+        let preCalls = 0;
+        const cancelPre = platform.scheduleIdleTask(() => { preCalls += 1; }, 200, 50);
+        assert.equal(nativeClock.idle.size, 1);
+        assert.equal(nativeClock.timers.size, 1);
+        const [preIdleId] = nativeClock.idle.keys();
+        const [preTimerId] = nativeClock.timers.keys();
+
+        // Simulate Playwright `clock.install()` replacing timer globals mid-flight.
+        fakeClock.install();
+        let postCalls = 0;
+        const cancelPost = platform.scheduleIdleTask(() => { postCalls += 1; }, 200, 50);
+        const [postIdleId] = fakeClock.idle.keys();
+        const [postTimerId] = fakeClock.timers.keys();
+        assert.ok(postIdleId >= 1_000_000_000_001);
+        assert.ok(postTimerId >= 1_000_000_000_001);
+
+        // Cancelling the pre-install task must hit the original clock only, leaving fake clock intact.
+        cancelPre();
+        assert.deepEqual(nativeClock.clearedIdle, [preIdleId]);
+        assert.deepEqual(nativeClock.clearedTimers, [preTimerId]);
+        assert.deepEqual(fakeClock.clearedIdle, []);
+        assert.deepEqual(fakeClock.clearedTimers, []);
+        assert.equal(fakeClock.idle.size, 1);
+        assert.equal(fakeClock.timers.size, 1);
+        assert.equal(preCalls, 0);
+
+        // Cancelling the post-install task hits the fake clock with its full >i32::MAX IDs.
+        cancelPost();
+        assert.deepEqual(fakeClock.clearedIdle, [postIdleId]);
+        assert.deepEqual(fakeClock.clearedTimers, [postTimerId]);
+        assert.equal(fakeClock.idle.size, 0);
+        assert.equal(fakeClock.timers.size, 0);
+        assert.equal(postCalls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('addFontFace deduplicates identical faces per FontFaceSet while allowing distinct bytes and retries after load failure', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        let shouldFail = false;
+        const added = new Set();
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() {
+                return shouldFail ? Promise.reject(new Error('decode error')) : Promise.resolve(this);
+            }
+        }
+        const mockFonts = {
+            add(face) { added.add(face); },
+            has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
+        };
+        Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
+
+        const bytesA = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]);
+        const bytesB = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 9, 8, 7, 6]);
+
+        platform.addFontFace('Inter', bytesA, '400', 'normal');
+        platform.addFontFace('Inter', new Uint8Array(bytesA), '400', 'normal');
+        assert.equal(added.size, 1, 'identical face bytes must not be registered twice');
+
+        platform.addFontFace('Inter', bytesB, '400', 'normal');
+        assert.equal(added.size, 2, 'distinct bytes (e.g. subset upgrade) still register');
+
+        platform.addFontFace('Inter', bytesA, '700', 'normal');
+        assert.equal(added.size, 3, 'distinct weight descriptor still registers');
+
+        shouldFail = true;
+        const bytesC = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 5, 5, 5, 5]);
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(added.size, 3, 'failed FontFace is removed from document.fonts on rejection');
+        shouldFail = false;
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4, 'failed load clears dedup entry and allows clean retry');
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});

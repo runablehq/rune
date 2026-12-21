@@ -1,5 +1,5 @@
 //! Retargets the hover, press and press-scale tracks from the current pointer state.
-use super::hold::{FlipKind, retain_active_track, track_active_id};
+use super::hold::{FlipKind, anim_acts_at_target, retain_active_track, track_active_id};
 use super::*;
 
 /// Restores cleared `HoverHold` scratch buffers on return or unwind without `catch_unwind`.
@@ -32,9 +32,9 @@ impl RuntimeCore {
         down: bool,
         active_tracks: &mut Vec<NodeId>,
     ) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let tracks_press = n.vis.tracks_press();
-        let press_scale = n.press_scale_opt();
+        let press_scale = n.press_scale_opt(self.node_target(i));
         let press_offset = n.handlers.get().and_then(|h| h.press_offset);
         let snap_reduced = self.reduced_motion && n.press_snap_reduced();
         let id = n.id;
@@ -154,15 +154,15 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn press_group_above(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].is_press_group())
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent())
+            .find(|&p| self.tree.node(p).is_press_group())
     }
 
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
         if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
             return false;
         }
-        let target = if self.tree.nodes[i].is_group_press()
+        let target = if self.tree.node(i).is_group_press()
             && let Some(g) = self.press_group_above(i)
         {
             if !self.allowed(g) || (self.tree.has_disabled && self.node_disabled(g)) {
@@ -172,7 +172,7 @@ impl RuntimeCore {
         } else {
             i
         };
-        let n = &self.tree.nodes[target];
+        let n = self.tree.node(target);
         if self.kbd.armed_space.node() == Some(n.id) {
             return true;
         }
@@ -256,9 +256,9 @@ impl RuntimeCore {
         let alone = self.hovered_alone_in(top, candidates);
         for &idx in candidates {
             let i = idx as usize;
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (press_scale, press_offset) =
-                (n.press_scale_opt(), n.handlers.get().and_then(|h| h.press_offset));
+                (n.press_scale_opt(self.node_target(i)), n.handlers.get().and_then(|h| h.press_offset));
             if self.tree.has_group_motion
                 && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
                 && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
@@ -371,7 +371,7 @@ impl RuntimeCore {
         if self.tree.has_hover_or_press_visuals {
             for &idx in &candidates {
                 let i = idx as usize;
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let has_press_visual = n.vis.tracks_press()
                     || n.has_press_scale()
                     || n.handlers.get().is_some_and(|h| h.press_offset.is_some());
@@ -399,9 +399,18 @@ impl RuntimeCore {
         let mut unseen: Option<Vec<bool>> = None;
         for f in flips.drain(..) {
             if !f.changed {
+                let target = f.on as u8 as f32;
                 if f.on { track_active_id(&mut active_tracks, f.id); }
-                if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
-                self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                let store = self.scene.store();
+                if anim_acts_at_target(f.anim)
+                    || store.is_animating(f.id, P_HOVER)
+                    || store.target(f.id, P_HOVER).unwrap_or(0.0) != target
+                {
+                    if !self.scene.store().has(f.id, P_HOVER) {
+                        self.scene.set(f.id, P_HOVER, 0.0);
+                    }
+                    self.scene.animate(f.id, P_HOVER, target, f.anim);
+                }
                 continue;
             }
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
@@ -418,11 +427,11 @@ impl RuntimeCore {
         }
         active_tracks.retain(|&id| self.tree.node_index.get(&id).copied().is_some_and(|i| {
             let ex = self.subtree_exiting(i);
-            retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+            retain_active_track(&mut self.scene, self.tree.node(i), self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {
-                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
+                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.node(i).vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
             })
         } else if !self.pointer.hovers() { None } else { next_alone };
         self.pointer.hover_hold.active_tracks = active_tracks;

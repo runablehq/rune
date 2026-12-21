@@ -17,7 +17,7 @@ use super::*;
 /// edge stays at the outer box edge (`r[0]` LTR / `r[2]` RTL) while the end edge remains inset.
 #[allow(clippy::too_many_arguments)]
 fn text_overflow_x(
-    n: &Node,
+    n_w: f32,
     inset: [f32; 4],
     spec: &TextSpec,
     laid: &TextLayout,
@@ -28,7 +28,7 @@ fn text_overflow_x(
 ) -> Option<(f32, f32)> {
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let exact = r_exact[2] - r_exact[0] - ins[0] - ins[2];
-    let laid_out = (n.local.w - inset[0] - inset[2]).max(0.0) * s;
+    let laid_out = (n_w - inset[0] - inset[2]).max(0.0) * s;
     let has_neg = spec.cold.text_indent < 0.0 || spec.cold.has_negative_line_layout();
     let (content_width, is_rtl) = match laid {
         TextLayout::Single(layout) => {
@@ -62,13 +62,13 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// grapheme). `None` when the cut fits. Leaves vertical bounds on the inherited `clip`.
     fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         if !(spec.truncate || n.elided.is_some()) { return None; }
-        let raw_ins = self.tree.tables.node_inset(n);
+        let raw_ins = self.node_inset(n);
         let ins = raw_ins.map(|v| v * sc * s);
-        text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s)
+        text_overflow_x(self.node_w(n), raw_ins, spec, laid, (r, r_exact), ins, sc, s)
             .map(|(cx0, cx1)| [clip[0].max(cx0), clip[1], clip[2].min(cx1), clip[3]])
     }
 
@@ -86,17 +86,18 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// pixel-snapped line box at fractional DPI scales.
     fn text_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<([f32; 4], [f32; 4], bool)> {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.input.is_some() { return None; }
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         let is_live = spec.cold.live.is_some();
         if !(spec.truncate_fade || is_live) { return None; }
-        let raw_ins = self.tree.tables.node_inset(n);
+        let raw_ins = self.node_inset(n);
+        let (nw, nh) = self.node_size(n);
         let ins = raw_ins.map(|v| v * sc * s);
-        let x_cut = text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s);
+        let x_cut = text_overflow_x(nw, raw_ins, spec, laid, (r, r_exact), ins, sc, s);
         let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
-        let laid_out_h = (n.local.h - raw_ins[1] - raw_ins[3]).max(0.0) * s;
+        let laid_out_h = (nh - raw_ins[1] - raw_ins[3]).max(0.0) * s;
         let line_count = match laid {
             TextLayout::Single(l) => l.len(),
             TextLayout::Custom(c) => c.measured.lines.len(),
@@ -125,11 +126,11 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// outer bounds on an unclipped axis still sits clear of an ancestor rounded clip's corners.
     fn text_ink_bounds(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4] {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
             return tc;
         };
-        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
+        let ins = self.node_inset(n).map(|v| v * sc * s);
         let fx_bleed = spec.paint_bleed_pt() * s * sc;
         // Covers ±0.5 px baseline pixel-snapping, AA skirts, ClearType aprons, and stacked diacritics/emoji.
         let font_size_px = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size, f32::max) * s * sc;
@@ -174,7 +175,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         (mask, radii): ([f32; 4], [f32; 4]),
     ) -> bool {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(inp)) = (&n.text(), &n.input) else {
             return true;
         };
@@ -184,7 +185,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         if inp.geometry.is_some() {
             return false;
         }
-        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
+        let ins = self.node_inset(n).map(|v| v * sc * s);
         let (rx0, rx1) = (r[0] + ins[0], r[2] - ins[2]);
         if rx0 <= clip[0] && rx1 >= clip[2] {
             return true;
@@ -222,14 +223,14 @@ impl PaintContentClipCoreExt for RuntimeCore {
         fade: [f32; 4],
         fade_origin: [f32; 4],
     ) -> bool {
-        let Some(spec) = &self.tree.nodes[i].text() else { return false };
+        let Some(spec) = &self.tree.node(i).text() else { return false };
         if !spec.truncate_fade { return false; }
         let Some((text_clip, bounds, true)) = self.text_clip(i, (r, r_exact), sc, clip) else { return false };
         let width = (spec.style.size * spec.cold.fade_em * sc * self.env.scale)
             .min((bounds[2] - bounds[0]).max(0.0))
             .clamp(0.0, 65504.0);
         if width <= 0.0 { return false; }
-        let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+        let line = self.tree.node(i).text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
         let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) {
             [width, 0.0, 0.0, 0.0]
         } else {
@@ -255,7 +256,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         let Some(text_start) = text_start else { return };
         let s = self.env.scale;
         if let Some((text_clip, bounds, overflows)) = self.text_clip(i, (r, r_exact), sc, clip)
-            && let Some(spec) = &self.tree.nodes[i].text()
+            && let Some(spec) = &self.tree.node(i).text()
         {
             let mut widths = fade;
             let mut origins = fade_origin;
@@ -265,12 +266,13 @@ impl PaintContentClipCoreExt for RuntimeCore {
                 // past the box on that side. An Arabic title in a left-to-right row fades on the
                 // left and keeps its first words whole; a Latin one in a right-to-left row on the
                 // right.
-                let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+                let line = self.tree.node(i).text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
                 let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) { [width, 0.0, 0.0, 0.0] }
                     else { [0.0, 0.0, width, 0.0] };
                 inherit_fade(&mut widths, &mut origins, text_clip, bounds, own);
             }
             let packed = crate::render::pack_fade(widths, origins, text_clip);
+            if text_start < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(text_start); }
             for instance in &mut self.instances[text_start..] {
                 instance.clip = text_clip;
                 instance.fade = packed;

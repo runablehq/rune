@@ -47,7 +47,15 @@ fn visual_cold_retained_bytes(
     {
         bytes = bytes
             .saturating_add(rc_hdr)
-            .saturating_add(vr.retained_bytes());
+            .saturating_add(vr.own_retained_bytes());
+        if let Some(ex) = vr.extra.get()
+            && (vr.extra.strong_count() == 1
+                || (!skip_shared && seen.insert(std::ptr::from_ref(ex).addr())))
+        {
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(ex.retained_bytes());
+        }
     }
     bytes
 }
@@ -208,6 +216,11 @@ impl TreeState {
         .saturating_add(vec_cap_bytes(&self.retired_paths))
         .saturating_add(self.retired_paths.iter().map(String::capacity).sum::<usize>())
         .saturating_add(map_cap_bytes(&self.exit_slots))
+        .saturating_add(vec_cap_bytes(&self.root_origins))
+        .saturating_add(vec_cap_bytes(&self.topo))
+        .saturating_add(map_cap_bytes(&self.local_overrides))
+        .saturating_add(map_cap_bytes(&self.exiting_boxes))
+        .saturating_add(vec_cap_bytes(&self.hidden_boxes))
         .saturating_add(self.tables.retained_bytes())
         .saturating_add(self.key_index.retained_bytes())
     }

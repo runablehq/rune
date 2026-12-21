@@ -1,6 +1,6 @@
 use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
 #[cfg(feature = "media")] use super::super::HashMap;
-use super::super::{Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, group_paint_lit, over, paint, paint_tracks, premul, step_up, types};
+use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, group_paint_lit, over, paint, paint_tracks, premul, step_up, types};
 pub use rune_el::runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 #[doc(hidden)] pub use rune_el::runtime::elements::inspect::LastDamage;
 
@@ -19,13 +19,13 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     style: &rune_layout::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     viewport_w: f32,
 ) -> ([f32; 4], Option<FlexInfo>) {
     let margin_basis = parent
         .map_or(viewport_w, |p| {
-            let pins = tables.node_inset(p);
-            p.local.w - pins[0] - pins[2]
+            let pins = geom.inset(p);
+            geom.w(p) - pins[0] - pins[2]
         })
         .max(0.0);
     let m = CoreStyle::margin(style);
@@ -42,9 +42,10 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     }
     let layout = (style.display() == Display::Flex).then(|| {
         let g = style.gap();
-        let nins = tables.node_inset(node);
-        let inner_w = (node.local.w - nins[0] - nins[2]).max(0.0);
-        let inner_h = (node.local.h - nins[1] - nins[3]).max(0.0);
+        let nins = geom.inset(node);
+        let (nw, nh) = geom.size(node);
+        let inner_w = (nw - nins[0] - nins[2]).max(0.0);
+        let inner_h = (nh - nins[1] - nins[3]).max(0.0);
         FlexInfo {
             direction: style.flex_direction().into(),
             wrap: style.flex_wrap().into(),
@@ -83,11 +84,11 @@ impl RuntimeCore {
     /// Snapshot of the last commit's rebuilt/repainted element paths and the last presented
     /// frame's damage rectangles (in logical window points).
     pub fn frame_damage(&self) -> FrameDamage {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut rebuilt = Vec::new();
         let mut repainted = Vec::new();
         if self.commit.commits > 0 {
-            for n in &self.tree.nodes[..present_len] {
+            for i in self.tree.walk_present() {
+                let n = self.tree.node(i);
                 if n.rebuilt() {
                     rebuilt.push(n.path.to_string());
                     if n.repainted() {
@@ -141,15 +142,17 @@ impl RuntimeCore {
 impl types::TreeState {
     /// Authored geometry goals, before scroll and spring sampling, in parent space.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.nodes.iter().map(|n| {
+    #[doc(hidden)] pub fn trace_goals<'a>(&'a self, layout: &'a LayoutEngine) -> impl Iterator<Item = (&'a str, [f32; 7])> {
+        let geom = self.geom(layout);
+        self.nodes.iter().enumerate().map(move |(i, n)| {
+            let l = geom.local(&self.nodes, i);
             (
                 n.path.as_str(),
                 [
-                    n.local.x,
-                    n.local.y,
-                    n.local.w,
-                    n.local.h,
+                    l.x,
+                    l.y,
+                    l.w,
+                    l.h,
                     n.vis.offset[0],
                     n.vis.offset[1],
                     n.static_scale,
@@ -270,8 +273,8 @@ impl types::TreeState {
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
     /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
     #[doc(hidden)] pub fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
-            .map(|j| self.nodes[j].vis.layer_opacity)
+        std::iter::successors(Some(i), |&j| self.node(j).parent())
+            .map(|j| self.node(j).vis.layer_opacity)
             .product::<f32>()
             .clamp(0.0, 1.0)
     }
@@ -283,7 +286,7 @@ impl RuntimeCore {
     /// `focus_fill` / `hover` / `press` overlays, prior to element opacity. Returns `None` when
     /// transparent (`alpha <= 0.0005`).
     #[doc(hidden)] pub fn effective_surface_fill(&self, i: usize) -> Option<Color> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let store = self.scene.store();

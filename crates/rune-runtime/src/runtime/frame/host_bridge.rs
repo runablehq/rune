@@ -324,7 +324,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn set_virtual_row_cold_budget(&mut self, max_bytes: u64, max_entries: usize) {
         if self.commit.memo.set_virtual_row_cold_budget(max_bytes, max_entries) {
-            self.commit.memo_reuse.prune_against(&self.commit.memo);
+            self.commit.memo_reuse.prune_against(&self.commit.memo, Some(&mut self.commit.layout));
         }
     }
 
@@ -338,7 +338,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.tree.trace_goals()
+        self.tree.trace_goals(&self.commit.layout)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

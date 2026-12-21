@@ -8,14 +8,24 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
     #[inline(never)]
     fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
         let masked_pass = self.paint.is_masked_snapshot_pass();
+        let build_guard = if masked_pass {
+            PaintBuildGuard::none()
+        } else {
+            PaintBuildGuard::enter(&self.paint.in_paint_build)
+        };
         if !masked_pass {
             if retry {
+                // Only `build.rs` spatial-spill aborts and `has_retained_layer` fallback retries
+                // enter here (no glyph-atlas overflow callers); skipping implicit auto-`PoseOnly`
+                // in `auto_pose.rs` removes auto-pose retries without affecting explicit
+                // `El::retained_layer()` or spatial-spill resets.
                 self.keep_reset_retry();
             } else {
                 self.begin_retained_paint();
                 self.begin_upload_prefix_frame();
                 self.keep_swap();
             }
+            self.begin_spatial_frame(retry, [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s]);
             self.instances.clear();
             self.paint.keep.or_insert().built_srgb_blend = (!self.paint.is_snapshot()).then_some(self.paint.srgb_blend);
             self.paint.selection_rect_indices.clear();
@@ -172,6 +182,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             flying,
             tree_order,
             default_ring,
+            build_guard,
             active_cache,
         }
     }
@@ -201,7 +212,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
         let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
-        self.record_scroll_slots(vp);
+        if !self.paint.spatial.is_active_entries() { self.record_scroll_slots(vp); }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         self.record_offset_slots(vp);
         self.prune_versioned_shape_slots();
@@ -236,6 +247,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.frame.queue.observe_since(queued);
         }
         self.update_help();
+        // `build()` exits without popping `active_stack` after the final node; clear it (and any
+        // leftover `pretagged` span) before post-walk overlays such as the drag preview emit.
+        self.paint.spatial.active_stack.clear();
+        self.paint.spatial.pretagged = (0, 0..0);
         if self.paint.is_snapshot() {
             self.snapshot_drag_preview();
         } else {
@@ -250,6 +265,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
+        self.resolve_ca_carets();
         self.tree.built = true;
         if self.scroll.scoped_anchors_skipped {
             self.scroll.clear_scoped_anchor_skips();
@@ -280,6 +296,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.paint.fast.or_insert().last_build_interaction = true;
         } else if let Some(fast) = self.paint.fast.get_mut() {
             fast.last_build_interaction = false;
+        }
+        self.paint.spatial.frame_enabled = false;
+        if !self.paint.spatial.is_empty() {
+            self.finish_spatial_frame(self.env.scale, vp, build_changed);
         }
         build_changed
     }

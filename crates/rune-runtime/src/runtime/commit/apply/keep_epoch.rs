@@ -63,7 +63,7 @@ fn same_node_rare(
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
         help_cut_rest, help_delay, help_anchor, large_content, data, retained_layer, window_drag, ime_purpose,
-        motion_overflow: _, hover_within_overflow: _, inset_overflow: _, lang_overflow: _, scroll_chrome,
+        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -161,14 +161,16 @@ fn same_node_cold(
 fn same_node(
     old: &Node,
     new: &Node,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     released_layout: Option<apply_scratch::ReleasedLayoutId>,
     text: &TextSystem,
 ) -> bool {
     let Node {
         id, path: _, key,
-        handlers, cold, vis, target: _, local,
+        handlers, cold, vis,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
-        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags, lang_idx: _,
+        hover_within_idx: _, motion_idx: _, geom_flags: _, layout_flags, lang_idx: _,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -181,10 +183,10 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
-        || old.layout_flags != *layout_flags
-        || old.local.w.to_bits() != local.w.to_bits()
-        || old.local.h.to_bits() != local.h.to_bits()
-        || !old.same_inset_bits(new)
+        || !old.layout_flags.same_for_epoch(*layout_flags)
+        || old_geom.w(old).to_bits() != new_geom.w(new).to_bits()
+        || old_geom.h(old).to_bits() != new_geom.h(new).to_bits()
+        || !types::inset_bits_eq(old_geom.inset(old), new_geom.inset(new))
         || old.text_epoch() != cold.text_ref().map_or(0, |t| t.epoch)
         || !old.same_motion(new)
         || !old.same_hover_within(new)
@@ -277,6 +279,8 @@ fn is_line_widget_parent(n: &Node) -> bool {
 #[doc(hidden)] pub fn preserve_unchanged_epochs(
     old_nodes: &[Node],
     nodes: &mut [Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     node_index: &NodeIndex,
@@ -324,9 +328,55 @@ fn is_line_widget_parent(n: &Node) -> bool {
             .get(rel_cursor)
             .filter(|&&(idx, id, _)| idx == oi && id == old.id)
             .map(|&(_, _, lid)| lid);
-        if same_node(old, &nodes[ni], released, text) {
+        if same_node(old, &nodes[ni], old_geom, new_geom, released, text) {
             nodes[ni].epoch = old.epoch;
             nodes[ni].clear_repainted();
         }
     });
+}
+
+/// Like [`preserve_unchanged_epochs`] for a same-size in-place retained splice whose replaced
+/// old nodes for `start..start + old_slice.len()` live in `old_slice`.
+#[doc(hidden)]
+pub fn preserve_unchanged_epochs_slice(
+    old_slice: &[Node],
+    start: usize,
+    nodes: &mut [Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    text: &TextSystem,
+) {
+    let end = start + old_slice.len();
+    for (k, old) in old_slice.iter().enumerate() {
+        if old.is_moved_stub() {
+            continue;
+        }
+        let ni = start + k;
+        if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
+            continue;
+        }
+        let new_lw = nodes[ni]
+            .parent()
+            .and_then(|p| nodes.get(p))
+            .is_some_and(is_line_widget_parent);
+        let old_lw = old.parent().is_some_and(|p| {
+            if p >= start && p < end {
+                let op = &old_slice[p - start];
+                if op.is_moved_stub() {
+                    new_lw
+                } else {
+                    is_line_widget_parent(op)
+                }
+            } else {
+                nodes.get(p).is_some_and(is_line_widget_parent)
+            }
+        });
+        if old_lw != new_lw {
+            continue;
+        }
+        if same_node(old, &nodes[ni], old_geom, new_geom, None, text) {
+            nodes[ni].epoch = old.epoch;
+            nodes[ni].clear_repainted();
+        }
+    }
 }

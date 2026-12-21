@@ -30,10 +30,10 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, j) {
+            if super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
                 return true;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -63,12 +63,12 @@ impl RuntimeCore {
                     own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
-                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
+                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
                         .find(|&k| {
-                            let an = &self.tree.nodes[k];
+                            let an = self.tree.node(k);
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                         })
-                        .map_or(0.0, |k| self.scene.get(self.tree.nodes[k].id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
+                        .map_or(0.0, |k| self.scene.get(self.tree.node(k).id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
                     own *= group_factor(
                         &self.scene,
                         self.kbd.focus.keyboard(),
@@ -118,7 +118,7 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let ins = self.tree.tables.node_inset(n);
+                        let ins = self.node_inset(n);
                         let cw = pw - ins[0] - ins[2];
                         let ch = ph - ins[1] - ins[3];
                         let empty_auto_width = cw <= 0.0

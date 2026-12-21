@@ -4,7 +4,6 @@ use std::hash::Hasher;
 
 use super::*;
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
-use crate::render::KIND_RECT;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::{
     Color, Cx, El, Env, LineCap, LineJoin, Runtime, ScrollSpec, Shadow, Shape, ShapeGradient,
@@ -59,6 +58,7 @@ fn check_scroll(
 
 #[test]
 fn shadow_scroll_at_4_3_scale_matches_fresh_byte_for_byte_in_both_directions() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |&y_pos: &f32, _: &mut Cx<f32>| {
         col().key("scroll").size(300.0, 600.0).scroll(ScrollSpec { stick_bottom: false }).child(
             el().size(300.0, 900.0).child(
@@ -78,6 +78,7 @@ fn shadow_scroll_at_4_3_scale_matches_fresh_byte_for_byte_in_both_directions() {
 
 #[test]
 fn shadow_siblings_match_fresh_byte_for_byte_across_pow2_boundaries_and_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &f32, _: &mut Cx<f32>| {
         col().key("scroll").size(420.0, 720.0).scroll(ScrollSpec { stick_bottom: false }).child(
             el().size(420.0, 1200.0)
@@ -133,7 +134,7 @@ fn shadow_siblings_match_fresh_byte_for_byte_across_pow2_boundaries_and_scales()
         let rt = check_scroll(0.0, view, (420.0, 720.0), scale, 0.0, scroll_y, &format!("shadow siblings scale={scale}"));
         assert!(rt.paint.keep.or_init().last_kept >= 7, "scale={scale}: all 7 shadow subtrees should shift-copy");
         assert_eq!(
-            rt.instances.iter().filter(|q| q.params[1] == KIND_SHADOW && q.uv[2] < 0.0).count(),
+            rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Shadow) && q.uv[2] < 0.0).count(),
             4,
             "scale={scale}: large opaque box should emit 4 shadow bands",
         );
@@ -198,6 +199,7 @@ fn dyadic_shadow_offsets_are_unchanged_and_hash_relative_is_position_invariant()
 
 #[test]
 fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &f32, _: &mut Cx<f32>| {
         let stroke = Shape::new().line([1.0, 1.0], [18.0, 14.0], 1.5, LineCap::Round, Color::WHITE);
         let fill = Shape::new().fill(vec![[1.0, 1.0], [10.0, 18.0], [19.0, 2.0]], Color::WHITE);
@@ -217,7 +219,7 @@ fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scale
 
 fn cpu_render_frame<S: 'static>(rt: &Runtime<S>, vp: (f32, f32), scale: f32) -> Vec<u8> {
     let (dw, dh) = ((vp.0 * scale).round() as u32, (vp.1 * scale).round() as u32);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color());
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None, "scrolled shape scene must be CPU-paintable");
     let mut buf = vec![0u8; (dw * dh * 4) as usize];
     let mut painter = CpuPainter::new(1);
@@ -227,6 +229,7 @@ fn cpu_render_frame<S: 'static>(rt: &Runtime<S>, vp: (f32, f32), scale: f32) -> 
 
 #[test]
 fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_across_reversals() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         // Multi-segment diagonal/curved translucent polyline so `push_expanded_stroke` emits
         // `KIND_TRIANGLE` join/miter geometry with non-dyadic fractional local coordinates.
@@ -292,12 +295,12 @@ fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_acr
             let label = format!("expanded stroke scale={scale} step={step} y={y}");
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_eq!(
-                copy.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+                copy.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Segment)).count(),
                 0,
                 "{label}: translucent multi-segment stroke must expand to KIND_TRIANGLE, not KIND_SEGMENT",
             );
             assert!(
-                copy.instances.iter().filter(|q| q.params[1] == KIND_TRIANGLE).count() >= 6,
+                copy.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Triangle)).count() >= 6,
                 "{label}: expected expanded stroke KIND_TRIANGLE instances",
             );
             if step > 0 {
@@ -490,11 +493,11 @@ fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
         let tris: Vec<&Instance> = retained
             .instances
             .iter()
-            .filter(|q| q.params[1] == KIND_TRIANGLE)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Triangle))
             .collect();
         assert!(tris.len() >= 2, "{label}: expected expanded stroke KIND_TRIANGLE instances");
         assert_eq!(
-            retained.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+            retained.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Segment)).count(),
             0,
             "{label}: square-cap stroke must expand to KIND_TRIANGLE",
         );
@@ -516,6 +519,7 @@ fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
 
 #[test]
 fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu_raster() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         let thin = Shape::new().line(
             [4.0, 4.0],
@@ -560,7 +564,7 @@ fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu
         rt.instances
             .iter()
             .find(|q| {
-                q.params[1] == KIND_RECT
+                q.kind() == Some(crate::render::Kind::Rect)
                     && (q.fill[3] - 0.85).abs() < 0.02
                     && (q.rect[2] - 96.0 * scale).abs() < 1.0
                     && (q.rect[3] - 28.0 * scale).abs() < 1.0
@@ -608,12 +612,12 @@ fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu
             let label = format!("fractional glide scale={scale} step={step} dy={dy}");
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_eq!(
-                copy.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+                copy.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Segment)).count(),
                 0,
                 "{label}: expanded strokes must emit KIND_TRIANGLE, not KIND_SEGMENT",
             );
             assert!(
-                copy.instances.iter().filter(|q| q.params[1] == KIND_TRIANGLE).count() >= 6,
+                copy.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Triangle)).count() >= 6,
                 "{label}: expected expanded stroke KIND_TRIANGLE instances",
             );
             assert_instances_byte_identical(&copy, &fresh, &label);

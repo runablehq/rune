@@ -94,7 +94,7 @@ impl<'a> LocalRef<'a> {
     ///
     /// # Safety
     /// `obj` must be null or a newly created, unowned JNI local reference belonging to `env`.
-    unsafe fn adopt_checked(env: Env<'a>, obj: jobject) -> Option<Self> {
+    pub(super) unsafe fn adopt_checked(env: Env<'a>, obj: jobject) -> Option<Self> {
         let threw = env.clear_exception();
         let guard = Self {
             env,
@@ -158,7 +158,7 @@ fn args_ptr(args: &[jvalue]) -> *const jvalue {
 
 impl<'a> Env<'a> {
     #[inline]
-    fn as_ptr(self) -> *mut JNIEnv {
+    pub(super) fn as_ptr(self) -> *mut JNIEnv {
         self.raw.as_ptr()
     }
 
@@ -181,6 +181,24 @@ impl<'a> Env<'a> {
             unsafe { clear(self.as_ptr()) };
         }
         true
+    }
+
+    /// Captures and clears the pending Java exception as an owned [`LocalRef`], returning `None`
+    /// when no exception is pending or `ExceptionOccurred` is unavailable.
+    fn take_exception(self) -> Option<LocalRef<'a>> {
+        let exc = if let Some(occurred) = self.table.ExceptionOccurred {
+            // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionOccurred` is safe
+            // to call with a pending exception and returns null or a fresh local `jthrowable`.
+            unsafe { occurred(self.as_ptr()) }
+        } else {
+            ptr::null_mut()
+        };
+        if let Some(clear) = self.table.ExceptionClear {
+            // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionClear` is safe to
+            // call with or without a pending exception.
+            unsafe { clear(self.as_ptr()) };
+        }
+        NonNull::new(exc).map(|obj| LocalRef { env: self, obj })
     }
 
     #[inline]

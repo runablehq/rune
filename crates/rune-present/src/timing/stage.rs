@@ -18,6 +18,7 @@ use crate::timing::build::{
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
+use crate::timing::touch::{TouchEncodedTiming, TouchPresentTiming};
 use rune_core::time::Instant;
 
 pub use super::scope::{
@@ -208,6 +209,12 @@ pub enum FrameObservation<'a> {
     /// Asynchronously completed off-thread `PresentWorker` submit and present-call timings tagged
     /// with the originating frame's `seq`.
     PresentWorker(&'a PresentWorkerTiming),
+    /// Encode-time touch-latency attribution for a touch-driven `Drawn`, `Unchanged`, or
+    /// `Skipped` frame, delivered immediately before the matching [`Self::Encoded`] report.
+    TouchEncoded(&'a TouchEncodedTiming),
+    /// Presentation-time touch-latency resolution for a touch-driven `Drawn` frame, correlated to
+    /// [`Self::TouchEncoded`] and [`Self::Encoded`] via `seq`.
+    TouchPresented(&'a TouchPresentTiming),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
@@ -260,6 +267,12 @@ pub enum FrameStage {
     /// Encoding GPU draw commands (or painting on CPU-first windows).
     Encode,
     /// Submitting encoded commands to the GPU queue.
+    ///
+    /// On offloaded Android Vulkan frames, this UI-thread stage covers pre-submit preparation and
+    /// enqueuing the job onto `PresentWorker` (ending at
+    /// [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at)); the worker-thread submit
+    /// and present spans (`[completed_at - duration, completed_at]`) are reported separately by
+    /// [`PresentWorkerTiming::submit`] and [`PresentWorkerTiming::present`].
     Submit,
     /// Presenting the rendered frame (`queue.present`, CPU blit, or resize-sync commit).
     Present,

@@ -13,7 +13,7 @@ use super::super::iter::FlattenInput;
 use super::super::*;
 use super::{
     MatchedPlainRoot, is_plain_container, match_plain_root, record_reused_span, take_reused_node,
-    try_reuse_plain_same_slot,
+    try_reuse_plain_same_slot, try_reuse_plain_same_slot_owned,
 };
 
 #[inline]
@@ -110,8 +110,6 @@ fn begin_plain_container_body<'e>(
         handlers,
         cold: types::NodeColdSlot::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
-        local: MRect::ZERO,
         taffy: old_taffy,
         epoch: 0,
         flags: node_flags,
@@ -120,7 +118,7 @@ fn begin_plain_container_body<'e>(
         vis_flags,
         hover_within_idx: matched.hw_idx,
         motion_idx: old_motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        geom_flags: types::NodeGeomFlags::ZERO,
         layout_flags: old_layout_flags,
         lang_idx: matched.lang_idx,
     });
@@ -211,19 +209,19 @@ impl<'e> PlainContainerFrame<'e> {
             let place = self.env.place(j);
             let poll = match &mut self.children {
                 PlainContainerChildren::Owned(children) => {
-                    let child_ref = &children[j];
-                    if !is_plain_container(child_ref)
-                        && child_ref.cold.is_empty()
-                        && !child_ref.cold.has_memo()
+                    let child = &mut children[j];
+                    if !is_plain_container(child)
+                        && child.cold.plain_instant_motion().is_some()
+                        && !child.cold.has_memo()
                     {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
+                        if let Some(reused) = try_reuse_plain_same_slot_owned(child, place, t) {
                             ChildPoll::Reused(reused)
                         } else {
-                            let owned = std::mem::replace(&mut children[j], crate::el());
+                            let owned = std::mem::replace(child, crate::el());
                             ChildPoll::Yield(FlattenInput::Owned(owned), false)
                         }
                     } else {
-                        let owned = std::mem::replace(&mut children[j], crate::el());
+                        let owned = std::mem::replace(child, crate::el());
                         ChildPoll::Yield(FlattenInput::Owned(owned), true)
                     }
                 }
@@ -231,7 +229,7 @@ impl<'e> PlainContainerFrame<'e> {
                     let slice = *children;
                     let child_ref = &slice[j];
                     if !is_plain_container(child_ref)
-                        && child_ref.cold.is_empty()
+                        && child_ref.cold.plain_instant_motion().is_some()
                         && !child_ref.cold.has_memo()
                     {
                         if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {

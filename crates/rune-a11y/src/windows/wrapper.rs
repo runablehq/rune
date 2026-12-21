@@ -60,7 +60,7 @@ impl NodeWrapper<'_> {
             Role::Button | Role::DefaultButton | Role::Switch | Role::ColorWell => {
                 UIA_ButtonControlTypeId
             }
-            Role::Pane | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
+            Role::Pane | Role::Application | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
             Role::List | Role::DescriptionList | Role::ListBox => UIA_ListControlTypeId,
             Role::Table => UIA_TableControlTypeId,
             Role::Menu => UIA_MenuControlTypeId,
@@ -100,6 +100,7 @@ impl NodeWrapper<'_> {
         match self.node.role() {
             Role::Alert => Some("alert"),
             Role::AlertDialog => Some("alertdialog"),
+            Role::Application => Some("application"),
             Role::Article => Some("article"),
             Role::Banner | Role::Header => Some("banner"),
             Role::Button | Role::DefaultButton => Some("button"),
@@ -333,6 +334,10 @@ impl NodeWrapper<'_> {
         self.node.class_name().map(|s| StrWrapper::new(s, self.string_buffer))
     }
 
+    pub(crate) fn accelerator_key(&mut self) -> Option<StrWrapper<'_>> {
+        self.node.keyboard_shortcut().map(|s| StrWrapper::new(s, self.string_buffer))
+    }
+
     pub(crate) fn orientation(&self) -> OrientationType {
         match self.node.orientation() {
             Some(Orientation::Horizontal) => OrientationType_Horizontal,
@@ -491,9 +496,7 @@ impl NodeWrapper<'_> {
         static_text_node_needs_runs(self.node, awaiting)
     }
 
-    pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
-        self.node.supports_expand_collapse()
-    }
+    pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool { self.node.supports_expand_collapse() }
 
     pub(crate) fn expand_collapse_state(&self) -> ExpandCollapseState {
         match self.node.data().is_expanded() {
@@ -503,13 +506,9 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn is_password(&self) -> bool {
-        self.node.is_password_input()
-    }
+    pub(crate) fn is_password(&self) -> bool { self.node.is_password_input() }
 
-    pub(crate) fn is_dialog(&self) -> bool {
-        self.node.is_dialog()
-    }
+    pub(crate) fn is_dialog(&self) -> bool { self.node.is_dialog() }
 
     /// UIA heading levels (`HeadingLevel1..9`), matching Chromium's ARIA mapping (default level 2).
     pub(crate) fn heading_level(&self) -> Option<i32> {
@@ -549,17 +548,11 @@ impl NodeWrapper<'_> {
         Some(StrWrapper::new(name, self.string_buffer))
     }
 
-    pub(crate) fn is_window_pattern_supported(&self) -> bool {
-        self.node.is_dialog()
-    }
+    pub(crate) fn is_window_pattern_supported(&self) -> bool { self.node.is_dialog() }
 
-    pub(crate) fn is_modal(&self) -> bool {
-        self.node.is_modal()
-    }
+    pub(crate) fn is_modal(&self) -> bool { self.node.is_modal() }
 
-    pub(crate) fn is_offscreen(&self) -> bool {
-        matches!(visible_clip_rect(self.node), VisibleClip::Hidden)
-    }
+    pub(crate) fn is_offscreen(&self) -> bool { matches!(visible_clip_rect(self.node), VisibleClip::Hidden) }
 
     pub(crate) fn enqueue_property_changes(
         &mut self,
@@ -782,6 +775,7 @@ properties! {
     (UIA_LiveSettingPropertyId, live_setting),
     (UIA_AutomationIdPropertyId, automation_id),
     (UIA_ClassNamePropertyId, class_name),
+    (UIA_AcceleratorKeyPropertyId, accelerator_key),
     (UIA_OrientationPropertyId, orientation),
     (UIA_IsRequiredForFormPropertyId, is_required),
     (UIA_IsPasswordPropertyId, is_password),

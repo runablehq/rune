@@ -2,6 +2,69 @@
 
 use super::*;
 
+#[inline]
+fn find_node_at_path_inner(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+    unique: bool,
+) -> Option<usize> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let scan = || nodes.iter().position(|n| n.path == path);
+    let found = if unique {
+        match tree.path_ids.get(path).and_then(|id| tree.node_index.get(id).map(|&j| (*id, j))) {
+            Some((id, j)) if nodes.get(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
+            Some(_) => scan(),
+            None => None,
+        }
+    } else {
+        scan()
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    debug_assert_eq!(
+        found,
+        scan(),
+        "find_node_at_path({path:?}) differed from a linear scan",
+    );
+    found
+}
+
+/// Returns the first index `i` in `nodes` where `nodes[i].path == path`, matching
+/// `nodes.iter().position(|n| n.path == path)`.
+///
+/// Probes `tree.path_ids` + `tree.node_index` in O(1) on both hits and misses only when `nodes` is
+/// the exact committed `tree.nodes` slice (`std::ptr::eq`) and `tree.node_index.is_synced_len`
+/// confirms a unique bijection over `nodes`. Any separate slice or unsynced/duplicate-path index
+/// falls back to a linear scan so first-index order is preserved and a false `None` is never
+/// returned.
+#[inline]
+pub(in crate::runtime) fn find_node_at_path(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+) -> Option<usize> {
+    let unique = std::ptr::eq(nodes, tree.nodes.as_slice())
+        && tree.node_index.is_synced_len(nodes.len());
+    find_node_at_path_inner(tree, nodes, path, unique)
+}
+
+/// Like [`find_node_at_path`], for `commit::apply` callers (`RuntimeCore::ride_from_end` and
+/// `RuntimeCore::fold_limit_for`, invoked exclusively from `commit::apply::growth`) whose `nodes`
+/// slice is guaranteed to be the incoming tree `tree.node_index` was just built for while
+/// `tree.nodes` still holds the previous commit. Requires `tree.node_index.len() == nodes.len()` so
+/// duplicate paths (where `node_index` stores the last duplicate) still fall back to a linear scan
+/// and preserve first-index order.
+#[inline]
+pub(in crate::runtime) fn find_node_at_path_indexed(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+) -> Option<usize> {
+    find_node_at_path_inner(tree, nodes, path, tree.node_index.len() == nodes.len())
+}
+
 impl RuntimeCore {
     /// Where focus goes when the element holding it leaves the tree or can't hold it anymore (a
     /// deleted row, a closed tab, a decided prompt, a control disabled while focused, a pane closed
@@ -24,9 +87,12 @@ impl RuntimeCore {
     /// started over at its top. Windows that want focus to end with the control that held it can
     /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
     /// left to the modal machine, which returns it where it was.
+    // EG2-PR7A: pre-finalize_apply (called from `sync_requested_focus`; old tree may hold moved stubs).
     #[doc(hidden)] pub fn focus_fallback(
         &self,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
+        old_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
@@ -45,18 +111,21 @@ impl RuntimeCore {
             // An offscreen field had no layout node. Only a moved node lost its path, or one whose
             // rebuilt replacement took it over: a control rebuilt disabled (Send as its prompt
             // sends) still has to hand focus on, which `fallback_in_new` does from the new tree.
-            let old = self
-                .tree
-                .nodes
-                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
             let disabled_here = nodes
                 .iter()
                 .enumerate()
                 .any(|(j, n)| n.path == gone && !self.can_take_focus_in(nodes, j));
-            if !old.is_moved_stub() && !disabled_here {
+            if disabled_here {
+                return self.fallback_in_new(gone, nodes, new_geom);
+            }
+            let old = self
+                .tree
+                .nodes
+                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
+            if !old.is_moved_stub() {
                 return None;
             }
-            return self.fallback_in_new(gone, nodes);
+            return self.fallback_in_new(gone, nodes, new_geom);
         };
         // The control that held it is still in the tree, even when a model cleared its flag or a
         // commit hid it: nothing takes its keyboard. One that can't hold focus any more (disabled
@@ -69,7 +138,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        if self.kbd.focus.path().is_none() && self.tree.nodes[at].input.is_none() {
+        if self.kbd.focus.path().is_none() && self.tree.node(at).input.is_none() {
             return None;
         }
         if self.modal_containing(at).is_some() {
@@ -83,7 +152,7 @@ impl RuntimeCore {
         // Building the new tree hands an old node's path and id to the node that replaces it and
         // leaves it without a path, so a control still here can look absent. Resolve those by id.
         let at_new = |i: usize| -> Option<usize> {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if !n.path.is_empty() {
                 return new.get(n.path.as_str()).copied();
             }
@@ -95,11 +164,11 @@ impl RuntimeCore {
         };
         // A node built this commit may have no box yet, and is judged by the size its old node
         // had; one laid out keeps its own box, so a collapsed or hidden control takes no focus.
-        let unlaid = |j: usize| nodes[j].local.w <= 0.0 && nodes[j].local.h <= 0.0;
+        let unlaid = |j: usize| { let (w, h) = new_geom.size(&nodes[j]); w <= 0.0 && h <= 0.0 };
         let survivor = |i: usize| {
             at_new(i).filter(|&j| {
                 self.locally_focusable(&nodes[j])
-                    && (node_sized(nodes, j) || (unlaid(j) && node_sized(&self.tree.nodes, i)))
+                    && (node_sized(nodes, new_geom, j) || (unlaid(j) && node_sized(&self.tree.nodes, old_geom, i)))
                     && node_visible(nodes, j)
                     && !ancestor_disabled(nodes, j)
             })
@@ -110,8 +179,8 @@ impl RuntimeCore {
             let (p, root) = match (at_new(j), at_new(s)) {
                 (Some(p), Some(r)) => (nodes[p].path.as_str(), nodes[r].path.as_str()),
                 _ => (
-                    self.tree.nodes[j].path.as_str(),
-                    self.tree.nodes[s].path.as_str(),
+                    self.tree.node(j).path.as_str(),
+                    self.tree.node(s).path.as_str(),
                 ),
             };
             root.is_empty()
@@ -119,7 +188,7 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        for s in ancestor_indices(&self.tree.nodes, self.tree.nodes[at].parent()) {
+        for s in ancestor_indices(&self.tree.nodes, self.tree.node(at).parent()) {
             if at_new(s).is_some() {
                 scopes.push((
                     s,
@@ -138,7 +207,7 @@ impl RuntimeCore {
         let item =
             |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
         let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
-        let lost_tab_stop = self.tree.nodes[at].focus.order >= 0 && self.focus_group(at).is_none();
+        let lost_tab_stop = self.tree.node(at).focus.order >= 0 && self.focus_group(at).is_none();
         rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor)
             .map(|j| nodes[j].path.to_string())
     }
@@ -155,16 +224,31 @@ impl RuntimeCore {
         &self,
         gone: &str,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
-        if self.has_window_modal() {
+        if self.has_window_modal()
+            || self
+                .tree
+                .path_ids
+                .get(gone)
+                .and_then(|id| self.tree.node_index.get(id).copied())
+                .is_some_and(|old_idx| self.modal_containing(old_idx).is_some())
+            || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
+                scope.layers.iter().any(|l| {
+                    self.tree
+                        .get_node(l.index)
+                        .is_some_and(|n| self.path_in_modal(l.index, &n.path, gone))
+                })
+            })
+        {
             return None;
         }
         let can = |j: usize| {
             self.locally_focusable(&nodes[j])
-                && node_shown(nodes, j)
+                && node_shown(nodes, new_geom, j)
                 && !ancestor_disabled(nodes, j)
         };
-        if let Some(at) = nodes.iter().position(|n| n.path == gone) {
+        if let Some(at) = find_node_at_path(&self.tree, nodes, gone) {
             if self.can_take_focus_in(nodes, at) {
                 return None;
             }
@@ -172,7 +256,7 @@ impl RuntimeCore {
             let mut p = gone;
             while let Some(k) = p.rfind('/') {
                 p = &p[..k];
-                let Some(c) = nodes.iter().position(|n| n.path == p) else {
+                let Some(c) = find_node_at_path(&self.tree, nodes, p) else {
                     continue;
                 };
                 let inside = |m: usize| {
@@ -199,7 +283,7 @@ impl RuntimeCore {
         let mut p = gone;
         while let Some(k) = p.rfind('/') {
             p = &p[..k];
-            let Some(j) = nodes.iter().position(|n| n.path == p) else {
+            let Some(j) = find_node_at_path(&self.tree, nodes, p) else {
                 continue;
             };
             let inside = |m: usize| {
@@ -213,5 +297,78 @@ impl RuntimeCore {
                 .map(|m| nodes[m].path.to_string());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_node(id: u64, path: &str) -> Node {
+        Node {
+            id: rune_motion::NodeId(id),
+            path: types::NodePath::from(path),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: crate::el::Visual::default(),
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(None),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            geom_flags: types::NodeGeomFlags::ZERO,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    fn synced_tree(specs: &[(u64, &str)]) -> types::TreeState {
+        let mut tree = types::TreeState::new();
+        tree.nodes = specs.iter().map(|&(id, p)| bare_node(id, p)).collect();
+        tree.node_index.rebuild(specs.len());
+        for (i, &(id, p)) in specs.iter().enumerate() {
+            tree.path_ids.insert(types::NodePath::from(p), rune_motion::NodeId(id));
+            tree.node_index.insert(rune_motion::NodeId(id), i);
+        }
+        tree.node_index.mark_synced(specs.len());
+        tree
+    }
+
+    #[test]
+    fn find_node_at_path_rejects_separate_slice_with_matching_endpoints() {
+        let mut tree = synced_tree(&[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "c"), Some(2));
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "x"), None);
+        assert_eq!(find_node_at_path(&tree, &[], "a"), None);
+
+        // Independent slice `[A, X, C, D]`: matching len/endpoints must still find `X` at 1,
+        // whether or not `X` is already registered in `path_ids`.
+        let replaced = [bare_node(1, "a"), bare_node(9, "x"), bare_node(3, "c"), bare_node(4, "d")];
+        assert_eq!(find_node_at_path(&tree, &replaced, "x"), Some(1));
+        tree.path_ids.insert(types::NodePath::from("x"), rune_motion::NodeId(9));
+        assert_eq!(find_node_at_path(&tree, &replaced, "x"), Some(1));
+
+        // Independent slice `[A, C, C, D]`: matching len/endpoints must return first `C` (1), not 2.
+        let duplicated = [bare_node(1, "a"), bare_node(3, "c"), bare_node(3, "c"), bare_node(4, "d")];
+        assert_eq!(find_node_at_path(&tree, &duplicated, "c"), Some(1));
+
+        // Duplicate-path tree keeps `node_index.len() < nodes.len()`, so both helpers scan first match.
+        let dup_tree = synced_tree(&[(1, "a"), (3, "c"), (3, "c"), (4, "d")]);
+        assert_eq!(find_node_at_path(&dup_tree, &dup_tree.nodes, "c"), Some(1));
+        assert_eq!(find_node_at_path_indexed(&dup_tree, &dup_tree.nodes, "c"), Some(1));
+
+        // Incoming slice whose `node_index` was rebuilt (while `tree.nodes` holds the prior commit).
+        tree.node_index.rebuild(replaced.len());
+        for (i, n) in replaced.iter().enumerate() {
+            tree.node_index.insert(n.id, i);
+        }
+        assert_eq!(find_node_at_path_indexed(&tree, &replaced, "x"), Some(1));
+        assert_eq!(find_node_at_path_indexed(&tree, &replaced, "b"), None);
+        // Prior committed slice is no longer synced, so `find_node_at_path` falls back to scanning.
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "b"), Some(1));
     }
 }

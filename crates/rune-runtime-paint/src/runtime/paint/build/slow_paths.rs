@@ -9,6 +9,22 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+#[inline]
+fn offset_ime_for_spatial(
+    spatial: &crate::runtime::paint::spatial::SpatialTree,
+    s: f32,
+    area: [f32; 4],
+) -> [f32; 4] {
+    let sid = spatial.cur_sid();
+    if sid == 0 || !(s.is_finite() && s > 0.0) {
+        return area;
+    }
+    match spatial.nodes().get(usize::from(sid)) {
+        Some(sn) => [area[0] + sn.offset[0] / s, area[1] + sn.offset[1] / s, area[2], area[3]],
+        None => area,
+    }
+}
+
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct TurnBuildResult {
     #[doc(hidden)] pub node_turn: Option<Turn>,
@@ -46,7 +62,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
     ) {
         let mut c = *self.paint.inh_cold_of(pinh);
-        if node_parent.is_some_and(|pr| pr + 1 == i) {
+        if node_parent.is_some_and(|pr| is_first_child(&self.tree, pr, i)) {
             pinh.opacity *= c.first_fade;
             self.paint.update_inh_mod(pinh, |m| m.paint_opacity *= c.first_fade);
         }
@@ -82,7 +98,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         pinh: &mut Inh,
         pcold_buf: &mut Option<InhCold>,
     ) -> bool {
-        if let Some(a) = self.tree.nodes[i].above.as_ref() {
+        if let Some(a) = self.tree.node(i).above.as_ref() {
             if a.rect.is_some() {
                 if let Some(raw_target) = a.explicit_target() {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
@@ -176,7 +192,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     ) -> Option<pose::FlightDest> {
         let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let root_dy = self.root_y_offset();
-        let target_y = self.commit.flight_target_y(&self.tree.nodes, i);
+        let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
         let dest = self.motion.flight_inh(
             &self.tree.nodes,
             &mut self.paint,
@@ -242,16 +258,16 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             ([r[0], r[1], w, h], outer_clip),
             gpu_presence_k.unwrap_or(1.0),
         );
-        let node_id = self.tree.nodes[i].id;
-        let own_layer_filter = self.tree.nodes[i].vis.layer_filter();
-        let own_layer_mips = self.tree.nodes[i].vis.layer_mips();
+        let node_id = self.tree.node(i).id;
+        let own_layer_filter = self.tree.node(i).vis.layer_filter();
+        let own_layer_mips = self.tree.node(i).vis.layer_mips();
         let has_layer_sampling = !own_layer_filter.is_linear() || own_layer_mips;
         let direct_turn = match own_turn {
             Some(crate::render::LayerTransform::Rotate { angle, pivot })
                 if !has_layer_sampling && !self.motion.has_retreating_shadows(node_id) =>
             {
-                can_direct_rotate_leaf(
-                    &self.tree.nodes,
+                can_direct_rotate_leaf_in(
+                    &self.tree,
                     i,
                     next,
                     p,
@@ -259,7 +275,6 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     row_mask,
                     hairline_alpha,
                     &self.scene,
-                    &self.tree.node_index,
                     default_ring == Some(i) || self.forced_default_ring(i),
                 )
                 .map(|kind| (angle, pivot, kind))
@@ -306,7 +321,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     &mut self.paint,
                     &mut self.instances,
                     layers,
-                    (i, self.tree.nodes[i].key.as_deref(), self.surfaces.len()),
+                    (i, self.tree.node(i).key.as_deref(), self.surfaces.len()),
                     [r[0], r[1], w, h],
                     lt,
                     (clip, fade, fade_origin, rounded),
@@ -410,7 +425,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         node_turn: Option<Turn>,
     ) -> Option<([f32; 4], [f32; 4])> {
         let redacted = self.tree.node_is_secure(i);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let caret = n
             .input
             .as_ref()
@@ -424,7 +439,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             .and_then(|_| {
                 input_caret(
                     n,
-                    self.tree.tables.node_inset(n),
+                    self.tree.geom(&self.commit.layout).inset(n),
                     r,
                     sc,
                     s,
@@ -440,7 +455,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 .is_some_and(|input| !input.edit.is_secure())
                 && !self.is_node_read_only(i)
             {
-                self.ime_area = Some(transform_ime_area(area, node_turn, s));
+                let out = transform_ime_area(area, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && area.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                 self.edit.ime_purpose = crate::ImePurpose::Normal;
             }
@@ -475,7 +495,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 Some(r)
             };
             if let Some(ime_rect) = ime_rect {
-                self.ime_area = Some(transform_ime_px(ime_rect, node_turn, s));
+                let out = transform_ime_px(ime_rect, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && ime_rect.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }

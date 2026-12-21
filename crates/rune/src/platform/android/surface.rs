@@ -17,13 +17,12 @@ use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 use crate::render::{Gpu, Renderer};
 #[cfg(target_os = "android")]
 use crate::runtime::RuntimeCore;
-#[cfg(any(target_os = "android", test))]
-use std::time::Duration;
-
-#[cfg(any(target_os = "android", test))]
-use crate::time::Instant;
 use crate::window::Missed;
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod choreographer;
+#[cfg(target_os = "android")]
+pub(crate) use choreographer::{ChoreographerTarget, choreographer_target_from_mono_ns};
 #[cfg(any(all(target_os = "android", feature = "cpu-boot"), test))]
 pub(crate) mod cpu;
 #[cfg(target_os = "android")]
@@ -215,14 +214,6 @@ pub(super) fn apply_resize_config(
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
 
-/// Upper bound on Choreographer callback lag (`System.nanoTime() - frameTimeNanos`) accepted
-/// when anchoring the frame clock to the vsync edge; older values fall back to `now`.
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(super) const MAX_CHOREOGRAPHER_LAG_NANOS: i64 = 100_000_000;
-/// Upper bound on negative lag (future target timestamp) accepted from Choreographer.
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(super) const MAX_CHOREOGRAPHER_LEAD_NANOS: i64 = 50_000_000;
-
 /// Whether an Android frame may hand `encoder.finish()`, `queue.submit()`, and `queue.present()`
 /// off to the dedicated `PresentWorker` thread so the UI/Choreographer thread never stalls behind
 /// a blocking `vkQueuePresentKHR` call.
@@ -297,22 +288,6 @@ pub(crate) fn android_frame_is_unchanged(
         && !rt.has_dirty_versioned_shape()
         && !rt.paint.has_compositor_markers()
         && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, step_animating, None))
-}
-
-/// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
-/// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn frame_target_from_lag_nanos(now: Instant, lag_nanos: i64) -> Option<Instant> {
-    if lag_nanos == 0 {
-        return None;
-    }
-    if lag_nanos > 0 && lag_nanos <= MAX_CHOREOGRAPHER_LAG_NANOS {
-        return now.checked_sub(Duration::from_nanos(lag_nanos as u64));
-    }
-    if lag_nanos < 0 && lag_nanos >= -MAX_CHOREOGRAPHER_LEAD_NANOS {
-        return now.checked_add(Duration::from_nanos((-lag_nanos) as u64));
-    }
-    None
 }
 
 /// The swapchain composite alpha mode and resulting runtime transparency for an Android surface.
@@ -423,6 +398,7 @@ pub(crate) struct AndroidSurface {
     last_submit_nanos: Arc<AtomicU64>,
     last_wait_present_nanos: u64,
     in_flight_present: Option<telemetry::PresentWorkerOrigin>,
+    display_timing: Option<telemetry::SharedDisplayTimingHandle>,
 }
 
 #[cfg(target_os = "android")]
@@ -479,6 +455,7 @@ impl AndroidSurface {
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
             last_wait_present_nanos: 0,
             in_flight_present: None,
+            display_timing: None,
         };
         Ok((surface, size, scale))
     }
@@ -590,6 +567,7 @@ impl AndroidSurface {
         present_mode: Option<rune_gpu::PresentMode>,
     ) -> Result<((f32, f32), f32), String> {
         self.wait_present();
+        telemetry::flush_shared_display_timing(&self.display_timing);
         self.surface = None;
         self.alpha = None;
         if self.gpu.is_lost() {
@@ -697,6 +675,7 @@ impl AndroidSurface {
 
     pub(crate) fn detach_surface(&mut self) {
         self.wait_present();
+        telemetry::flush_shared_display_timing(&self.display_timing);
         self.surface = None;
         self.alpha = None;
         self.surface_presented = false;
@@ -780,6 +759,7 @@ impl AndroidSurface {
 impl Drop for AndroidSurface {
     fn drop(&mut self) {
         self.present.take();
+        telemetry::flush_shared_display_timing(&self.display_timing);
     }
 }
 

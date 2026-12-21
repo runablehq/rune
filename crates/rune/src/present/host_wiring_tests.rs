@@ -62,10 +62,8 @@ fn click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 #[test]
 fn struct_sizes_stay_pinned() {
     assert_eq!(core::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(
-        core::mem::size_of::<crate::runtime::Node>(),
-        136,
-        "Node must remain 136 bytes"
+    assert!(core::mem::size_of::<crate::runtime::Node>() <= 104,
+        "Node must remain <= 104 bytes"
     );
 }
 
@@ -234,6 +232,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         painted_coverage: super::PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         stationary_targets: Default::default(),

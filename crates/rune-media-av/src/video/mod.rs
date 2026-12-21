@@ -52,7 +52,7 @@ mod control;
 mod foreign;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 use self::linux as backend;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
@@ -422,7 +422,7 @@ struct Headless {
     audio: Vec<Weak<Shared>>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HEADLESS: std::cell::RefCell<Headless> = std::cell::RefCell::default();
 }
 

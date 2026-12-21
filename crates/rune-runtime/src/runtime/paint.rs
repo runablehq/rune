@@ -15,9 +15,11 @@ pub mod build {
         pub mod types;
     }
 }
+#[doc(hidden)] pub mod damage_emit;
 #[doc(hidden)] pub mod exit_mask;
 #[doc(hidden)] pub mod inh;
 #[doc(hidden)] pub mod soft_edges;
+#[doc(hidden)] pub mod spatial;
 #[doc(hidden)] pub mod state;
 #[doc(hidden)] pub mod tracks;
 
@@ -31,4 +33,4 @@ pub use build::snapshot::types::{
     CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame,
     UnsupportedPaint,
 };
-#[doc(hidden)] pub use state::HostDotCycleDraw;
+#[doc(hidden)] pub use state::{HostCaretDraw, HostDotCycleDraw};

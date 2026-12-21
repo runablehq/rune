@@ -176,38 +176,28 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "windows")]
         let win32_urgent_admitted = {
             let urgent_req = !hidden && self.host.app.rt_mut().take_urgent_frame();
-            if let Some(l) = self.host.win.as_mut() {
+            let comp_gate = self.host.win.as_mut().map(|l| {
                 if urgent_req {
                     l.admit_urgent_frame();
                 }
-                let comp_gate = l.gate_compositor_pace(
-                    hidden || owed,
-                    self.resizing,
-                    self.from_display_tick,
-                    gate_now,
-                );
-                if comp_gate
-                    == crate::window::win32::compositor_pace::CompositorGateOutcome::Wait
-                {
-                    return Gate::Skip;
-                }
-                if !hidden
-                    && let Some(surface) = l.surface.as_ref()
-                    && l.native.slot.take_surface(surface) == slot::Take::Later
-                {
-                    l.native.compositor_pace.unclaim_frame();
-                    l.note_settle_pace_compositor_wait(gate_now);
-                    return Gate::Skip;
-                }
-                matches!(
-                    comp_gate,
-                    crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted {
-                        urgent: true
-                    }
-                )
-            } else {
-                false
+                l.gate_compositor_pace(hidden || owed, self.resizing, self.from_display_tick, gate_now)
+            });
+            if comp_gate == Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Wait) {
+                return Gate::Skip;
             }
+            if self.defer_win32_unchanged_cooldown(gate_now, hidden || owed, urgent_req) {
+                return Gate::Skip;
+            }
+            if let Some(l) = self.host.win.as_mut()
+                && !hidden
+                && let Some(surface) = l.surface.as_ref()
+                && l.native.slot.take_surface(surface) == slot::Take::Later
+            {
+                l.native.compositor_pace.unclaim_frame();
+                l.note_settle_pace_compositor_wait(gate_now);
+                return Gate::Skip;
+            }
+            matches!(comp_gate, Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted { urgent: true }))
         };
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
@@ -394,7 +384,8 @@ impl FrameHost for WindowFrame<'_> {
             self.state.shown.is_some(),
             l.native.materials.requires_sync()
                 || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
+                || l.native.dot_cycles.requires_sync()
+                || l.native.carets.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
@@ -403,10 +394,8 @@ impl FrameHost for WindowFrame<'_> {
             all(target_os = "windows", feature = "windows-system-material")
         )))]
         let native_blocking = false;
-        let window_frame_pending =
-            super::super::opacity::motion_pending(self.host.app.rt(), &self.host.opacity);
-        let frame_moving =
-            super::super::opacity::motion_moving(&self.host.frame_move, &self.host.opacity);
+        let window_frame_pending = self.host.frame_move_pending();
+        let frame_moving = self.host.frame_move_moving();
         let loop_gate = crate::window::surface::LoopGate {
             untouched,
             app_wake_pending,
@@ -436,6 +425,7 @@ impl FrameHost for WindowFrame<'_> {
         if resolved.pre_polled {
             self.host.clipboard.flush_core(self.host.app.rt_mut());
         }
+        let (window_frame_pending, frame_moving) = (self.host.frame_move_pending(), self.host.frame_move_moving());
         let app_wake_pending = resolved.app_wake_pending;
         self.state.frame_decision = resolved.decision;
         if resolved.has_active_retained
@@ -447,7 +437,7 @@ impl FrameHost for WindowFrame<'_> {
                 wheel_only,
                 other_input,
                 resolved.runtime_pose,
-                loop_gate.live_resize || loop_gate.frame_moving,
+                loop_gate.live_resize || frame_moving,
                 compositor_draws_own || !srgb_matches,
             );
         }
@@ -479,12 +469,7 @@ impl FrameHost for WindowFrame<'_> {
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
-        {
-            let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing);
-            let p = &mut self.host.app.rt_mut().paint;
-            p.set_native_materials(l.native.materials.native());
-            p.set_native_dot_cycles(nd);
-        }
+        Self::apply_macos_native_paint_flags(self.state.hidden, tracing, l, self.host.app.rt_mut());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         {
             self.host
@@ -522,6 +507,10 @@ impl FrameHost for WindowFrame<'_> {
     fn on_quiet_will_draw(&mut self) { self.prepare_quiet_draw(); }
 
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
+        #[cfg(target_os = "windows")]
+        if let Some(l) = self.host.win.as_mut() {
+            l.wait_present_worker();
+        }
         if self.host.poll_gpu_loss() {
             return Acquire::Missed(Missed::Unconfigured);
         }
@@ -627,7 +616,7 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.state.frame_time = Some(frame_time);
         }
-        let resting = !self.state.live_resize && !self.host.window_motion_moving() && !self.host.window_motion_pending();
+        let resting = !self.state.live_resize && !self.host.frame_move_moving() && !self.host.frame_move_pending();
         self.host.app.rt_mut().host.window_resting = resting;
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden

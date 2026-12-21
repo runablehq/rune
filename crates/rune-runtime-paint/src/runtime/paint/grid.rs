@@ -210,7 +210,7 @@ impl PaintStateGridExt for state::PaintState {
                 }
             }
             let has_shape = instances.len() > shape_start;
-            let has_radial = has_shape && (has_unquantized || instances[shape_start..].iter().any(|i| i.params[1] == KIND_RADIAL));
+            let has_radial = has_shape && (has_unquantized || instances[shape_start..].iter().any(|i| i.kind() == Some(crate::render::Kind::Radial)));
             if text.text_epoch() != laid_epoch
                 || text.emit_key() != emit_before
                 || text.atlas.missed() != missed_before
@@ -650,7 +650,7 @@ fn replay_drawn_row(
                 inst.rect[1] += dy;
             }
         }
-        if inst.params[1] == KIND_GLYPH {
+        if inst.kind() == Some(crate::render::Kind::Glyph) {
             let y0 = inst.rect[1];
             if y0 > clip[3] || y0 + inst.rect[3] < clip[1] {
                 continue;
@@ -698,7 +698,7 @@ fn refill_drawn_buffers(
 
 #[inline]
 fn empty_laid_cells() -> Rc<[Rc<crate::text::BrokenParagraph>]> {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static EMPTY: Rc<[Rc<crate::text::BrokenParagraph>]> = Rc::from([]);
     }
     EMPTY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from([]))

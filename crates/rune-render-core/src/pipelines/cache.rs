@@ -234,8 +234,8 @@ struct Store {
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_atlas_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_pipelines: BoundedList<LcdPipelineKey, CachedLcdPipelines>,
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: BoundedList<(rune_gpu::TextureFormat, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+    pinned: BoundedList<(rune_gpu::TextureFormat, bool, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
     layer_blur: BoundedList<(rune_gpu::TextureFormat, bool), ErasedCachedEntry>,
     blur_atlas: BoundedList<(UberKey, rune_gpu::TextureFormat, rune_gpu::TextureFormat), ErasedCachedEntry>,
     backdrop_blur_base: BoundedList<(rune_gpu::TextureFormat, bool), BackdropBlurBase>,
@@ -258,7 +258,7 @@ struct Store {
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, rune_gpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
     disk_caches: super::vulkan_cache::VulkanDiskCaches,
     gauge: procwatch::Lease,
 }
@@ -342,8 +342,8 @@ cached_pipelines! {
     lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_atlas_shaders: get_lcd_atlas_shader / put_lcd_atlas_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> CachedLcdPipelines;
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+    pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool, windfoil: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
     layer_blur: get_layer_blur_erased / put_layer_blur_erased (format: rune_gpu::TextureFormat, precompiled: bool) -> ErasedCachedEntry;
     blur_atlas: get_blur_atlas_erased / put_blur_atlas_erased (uber: UberKey, layer_format: rune_gpu::TextureFormat, surface_format: rune_gpu::TextureFormat) -> ErasedCachedEntry;
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
@@ -386,7 +386,7 @@ pub struct DevicePipelineCache {
     fill_coordinator: fill_coord::FillPipelineCoordinator,
     #[doc(hidden)]
     pub windfoil_coordinator: crate::variant::windfoil_warm::WindfoilWarmCoordinator,
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     save_coordinators: std::sync::OnceLock<super::vulkan_cache::SaveCoordinators>,
     #[cfg(target_os = "macos")]
     metal_disk_cache: Mutex<Option<super::vulkan_cache::DeviceDiskCache>>,
@@ -438,7 +438,7 @@ impl DevicePipelineCache {
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator, fill_coordinator, windfoil_coordinator,
-                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
                 save_coordinators: std::sync::OnceLock::new(),
                 #[cfg(target_os = "macos")]
                 metal_disk_cache: Mutex::new(None),
@@ -490,7 +490,7 @@ impl DevicePipelineCache {
             self.fill_coordinator.mark_shutdown();
             self.windfoil_coordinator.mark_shutdown();
         }
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(coords) = self.save_coordinators.get() { coords.mark_shutdown(); }
         #[cfg(target_arch = "wasm32")]
         self.evicted.set(true);
@@ -523,7 +523,7 @@ impl DevicePipelineCache {
 
     /// Returns the per-device coordinator that deduplicates and serializes background pinned-
     /// pipeline builds onto one on-demand worker thread.
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
     pub(crate) fn pinned_coordinator(
         &self,
     ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>> {
@@ -534,17 +534,17 @@ impl DevicePipelineCache {
     /// eviction (`PublishOutcome::Rejected`) from a successful write (`PublishOutcome::Published`),
     /// returning any displaced or uninserted vector so callers holding an outer coordinator lock
     /// drop GPU handles outside all locks.
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
     pub(crate) fn put_pinned_returning_displaced(
         &self,
         format: rune_gpu::TextureFormat,
-        precompiled: bool,
+        precompiled: bool, windfoil: bool,
         value: Vec<Option<rune_gpu::RenderPipeline>>,
     ) -> crate::variant::coord::PublishOutcome<Vec<Option<rune_gpu::RenderPipeline>>> {
         let mut value = Some(value);
         match self.write(|s| {
             s.note_compiled();
-            s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
+            s.pinned.insert((format, precompiled, windfoil), value.take().expect("value taken once"))
         }) {
             Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
             None => crate::variant::coord::PublishOutcome::Rejected(
@@ -690,7 +690,7 @@ pub struct DevicePipelineGuard {
 
 impl DevicePipelineGuard {
     pub fn register(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Self {
-        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
         let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
             return Self { cache: CacheHandle::new(DevicePipelineCache::new(None)) };
@@ -708,7 +708,7 @@ impl DevicePipelineGuard {
         }
         // Open the persisted Vulkan `wgpu::PipelineCache` outside `REGISTRY` so disk I/O and
         // `vkCreatePipelineCache` never contend with the global device-cache lock.
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         let mut disk_caches = super::vulkan_cache::VulkanDiskCaches::open(adapter, device);
         let cache = with_registry(|reg| {
             reg.retain(|(_, w)| w.strong_count() > 0);
@@ -720,7 +720,7 @@ impl DevicePipelineGuard {
                 return existing;
             }
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
-            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
             if !disk_caches.is_empty() {
                 fresh.save_coordinators.set(disk_caches.coordinators()).ok();
                 fresh.install_disk_caches(std::mem::take(&mut disk_caches));
@@ -728,7 +728,7 @@ impl DevicePipelineGuard {
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
         });
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         drop(disk_caches);
         Self { cache }
     }
@@ -760,7 +760,7 @@ impl Drop for DevicePipelineGuard {
                 self.cache.pinned_coordinator.shutdown_and_join();
                 self.cache.fill_coordinator.shutdown_and_join();
             }
-            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
             if let Some(coords) = self.cache.save_coordinators.get() { coords.shutdown_and_join(); }
         }
     }

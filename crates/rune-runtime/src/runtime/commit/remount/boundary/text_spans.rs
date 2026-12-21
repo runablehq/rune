@@ -10,6 +10,7 @@ use super::*;
 #[doc(hidden)] pub fn remount_node_text_clean_in_span(
     n: &Node,
     old: &Node,
+    geom: types::NodeGeom<'_>,
     text_epoch: u64,
     scale_bits: u32,
 ) -> Option<bool> {
@@ -17,10 +18,12 @@ use super::*;
         return Some(false);
     };
     let spec = &tn.spec;
-    let layout = tn.layout.as_ref()?;
+    let layout_ok = tn.layout.as_ref().map_or(n.layout_released(), |l| {
+        !matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+    });
     let clean = old.is_moved_stub()
         && !n.deferred_offscreen()
-        && !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+        && layout_ok
         && tn.epoch == text_epoch
         && !n.is_secure()
         && !n.in_secure()
@@ -29,7 +32,7 @@ use super::*;
         && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none()
         && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
-        && n.local.w > 0.0;
+        && geom.w(n) > 0.0;
     clean.then_some(true)
 }
 
@@ -102,8 +105,10 @@ impl Measurement<'_> {
         let Some(spec) = nodes[i].text_spec() else {
             return false;
         };
-        let ins = self.tables.node_inset(&nodes[i]);
-        let detached_inline = nodes[i].local.w == 0.0
+        let cur_g = self.curr_geom(taffy);
+        let ins = cur_g.inset(&nodes[i]);
+        let nw = cur_g.w(&nodes[i]);
+        let detached_inline = nw == 0.0
             || nodes[i]
                 .parent()
                 .is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement));
@@ -111,10 +116,10 @@ impl Measurement<'_> {
             taffy.box_layout(nodes[i].taffy).w
         } else {
             debug_assert_eq!(
-                nodes[i].local.w.to_bits(),
+                nw.to_bits(),
                 taffy.box_layout(nodes[i].taffy).w.to_bits()
             );
-            nodes[i].local.w
+            nw
         };
         let w = (raw_w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = nodes[i].text_epoch();
@@ -140,7 +145,7 @@ impl Measurement<'_> {
                     &nodes[i],
                     spec,
                     old,
-                    self.tables,
+                    self.prev_geom(taffy),
                     w,
                     epoch_stale,
                     reflow,
@@ -150,7 +155,8 @@ impl Measurement<'_> {
                     &nodes[i],
                     spec,
                     old,
-                    self.tables,
+                    self.prev_geom(taffy),
+                    cur_g,
                     w,
                     scale,
                     epoch_stale,
@@ -161,7 +167,7 @@ impl Measurement<'_> {
         if kept_valid {
             *any_kept = true;
             if has_inline {
-                inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
+                inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides);
             }
             return true;
         }
@@ -173,10 +179,10 @@ impl Measurement<'_> {
                 .get()
                 .is_some_and(|c| c.live_text_seen.is_some())
             {
-                relayout::lay_out_live_text(text, &mut nodes[i], self.tables, w, scale);
+                relayout::lay_out_live_text(text, &mut nodes[i], self.tables, self.curr_geom(taffy), w, scale);
                 nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                 if has_inline {
-                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
+                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(nodes, i);
                     }
@@ -191,12 +197,12 @@ impl Measurement<'_> {
             crate::runtime::motion::tracks::record_departing_glide(self.departing_glides, &nodes[i]);
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
-        relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
+        relayout::lay_out_text(text, &mut nodes[i], self.tables, self.curr_geom(taffy), w, scale);
         if !epoch_bumped && (reflow_relaid || had_waiting || nodes[i].text_epoch() != prev_text_epoch) {
             nodes[i].epoch = crate::runtime::paint::state::next_epoch();
         }
         if has_inline {
-            inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
+            inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides);
             if reflow_relaid {
                 inline::bump_inline_descendant_epochs(nodes, i);
             }

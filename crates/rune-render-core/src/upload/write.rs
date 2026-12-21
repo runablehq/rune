@@ -136,8 +136,15 @@ impl Renderer {
         let layer_scopes = self.layers.top_scopes_for(instances.len());
         let has_layer_scopes = layer_scopes.is_some();
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
+        let was_flat = self.uploads.flat_layers_active;
+        let flatten_active = flat_layers::should_flatten_layers(
+            matches!(self.uber, variant::Uber::FlatCore),
+            instances,
+        );
 
-        if let Some((paint, Some(patched), _)) = &next
+        if !flatten_active
+            && !was_flat
+            && let Some((paint, true, _)) = &next
             && self
                 .uploads
                 .patched_loop_stream_matches(next_prefix.as_ref())
@@ -147,6 +154,7 @@ impl Renderer {
                     if *held_paint == Some(*paint) && instances.len() == held.len()
             )
         {
+            let mut patched = std::mem::take(&mut self.uploads.next_patched);
             let touches_compact = !self.compact_synced_for(allow_compact) || {
                 let held_slice = self.uploads.shadow_instances().unwrap_or(&[]);
                 let active_skipped = self.compact_glyphs.active().map(|cg| cg.wide_skipped.as_slice());
@@ -180,14 +188,14 @@ impl Renderer {
                     &self.uploads.occlusion,
                     held.as_slice(),
                     instances,
-                    patched,
+                    &patched,
                 );
                 let diff = if touches_compact {
                     block_hash::write_patched_slots_tracked(
                         held,
                         &mut self.uploads.promoted,
                         instances,
-                        patched,
+                        &patched,
                         occ_valid,
                         layer_scopes,
                         &mut tracked,
@@ -197,7 +205,7 @@ impl Renderer {
                     let inst_buf = self.instances.buffer();
                     let mut batch = staging.write_batch();
                     block_hash::write_patched_slots_tracked(
-                        held, &mut self.uploads.promoted, instances, patched, occ_valid, layer_scopes,
+                        held, &mut self.uploads.promoted, instances, &patched, occ_valid, layer_scopes,
                         &mut tracked,
                         |off, bytes| stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes),
                     )
@@ -277,6 +285,8 @@ impl Renderer {
                 diff.uploaded_instances,
                 patched.len() as u64,
             );
+            patched.clear();
+            self.uploads.next_patched = patched;
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion && !keep_empty_occ {
                 self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), tracked);
@@ -322,6 +332,7 @@ impl Renderer {
             };
         }
 
+        self.uploads.next_patched.clear();
         let shadow_view = match &self.uploads.baseline {
             Baseline::Shadow {
                 instances: held,
@@ -361,6 +372,8 @@ impl Renderer {
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
             self.uploads.block_flags.capacity(),
+            self.uploads.flat_layers.capacity(),
+            self.uploads.flat_layer_scopes.capacity(),
         );
         let mut shadow_prev_len = None;
         let mut occ_empty_valid = false;
@@ -376,7 +389,7 @@ impl Renderer {
         let mut frame_flags = None;
         let mut shadow_tracked = block_hash::ConsumerFirstDirty::default();
 
-        let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
+        let (mut diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (
                 Baseline::Shadow {
                     instances: held,
@@ -551,11 +564,28 @@ impl Renderer {
             }
         };
 
+        flat_layers::sync_flattened_uploads(
+            &mut self.uploads,
+            instances,
+            self.fade_stops,
+            was_flat,
+            flatten_active,
+            has_prev_compact,
+            compact_synced,
+            &mut dirty_spans,
+            &mut needs_compact_sync,
+            &mut compact_first_dirty,
+            &mut diff,
+            &mut shadow_prev_len,
+        );
+        let gen_before = self.uploads.buffer_gen;
+        let flat_buf = flatten_active.then(|| std::mem::take(&mut self.uploads.flat_layers));
+        let eff = flat_buf.as_deref().unwrap_or(instances);
         let (compact_glyphs, compact_style_bytes) = if needs_compact_sync {
             self.sync_compact_and_flush_wide(
                 device,
                 staging,
-                instances,
+                eff,
                 &dirty_spans,
                 allow_compact,
                 compact_first_dirty,
@@ -565,13 +595,18 @@ impl Renderer {
         } else {
             self.flush_wide_dirty_spans(
                 staging,
-                instances,
+                eff,
                 &dirty_spans,
                 track_pack,
                 &mut wide_writes,
             );
             (0, 0)
         };
+        if let Some(buf) = flat_buf
+            && self.uploads.buffer_gen == gen_before
+        {
+            self.uploads.flat_layers = buf;
+        }
         dirty_spans.clear();
         self.uploads.dirty_spans = dirty_spans;
         if !self.uploads.orphaned_wide_skipped.is_empty() {
@@ -608,15 +643,24 @@ impl Renderer {
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
             self.uploads.block_flags.capacity(),
+            self.uploads.flat_layers.capacity(),
+            self.uploads.flat_layer_scopes.capacity(),
         );
         if !shadow_shrunk && now_bytes != prev_bytes {
             self.uploads.sync_gauge();
         }
         if let Some(before) = before_staging {
+            let eff = if self.uploads.flat_layers_active
+                && self.uploads.flat_layers.len() == instances.len()
+            {
+                self.uploads.flat_layers.as_slice()
+            } else {
+                instances
+            };
             self.uploads.glyph_pack.record_upload(
                 before,
                 staging.stats(),
-                instances,
+                eff,
                 wide_writes.spans,
                 wide_writes.instances(),
                 self.uploads.baseline.heap_bytes() as u64,
@@ -669,6 +713,11 @@ impl Renderer {
     /// compact `Baseline::Hashes` wake baseline with `gpu_len == len`.
     #[doc(hidden)]
     pub fn matches_prepared_ui_baseline(&self, paint: u64, len: usize) -> bool {
+        if let Some(arena) = self.uploads.chunks.as_deref()
+            && arena.is_active()
+        {
+            return arena.matches_ui_baseline(paint, len);
+        }
         match &self.uploads.baseline {
             Baseline::Shadow {
                 instances,
@@ -686,7 +735,7 @@ impl Renderer {
         patched: Option<Vec<u32>>,
         instances: &[Instance],
     ) {
-        self.next_instances_with_prefix(paint, patched, None, instances);
+        self.next_instances_with_prefix(paint, patched.as_deref(), None, instances);
     }
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what
@@ -696,6 +745,9 @@ impl Renderer {
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
         self.uploads.reset_globals_fallback();
+        if let Some(sp) = self.uploads.spatial.as_deref_mut() {
+            sp.mark_all_dirty();
+        }
         self.uploads.atlas_page_epochs.clear();
         atlas.resend_rows();
         atlas.invalidate_outlines();
