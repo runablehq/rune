@@ -179,6 +179,11 @@ impl TextSpec {
     /// Zeroizes the shown string (spare capacity included) and shows `content` instead.
     #[doc(hidden)] pub fn replace_content(&mut self, mut content: TextStr) {
         self.content.wipe();
+        if let Some(mut src) = self.take_source()
+            && self.redacted
+        {
+            wipe_string(&mut src.text);
+        }
         if self.redacted {
             content.materialize_owned();
         }
@@ -683,8 +688,11 @@ impl TextSpec {
         if !self.has_display_projection() {
             return;
         }
-        let (concealed, replacements, prev_uncopied, prev_a11y) = if let Some(cold) = self.cold.get_mut_if_some() {
-            let may_conceal = !cold.concealed.is_empty()
+        let single_line = self.truncate || self.truncate_fade;
+        let has_breaks = single_line && self.has_single_line_breaks();
+        let (concealed, mut replacements, prev_uncopied, prev_a11y) = if let Some(cold) = self.cold.get_mut_if_some() {
+            let may_conceal = has_breaks
+                || !cold.concealed.is_empty()
                 || cold.replacements.iter().any(|(_, _, rep)| rep.is_empty());
             let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() {
                 cold.uncopied.clone()
@@ -705,6 +713,9 @@ impl TextSpec {
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
+        if single_line {
+            push_single_line_break_replacements(self.content.as_str(), &concealed, &mut replacements);
+        }
         let (shown, source) = crate::text::CaseSource::project(
             std::mem::take(&mut self.content).into_string(),
             self.case(),
@@ -736,6 +747,105 @@ impl TextSpec {
         }
         self.content = shown.into();
         self.cold.source = Some(Box::new(source));
+    }
+}
+
+#[inline]
+fn is_line_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t') || super::is_hard_line_break(c)
+}
+
+fn scan_gap_line_breaks(
+    text: &str,
+    gap_start: usize,
+    gap_end: usize,
+    out: &mut Vec<(u32, u32, String)>,
+) {
+    let mut run_start: Option<usize> = None;
+    let mut run_has_break = false;
+    let len = text.len();
+    for (rel, c) in text[gap_start..gap_end].char_indices() {
+        let abs = gap_start + rel;
+        if is_line_ws(c) {
+            if run_start.is_none() {
+                run_start = Some(abs);
+            }
+            if super::is_hard_line_break(c) {
+                run_has_break = true;
+            }
+        } else if let Some(start) = run_start.take() {
+            if run_has_break {
+                let rep = if start == 0 || abs == len { String::new() } else { " ".to_owned() };
+                out.push((start as u32, abs as u32, rep));
+            }
+            run_has_break = false;
+        }
+    }
+    if let Some(start) = run_start
+        && run_has_break
+    {
+        let rep = if start == 0 || gap_end == len { String::new() } else { " ".to_owned() };
+        out.push((start as u32, gap_end as u32, rep));
+    }
+}
+
+fn collapse_hard_breaks_in_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut reps = Vec::new();
+    scan_gap_line_breaks(s, 0, s.len(), &mut reps);
+    let mut cursor = 0usize;
+    for (a, b, rep) in reps {
+        out.push_str(&s[cursor..a as usize]);
+        out.push_str(&rep);
+        cursor = b as usize;
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+fn push_single_line_break_replacements(
+    text: &str,
+    concealed: &[(u32, u32)],
+    replacements: &mut Vec<(u32, u32, String)>,
+) {
+    for (_, _, rep) in replacements.iter_mut() {
+        if super::has_hard_line_break(rep) {
+            *rep = collapse_hard_breaks_in_str(rep);
+        }
+    }
+    if !super::has_hard_line_break(text) {
+        return;
+    }
+    let len = text.len();
+    if concealed.is_empty() && replacements.is_empty() {
+        scan_gap_line_breaks(text, 0, len, replacements);
+        return;
+    }
+    let mut blocked: Vec<(usize, usize)> = Vec::with_capacity(concealed.len() + replacements.len());
+    for &(s, e) in concealed {
+        let s = text.floor_char_boundary((s as usize).min(len));
+        let e = text.floor_char_boundary((e as usize).min(len));
+        if s < e {
+            blocked.push((s, e));
+        }
+    }
+    for (s, e, _) in replacements.iter() {
+        let s = text.floor_char_boundary((*s as usize).min(len));
+        let e = text.floor_char_boundary((*e as usize).min(len));
+        if s < e {
+            blocked.push((s, e));
+        }
+    }
+    rune_core::sort::small_sort_unstable_by(&mut blocked, |a, b| a < b);
+    let mut cursor = 0usize;
+    for (bs, be) in blocked {
+        if cursor < bs {
+            scan_gap_line_breaks(text, cursor, bs, replacements);
+        }
+        cursor = cursor.max(be);
+    }
+    if cursor < len {
+        scan_gap_line_breaks(text, cursor, len, replacements);
     }
 }
 

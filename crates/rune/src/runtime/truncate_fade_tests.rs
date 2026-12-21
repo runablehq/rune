@@ -526,3 +526,99 @@ fn gpu_truncate_fade_and_live_text_match_unclipped_reference_vertically() {
         }
     }
 }
+
+#[test]
+fn single_line_truncation_collapses_hard_line_breaks_and_preserves_authored_text() {
+    use crate::{Color, Key, KeyEvent, Link, LiveText, Mods, Span, col, rich};
+
+    const STORY: &str = "小灯塔和迷路的小鸟。\n\n很久很久以前，在海边的一个小村庄里。\n\n一个暴风雨的夜晚，一只小鸟和鸟群走散了。";
+    const MIXED: &str = "\n  First\r\n\tSecond\u{2028}Third\u{2029}Fourth \n ";
+
+    fn tab_view(live: &LiveText, _: &mut Cx<LiveText>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .size(320.0, 240.0)
+            .child(
+                row()
+                    .w(180.0)
+                    .h(32.0)
+                    .items_center()
+                    .child(text(STORY).key("fade").font(st).color(Color::WHITE).w(150.0).truncate_fade_width(16.0 / 14.0)),
+            )
+            .child(text(STORY).key("trunc").font(st).color(Color::WHITE).w(240.0).truncate().selectable(true))
+            .child(text(MIXED).key("mixed_end").font(st).color(Color::WHITE).w(280.0).truncate())
+            .child(text(MIXED).key("mixed_mid").font(st).color(Color::WHITE).w(120.0).truncate_middle())
+            .child(text(MIXED).key("mixed_head").font(st).color(Color::WHITE).w(120.0).truncate_head())
+            .child(
+                rich("See\n\nlink", vec![Span::new(5, 9).bold()])
+                    .key("linked")
+                    .font(st)
+                    .color(Color::WHITE)
+                    .w(200.0)
+                    .link(Link::new(5..9, "target"))
+                    .on_link(|_: &mut LiveText, _, _| {})
+                    .truncate_fade(),
+            )
+            .child(text("init").key("live").font(st).color(Color::WHITE).w(160.0).live_text(live).truncate_fade())
+    }
+
+    let live = LiveText::new("Line A\n\nLine B");
+    let mut rt = Runtime::new(live.clone(), tab_view, (320.0, 240.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    fn find<'a>(rt: &'a Runtime<LiveText>, key: &str) -> &'a Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap()
+    }
+
+    for key in ["fade", "trunc", "mixed_end", "mixed_mid", "mixed_head", "linked", "live"] {
+        let n = find(&rt, key);
+        let laid = n.text_layout().and_then(crate::text::TextLayout::single).expect(key);
+        assert_eq!(laid.len(), 1, "{key}: single-line truncation must lay out as 1 line, got {}", laid.len());
+        let h = n.target[3] - n.target[1];
+        assert!(h <= 21.0, "{key}: height {h} exceeded single line height");
+    }
+
+    // All glyphs of the tab label stay within the 32 pt tab pill (y in [0..32] * 2 = [0..64] px).
+    let fade_node = find(&rt, "fade");
+    assert_eq!(fade_node.text().unwrap().content.as_str(), "小灯塔和迷路的小鸟。 很久很久以前，在海边的一个小村庄里。 一个暴风雨的夜晚，一只小鸟和鸟群走散了。");
+    assert!(fade_node.target[1] >= 0.0 && fade_node.target[3] <= 32.0, "tab label escaped 32 pt tab: {:?}", fade_node.target);
+
+    // Mixed line breaks (leading/trailing \n, \r\n\t, U+2028, U+2029) collapse cleanly.
+    assert_eq!(find(&rt, "mixed_end").text().unwrap().content.as_str(), "First Second Third Fourth");
+
+    // Accessibility / element text keeps the authored multi-line string verbatim.
+    let elems = rt.elements();
+    assert_eq!(elems.iter().find(|e| e.key.as_deref() == Some("fade")).unwrap().text.as_deref(), Some(STORY));
+    assert_eq!(elems.iter().find(|e| e.key.as_deref() == Some("trunc")).unwrap().text.as_deref(), Some(STORY));
+    assert_eq!(elems.iter().find(|e| e.key.as_deref() == Some("mixed_end")).unwrap().text.as_deref(), Some(MIXED));
+
+    // Link range remaps across collapsed \n\n onto "link" (bytes 4..8 in "See link").
+    let linked = find(&rt, "linked");
+    assert_eq!(linked.text().unwrap().content.as_str(), "See link");
+    let link = &linked.text().unwrap().cold.links[0];
+    assert_eq!((link.start, link.end), (4, 8));
+
+    // Select All on the truncated text copies the exact authored multi-line string.
+    let tr = find(&rt, "trunc").target;
+    let (cx, cy) = ((tr[0] + tr[2]) * 0.5, (tr[1] + tr[3]) * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(0.2);
+    assert_eq!(rt.selected_text().as_deref(), Some(STORY));
+
+    // LiveText updating from multi-line -> single-line -> multi-line stays 1 line and keeps source synced.
+    assert_eq!(find(&rt, "live").text().unwrap().content.as_str(), "Line A Line B");
+    assert_eq!(find(&rt, "live").text().unwrap().source_text(), "Line A\n\nLine B");
+    live.set("Plain single line");
+    rt.frame(0.3);
+    assert_eq!(find(&rt, "live").text().unwrap().content.as_str(), "Plain single line");
+    assert_eq!(find(&rt, "live").text().unwrap().source_text(), "Plain single line");
+    live.set("Back\nto\nmulti");
+    rt.frame(0.4);
+    assert_eq!(find(&rt, "live").text().unwrap().content.as_str(), "Back to multi");
+    assert_eq!(find(&rt, "live").text().unwrap().source_text(), "Back\nto\nmulti");
+    assert_eq!(find(&rt, "live").text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), 1);
+}

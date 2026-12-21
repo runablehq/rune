@@ -320,13 +320,22 @@ impl TextSpec {
     #[doc(hidden)] pub const fn greedy(&self) -> bool { self.flags.has(TextFlags::GREEDY) }
 
     /// Whether this text carries any display-only projection (`El::text_case`,
-    /// `El::text_case_range`, or static-text `El::conceal` / `El::replace_range`).
+    /// `El::text_case_range`, static-text `El::conceal` / `El::replace_range`, or single-line
+    /// break collapsing for `El::truncate` / `El::truncate_fade`).
     #[inline]
     #[doc(hidden)] pub fn has_display_projection(&self) -> bool {
         self.case().is_some()
+            || self.has_single_line_breaks()
             || self.cold.get().is_some_and(|c| {
                 !c.case_ranges.is_empty() || !c.concealed.is_empty() || !c.replacements.is_empty()
             })
+    }
+
+    #[inline]
+    pub(crate) fn has_single_line_breaks(&self) -> bool {
+        (self.truncate || self.truncate_fade)
+            && !self.is_input_plain_content()
+            && has_hard_line_break(self.content.as_str())
     }
 
     /// Borrowed read-only layout inputs for `rune-text`.
@@ -618,6 +627,20 @@ impl std::fmt::Debug for TextSpec {
             .field("justify", &self.justify)
             .field("selectable", &self.selectable)
             .finish_non_exhaustive()
+    }
+}
+
+#[inline]
+pub(crate) fn is_hard_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\x0B' | '\x0C' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+#[inline]
+pub(crate) fn has_hard_line_break(s: &str) -> bool {
+    if s.is_ascii() {
+        s.as_bytes().iter().any(|&b| matches!(b, b'\n' | b'\r' | 0x0B | 0x0C))
+    } else {
+        s.chars().any(is_hard_line_break)
     }
 }
 
