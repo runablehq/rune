@@ -94,6 +94,65 @@ fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
     }
 }
 
+/// Returns `true` when every half-open span `[s, e)` is well-formed (`s <= e`), sorted ascending,
+/// and non-overlapping (`prev_end <= s`, allowing adjacent and empty `s == e` spans).
+///
+/// Production captures maintain this order in `close_active_span` and `stationary_spans_valid`
+/// (with `stationary_targets.overlay` permitted to retain empty `s == e` brackets).
+#[inline]
+fn spans_non_overlapping_sorted(spans: &[[u32; 2]]) -> bool {
+    let mut prev_end = 0u32;
+    for &[s, e] in spans {
+        if s < prev_end || e < s {
+            return false;
+        }
+        prev_end = e;
+    }
+    true
+}
+
+/// Monotonic membership cursor over half-open `[start, end)` stationary spans for ascending
+/// indices in `0..src_len`.
+///
+/// When `active` is `false` (untranslated/unscrolled layers), stores an empty slice so callers do
+/// zero span work. Falls back to a linear scan when a direct caller populates
+/// `RetainedLayerContent`'s public span arrays out of order, overlapping, or inverted, or when
+/// `idx as u32` could wrap past `u32::MAX`.
+struct StationarySpanCursor<'a> {
+    spans: &'a [[u32; 2]],
+    ordered: bool,
+}
+
+impl<'a> StationarySpanCursor<'a> {
+    #[inline]
+    fn new(spans: &'a [[u32; 2]], active: bool, src_len: usize) -> Self {
+        if !active || spans.is_empty() {
+            return Self { spans: &[], ordered: true };
+        }
+        let ordered = u32::try_from(src_len.saturating_sub(1)).is_ok()
+            && spans_non_overlapping_sorted(spans);
+        Self { spans, ordered }
+    }
+
+    #[inline]
+    fn contains(&mut self, idx: usize) -> bool {
+        if self.spans.is_empty() {
+            return false;
+        }
+        let u = idx as u32;
+        if !self.ordered {
+            return self.spans.iter().any(|&[s, e]| (s..e).contains(&u));
+        }
+        while let Some((&[s, e], rest)) = self.spans.split_first() {
+            if u < e {
+                return s <= u;
+            }
+            self.spans = rest;
+        }
+        false
+    }
+}
+
 /// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px` at top-level
 /// (`inner_depth == 0`).
 ///
@@ -122,6 +181,7 @@ fn push_transformed_instances(
         m.reserve(src.len());
     }
     let translate = dx_px != 0.0 || dy_px != 0.0;
+    let mut stationary = StationarySpanCursor::new(stationary_spans, translate, src.len());
     let mut inner_depth = 0u32;
     let mut clip_run_open = false;
     let mut clip_run_mark = 0u32;
@@ -129,11 +189,7 @@ fn push_transformed_instances(
         let mut inst = raw;
         let kind = inst.kind();
         let mark = src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0);
-        let is_stationary = !stationary_spans.is_empty() && {
-            let u = idx as u32;
-            stationary_spans.iter().any(|&[s, e]| (s..e).contains(&u))
-        };
-        if translate && !is_stationary && !matches!(kind, Some(Kind::LayerEnd)) {
+        if translate && !matches!(kind, Some(Kind::LayerEnd)) && !stationary.contains(idx) {
             inst.translate(dx_px, dy_px);
         }
         if inner_depth == 0 {
@@ -416,25 +472,41 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
     content_index: &mut FxHashMap<RetainedLayerId, usize>,
 ) {
     out_overlay_hits.clear();
-    let has_any = contents.iter().any(|c| !c.overlay_local_rects.is_empty());
-    if !has_any || frame.layers.is_empty() {
+    if contents.is_empty() || frame.layers.is_empty() {
         out_overlay_hits.extend_from_slice(base_overlay_hits);
         return;
     }
     let base_len = base_overlay_hits.len();
     plan.clear();
     let mut index_built = false;
+    let mut extra_hits = 0usize;
+    let (mut prev_slot, mut needs_sort) = (0usize, false);
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
+        if !sample.is_visible() {
+            continue;
+        }
         if let Some(content_idx) =
             resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
         {
             let content = &contents[content_idx];
-            if sample.is_visible() && !content.overlay_local_rects.is_empty() {
-                plan.push((content.overlay_slot.min(base_len), sample_idx, content_idx));
+            if !content.overlay_local_rects.is_empty() {
+                let slot = content.overlay_slot.min(base_len);
+                // `sample_idx` increases strictly, so `slot >= prev_slot` is already sorted.
+                needs_sort |= !plan.is_empty() && slot < prev_slot;
+                prev_slot = slot;
+                plan.push((slot, sample_idx, content_idx));
+                extra_hits = extra_hits.saturating_add(content.overlay_local_rects.len());
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    if plan.is_empty() {
+        out_overlay_hits.extend_from_slice(base_overlay_hits);
+        return;
+    }
+    if needs_sort {
+        rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    }
+    out_overlay_hits.reserve(base_len.saturating_add(extra_hits));
 
     let mut cursor = 0usize;
     for &(slot, sample_idx, content_idx) in plan.iter() {
@@ -454,8 +526,18 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
         let stat_y = sample.screen_bounds.y;
         let origin_x = stat_x - sample.snapped_scroll_offset.x;
         let origin_y = stat_y - sample.snapped_scroll_offset.y;
+        let overlay_all = &content.stationary_targets.overlay;
+        let overlay_n = (content.stationary_targets.count as usize).min(overlay_all.len());
+        // Compare bit patterns so `-0.0` vs `+0.0` and distinct `NaN` payloads remain identical.
+        let scrolled =
+            origin_x.to_bits() != stat_x.to_bits() || origin_y.to_bits() != stat_y.to_bits();
+        let mut stationary = StationarySpanCursor::new(
+            &overlay_all[..overlay_n],
+            scrolled,
+            content.overlay_local_rects.len(),
+        );
         for (idx, local) in content.overlay_local_rects.iter().enumerate() {
-            let (ox, oy) = if content.stationary_targets.contains_overlay(idx as u32) {
+            let (ox, oy) = if stationary.contains(idx) {
                 (stat_x, stat_y)
             } else {
                 (origin_x, origin_y)
@@ -535,13 +617,19 @@ pub(crate) fn composite_presented_instances_with_captures(
     plan.clear();
     let mut index_built = false;
     let mut extra_cap = 0usize;
+    let (mut prev_slot, mut needs_sort) = (0usize, false);
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
+        if !sample.is_visible() {
+            continue;
+        }
         if let Some(content_idx) =
             resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
         {
             let content = &contents[content_idx];
-            if sample.is_visible() && !content.instances.is_empty() {
+            if !content.instances.is_empty() {
                 let slot = content.z_slot.min(base_len);
+                needs_sort |= !plan.is_empty() && slot < prev_slot;
+                prev_slot = slot;
                 plan.push((slot, sample_idx, content_idx));
                 let wrap = usize::from(sample.requires_isolation_target()) * 2;
                 let fade_extra = usize::from(content.fade_count());
@@ -549,7 +637,9 @@ pub(crate) fn composite_presented_instances_with_captures(
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    if needs_sort {
+        rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    }
 
     let needed = base_len.saturating_add(extra_cap);
     if out_instances.capacity() < needed {

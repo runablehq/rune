@@ -9,7 +9,7 @@ mod pool;
 #[cfg(test)]
 mod callback_tests;
 #[cfg(test)]
-mod pool_tests;
+pub(crate) mod pool_tests;
 #[cfg(test)]
 mod preamble_tests;
 
@@ -34,7 +34,7 @@ use crate::dx12::command::{
 };
 use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::{MapAsyncCb, PendingMapState, complete_pending_map_state};
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
+use crate::dx12::upload::{Dx12Buffer, Dx12MemoryAllocator, Dx12Texture, UploadRing, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_command_list_temporarily};
 use crate::error_hub::ErrorHub;
 use crate::types;
@@ -50,6 +50,15 @@ type SubmittedBuffers = SmallBuf<Dx12CommandBuffer, INLINE_SUBMIT_BUFFERS>;
 pub(crate) fn ensure_buffer_submittable(buf: &Dx12Buffer, upcoming_serial: u64) -> Result<(), Dx12Error> {
     if !buf.map_state.is_mapped_or_pending() { return Ok(()); }
     cold::ensure_buffer_submittable_slow(buf, upcoming_serial)
+}
+
+#[inline]
+fn mark_buffer_used(buf: &Dx12Buffer, serial: u64) {
+    // All readers and writers of `last_used_serial` hold `submit_lock` and `serial` is strictly
+    // monotonic, so skipping `fetch_max` once `>= serial` drops repeat `AcqRel` RMWs safely.
+    if buf.last_used_serial.load(Ordering::Relaxed) < serial {
+        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct PendingWorkCallback {
@@ -212,14 +221,22 @@ impl Dx12SyncState {
         self.last_exec_list_count.load(Ordering::Acquire)
     }
 
-    pub(crate) fn register_trim_hooks(sync: &Arc<Self>) {
-        pool::register_global_hooks(sync);
+    pub(crate) fn register_trim_hooks(sync: &Arc<Self>, allocator: &Arc<Dx12MemoryAllocator>) {
+        pool::register_global_hooks(sync, allocator);
     }
 
-    /// Drops idle pooled command handles and excess recycled upload slabs outside mutexes.
-    pub(crate) fn trim_unused(&self) {
-        self.cmd_pool.trim();
-        self.upload_ring.trim();
+    /// Reaps completed submissions without running callbacks, then drops idle command handles,
+    /// excess recycled upload slabs, and empty 4 MiB placed heaps outside mutexes.
+    pub(crate) fn trim_unused(&self) { self.trim_idle_inner(false, false); }
+
+    /// Global trim/rest hook pass: drops the final warm upload slab on `rest` and arms a one-shot
+    /// post-poll trim so resources dropped right after the hook are reclaimed on the next empty poll.
+    pub(super) fn trim_idle(&self, rest: bool) { self.trim_idle_inner(rest, true); }
+
+    /// Runs a deferred trim once the queue is genuinely empty; zero locks or RMWs when unarmed.
+    #[inline]
+    pub(crate) fn finish_pending_trim(&self) {
+        if self.cmd_pool.has_pending_trim() { self.finish_pending_trim_slow(); }
     }
 
     pub(crate) fn acquire_allocator(
@@ -739,14 +756,15 @@ impl Dx12Queue {
             }
 
             let serial = self.sync.fence.next_serial();
+            self.sync.cmd_pool.cancel_pending_trim(serial);
             for cb in &submitted_buffers {
                 cb.scratch.retained.commit_query_writes();
                 for buf in &cb.scratch.retained.buffers {
-                    buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                    mark_buffer_used(buf, serial);
                 }
                 for bg in &cb.scratch.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
-                        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                        mark_buffer_used(buf, serial);
                     }
                 }
             }

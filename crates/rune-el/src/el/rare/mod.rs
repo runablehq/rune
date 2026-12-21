@@ -246,19 +246,37 @@ impl std::ops::DerefMut for ElCold {
 #[doc(hidden)] pub struct ElColdSlot(#[doc(hidden)] pub Option<Rc<ElColdSlotInner>>);
 
 impl Drop for ElColdSlot {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(rc) = self.0.take()
-            && Rc::strong_count(&rc) == 1
-            && Rc::weak_count(&rc) == 0
-        {
-            recycle_el_cold_slot_rc(rc);
+        if let Some(rc) = self.0.take() {
+            Self::drop_rc(rc);
         }
     }
 }
 
 impl Clone for ElColdSlot {
+    #[inline]
     fn clone(&self) -> Self {
-        let Some(rc) = &self.0 else { return Self(None) };
+        Self(self.0.as_ref().map(Self::clone_rc))
+    }
+}
+
+impl ElColdSlot {
+    #[doc(hidden)] pub const NONE: Self = Self(None);
+
+    /// Outlined slow path for dropping or recycling a populated [`ElColdSlotInner`] `Rc`.
+    #[cold]
+    #[inline(never)]
+    fn drop_rc(rc: Rc<ElColdSlotInner>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            recycle_el_cold_slot_rc(rc);
+        }
+    }
+
+    /// Outlined slow path for cloning a populated [`ElColdSlotInner`] `Rc`.
+    #[cold]
+    #[inline(never)]
+    fn clone_rc(rc: &Rc<ElColdSlotInner>) -> Rc<ElColdSlotInner> {
         let has_target = match rc.as_ref() {
             ElColdSlotInner::Cold(c) => {
                 c.rare.get().is_some_and(|r| r.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
@@ -269,12 +287,8 @@ impl Clone for ElColdSlot {
         if has_target {
             crate::el::portal::note_overlay_target_seen();
         }
-        Self(Some(Rc::clone(rc)))
+        Rc::clone(rc)
     }
-}
-
-impl ElColdSlot {
-    #[doc(hidden)] pub const NONE: Self = Self(None);
 
     /// `true` when this slot holds neither `ElCold` nor `Memo` (single null-pointer check).
     #[inline(always)]
@@ -371,7 +385,7 @@ impl ElColdSlot {
                 .cold
                 .get_cold_only()
                 .cloned()
-                .unwrap_or_else(|| ElCold::EMPTY.clone());
+                .unwrap_or_else(|| ElCold::empty_ref().clone());
             cold.memo = Some(built);
             self.0 = Some(alloc_el_cold_slot_with(cold));
         }
@@ -400,10 +414,10 @@ impl ElColdSlot {
     #[doc(hidden)] pub fn into_owned_unpooled(self) -> ElCold { self.into_owned_with(false) }
     fn into_owned_with(mut self, allow_recycle: bool) -> ElCold {
         match self.0.take() {
-            None => ElCold::EMPTY.clone(),
+            None => ElCold::empty_ref().clone(),
             Some(mut rc) => match Rc::get_mut(&mut rc) {
                 Some(ElColdSlotInner::Cold(c)) => {
-                    let out = std::mem::replace(c, ElCold::EMPTY.clone());
+                    let out = std::mem::replace(c, ElCold::empty_ref().clone());
                     if allow_recycle && !out.is_secure() {
                         park_el_cold_slot_rc(rc);
                     }
@@ -416,7 +430,7 @@ impl ElColdSlot {
                         .cold
                         .get_cold_only()
                         .cloned()
-                        .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                        .unwrap_or_else(|| ElCold::empty_ref().clone()),
                     Err(shared) => match shared.as_ref() {
                         ElColdSlotInner::Cold(c) => c.clone(),
                         ElColdSlotInner::Memo(b) => b
@@ -424,7 +438,7 @@ impl ElColdSlot {
                             .cold
                             .get_cold_only()
                             .cloned()
-                            .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                            .unwrap_or_else(|| ElCold::empty_ref().clone()),
                     },
                 },
             },
@@ -445,7 +459,7 @@ impl std::ops::Deref for ElColdSlot {
     type Target = ElCold;
     #[inline(always)]
     fn deref(&self) -> &ElCold {
-        self.get().unwrap_or(ElCold::EMPTY)
+        match self.get() { Some(value) => value, None => ElCold::empty_ref() }
     }
 }
 
