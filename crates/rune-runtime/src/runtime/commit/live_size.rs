@@ -572,7 +572,9 @@ impl RuntimeCore {
                             && !g.shut()
                             && (h - g.target).abs() > 1e-4
                         {
-                            if resized || !all_nodes[j].streaming() {
+                            if !resized && !all_nodes[j].streaming() && (h - g.target).abs() < (h - g.h).abs() {
+                                g.shift_nested_height(f64::from(h - g.target));
+                            } else if resized || !all_nodes[j].streaming() {
                                 *g = g.restarted(h);
                                 stack.pending_heights.remove(&id);
                                 stack.slides.land(id);
@@ -618,7 +620,12 @@ impl RuntimeCore {
                         && !g.shut()
                         && (h - g.target).abs() > 1e-4
                     {
-                        if resized || !all_nodes[j].streaming() {
+                        // A live size change inside a row still gliding moves the row by the change
+                        // alone and keeps its glide, unless landing moves it less (a target this
+                        // commit just set).
+                        if !resized && !all_nodes[j].streaming() && (h - g.target).abs() < (h - g.h).abs() {
+                            g.shift_nested_height(f64::from(h - g.target));
+                        } else if resized || !all_nodes[j].streaming() {
                             *g = g.restarted(h);
                             stack.pending_heights.remove(&id);
                             stack.slides.land(id);
