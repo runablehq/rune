@@ -1,0 +1,1 @@
+- Web: text and pictures no longer go missing in Safari. WebKit's `queue.writeTexture` could drop a whole write without an error, so a glyph atlas upload stayed blank and its letters never drew. On WebKit, texture writes now go through a mapped buffer and `copyBufferToTexture`; other browsers keep `writeTexture`.

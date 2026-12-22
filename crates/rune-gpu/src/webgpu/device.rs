@@ -290,7 +290,7 @@ impl WebGpuAdapter {
             let raw_device: GpuDevice = dev_val.unchecked_into();
             let granted_features = read_feature_set(&raw_device.features());
             let granted_limits = read_supported_limits(&raw_device.limits());
-            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue(), &raw_device));
             let device = WebGpuDevice::new(
                 raw_device,
                 queue.clone(),

@@ -365,6 +365,10 @@ pub(crate) mod hot {
             label: &JsValue,
         ) -> GpuCommandEncoder;
 
+        /// Whether `queue.writeTexture` can lose writes in this browser (WebKit).
+        #[wasm_bindgen(js_name = dropsTextureWrites)]
+        pub fn drops_texture_writes() -> bool;
+
         #[wasm_bindgen(js_name = queueWriteTexture)]
         pub fn queue_write_texture(
             queue: &GpuQueue,
@@ -383,6 +387,7 @@ pub(crate) mod hot {
             width: u32,
             height: u32,
             depth: u32,
+            copy_device: Option<&GpuDevice>,
         );
 
         #[wasm_bindgen(js_name = copyBufferToTexture)]
