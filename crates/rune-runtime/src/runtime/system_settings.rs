@@ -348,7 +348,7 @@ impl window_requests::HostState {
         let clean = url.filter(|u| !u.is_empty());
         if self.current_url.as_deref() == clean { return false; }
         self.current_url = clean.map(Rc::from);
-        self.languages_gen = self.languages_gen.wrapping_add(1);
+        self.current_url_gen.set(self.current_url_gen.get().wrapping_add(1));
         true
     }
 
@@ -356,7 +356,7 @@ impl window_requests::HostState {
         let clean = url.filter(|u| !u.is_empty());
         if self.current_url.as_deref() == clean.as_deref() { return false; }
         self.current_url = clean;
-        self.languages_gen = self.languages_gen.wrapping_add(1);
+        self.current_url_gen.set(self.current_url_gen.get().wrapping_add(1));
         true
     }
 }

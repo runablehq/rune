@@ -604,3 +604,42 @@ fn memo_build_time() {
         }
     }
 }
+
+#[test]
+fn current_url_change_rebuilds_only_memos_that_read_it() {
+    #[derive(Default)]
+    struct App {
+        plain: Cell<usize>,
+        reader: Cell<usize>,
+    }
+    fn app_view(s: &App, cx: &mut Cx<App>) -> El {
+        col().size(200.0, 120.0).children([
+            memo("plain", 0u32, || {
+                s.plain.set(s.plain.get() + 1);
+                text("plain").key("plain-text")
+            }),
+            memo("outer", 0u32, || {
+                memo("reader", 0u32, || {
+                    s.reader.set(s.reader.get() + 1);
+                    let key = if cx.current_url() == Some("https://example.com/b") { "at-b" } else { "at-other" };
+                    col().child(text("reader").key(key))
+                })
+            }),
+        ])
+    }
+
+    let mut rt = Runtime::new(App::default(), app_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.set_current_url(Some("https://example.com/a"));
+    rt.frame(0.0);
+    let first = (rt.state.plain.get(), rt.state.reader.get());
+
+    rt.set_current_url(Some("https://example.com/b"));
+    rt.frame(0.1);
+    assert_eq!(rt.state.plain.get(), first.0, "a memo that never read the URL is reused");
+    assert_eq!(rt.state.reader.get(), first.1 + 1, "a nested memo that read the URL rebuilds");
+    assert!(rt.find("at-b").is_some(), "the rebuilt memo shows the new URL");
+
+    rt.set_current_url(Some("https://example.com/b"));
+    rt.frame(0.2);
+    assert_eq!((rt.state.plain.get(), rt.state.reader.get()), (first.0, first.1 + 1));
+}
