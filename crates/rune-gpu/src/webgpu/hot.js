@@ -62,19 +62,48 @@ export function createCommandEncoderLabeled(device, label) {
     return device.createCommandEncoder({ label });
 }
 
+// WebKit's `queue.writeTexture` can drop a whole write without an error, leaving its texels zero,
+// so on WebKit texture writes go through a buffer copy.
+export function dropsTextureWrites() {
+    const agent = globalThis.navigator?.userAgent ?? '';
+    return agent.includes('AppleWebKit/') && !/Chrom(e|ium)\//.test(agent);
+}
+
 export function queueWriteTexture(
     queue,
     texture, mipLevel, ox, oy, oz, aspect,
     data,
     offset, hasBpr, bpr, hasRpi, rpi,
     width, height, depth,
+    copyDevice,
 ) {
-    queue.writeTexture(
-        texCopy(texture, mipLevel, ox, oy, oz, aspect),
-        data,
-        bufLayout(offset, hasBpr, bpr, hasRpi, rpi),
-        { width, height, depthOrArrayLayers: depth },
-    );
+    const target = texCopy(texture, mipLevel, ox, oy, oz, aspect);
+    const size = { width, height, depthOrArrayLayers: depth };
+    if (copyDevice) {
+        copyTextureWrite(copyDevice, queue, target, data.subarray(offset), hasBpr ? bpr : 0, hasRpi ? rpi : 0, size);
+        return;
+    }
+    queue.writeTexture(target, data, bufLayout(offset, hasBpr, bpr, hasRpi, rpi), size);
+}
+
+function copyTextureWrite(device, queue, target, data, bytesPerRow, rowsPerImage, size) {
+    const row = bytesPerRow || data.length;
+    const rows = Math.ceil(data.length / row);
+    const padded = Math.ceil(row / 256) * 256;
+    const buffer = device.createBuffer({ size: padded * rows, usage: 4, mappedAtCreation: true });
+    const staged = new Uint8Array(buffer.getMappedRange());
+    if (padded === row) {
+        staged.set(data);
+    } else {
+        for (let at = 0; at < rows; at++) staged.set(data.subarray(at * row, (at + 1) * row), at * padded);
+    }
+    buffer.unmap();
+    const source = { buffer, offset: 0, bytesPerRow: padded };
+    if (rowsPerImage) source.rowsPerImage = rowsPerImage;
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToTexture(source, target, size);
+    queue.submit([encoder.finish()]);
+    buffer.destroy();
 }
 
 export function copyBufferToTexture(

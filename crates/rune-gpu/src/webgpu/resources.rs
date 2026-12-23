@@ -20,7 +20,7 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
+    GpuBuffer, GpuDevice, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
     build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
     set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
@@ -299,6 +299,8 @@ impl WebGpuExternalTexture {
 
 pub(crate) struct QueueInner {
     pub(crate) raw: GpuQueue,
+    /// Set where `queue.writeTexture` can lose writes, so texture writes are buffer copies.
+    texture_copy_device: Option<GpuDevice>,
     next_submission: Cell<u64>,
     in_flight: Cell<u32>,
     pub(super) retained_scratch_pool: RefCell<Vec<Vec<WebGpuBuffer>>>,
@@ -307,8 +309,9 @@ pub(crate) struct QueueInner {
 }
 
 impl QueueInner {
-    pub(crate) fn new(raw: GpuQueue) -> Self {
-        Self { raw, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
+    pub(crate) fn new(raw: GpuQueue, device: &GpuDevice) -> Self {
+        let texture_copy_device = hot::drops_texture_writes().then(|| device.clone());
+        Self { raw, texture_copy_device, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
     }
     #[inline] pub(super) fn pop_retained_scratch(&self) -> Vec<WebGpuBuffer> { pop_retained_scratch(&self.retained_scratch_pool) }
     #[inline] pub(super) fn recycle_retained_scratch(&self, buffers: Vec<WebGpuBuffer>) { recycle_retained_scratch(&self.retained_scratch_pool, &self.retained_pool_closed, buffers); }
@@ -373,6 +376,7 @@ impl WebGpuQueue {
                 data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
                 data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
                 size.width, size.height, size.depth_or_array_layers,
+                self.inner.texture_copy_device.as_ref(),
             );
         });
     }

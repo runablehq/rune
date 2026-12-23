@@ -10,6 +10,7 @@ import {
     createBindGroup,
     createCommandEncoderLabeled,
     createViewFormat,
+    dropsTextureWrites,
     queueWriteTexture,
 } from './hot.js';
 
@@ -133,6 +134,53 @@ test('queueWriteTexture omits bytesPerRow and rowsPerImage when flags are false 
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1].layout, { offset: 0, bytesPerRow: 256, rowsPerImage: 32 });
     assert.equal(calls[1].dst.aspect, 'depth-only');
+});
+
+test('queueWriteTexture copies every row through a 256-byte aligned buffer when given a copy device', () => {
+    const copies = [];
+    const submitted = [];
+    const device = {
+        createBuffer({ size }) {
+            const memory = new ArrayBuffer(size);
+            return { memory, getMappedRange: () => memory, unmap() {}, destroy() {} };
+        },
+        createCommandEncoder: () => ({
+            copyBufferToTexture: (src, dst, size) => copies.push({ src, dst, size }),
+            finish: () => 'commands',
+        }),
+    };
+    const queue = {
+        writeTexture() { assert.fail('writeTexture must not run'); },
+        submit: (commands) => submitted.push(commands),
+    };
+    const tex = { tag: 'atlas' };
+    const bytes = new Uint8Array([9, 9, 1, 2, 3, 0, 4, 5, 6]);
+
+    queueWriteTexture(queue, tex, 0, 7, 43, 0, 'all', bytes, 2, true, 4, false, 0, 3, 2, 1, device);
+    const { src, dst, size } = copies[0];
+    assert.equal(src.bytesPerRow, 256);
+    const staged = new Uint8Array(src.buffer.memory);
+    assert.equal(staged.length, 512);
+    assert.deepEqual([...staged.subarray(0, 4)], [1, 2, 3, 0]);
+    assert.deepEqual([...staged.subarray(256, 260)], [4, 5, 6, 0]);
+    assert.deepEqual(dst.origin, { x: 7, y: 43, z: 0 });
+    assert.deepEqual(size, { width: 3, height: 2, depthOrArrayLayers: 1 });
+    assert.deepEqual(submitted, [['commands']]);
+});
+
+test('dropsTextureWrites picks WebKit browsers only', () => {
+    const real = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const says = (userAgent) => {
+        Object.defineProperty(globalThis, 'navigator', { value: { userAgent }, configurable: true });
+        return dropsTextureWrites();
+    };
+    const kit = 'AppleWebKit/605.1.15 (KHTML, like Gecko)';
+    assert.equal(says(`Mozilla/5.0 (Macintosh) ${kit} Version/27.3 Safari/605.1.15`), true);
+    assert.equal(says(`Mozilla/5.0 (iPhone) ${kit} CriOS/159.0 Mobile/15E148 Safari/604.1`), true);
+    assert.equal(says('Mozilla/5.0 (X11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'), false);
+    assert.equal(says('Mozilla/5.0 (X11; rv:150.0) Gecko/20100101 Firefox/150.0'), false);
+    if (real) Object.defineProperty(globalThis, 'navigator', real);
+    else delete globalThis.navigator;
 });
 
 test('copyBufferToTexture, copyTextureToBuffer, and copyTextureToTexture preserve WebGPU IDL shapes', () => {
