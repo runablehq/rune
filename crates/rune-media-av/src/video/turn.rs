@@ -52,6 +52,10 @@ pub(super) trait Port {
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>);
     /// The player's position.
     fn current(&self) -> f64;
+    /// Whether the player holds until more of its stream arrives. Asked only of one told to run.
+    fn starved(&self) -> bool {
+        false
+    }
     /// Whether the player has stopped at the end of its item. Asked only of one told to run.
     fn stopped(&mut self) -> bool;
     /// Whether a non-local seek is still waiting on its completion handler or target bytes and
@@ -156,6 +160,8 @@ fn take_poster(c: &mut Control, port: &mut impl Port) {
 
 fn follow(c: &mut Control, port: &mut impl Port, frame_time: Option<f64>, now: Instant) {
     let current = port.current();
+    let starved = c.stage.running() && port.starved();
+    step(c, Event::Starved(starved));
     let stopped = c.stage.running() && port.stopped();
     if port.take_loop_wrap() {
         // A loop is news for anything showing play counts or progress from zero.

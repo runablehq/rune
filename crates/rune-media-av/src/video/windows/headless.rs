@@ -170,6 +170,13 @@ pub(in crate::video) fn is_seeking(shared: &Shared) -> bool {
     c.pending.is_some() || native.phase.is_seeking()
 }
 
+/// Whether `play` is in effect while no picture follows the clock.
+pub(in crate::video) fn is_waiting(shared: &Shared) -> bool {
+    let native = lock(&shared.native);
+    let c = lock(&shared.ctl);
+    c.playing() && native.phase.is_waiting()
+}
+
 /// Media presentation timestamp of the picture currently on screen (surface or layer).
 pub(in crate::video) fn presented_time(shared: &Shared) -> Option<f64> {
     if shared.kind == Kind::Audio {

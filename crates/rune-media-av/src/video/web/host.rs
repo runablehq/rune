@@ -9,7 +9,7 @@ use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
 use super::state::{FrameSample, should_cancel_rvfc_on_pause};
 use super::state::{
-    HAVE_METADATA, WebMediaHost, effective_duration, item_from_dom, parse_metadata, sanitize_time,
+    HAVE_FUTURE_DATA, HAVE_METADATA, WebMediaHost, effective_duration, item_from_dom, parse_metadata, sanitize_time,
 };
 #[cfg(feature = "web-video")]
 use super::tracks;
@@ -402,6 +402,13 @@ impl WebMediaHost for DomMediaHost<'_> {
             .element
             .as_ref()
             .is_some_and(|el| !el.is_live_stream() && el.media.seeking())
+    }
+
+    fn starved(&self) -> bool {
+        self.native
+            .element
+            .as_ref()
+            .is_some_and(|el| !el.is_live_stream() && el.media.ready_state() < HAVE_FUTURE_DATA)
     }
 
     fn ended(&self) -> bool {

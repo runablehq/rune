@@ -468,6 +468,10 @@ pub(super) fn is_buffering(shared: &Shared) -> bool {
     c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
+pub(super) fn is_waiting(shared: &Shared) -> bool {
+    lock(&shared.ctl).is_waiting()
+}
+
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     if shared.kind == Kind::Audio {
         return None;
