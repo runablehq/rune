@@ -380,6 +380,7 @@ impl Node {
                             | crate::live::Property::IconProgress
                             | crate::live::Property::ConicAngle
                             | crate::live::Property::DashPhase
+                            | crate::live::Property::EffectData(_)
                             | crate::live::Property::Opacity
                     )
             })

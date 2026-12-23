@@ -525,6 +525,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         slot_o: f32,
         blur_hole: &mut Option<f32>,
     ) {
+        let effect = crate::runtime::paint::build::primitives::with_live_data(self, i, effect);
         let n = self.tree.node(i);
         let continuous = n.vis_flags.continuous_corners();
         let slant = n.vis.slant;

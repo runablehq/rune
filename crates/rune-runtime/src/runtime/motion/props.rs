@@ -79,6 +79,7 @@ use super::*;
         112 => "rotate-x",
         113 => "shape-mix",
         114 => "press-scale-y",
+        115..=118 => "effect-data",
         _ => "custom",
     }
 }
@@ -120,6 +121,13 @@ use super::*;
 #[doc(hidden)] pub const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
 /// A linked shape's keyed pose, in fractions of the route to its goal.
 #[doc(hidden)] pub const P_SHAPE_MIX: Prop<f32> = Prop::custom(113, PropClass::Scale);
+/// `El::live_effect_data`'s presented payload lanes.
+#[doc(hidden)] pub const P_EFFECT_DATA: [Prop<f32>; 4] = [
+    Prop::custom(115, PropClass::Other),
+    Prop::custom(116, PropClass::Other),
+    Prop::custom(117, PropClass::Other),
+    Prop::custom(118, PropClass::Other),
+];
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 #[doc(hidden)] pub const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -158,6 +166,7 @@ use super::*;
         || store.is_animating(id, P_CONIC_ANGLE)
         || store.is_animating(id, P_DASH_PHASE)
         || store.is_animating(id, P_SHAPE_MIX)
+        || P_EFFECT_DATA.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }
