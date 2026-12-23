@@ -439,6 +439,8 @@ pub enum Property {
     HeightFrac,
     Width,
     Height,
+    /// One lane (`0..4`) of an effect slot's payload (`El::live_effect_data`).
+    EffectData(u8),
 }
 impl Property {
     /// A colour: it moves paint only, never geometry.

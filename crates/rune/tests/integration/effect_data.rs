@@ -239,3 +239,49 @@ fn slots_follow_scale_offset_and_transitions_and_turn_in_a_layer() {
     }
     assert!(exiting >= 3, "the exit played over {exiting} frames");
 }
+
+struct Strokes {
+    drawn: rune::Live<f32>,
+    bound: bool,
+    views: std::cell::Cell<u32>,
+}
+
+fn strokes(s: &Strokes, _: &mut Cx<Strokes>) -> El {
+    s.views.set(s.views.get() + 1);
+    let slot = |mark: u32, lane: usize| {
+        let slot = effect(mark).absolute(8.0 * mark as f32, 8.0).size(8.0, 8.0).effect_data([ID, 0.25, NAN, -0.0]);
+        if s.bound { slot.live_effect_data(lane, &s.drawn) } else { slot }
+    };
+    el().size(96.0, 96.0).child(slot(1, 1)).child(slot(3, 3)).child(slot(5, 4))
+        .child(el().key("cached").absolute(0.0, 48.0).size(96.0, 40.0).cache().child(slot(7, 1)))
+}
+
+#[test]
+fn a_live_lane_moves_the_payload_without_a_view_run_and_leaves_the_other_lanes_exact() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let state = Strokes { drawn: rune::Live::new(0.5), bound: true, views: std::cell::Cell::new(0) };
+    let mut rt = Runtime::new(state, strokes, (96.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut check = |rt: &mut Runtime<Strokes>, first: f32, third: f32, what: &str| {
+        let seen = draw(&gpu, &mut renderer, rt, (96, 96));
+        assert_eq!(bits(one(&seen, 1).data), bits([ID, first, NAN, -0.0]), "{what}: lane 1");
+        assert_eq!(bits(one(&seen, 3).data), bits([ID, 0.25, NAN, third]), "{what}: lane 3");
+        assert_eq!(bits(one(&seen, 5).data), bits([ID, 0.25, NAN, -0.0]), "{what}: a lane past 3 is ignored");
+        assert_eq!(bits(one(&seen, 7).data), bits([ID, first, NAN, -0.0]), "{what}: under .cache()");
+    };
+    check(&mut rt, 0.5, 0.5, "mounted");
+    let (views, commits) = (rt.state.views.get(), rt.stats.commits);
+    rt.state.drawn.set(0.75);
+    assert!(rt.live_pending());
+    rt.frame(1.0 / 60.0);
+    check(&mut rt, 0.75, 0.75, "set");
+    assert_eq!((rt.state.views.get(), rt.stats.commits), (views, commits), "no view run, no commit");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    check(&mut rt, 0.75, 0.75, "after an unrelated commit");
+    rt.state.bound = false;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    check(&mut rt, 0.25, -0.0, "unbound");
+}
