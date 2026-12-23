@@ -1,0 +1,1 @@
+- Added `El::live_effect_data(lane, value)`, which binds one lane (`0..4`) of an effect slot's `El::effect_data` payload to a `Live<f32>`, a smoothed binding or a `Tween`, so a compositor's effect animates without a view run, commit or layout. The other lanes keep the payload the view set, bit for bit.

@@ -448,6 +448,8 @@ pub enum Property {
     ShaderVec2(u8),
     ShaderVec4(u8),
     ShaderColor(u8),
+    /// One lane (`0..4`) of an effect slot's payload (`El::live_effect_data`).
+    EffectData(u8),
 }
 impl Property {
     /// A smoothed `ElementShader` live uniform slot (`El::shader`): moves paint only, never geometry.

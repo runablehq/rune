@@ -336,6 +336,7 @@ fn clear_node_seen(n: &mut Node) {
                     crate::live::Property::ShaderVec2(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec2(off)); }
                     crate::live::Property::ShaderVec4(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec4(off)); }
                     crate::live::Property::ShaderColor(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_color(off)); }
+                    crate::live::Property::EffectData(lane) => { scene.store_mut().remove(old.id, P_EFFECT_DATA[usize::from(lane & 3)]); }
                     crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                     crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
                     crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }

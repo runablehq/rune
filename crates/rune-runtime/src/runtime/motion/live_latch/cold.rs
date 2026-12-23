@@ -179,7 +179,7 @@ impl timer_wake::FrameState {
         match bound.property {
             Property::Opacity | Property::Blur | Property::Scale | Property::WidthFrac | Property::HeightFrac
             | Property::Rotation | Property::RotateY | Property::RotateX | Property::IconProgress
-            | Property::ConicAngle | Property::DashPhase => {
+            | Property::ConicAngle | Property::DashPhase | Property::EffectData(_) => {
                 let (p, dec, leave): (Prop<f32>, fn(u128) -> f32, fn(Option<f32>, f32) -> bool) = match bound.property {
                     Property::Opacity => (prop::OPACITY, f32_unit, f32_lower),
                     Property::Blur => (prop::BLUR, f32_nonneg, f32_lower),
@@ -191,6 +191,7 @@ impl timer_wake::FrameState {
                     Property::RotateX => (P_ROTATE_X, f32_finite, no_leave),
                     Property::IconProgress => (P_ICON_PROGRESS, f32_unit, f32_lower),
                     Property::ConicAngle => (P_CONIC_ANGLE, f32_finite, no_leave),
+                    Property::EffectData(lane) => (P_EFFECT_DATA[usize::from(lane & 3)], f32_finite, f32_lower),
                     _ => (P_DASH_PHASE, f32_finite, no_leave),
                 };
                 apply_op(scene, target.id, p, anim, decode_op(op, dec), leave);
