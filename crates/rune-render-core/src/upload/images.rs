@@ -604,4 +604,4 @@ impl Renderer {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "images_tests.rs"]
-mod tests;
+pub(super) mod tests;
