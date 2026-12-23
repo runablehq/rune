@@ -295,6 +295,11 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn is_waiting(shared: &Shared) -> bool {
+    lock(&shared.ctl).is_waiting()
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     lock(&shared.ctl).presented
 }

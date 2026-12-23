@@ -444,6 +444,11 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+pub(super) fn is_waiting(shared: &Shared) -> bool {
+    lock(&shared.ctl).is_waiting()
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     lock(&shared.ctl).presented
 }

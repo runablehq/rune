@@ -30,7 +30,7 @@ mod vsync;
 pub use headless::{LayerStatus, LayerSurface};
 pub(crate) use headless::{layer, layer_showing, unlayer};
 pub(super) use headless::{
-    created, decode, due, enable, is_seeking, live_time, preload, presented_time, probe,
+    created, decode, due, enable, is_seeking, is_waiting, live_time, preload, presented_time, probe,
 };
 pub(super) use self::probe::probe_info;
 

@@ -77,11 +77,26 @@ impl Shared {
         }
     }
 
+    pub(super) fn is_waiting(&self) -> bool {
+        playback_enabled() && backend::is_waiting(self)
+    }
+
+    /// Counts a change of `is_waiting` as news, so views reading it re-run.
+    fn note_waiting(&self) {
+        let waiting = self.is_waiting();
+        let mut c = lock(&self.ctl);
+        if c.waiting != waiting {
+            c.waiting = waiting;
+            c.generation += 1;
+        }
+    }
+
     /// Tell the app's waker (and, outside a frame, the windows) that the state changed.
     /// Call with no locks held.
     pub(super) fn settle(&self, windows: bool) {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         self.sync_text_tracks();
+        self.note_waiting();
         let generation = lock(&self.ctl).generation;
         self.waker.tell(generation);
         if self.notified.swap(generation, Ordering::AcqRel) != generation && windows {
@@ -218,6 +233,7 @@ impl Shared {
             self.sync_text_tracks();
             self.clamp_due_for_text_tracks(due, active)
         };
+        self.note_waiting();
         let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
             let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
@@ -400,6 +416,8 @@ pub(crate) struct Control {
     /// The poster attempt started for a paused seek, until its frame lands or is overtaken.
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
+    /// `is_waiting` as of the last news.
+    pub(super) waiting: bool,
     pub(super) frame_id: u64,
     /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
     pub(super) shown: Option<(i64, u32)>,
@@ -432,6 +450,7 @@ impl Default for Control {
             poster_at: None,
             poster_seeking: None,
             generation: 0,
+            waiting: false,
             frame_id: 0,
             shown: None,
         }

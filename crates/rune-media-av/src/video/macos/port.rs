@@ -18,7 +18,7 @@ pub(super) use player::{issue_seek, release_objects, start_native_playback};
 use rune_core::machine::Attempt;
 use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
-use rune_objc::av_foundation::AVPlayerItemStatus;
+use rune_objc::av_foundation::{AVPlayerItemStatus, AVPlayerTimeControlStatus};
 use rune_objc::core_video::{current_host_time, host_clock_frequency};
 #[cfg(target_os = "macos")]
 use rune_objc::foundation::NSString;
@@ -421,6 +421,12 @@ impl Port for Av<'_> {
 
     fn current(&self) -> f64 {
         asset::seconds(self.objects().player.current_time())
+    }
+
+    fn starved(&self) -> bool {
+        // Playback starts once an in-flight seek lands, so until then `AVPlayer` reads paused.
+        self.native.player.as_ref().is_some_and(|p| p.pending_seek.is_some())
+            || self.objects().player.time_control_status() == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate
     }
 
     fn stopped(&mut self) -> bool {

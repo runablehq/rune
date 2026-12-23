@@ -471,3 +471,56 @@ fn vfr_clip_steps_via_snap_then_native_step_by_without_assuming_constant_frame_d
     assert!(new.fake.snaps.is_empty());
     assert_eq!(new.fake.steps, [1, -1]);
 }
+
+#[test]
+fn is_waiting_from_play_until_pictures_move_and_through_stalls_and_seeks() {
+    let mut new = New::new(false, rune_core::time::now());
+    new.run(Preload);
+    new.run(Land(Done::Frame));
+    new.run(Pull(Script::LOADING));
+    assert!(!new.c.is_waiting(), "a poster nobody played");
+
+    new.run(Play);
+    assert!(new.c.is_waiting(), "no player yet");
+    new.run(Pull(Script::LOADING));
+    assert!(new.c.is_waiting(), "the item is still loading");
+    assert_eq!(new.c.state(), PlayerState::Playing, "the poster's facts already opened the clip");
+    new.run(Pull(Script { starved: true, ..Script::READY }));
+    assert!(new.c.is_waiting(), "ready, with no picture and no data");
+    new.run(Pull(Script::FRAME));
+    assert!(!new.c.is_waiting(), "pictures move");
+    new.run(Pull(Script::READY));
+    assert!(!new.c.is_waiting(), "a pull between two pictures is no wait");
+
+    new.run(Pull(Script { starved: true, ..Script::READY }));
+    assert!(new.c.is_waiting(), "the stream ran dry");
+    new.run(Pause);
+    assert!(!new.c.is_waiting(), "paused wants nothing");
+    new.run(Play);
+    new.run(Pull(Script::READY));
+    assert!(!new.c.is_waiting());
+
+    new.run(Seek(0.7));
+    new.run(Pull(Script::READY));
+    assert!(new.c.is_waiting(), "the seek's picture is to come");
+    new.run(Pull(Script { frame: Frame::New(0.7), item_time: 0.7, current: 0.7, ..Script::READY }));
+    assert!(!new.c.is_waiting());
+    new.run(Pull(Script::END));
+    assert!(new.c.ended() && !new.c.is_waiting());
+
+    new.run(Fail);
+    assert!(!new.c.is_waiting());
+}
+
+#[test]
+fn audio_waits_for_its_item_and_its_stream_but_no_picture() {
+    let mut new = New::new(true, rune_core::time::now());
+    new.run(Open);
+    new.run(Play);
+    new.run(Pull(Script::LOADING));
+    assert!(new.c.is_waiting());
+    new.run(Pull(Script::READY));
+    assert!(!new.c.is_waiting());
+    new.run(Pull(Script { starved: true, ..Script::READY }));
+    assert!(new.c.is_waiting());
+}

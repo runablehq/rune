@@ -394,6 +394,23 @@ impl Player {
     pub fn is_seeking(&self) -> bool {
         backend::is_seeking(&self.shared)
     }
+    /// Whether `play` is in effect but playback can't move yet: the clip is still opening, its
+    /// first picture or a seek's hasn't landed, or the stream ran dry. Show a loading mark, not
+    /// Pause, while this is `true`; [`is_playing`](Self::is_playing) stays `true` throughout, so
+    /// a press still pauses. The waker and the windows drawing the clip hear when it changes.
+    ///
+    /// Running dry partway is reported on macOS, iOS, Windows and web; Linux and Android report
+    /// opening and seeks only. Returns `false` while paused, ended or failed, and in headless
+    /// runs.
+    ///
+    /// ```no_run
+    /// let clip = rune_media_av::Player::url("https://example.com/clip.mp4");
+    /// clip.play();
+    /// let loading = clip.is_waiting();
+    /// ```
+    pub fn is_waiting(&self) -> bool {
+        self.shared.is_waiting()
+    }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.
     pub fn time(&self) -> f64 {
