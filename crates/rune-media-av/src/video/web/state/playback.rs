@@ -321,6 +321,10 @@ pub(in crate::video::web) trait WebMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    /// Whether the element has no data past its current frame, so playback holds.
+    fn starved(&self) -> bool {
+        false
+    }
     /// Arms `requestVideoFrameCallback` when playing on screen; no-op for audio or when armed.
     fn arm_video_frame(&mut self);
     /// Pushes the current `<video>` frame to `NativeSurface` if a new frame is available,
@@ -512,6 +516,8 @@ fn run_web_turn_inner(
         let current = sanitize_time(host.current_time());
         let ended = host.ended();
         let was_ended = c.ended();
+        let starved = c.stage.running() && !ended && host.starved();
+        step(c, Event::Starved(starved));
         let eff = step(c, Event::WebFollow { current, ended, now });
         carry_effects(c, host, eff);
         if c.live_stream && !was_ended && c.ended() && host.has_element() {

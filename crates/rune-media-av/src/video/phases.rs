@@ -249,6 +249,11 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 c.presented = Some(c.clamp_time(at));
             }
         }
+        Event::Starved(now_starved) => {
+            if let Stage::Ready { starved, .. } = &mut c.stage {
+                *starved = now_starved;
+            }
+        }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
         #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
         Event::WebFollow { current, ended, now } => {
@@ -469,6 +474,7 @@ fn item_reports(c: &mut Control, item: Item, now: Instant) -> Effects<Effect> {
             rate: 0.0,
             muted,
             has_shown: false,
+            starved: false,
             cursor: FrameCursor::OffBoundary,
         };
         let mut effects = Effects::one(Effect::Orient);
@@ -683,6 +689,18 @@ impl Control {
             return false;
         }
         self.pending.is_some() || self.is_seeking_stage()
+    }
+
+    /// Whether `play` is in effect but nothing can move yet: the player is still being made or
+    /// loading, its first picture or a seek's hasn't landed, or it ran out of stream.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.playing()
+            && match self.stage {
+                Stage::Ready { settle, starved, has_shown, .. } => {
+                    starved || settle.waiting() || (self.kind == Kind::Video && !has_shown)
+                }
+                _ => true,
+            }
     }
 
     /// Whether the player's own position is the one to read: it runs, and no seek is under way.

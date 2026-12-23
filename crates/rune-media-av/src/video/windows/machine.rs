@@ -55,6 +55,12 @@ impl Default for Phase {
 }
 
 impl Phase {
+    /// Whether no picture follows a clock yet: the decoder is still to open, or its next picture
+    /// to land after an open, a seek or a stall.
+    pub(super) fn is_waiting(self) -> bool {
+        matches!(self, Phase::Idle { .. } | Phase::Opening { .. } | Phase::Buffering { .. })
+    }
+
     /// Whether this phase is still waiting for a seek's picture to land.
     pub(super) fn is_seeking(self) -> bool {
         matches!(

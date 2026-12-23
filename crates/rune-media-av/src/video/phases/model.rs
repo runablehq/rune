@@ -39,7 +39,8 @@ pub(in crate::video) enum Stage {
     Loading { created: Instant, muted: bool, volume: f32, output: u64 },
     /// A player that can. `rate` was last applied to it (0 = paused); `has_shown` + `shown_at`
     /// pack the presented frame's item time without `Option<f64>`'s extra 8-byte alignment tag;
-    /// `cursor` tracks whether the native item's current time stands on that frame's exact start.
+    /// `cursor` tracks whether the native item's current time stands on that frame's exact start;
+    /// `starved` is whether the player, told to run, holds for more of the stream.
     Ready {
         created: Instant,
         output: u64,
@@ -49,6 +50,7 @@ pub(in crate::video) enum Stage {
         rate: f32,
         muted: bool,
         has_shown: bool,
+        starved: bool,
         cursor: FrameCursor,
     },
 }
@@ -211,6 +213,8 @@ pub(in crate::video) enum Event {
     Stepped,
     /// A new frame reached the surface, at this item time.
     Framed { shown: f64 },
+    /// Whether the player, told to run, holds until more of the stream arrives.
+    Starved(bool),
     /// The player reports its position, and that it stopped though told to run; `frame_time`
     /// is the frame's item time, for video.
     Follow { current: f64, stopped: bool, frame_time: Option<f64>, now: Instant },
