@@ -519,22 +519,18 @@ fn finish(
     asked: Option<(f64, Attempt)>,
     now: Instant,
 ) -> bool {
+    let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+    let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
+    drop(c);
+    let (posters, decoded) = (native.posters.clone(), native.decoded.clone());
+    drop(native);
+    if let Some((at, attempt)) = asked {
+        request_poster(shared, &posters, &decoded, at, attempt);
+    }
     match turn {
-        Turn::Idle => {
-            drop(c);
-            if let Some((at, attempt)) = asked {
-                let (posters, decoded) = (native.posters.clone(), native.decoded.clone());
-                drop(native);
-                request_poster(shared, &posters, &decoded, at, attempt);
-            }
-            false
-        }
+        Turn::Idle => false,
         Turn::Loading => true,
         Turn::Finished => {
-            let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
-            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
-            drop(c);
-            drop(native);
             if should_park { park::park(shared) } else { park::unpark(shared) }
             active
         }

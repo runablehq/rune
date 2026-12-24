@@ -183,15 +183,30 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                         opened(c, meta);
                     }
                     // A late poster never covers a frame a player made, or one a seek moved past.
-                    if current && !overtaken(c) && c.stage == Stage::Poster {
+                    let wanted = match c.stage {
+                        Stage::Poster => true,
+                        // Asked for by `NoPicture`.
+                        Stage::Ready { settle, .. } => c.presented.is_none() && !settle.waiting(),
+                        _ => false,
+                    };
+                    if current && !overtaken(c) && wanted {
                         if c.poster_seeking == Some(attempt) {
                             c.poster_seeking = None;
                         }
                         return Effects::one(Effect::ShowPoster);
                     }
                 }
-                // Audio's load only opens it: once another open did, its error is old news.
-                Err(error) if current && !overtaken(c) && (c.kind == Kind::Video || !c.opened()) => failed(c, error),
+                Err(error) if current && !overtaken(c) => {
+                    let old_news = match c.kind {
+                        // A clip that plays needs no still.
+                        Kind::Video => c.stage.has_player(),
+                        // Audio's load only opens it, which another open did.
+                        Kind::Audio => c.opened(),
+                    };
+                    if !old_news {
+                        failed(c, error);
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -249,6 +264,19 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 c.presented = Some(c.clamp_time(at));
             }
         }
+        Event::NoPicture { at } => {
+            if let Stage::Ready { has_shown, shown_at, settle, .. } = &mut c.stage {
+                *has_shown = true;
+                *shown_at = at;
+                settle.framed();
+                if c.presented.is_some() {
+                    c.presented = Some(c.clamp_time(at));
+                } else {
+                    // Nothing is on the surface, so the nearest picture stands in.
+                    return request_poster(c, at);
+                }
+            }
+        }
         Event::Starved(now_starved) => {
             if let Stage::Ready { starved, .. } = &mut c.stage {
                 *starved = now_starved;
@@ -280,7 +308,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         }
         Event::Parked => {
             // A video that never showed a frame shows a poster instead.
-            let shown = c.stage.shown().is_some();
+            let shown = c.stage.shown().is_some() && (c.presented.is_some() || c.failed());
             if c.stage.has_player() {
                 c.stage = if c.kind == Kind::Video && !shown { Stage::Unasked } else { Stage::Bare };
             }
@@ -384,15 +412,19 @@ fn advance(c: &mut Control, now: f64) {
     }
 }
 
-/// Audio has no poster, so its worker only opens it. Called only while no player runs. A video's
-/// request for a new time supersedes the ones before it, which may still be decoding an older
-/// time; one for the same time shares their attempt.
+/// Audio has no poster, so its worker only opens it. Called only while no player runs.
 fn ask_poster(c: &mut Control, at: f64) -> Effects<Effect> {
+    c.stage = if c.kind == Kind::Video { Stage::Poster } else { Stage::Bare };
+    request_poster(c, at)
+}
+
+/// A video's request for a new time supersedes the ones before it, which may still be decoding
+/// an older time; one for the same time shares their attempt.
+fn request_poster(c: &mut Control, at: f64) -> Effects<Effect> {
     if c.kind == Kind::Video && c.poster_at != Some(at) {
         c.posters.next();
         c.poster_at = Some(at);
     }
-    c.stage = if c.kind == Kind::Video { Stage::Poster } else { Stage::Bare };
     Effects::one(Effect::AskPoster(at, c.posters.current()))
 }
 

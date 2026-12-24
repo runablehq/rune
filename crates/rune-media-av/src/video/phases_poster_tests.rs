@@ -184,6 +184,51 @@ fn a_superseded_poster_keeps_the_clips_frame_timing() {
     assert!(settle.waiting(), "20 ms is the next frame at 60 fps, so the pull waits for it");
 }
 
+/// A player that starts where the clip has no picture asks for one still to stand in.
+#[test]
+fn a_still_stands_in_until_the_players_first_frame() {
+    let meta = Meta { duration: 3.0, size: Some((64, 36)), frame: Some(0.25), sound: true };
+    let now = rune_core::time::now();
+    let playing = || {
+        let mut c = Control::default();
+        step(&mut c, Event::Seek { to: 2.0, exact: true });
+        step(&mut c, Event::Play);
+        step(&mut c, Event::PlayerMade { created: now });
+        c.open(Ok(meta));
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Reconcile { now });
+        let AskPoster(2.0, attempt) = only(step(&mut c, Event::NoPicture { at: 2.0 })) else { panic!("asks for a still") };
+        assert!(!c.is_waiting(), "sound plays on without it");
+        (c, attempt)
+    };
+    let shows = |c: &mut Control, attempt| step(c, Event::PosterDone { attempt, result: Ok(meta) }) == Effects::one(Effect::ShowPoster);
+
+    let (mut c, attempt) = playing();
+    assert!(shows(&mut c, attempt));
+    step(&mut c, Event::PosterShown { shown: 1.25 });
+    step(&mut c, Event::Seek { to: 2.5, exact: true });
+    step(&mut c, Event::Reconcile { now });
+    assert!(step(&mut c, Event::NoPicture { at: 2.5 }).is_empty(), "the still is already there");
+
+    let (mut c, attempt) = playing();
+    step(&mut c, Event::Framed { shown: 0.5 });
+    assert!(!shows(&mut c, attempt), "a late still never covers a frame");
+
+    let (mut c, attempt) = playing();
+    step(&mut c, Event::Seek { to: 0.5, exact: true });
+    step(&mut c, Event::Reconcile { now });
+    assert!(!shows(&mut c, attempt), "a still for a time the clip has left");
+
+    let (mut c, attempt) = playing();
+    step(&mut c, Event::PosterDone { attempt, result: Err("no still".into()) });
+    assert_eq!(c.state(), PlayerState::Playing, "a missing still doesn't stop the sound");
+
+    let (mut c, _) = playing();
+    step(&mut c, Event::Pause);
+    step(&mut c, Event::Parked);
+    assert!(matches!(only(step(&mut c, Event::Pull)), AskPoster(..)), "a player let go before its still asks again");
+}
+
 fn only(effects: Effects<Effect>) -> Effect {
     let mut effects = effects.into_iter();
     let effect = effects.next().unwrap();
