@@ -13,8 +13,13 @@ use rune_runtime::runtime::paint::spatial::{
 use super::cpu_boot::{self, Scene, Target};
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
-use crate::{Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, Spring, col, el, row};
+use crate::{Color, Cx, El, Env, GrowthSpec, Icon, Live, Runtime, ScrollSpec, Spring, col, el, icon, row, text};
 
+static MARK: Icon = Icon {
+    name: "spatial_rigid_translate_tri",
+    view: 16.0,
+    body: r#"<path d="M2 14 L8 2 L14 14 Z" fill="currentColor"/>"#,
+};
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -647,4 +652,47 @@ fn rigid_reconcile_moving_active_parent_and_scratch_rest_cleanup() {
     sp.rigid.rest(true);
     assert_eq!(sp.rigid.from_scene_scratch.capacity(), 0);
     assert!(sp.heap_bytes() < with_scratch);
+}
+
+#[test]
+fn rigid_translate_text_matches_a_fresh_draw_at_every_width() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let card = col()
+            .key("card")
+            .size(160.0, 60.0)
+            .shrink_by(0.0)
+            .child(text("Quiet harbor").key("words").color(Color::WHITE))
+            .child(icon(&MARK, 13.0).color(Color::WHITE))
+            .child(el().size(40.0, 12.0).fill(rgb(0.92, 0.94, 0.98)));
+        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(card);
+        row()
+            .size(360.0, 80.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
+            .child(pane)
+    }
+    let mk = |scale: f32, w: f32| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(Live::new(w), view, (360.0, 80.0), Env::new(true, scale));
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        let (pw, ph) = ((360.0 * scale) as u32, (80.0 * scale) as u32);
+        let mut live = mk(scale, 40.0);
+        let mut scoped = 0;
+        for w in [44.0f32, 48.0, 49.0, 50.3, 53.7, 60.0, 64.0, 63.0, 57.2, 40.0] {
+            with_spatial_nodes_enabled(true, || {
+                live.state.set(w);
+                live.frame(1.0 / 60.0);
+            });
+            scoped += rigid_entries(&live);
+            let label = format!("text at scale={scale} w={w}");
+            assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w), pw, ph), pw, &label);
+        }
+        assert!(scoped > 0, "whole-pixel moves must still translate at scale={scale}");
+    }
 }
