@@ -1,0 +1,1 @@
+- **Pictures come back with their view**: a still picture whose GPU texture was freed while its view was hidden is uploaded in the frame that shows it again, up to 32 MiB, so returning to a tab no longer draws one blank frame. A picture's first upload, larger pictures, and apps with a `GpuBudget` still use the upload worker.
