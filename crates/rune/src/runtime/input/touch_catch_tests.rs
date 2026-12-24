@@ -906,3 +906,51 @@ fn caught_lift_and_caught_pan_keep_buttons_press_and_web_activation_paired() {
         TouchEffect::PointerUp(_) | TouchEffect::ReleaseWithoutClick
     )));
 }
+
+#[test]
+fn a_finger_that_catches_a_coasting_list_still_tells_any_press_observers() {
+    #[derive(Default)]
+    struct S {
+        presses: Vec<(crate::PointerButton, bool, bool)>,
+        taps: usize,
+    }
+    let mut rt = Runtime::new(
+        S::default(),
+        |_: &S, _: &mut Cx<S>| {
+            let rows = (0..150usize).map(|i| {
+                el().key(format!("row{i}")).w_full().h(40.0).on_press(|s: &mut S| s.taps += 1)
+            });
+            col()
+                .size(240.0, 320.0)
+                .child(
+                    col()
+                        .key("list")
+                        .w_full()
+                        .h(240.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(col().w_full().children(rows)),
+                )
+                .child(el().key("tip").size(80.0, 40.0).on_any_press(
+                    |s: &mut S, button, p, _| s.presses.push((button, p.touch(), p.pressing)),
+                ))
+        },
+        (240.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.frame(0.0);
+    fling_y(&mut rt, 1, 120.0, 220.0, -100.0, 0.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    rt.state.presses.clear();
+
+    rt.touch(2, TouchPhase::Started, 120.0, 200.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.presses, [(crate::PointerButton::Primary, true, true)]);
+    assert!(!rt.pressing() && !rt.core().pointer.any_button_down());
+    rt.touch(2, TouchPhase::Ended, 120.0, 200.0, 0.14);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.presses.len(), 1);
+    assert_eq!(rt.state.taps, 0, "the catch still never clicks a row");
+}

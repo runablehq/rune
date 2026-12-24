@@ -1,0 +1,1 @@
+- `El::on_any_press` now hears a finger that lands on a coasting or rebounding list. The touch still only catches the list: it presses, focuses and clicks nothing. Before, a tooltip or menu that closes on an outside press stayed open when the list under the finger was still moving, even by less than a pixel.
