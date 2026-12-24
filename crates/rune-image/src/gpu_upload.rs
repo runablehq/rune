@@ -218,6 +218,8 @@ struct GpuResidentInner {
     in_flight_tails: Vec<(u64, u64, usize)>,
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
+    /// Latest `(device_key, generation)` head published, kept after its handle is evicted.
+    last_published: Option<(u64, u64)>,
     pins: Vec<(u64, u32)>,
 }
 
@@ -641,6 +643,13 @@ impl GpuResidentSlot {
         active
     }
 
+    /// Whether these exact pixels were resident on `device_key` before and have since been evicted.
+    pub(crate) fn was_evicted(&self, device_key: u64, generation: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_published == Some((device_key, generation))
+            && !inner.entries.iter().any(|e| e.device_key == device_key && e.generation == generation)
+    }
+
     /// Marks `(device_key, generation)` in flight if not already resident or uploading.
     pub(crate) fn try_begin_upload(&self, device_key: u64, generation: u64) -> bool {
         let (started, dead) = {
@@ -709,6 +718,7 @@ impl GpuResidentSlot {
                     handle,
                     alive,
                 });
+                inner.last_published = Some((device_key, generation));
                 self.has_resident.store(true, Ordering::Release);
                 true
             }

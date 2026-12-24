@@ -569,6 +569,45 @@ mod gpu_pin_tests {
     }
 
     #[test]
+    fn standalone_picture_evicted_while_hidden_draws_in_the_frame_it_returns() {
+        const DEV_KEY: u64 = 0x11446_05;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img, id, slot) = make_standalone_image(&cache, 31);
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_none(), "a first upload stays on the worker");
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if payload.id == id {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+
+        for round in 0..2 {
+            atlas.end_frame();
+            assert!(slot.evict_device_if_unpinned(DEV_KEY));
+            atlas.clear();
+            assert!(!img.is_resident_on(DEV_KEY));
+
+            let placed = atlas.place(img.pixels(), [520.0, 64.0]);
+            let placed = placed.unwrap_or_else(|| panic!("blank on return {round}"));
+            assert!(atlas.take_standalone_upload(placed.page).is_some(), "return {round} has pixels to upload");
+            atlas.end_frame();
+        }
+    }
+
+    #[test]
     fn rest_dropping_standalone_page_preserves_co_visible_deferred_pin() {
         const DEV_KEY: u64 = 0x11446_04;
         let _scope = crate::gpu_upload::test_scope::enter();

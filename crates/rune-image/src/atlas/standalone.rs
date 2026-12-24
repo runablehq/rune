@@ -92,6 +92,10 @@ impl StandaloneUpload {
     }
 }
 
+/// Largest returning picture uploaded inside the frame that shows it again. A larger one goes to
+/// the upload worker, since a missing frame costs less than the stall.
+const RETURNING_UPLOAD_BYTES_MAX: usize = 32 * 1024 * 1024;
+
 impl ImageAtlas {
     fn allocate_standalone_page(
         &mut self,
@@ -146,6 +150,17 @@ impl ImageAtlas {
         }
         let has_sibling = self.has_uploaded_standalone_sibling(pixels.id, generation);
         if pixels.image_state().is_none() && has_sibling {
+            return false;
+        }
+        // A picture evicted while its view was hidden was already on screen once, so waiting for
+        // the worker here would blank it for a frame each time the view comes back.
+        let (width, height) = pixels.size();
+        let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let returning = bytes <= RETURNING_UPLOAD_BYTES_MAX
+            && !has_sibling
+            && !self.gpu_budget_active()
+            && pixels.gpu_slot().is_some_and(|g| g.was_evicted(device_key, generation));
+        if returning {
             return false;
         }
         if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
