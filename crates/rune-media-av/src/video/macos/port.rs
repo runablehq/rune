@@ -142,8 +142,10 @@ impl Port for Av<'_> {
         let o = self.objects();
         if o.output.is_some() {
             let asset = o.item.asset();
-            let orient = asset::orient(&asset);
-            self.player().orient = orient;
+            let (orient, pictures) = (asset::orient(&asset), asset::pictures(&asset));
+            let p = self.player();
+            p.orient = orient;
+            p.pictures = pictures;
         }
     }
 
@@ -406,6 +408,14 @@ impl Port for Av<'_> {
                         .and_then(|b| surface.push_oriented(b, id, p.orient));
                     landed = pushed.map(|_| Some(shown_secs));
                 }
+            }
+            // No picture will land here (a recording's sound can outlast them), so stop waiting
+            // and keep the one on the surface.
+            if let (Ok(None), None, Some(at)) = (&landed, p.shown_since_seek, cur_secs)
+                && playback::lacks_picture(&p.pictures, at)
+            {
+                p.shown_since_seek = Some(at);
+                landed = Ok(Some(at));
             }
             if playing && p.playback_floor.is_some_and(|f| f.clocks_caught_up(raw_secs, cur_secs)) {
                 p.playback_floor = None;

@@ -133,6 +133,8 @@ pub(super) struct Player {
     pub(super) objects: Option<Objects>,
     /// Video: how its buffers turn upright (they ignore the track's `preferredTransform`).
     pub(super) orient: Orient,
+    /// Video: when its track has pictures, as `(start, end)` seconds.
+    pub(super) pictures: Vec<(f64, f64)>,
     /// Exact `CMTime` of the last picture delivered by `AVPlayerItemVideoOutput`, preserved
     /// without an `f64` round-trip so snapping to the frame start cannot round into a neighbour.
     pub(super) shown_cm: Option<CMTime>,
@@ -182,6 +184,7 @@ impl Player {
         Self {
             objects: Some(objects),
             orient: Orient::UP,
+            pictures: Vec::new(),
             shown_cm: None,
             suppress_cm: None,
             is_local,
