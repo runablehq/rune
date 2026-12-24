@@ -22,7 +22,7 @@ use crate::cf::NSString;
 ))]
 use crate::core_graphics::{CGImage, CGImageRef};
 #[cfg(feature = "core-media")]
-use crate::core_media::{CMPersistentTrackID, CMTime, CMTimeRange};
+use crate::core_media::{CMPersistentTrackID, CMTime, CMTimeMapping, CMTimeRange};
 #[cfg(all(
     feature = "core-graphics",
     feature = "core-media",
@@ -188,6 +188,26 @@ impl AVAssetTrack {
     pub fn time_range(&self) -> CMTimeRange {
         // SAFETY: `self` is a valid `AVAssetTrack`.
         unsafe { msg_send![self.as_objc_ptr(), timeRange] }
+    }
+
+    /// Returns the parts of the track's time that hold media, leaving out empty edits
+    /// (`-[AVAssetTrack segments]`; requires `core-media` and `foundation`).
+    #[cfg(all(feature = "core-media", feature = "foundation"))]
+    pub fn media_ranges(&self) -> Vec<CMTimeRange> {
+        // SAFETY: `self` is a valid `AVAssetTrack`.
+        let raw: *mut NSArray = unsafe { msg_send![self.as_objc_ptr(), segments] };
+        // SAFETY: Retains the returned array.
+        let Some(segments) = (unsafe { Retained::retain_raw(raw) }) else { return Vec::new() };
+        (0..segments.count())
+            .filter_map(|i| segments.object_at_index(i))
+            .filter_map(|segment| {
+                // SAFETY: `segments` holds `AVAssetTrackSegment`s, which respond to `isEmpty`.
+                let empty: BOOL = unsafe { msg_send![segment.as_ptr(), isEmpty] };
+                // SAFETY: as above; `timeMapping` returns a `CMTimeMapping` by value.
+                let mapping: CMTimeMapping = unsafe { msg_send![segment.as_ptr(), timeMapping] };
+                (!from_objc_bool(empty)).then_some(mapping.target)
+            })
+            .collect()
     }
 
     /// Returns the encoded visual dimensions (`-[AVAssetTrack naturalSize]`).

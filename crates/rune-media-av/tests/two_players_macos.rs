@@ -296,4 +296,17 @@ fn main() {
     }
 
     println!("two_players_macos: ok");
+
+    // A clip whose sound outlasts its picture: past the last picture it opens paused, and plays
+    // on without waiting for a picture that never lands.
+    let gap = Player::file(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/picture-inside-sound.mp4"));
+    gap.set_muted(true);
+    gap.preload();
+    gap.seek(2.0);
+    wait_until("the last picture shows", &gap, &wake, limit, || gap.surface().latest().is_some());
+    assert_eq!(gap.state(), PlayerState::Ready);
+    gap.play();
+    wait_until("sound plays past the last picture", &gap, &wake, Duration::from_millis(1500), || {
+        gap.time() > 2.1 && !gap.is_waiting()
+    });
 }
