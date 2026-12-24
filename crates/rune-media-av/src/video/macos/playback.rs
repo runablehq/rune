@@ -60,6 +60,69 @@ const EXACT_SEEK_DRIFT_MIN: f64 = 0.05;
 /// after a loop restart seek back to zero.
 const SHORT_CLIP_END_SECS: f64 = 0.1;
 
+/// The refreshes a window presents on, learned from the targets its display link hands out. A
+/// frame woken from sleep has no target of its own, so its picture is chosen for the refresh this
+/// projects; choosing it for "now" would miss a picture due at that refresh and draw twice.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::video) struct Refreshes {
+    target: Option<Instant>,
+    /// The last target the display link gave, which `target` is projected from.
+    given: Option<Instant>,
+    gap: Option<f64>,
+    period: Option<f64>,
+}
+
+impl Refreshes {
+    /// Refresh periods believed, 55 to 250 Hz. On a slower display a clip draws every refresh.
+    const PERIODS: std::ops::RangeInclusive<f64> = 0.004..=0.0182;
+    /// How far ahead of its refresh a sleeping clip wakes, in periods: time to draw, and late
+    /// enough that the refresh before it has passed.
+    const LEAD: f64 = 0.75;
+    /// How long targets are projected before a clip draws a refresh in a row to be given one, so
+    /// an error in the period never adds up over a long clip.
+    const PROJECTED_MAX: Duration = Duration::from_secs(2);
+
+    /// The refresh the frame drawn at `now` lands on, from the window's own `target`.
+    pub(in crate::video) fn land(&mut self, target: Instant, now: Instant) -> Instant {
+        if target > now {
+            let gap = self.target.map(|last| target.saturating_duration_since(last).as_secs_f64());
+            // Two like gaps in a row are a period; one alone may span a refresh nothing drew.
+            if let (Some(gap), Some(last)) = (gap, self.gap)
+                && Self::PERIODS.contains(&gap)
+                && (gap - last).abs() < 0.001
+            {
+                self.period = Some(gap);
+            }
+            self.gap = gap;
+            self.target = Some(target);
+            self.given = Some(target);
+            return target;
+        }
+        self.gap = None;
+        let (Some(last), Some(period)) = (self.target, self.period) else { return target };
+        let ahead = (now.saturating_duration_since(last).as_secs_f64() / period + 1.0 - Self::LEAD).ceil();
+        let landed = Duration::try_from_secs_f64(ahead * period).ok().and_then(|d| last.checked_add(d)).unwrap_or(target);
+        self.target = Some(landed);
+        landed
+    }
+
+    /// When to wake for a picture due `left` seconds after the refresh last landed on. `None` when
+    /// it's due by the next refresh, or the refreshes aren't known well enough: draw every refresh.
+    pub(in crate::video) fn wake_for(&self, left: f64) -> Option<Instant> {
+        let (period, target) = (self.period?, self.target?);
+        if target.saturating_duration_since(self.given?) > Self::PROJECTED_MAX {
+            return None;
+        }
+        // A picture a hair past a refresh counts as on it, so rounding never shows one late. More
+        // than a hair, and a clip that keeps that phase would wake a refresh early every time.
+        let refreshes = (left / period - 0.005).ceil();
+        if !(2.0..=1000.0).contains(&refreshes) {
+            return None;
+        }
+        target.checked_add(Duration::try_from_secs_f64((refreshes - Self::LEAD) * period).ok()?)
+    }
+}
+
 /// How an `AVPlayer` snapshot is interpreted while the state machine expects a positive rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::video) enum PlaybackCheck {
