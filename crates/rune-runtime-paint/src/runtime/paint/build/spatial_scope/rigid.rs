@@ -34,12 +34,17 @@ use super::live_leaf;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::el::PaintContain;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+use crate::runtime::types::Node;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::PaintSlotExt;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED};
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+/// Half a step of the 1/64 px grid that positions are kept on: two positions closer than this are the same.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const HALF_GRID_PX: f64 = 1.0 / 128.0;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -121,6 +126,15 @@ impl Below {
             Self::Walk(sub) => sub.next(tree),
         }
     }
+}
+
+/// The scope's owner and everything below it.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn scope_nodes<'a>(tree: &'a crate::runtime::types::TreeState, rs: &SpatialRigidScope) -> impl Iterator<Item = &'a Node> {
+    let mut below = Below::new(tree, rs);
+    std::iter::once(rs.node_idx)
+        .chain(std::iter::from_fn(move || below.next(tree)).take(rs.subtree_len.saturating_sub(1)))
+        .map(|j| tree.node(j))
 }
 
 /// Subtracts `d` (points) from node `i`'s unrounded `f64` scene origin before re-applying
@@ -260,6 +274,24 @@ pub(super) fn try_open_spatial_rigid_translate(
     _: &mut RuntimeCore, _: usize, _: &mut Presented, _: &mut Inh, _: &mut ([f32; 4], [f32; 4]),
     _: &mut Option<InhCold>, _: &[(usize, usize, usize)], _: bool, _: bool, _: f32,
 ) -> bool { false }
+
+/// Whether `nodes` can slide by `delta_pt` without a redraw. Letters and icons are drawn
+/// at the sub-pixel offset they had in the scope's first frame, and a scope slides by whole pixels,
+/// so a move that ends between two pixels would leave them beside where a redraw puts them. Boxes
+/// snap to whole pixels anyway.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn slides_exactly<'a>(delta_pt: [f64; 2], s: f32, mut nodes: impl Iterator<Item = &'a Node>) -> bool {
+    let whole = delta_pt.iter().all(|d| {
+        let px = d * f64::from(s);
+        (px - px.round()).abs() < HALF_GRID_PX
+    });
+    whole || !nodes.any(draws_glyphs)
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn draws_glyphs(n: &Node) -> bool {
+    n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some())
+}
 
 /// Opens a lazy `SpatialKind::RigidTranslate` container scope for `i` when eligible, hoisting
 /// `pinh_clips` into `SpatialEntry::local_clip_px` and rebasing `p` to frame-1 content-local coords.
@@ -434,6 +466,8 @@ pub(super) fn try_open_spatial_rigid_translate(
                  [cur_lo[0] - ps.base_lo_px[0], cur_lo[1] - ps.base_lo_px[1]])
             };
             if !(delta_pt[0].is_finite() && delta_pt[1].is_finite() && delta_px[0].is_finite() && delta_px[1].is_finite()) { return false; }
+            // `offset_owned` scopes snap their own offset (`check_offset_centred`), so only layout moves are checked.
+            if !self_origin && !is_offset_scope && !slides_exactly(delta_pt, s, scope_nodes(&rt.tree, &ps)) { return false; }
             if rt.paint.spatial.rigid.motion || off_anim || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
             if !self_origin && pcold.snap_parent != ps.base_parent_snap { restore_snap = Some(ps.base_parent_snap); }
             let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
@@ -577,6 +611,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])]
         };
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
+        if !rs.self_origin && !rs.offset_owned && !slides_exactly(d, s, scope_nodes(tree, rs)) { continue; }
         let mut below = Below::new(tree, rs);
         for rel in 0..want {
             let Some(c) = below.next(tree) else { break; };
@@ -592,10 +627,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if (rp.has_rest && !rs.offset_owned) || (rs.offset_owned && store.is_animating(cn.id, prop::FRAME)) { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
+            // A centred child can round to the next grid step while its scope does not, and a letter
+            // on the edge between two quarter-pixel masks then changes mask.
+            let at = if !rs.offset_owned && draws_glyphs(cn) { HALF_GRID_PX } else { wf };
             let pose_ok = |rect: Rect, anchor: Vec2| {
                 ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
-                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
-                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
+                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= at
+                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= at
                     && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
                     && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf
             };
