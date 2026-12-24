@@ -21,6 +21,23 @@ impl Cycle {
         (self.fps.is_finite() && self.fps > 0.0).then(|| 1.0 / f64::from(self.fps.max(1.0)))
     }
 
+    /// Whether every stop holds one value, so the cycle draws the same picture at every instant and
+    /// asks for no frames. Reduced motion still holds it at `still`, so such a cycle shows what it
+    /// wraps only while motion plays.
+    ///
+    /// ```
+    /// use rune_motion::Cycle;
+    ///
+    /// let shown = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 1.0), (1.0, 1.0)], still: 0.0, fps: 0.0 };
+    /// assert!(shown.is_constant());
+    /// assert!(!Cycle { stops: &[(0.0, 1.0), (1.0, 0.5)], ..shown }.is_constant());
+    /// ```
+    pub fn is_constant(&self) -> bool {
+        self.stops.split_first().is_some_and(|(first, rest)| {
+            first.1.is_finite() && rest.iter().all(|stop| stop.1.to_bits() == first.1.to_bits())
+        })
+    }
+
     pub fn sample(&self, t: f64) -> f32 {
         let fallback = if self.still.is_finite() { self.still } else { 1.0 };
         if !t.is_finite() || !self.period.is_finite() || self.period <= 0.0 || !self.phase.is_finite() {

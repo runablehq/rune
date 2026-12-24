@@ -80,9 +80,9 @@ impl NodeLoopSample {
     let lnow = scene.store().node_time(n.id);
     let loop_value = Some(track.sample_at(lnow, clock, reduced_motion));
     // Reduced motion holds a loop that isn't essential (`LoopTrack::held`); one whose held
-    // pose no longer changes is one a loop-only step needn't draw.
+    // pose no longer changes is one a loop-only step needn't draw, as is a constant cycle.
     let loop_held = track.held(reduced_motion);
-    let loop_still = track.held_still(lnow, reduced_motion);
+    let loop_still = track.held_still(lnow, reduced_motion) || track.is_constant();
     if fades(n.looping.as_deref().copied())
         && let Some(v) = loop_value
     {

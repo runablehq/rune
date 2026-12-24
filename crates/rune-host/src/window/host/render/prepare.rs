@@ -311,6 +311,20 @@ fn arm_window_part_damage(
                 && spatial_hints.is_some_and(|h| h.size == size && h.full_reason.is_none());
             #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
             let spatial_hints_usable = false;
+            // A compositor's effect slots keep its frames from carrying hints. While no node moved,
+            // the instances that changed say which pixels to redraw.
+            #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+            let still_rects = (compositor_active
+                && host.app.compositor_partial_frames()
+                && had_spatial_nodes
+                && spatial_active
+                && rt.surfaces.is_empty()
+                && dirty_images.is_none()
+                && surface_rects.is_empty())
+            .then(|| renderer.core.still_node_rects(&rt.instances, size))
+            .flatten();
+            #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
+            let still_rects: Option<damage::RectList<[i32; 4]>> = None;
             let whole = if l.alpha.is_some() {
                 Some("alpha")
             } else if l.has_offscreen_pass() {
@@ -319,7 +333,7 @@ fn arm_window_part_damage(
                 had_non_identity_spatial,
                 cur_non_identity_spatial,
                 renderer.has_non_identity_spatial_nodes(),
-                spatial_hints_usable,
+                spatial_hints_usable || still_rects.is_some(),
             ) {
                 Some("spatial")
             } else if dirty_images.is_whole() {
@@ -463,10 +477,26 @@ fn arm_window_part_damage(
                             }
                         }
                     });
+                let still_rects = still_rects.filter(|_| {
+                    whole.is_none()
+                        && l.damage
+                            .can_patch_loop(
+                                renderer.last_instances(),
+                                &rt.instances,
+                                &[],
+                                size,
+                                clear,
+                                swap,
+                                atlas,
+                                fade_stops,
+                            )
+                            .is_ok()
+                });
                 let armed = looped
                     .map(Vec::as_slice)
                     .filter(|_| {
-                        whole.is_none()
+                        still_rects.is_none()
+                            && whole.is_none()
                             && loop_ok
                             && dirty_images.is_none()
                             && surface_rects.is_empty()
@@ -490,7 +520,20 @@ fn arm_window_part_damage(
                             }
                         }
                     });
-                if let Some((present, synthetic_present)) = armed {
+                if let Some(present) = still_rects {
+                    l.damage.synthetic_present = false;
+                    let draw = present.map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]].map(|v| v as u32));
+                    let (p, w) = arm_window_part_damage(
+                        l, gpu, renderer, &rt.instances, &draw, present, None, clear, size, copy_dst,
+                        suppressed_unfocused, allow_unfocused_quiet_blit, allow_unfocused_partial,
+                    );
+                    #[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test, feature = "test-hooks")))]
+                    if p.is_some() && rune_render_core::pixel_check::on() {
+                        renderer.core.pixel_check_arm(&gpu.device, size, l.config.format);
+                    }
+                    if let Some(why) = w { profile.set_whole_why(why); }
+                    (p, w)
+                } else if let Some((present, synthetic_present)) = armed {
                     l.damage.synthetic_present = synthetic_present;
                     (Some(present), None)
                 } else {

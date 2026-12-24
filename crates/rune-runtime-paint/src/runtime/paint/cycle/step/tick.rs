@@ -364,6 +364,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
                         else if track.and_then(|tr| tr.pose(node_t, self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
                         else { "a sequence paint didn't record" };
                 }
+                Some(rune_motion::LoopKind::EffectData { .. }) => return "an effect lane paint didn't record",
                 _ => return "a loop that isn't a cycle, a rotation or a window",
             }
         }

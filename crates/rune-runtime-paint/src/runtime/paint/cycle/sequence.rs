@@ -75,6 +75,8 @@ impl SequenceSlot {
                         .get(*end)
                         .is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
             }
+            // Only a cycle's own `Slot` runs an effect lane: no opacity sequence holds one.
+            SlotKind::Lane { .. } => false,
             SlotKind::Instances(items) => items.iter().all(|it| {
                 instances
                     .get(it.at)
@@ -201,6 +203,7 @@ impl SequenceSlot {
                 }
                 changed
             }
+            SlotKind::Lane { .. } => false,
             SlotKind::Instances(items) => {
                 let a = if self.from_folded_layer {
                     layer_o.clamp(0.0, 1.0) * self.fold_scale
@@ -217,7 +220,7 @@ impl SequenceSlot {
     #[inline]
     pub(super) fn push_indices(&self, out: &mut Vec<u32>) {
         match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => out.push(*at as u32),
+            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } | SlotKind::Lane { at, .. } => out.push(*at as u32),
             SlotKind::Instances(items) => out.extend(items.iter().map(|it| it.at as u32)),
         }
     }

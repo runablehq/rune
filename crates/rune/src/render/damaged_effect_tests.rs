@@ -454,3 +454,103 @@ fn can_present_whole_as_partial_preserves_present_rects_for_contained_backdrop_e
     assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")), "first frame after active NativeSurface must present whole");
     assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")), "steady state resumes partial present");
 }
+
+/// A list scrolled by `scroll` points, whose third row takes `hue`, beside an effect slot whose
+/// first lane is `shade`.
+#[derive(Clone, Copy)]
+struct Scrolled { shade: f32, hue: f32, scroll: f64 }
+
+fn scrolled_view(s: &Scrolled, _: &mut Cx<Scrolled>) -> El {
+    let hue = s.hue;
+    let rows = (0..12).map(|i| {
+        el().size(100.0, 24.0).shrink_by(0.0).fill(crate::oklch(0.7, 0.1, if i == 2 { hue } else { i as f32 * 30.0 }))
+    });
+    el().w_full().h_full()
+        .child(crate::col().key("list").absolute(0.0, 0.0).size(100.0, 100.0).scroll(crate::ScrollSpec::default()).children(rows))
+        .child(effect(1).effect_data([s.shade, 0.0, 0.0, 0.0]).absolute(150.0, 70.0).size(40.0, 20.0))
+}
+
+fn scrolled_frame(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<Scrolled>, paint: &mut Paint, partial: bool) -> (Vec<u8>, Drawn, Option<Vec<[i32; 4]>>) {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("scrolled target"),
+        size: rune_gpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let clear = rt.clear_color();
+    let rects = partial.then(|| renderer.core.still_node_rects(&rt.instances, SIZE)).flatten();
+    renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_spatial_nodes(rt.spatial_nodes());
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, SIZE);
+    renderer.arm_for_compositor(true);
+    let draw: Vec<[u32; 4]> = rects.as_ref().map_or_else(|| vec![[0, 0, SIZE.0, SIZE.1]], |rects| {
+        rects.iter().map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]].map(|v| v as u32)).collect()
+    });
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, clear, SIZE, OFFSCREEN_FORMAT, true);
+    renderer.effects_unchanged();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw_with(&mut encoder, &view, clear, &mut |pass, site| {
+        paint.calls += 1;
+        // The lane moves the slot's painted half: left while it is under one half, right after.
+        let r = site.instance.rect;
+        let shift = if site.data[0] < 0.5 { 0.0 } else { r[2] / 2.0 };
+        pass.set_viewport(r[0] - site.origin[0] + shift, r[1] - site.origin[1], r[2] / 2.0, r[3], 0.0, 1.0);
+        pass.set_pipeline(paint.pipeline(site.format));
+        pass.draw(0..3, 0..1);
+    });
+    let drawn = renderer.damage_drawn();
+    let readback = rune_staging::Readback::new(&gpu.device, "scrolled readback", SIZE.0, SIZE.1, 4);
+    readback.copy_from(&mut encoder, &texture);
+    renderer.submit(&gpu.queue, encoder);
+    (readback.read(&gpu.device), drawn, rects.map(|r| r.to_vec()))
+}
+
+#[test]
+fn a_slot_beside_a_scrolled_list_redraws_only_what_changed_until_the_list_scrolls() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled(true, || {
+        let scroll = |rt: &mut Runtime<Scrolled>, y: f64| {
+            let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).expect("list").id;
+            rt.core_mut().scroll.scrolls.get_mut(&id).expect("scroll").offset = y;
+        };
+        let made = |scene: Scrolled| {
+            let mut rt = Runtime::new(scene, scrolled_view, (SIZE.0 as f32, SIZE.1 as f32), Env::new(true, 1.0));
+            rt.frame(0.0);
+            scroll(&mut rt, scene.scroll);
+            rt.frame(0.0);
+            rt
+        };
+        let whole = |scene: Scrolled| {
+            let (mut rt, mut renderer, mut paint) = (made(scene), Renderer::new(&gpu.device, OFFSCREEN_FORMAT), Paint::new(&gpu.device));
+            scrolled_frame(&gpu, &mut renderer, &mut rt, &mut paint, false).0
+        };
+        let start = Scrolled { shade: 0.0, hue: 10.0, scroll: 30.0 };
+        let (mut rt, mut renderer, mut paint) = (made(start), Renderer::new(&gpu.device, OFFSCREEN_FORMAT), Paint::new(&gpu.device));
+        assert!(rt.has_non_identity_spatial_nodes(), "the list's node carries its scroll");
+        for _ in 0..2 { assert_eq!(scrolled_frame(&gpu, &mut renderer, &mut rt, &mut paint, false).1, Ok(KeptDraw::Whole)); }
+
+        let changed = Scrolled { shade: 1.0, hue: 200.0, ..start };
+        rt.update(|s, tx| { *s = changed; tx.instant(); });
+        rt.frame(0.0);
+        let (picture, drawn, rects) = scrolled_frame(&gpu, &mut renderer, &mut rt, &mut paint, true);
+        assert_eq!(drawn, Ok(KeptDraw::Partial));
+        // The row is laid out at y 48..72 and shows 30 points higher.
+        let rects = rects.expect("no node moved");
+        let around = |want: [i32; 4]| rects.iter().any(|r| {
+            (0..2).all(|k| r[k] <= want[k] && r[k] >= want[k] - 6) && (2..4).all(|k| r[k] >= want[k] && r[k] <= want[k] + 6)
+        });
+        assert!(rects.len() == 2 && around([0, 18, 100, 42]) && around([150, 70, 190, 90]), "the row and the slot: {rects:?}");
+        assert!(picture == whole(changed), "the picture is the whole frame's");
+
+        rt.update(|s, tx| { s.shade = 0.0; tx.instant(); });
+        scroll(&mut rt, 60.0);
+        rt.frame(0.0);
+        renderer.set_spatial_nodes(rt.spatial_nodes());
+        assert!(renderer.core.still_node_rects(&rt.instances, SIZE).is_none(), "a scrolled view moves what didn't change");
+    });
+}
