@@ -280,7 +280,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
         }
         if !effect_emitted && let Some(effect) = self.tree.node(i).vis.effect {
-            faded_slot = emit_effect_slot_cold(self, i, (effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant));
+            faded_slot = emit_effect_slot_cold(self, i, (effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant), loop_vis && !in_cache && !skip_paint);
         }
         let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
@@ -569,7 +569,8 @@ fn push_inset_shadows_cold(rt: &mut RuntimeCore, i: usize, (stuck_k, o, k_px): (
     shadow_paint::push_node_inset_shadows(&mut rt.instances, &rt.scene, &rt.motion, rt.reduced_motion, n, stuck_shadows, focus_flat, inner_box, o, srgb, k_px, clip, fade);
 }
 
-/// `effect` with the payload lanes `El::live_effect_data` binds at their presented values.
+/// `effect` with the payload lanes `El::live_effect_data` binds at their presented values, and the
+/// lane a `LoopSpec::effect_data` loop runs at the value it holds now.
 #[doc(hidden)] pub fn with_live_data(rt: &RuntimeCore, i: usize, mut effect: crate::el::effect::EffectSlot) -> crate::el::effect::EffectSlot {
     let n = rt.tree.node(i);
     for bound in n.live.iter() {
@@ -580,17 +581,26 @@ fn push_inset_shadows_cold(rt: &mut RuntimeCore, i: usize, (stuck_k, o, k_px): (
             *slot = value;
         }
     }
+    if let Some(track) = rt.motion.loop_track(n.id)
+        && let rune_motion::LoopKind::EffectData { lane, .. } = track.spec().kind
+        && let Some(slot) = effect.data.get_mut(usize::from(lane))
+    {
+        *slot = track.sample_at(rt.scene.store().node_time(n.id), rt.clock, rt.reduced_motion);
+    }
     effect
 }
 
 #[cold]
 #[inline(never)]
-fn emit_effect_slot_cold(rt: &mut RuntimeCore, i: usize, (effect, mark): (crate::el::effect::EffectSlot, u32), rect: [f32; 4], radii: [f32; 4], (clip, fade): ([f32; 4], [f32; 4]), scales: (f32, f32), (o, slant): (f32, f32)) -> Option<usize> {
+fn emit_effect_slot_cold(rt: &mut RuntimeCore, i: usize, (effect, mark): (crate::el::effect::EffectSlot, u32), rect: [f32; 4], radii: [f32; 4], (clip, fade): ([f32; 4], [f32; 4]), scales: (f32, f32), (o, slant): (f32, f32), steps: bool) -> Option<usize> {
     let effect = with_live_data(rt, i, effect);
     let packed = crate::render::pack_fade(fade, clip, clip);
     let before = rt.instances.len();
     let slot = paint_slots::push_effect(&mut rt.instances, &mut rt.paint.effect_backdrops, (effect, mark), (rect, radii, clip, packed), scales, o, slant);
-    if rt.instances.len() > before { rt.paint.has_compositor_markers = true; }
+    if rt.instances.len() > before {
+        rt.paint.has_compositor_markers = true;
+        if steps { rt.record_effect_lane(i, slot.unwrap_or(before)); }
+    }
     slot
 }
 

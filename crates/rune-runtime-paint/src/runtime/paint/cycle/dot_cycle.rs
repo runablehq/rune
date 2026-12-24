@@ -357,7 +357,7 @@ fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances:
 fn shift_slot_kind(kind: &mut SlotKind, at: usize, delta: usize) {
     let bump = |idx: &mut usize| if *idx >= at { *idx += delta; };
     match kind {
-        SlotKind::Rect { at: a, .. } => bump(a),
+        SlotKind::Rect { at: a, .. } | SlotKind::Lane { at: a, .. } => bump(a),
         SlotKind::Layer { at: a, end, .. } => { bump(a); bump(end); }
         SlotKind::Instances(items) => { for it in items { bump(&mut it.at); } }
     }

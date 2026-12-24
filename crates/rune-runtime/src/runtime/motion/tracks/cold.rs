@@ -367,7 +367,7 @@ pub(super) fn schedule_loop_wake(
     let Some(track) = motion.loop_track(node_id).copied() else { return };
     let (clock, time_scale, lnow, now) = (args.clock, args.time_scale, args.lnow, args.now);
     let node_k = scene.store().node_time_scale(node_id) as f64;
-    let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
+    let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::EffectData { .. });
     let active = track.active(lnow);
     let running = time_scale > 0.0 && node_k > 0.0;
     let armed_dwell = if active && running && let Some(rem) = track.dwell_remaining(lnow) {
