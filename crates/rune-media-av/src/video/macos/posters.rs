@@ -1,6 +1,6 @@
 //! Bounded background poster and audio-metadata worker pool for macOS AVFoundation clips.
 
-use super::{Decoded, asset, drive, stream};
+use super::{Decoded, asset, drive, playback, stream};
 use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::video::phases::Effect;
@@ -194,6 +194,7 @@ pub(super) fn run_poster_job(job: PosterJob) {
     let mut opened: Option<(
         Option<Retained<AVAssetImageGenerator>>,
         Meta,
+        Vec<(f64, f64)>,
         Option<stream::StreamHandle>,
     )> = None;
     while let Some((at, attempt)) = {
@@ -214,16 +215,20 @@ pub(super) fn run_poster_job(job: PosterJob) {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
                 let generator =
                     (kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX)));
+                let pictures = if generator.is_some() { asset::pictures(&asset) } else { Vec::new() };
                 let stream = if generator.is_some() {
                     asset.take_handle()
                 } else {
                     None
                 };
-                opened = Some((generator, meta, stream));
+                opened = Some((generator, meta, pictures, stream));
             }
-            let (generator, meta, _) = opened.as_ref().unwrap();
+            let (generator, meta, pictures, _) = opened.as_ref().unwrap();
             let frame = match generator {
-                Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
+                Some(g) => {
+                    let at = meta.frame_time(meta.frame_index(at));
+                    Some(asset::image(g, playback::nearest_picture(pictures, at, meta.frame_step()))?)
+                }
                 None => None,
             };
             Ok((frame, *meta))
