@@ -493,6 +493,9 @@ impl RuntimeCore {
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
             self.sync_presented_scroll_chrome_for_input();
+            self.pointer.note_primary_down(true);
+            self.queue_any_press(crate::PointerButton::Primary, x, y, true, None);
+            self.pointer.note_primary_up(true);
             let caught_vel = self.caught_finger_velocity(caught);
             (
                 Mode::Caught {
