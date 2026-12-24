@@ -42,6 +42,9 @@ use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+/// Half a step of the 1/64 px grid that positions are kept on: two positions closer than this are the same.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const HALF_GRID_PX: f64 = 1.0 / 128.0;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -184,9 +187,14 @@ pub(super) fn try_open_spatial_rigid_translate(
 fn slides_exactly<'a>(delta_pt: [f64; 2], s: f32, mut nodes: impl Iterator<Item = &'a Node>) -> bool {
     let whole = delta_pt.iter().all(|d| {
         let px = d * f64::from(s);
-        (px - px.round()).abs() < 1.0 / 128.0
+        (px - px.round()).abs() < HALF_GRID_PX
     });
-    whole || !nodes.any(|n| n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some()))
+    whole || !nodes.any(draws_glyphs)
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn draws_glyphs(n: &Node) -> bool {
+    n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some())
 }
 
 /// Opens a lazy `SpatialKind::RigidTranslate` container scope for `i` when eligible, hoisting
@@ -413,10 +421,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if rp.has_rest { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
+            // A centred child can round to the next grid step while its scope does not, and a letter
+            // on the edge between two quarter-pixel masks then changes mask.
+            let at = if !rs.self_origin && draws_glyphs(cn) { HALF_GRID_PX } else { wf };
             let pose_ok = |rect: Rect, anchor: Vec2| {
                 ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
-                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
-                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
+                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= at
+                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= at
                     && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
                     && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf
             };

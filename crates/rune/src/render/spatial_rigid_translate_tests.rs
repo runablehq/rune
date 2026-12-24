@@ -696,3 +696,40 @@ fn rigid_translate_text_matches_a_fresh_draw_at_every_width() {
         assert!(scoped > 0, "whole-pixel moves must still translate at scale={scale}");
     }
 }
+
+#[test]
+fn rigid_translate_text_matches_a_fresh_draw_after_a_tiny_last_step() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let line = row()
+            .key("line")
+            .w_full()
+            .justify_center()
+            .child(text("This chat has no messages yet.").key("words").color(Color::WHITE));
+        let column = col().key("column").w_full().max_w(180.0).h(50.0).fill(rgb(0.2, 0.2, 0.3)).child(line);
+        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(column);
+        row()
+            .size(460.0, 80.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
+            .child(pane)
+    }
+    let mk = |w: f32| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(Live::new(w), view, (460.0, 80.0), Env::new(true, 2.0));
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    for to in (0..32).map(|i| 60.0 + i as f32 * 0.068) {
+        let mut live = mk(40.0);
+        for w in [to - 3.1, to - 0.4, to - 0.001, to] {
+            with_spatial_nodes_enabled(true, || {
+                live.state.set(w);
+                live.frame(1.0 / 60.0);
+            });
+        }
+        assert_pixels_eq(&render_cpu(&live, 920, 160), &render_cpu(&mk(to), 920, 160), 920, &format!("text at rest at w={to}"));
+    }
+}
