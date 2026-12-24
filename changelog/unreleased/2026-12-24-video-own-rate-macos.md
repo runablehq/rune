@@ -1,0 +1,1 @@
+- **A playing video draws at its own rate on macOS and iOS**: a clip slower than the display, such as 30 fps on a 60 Hz screen, drew the window on every refresh. The window now sleeps until the refresh that shows the next picture. Every refresh is still drawn while a seek settles or the player catches up, and for a clip as fast as the display.

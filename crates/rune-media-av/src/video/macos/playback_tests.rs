@@ -970,3 +970,76 @@ fn floor_query_selection_backward_seek_early_unlock_and_preroll_cap() {
         StallAction::Recreate
     );
 }
+
+/// A display link at `hz` that handed out three targets in a row, and its last one.
+fn ticked(hz: f64) -> (Refreshes, Instant) {
+    let mut refreshes = Refreshes::default();
+    let start = Instant::now();
+    let mut last = start;
+    for i in 1..=3 {
+        last = start + Duration::from_secs_f64(f64::from(i) / hz);
+        assert_eq!(refreshes.land(last, last - Duration::from_millis(3)), last);
+    }
+    (refreshes, last)
+}
+
+fn ms_after(at: Option<Instant>, from: Instant) -> Option<f64> {
+    at.map(|at| (at.saturating_duration_since(from).as_secs_f64() * 1e4).round() / 10.0)
+}
+
+#[test]
+fn a_clip_wakes_for_the_refresh_that_shows_its_next_picture() {
+    let (refreshes, last) = ticked(60.0);
+    // Due 21.7 ms on: the second refresh (33.3 ms) shows it, so wake 12.5 ms before that.
+    assert_eq!(ms_after(refreshes.wake_for(0.0217), last), Some(20.8));
+    // Due on the second refresh, give or take rounding, is not put off to the third.
+    assert_eq!(ms_after(refreshes.wake_for(0.0334), last), Some(20.8));
+    assert_eq!(ms_after(refreshes.wake_for(0.0336), last), Some(37.5));
+    // Due by the next refresh, late, or unknown: draw every refresh.
+    assert_eq!(refreshes.wake_for(0.0160), None);
+    assert_eq!(refreshes.wake_for(-0.5), None);
+    assert_eq!(refreshes.wake_for(f64::NAN), None);
+    // A faster display shows it sooner: on its third refresh, 30 ms on.
+    let (fast, last) = ticked(100.0);
+    assert_eq!(ms_after(fast.wake_for(0.0217), last), Some(22.5));
+}
+
+#[test]
+fn a_frame_woken_from_sleep_lands_on_the_refresh_it_woke_for() {
+    let (mut refreshes, last) = ticked(60.0);
+    let wake = refreshes.wake_for(0.0217).unwrap();
+    // A woken frame's target is "now". A timer that fires 3 ms late still lands on the refresh.
+    let now = wake + Duration::from_millis(3);
+    assert_eq!(ms_after(Some(refreshes.land(now, now)), last), Some(33.3));
+    // The next wait counts from there.
+    assert_eq!(ms_after(refreshes.wake_for(0.0217), last), Some(54.2));
+    // After two seconds on projections alone it draws the next refresh to be given a target,
+    // then sleeps again.
+    let later = last + Duration::from_secs(3);
+    refreshes.land(later, later);
+    assert_eq!(refreshes.wake_for(0.0217), None);
+    refreshes.land(later + Duration::from_millis(30), later + Duration::from_millis(20));
+    assert!(refreshes.wake_for(0.0217).is_some());
+}
+
+#[test]
+fn a_refresh_period_is_only_believed_from_steady_targets() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut refreshes = Refreshes::default();
+    // Unknown yet: the window's own target stands, and every refresh draws.
+    assert_eq!(refreshes.land(at(0), at(0)), at(0));
+    refreshes.land(at(17), at(1));
+    refreshes.land(at(34), at(18));
+    assert_eq!(refreshes.wake_for(0.05), None);
+    // A 30 Hz display never sleeps.
+    let (slow, _) = ticked(30.0);
+    assert_eq!(slow.wake_for(0.2), None);
+    // Moved from 120 Hz to 60 Hz: the new period takes over.
+    let (mut moved, last) = ticked(120.0);
+    for i in 1..=3 {
+        let target = last + Duration::from_secs_f64(f64::from(i) / 60.0);
+        moved.land(target, target - Duration::from_millis(3));
+    }
+    assert_eq!(ms_after(moved.wake_for(0.0217), last), Some(70.8));
+}
