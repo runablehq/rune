@@ -409,14 +409,6 @@ impl Port for Av<'_> {
                     landed = pushed.map(|_| Some(shown_secs));
                 }
             }
-            // No picture will land here (a recording's sound can outlast them), so stop waiting
-            // and keep the one on the surface.
-            if let (Ok(None), None, Some(at)) = (&landed, p.shown_since_seek, cur_secs)
-                && playback::lacks_picture(&p.pictures, at)
-            {
-                p.shown_since_seek = Some(at);
-                landed = Ok(Some(at));
-            }
             if playing && p.playback_floor.is_some_and(|f| f.clocks_caught_up(raw_secs, cur_secs)) {
                 p.playback_floor = None;
             }
@@ -427,6 +419,18 @@ impl Port for Av<'_> {
             self.native.pending_recreates = 0;
         }
         (item_secs, landed)
+    }
+
+    fn no_picture(&mut self) -> Option<f64> {
+        let at = self.objects().player.current_time();
+        let p = self.player();
+        if p.pending_seek.is_some() || p.shown_since_seek.is_some() || !asset::is_numeric(at) {
+            return None;
+        }
+        // A recording's sound can outlast its pictures.
+        let at = Some(asset::seconds(at)).filter(|at| playback::lacks_picture(&p.pictures, *at))?;
+        p.shown_since_seek = Some(at);
+        Some(at)
     }
 
     fn current(&self) -> f64 {

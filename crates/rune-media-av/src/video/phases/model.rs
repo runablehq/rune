@@ -213,6 +213,8 @@ pub(in crate::video) enum Event {
     Stepped,
     /// A new frame reached the surface, at this item time.
     Framed { shown: f64 },
+    /// The clip has no picture at this item time, so no frame will land.
+    NoPicture { at: f64 },
     /// Whether the player, told to run, holds until more of the stream arrives.
     Starved(bool),
     /// The player reports its position, and that it stopped though told to run; `frame_time`

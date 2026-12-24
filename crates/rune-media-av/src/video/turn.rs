@@ -44,6 +44,10 @@ pub(super) trait Port {
     fn restart(&mut self, rate: f32);
     /// The item time for this frame, and the new frame's item time if one reached the surface.
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>);
+    /// The item time, when the clip has no picture there for `frame` to land. Told once per seek.
+    fn no_picture(&mut self) -> Option<f64> {
+        None
+    }
     /// The player's position.
     fn current(&self) -> f64;
     /// Whether the player holds until more of its stream arrives. Asked only of one told to run.
@@ -177,7 +181,11 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
                     Ok(Some(shown)) => {
                         step(c, Event::Framed { shown });
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Some(at) = port.no_picture() {
+                            send(c, port, Event::NoPicture { at });
+                        }
+                    }
                     Err(e) => {
                         c.fail(e);
                         send(c, port, Event::Release);
