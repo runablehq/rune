@@ -1,0 +1,1 @@
+- **A video that starts playing where it has no picture shows the nearest one**: on macOS and iOS, a `Player` told to play before its first picture or after its last, as in a screen recording whose sound runs longer, played its sound over an empty surface. It now shows the nearest picture until the player's own frames arrive, and `presented_time()` is that picture's time.

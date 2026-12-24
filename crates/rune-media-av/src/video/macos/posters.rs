@@ -273,8 +273,7 @@ pub(super) fn fail_poster_job(job: PosterJob) {
 
 /// Enqueues a clip on the bounded poster worker pool so it opens and decodes the newest
 /// requested poster (none for audio), then wakes its windows, or for audio drives it on the
-/// main queue. Called only while no player runs, with no clip locks held, so a video's poster
-/// may land.
+/// main queue. Called with no clip locks held.
 pub(super) fn request_poster(
     shared: &Arc<Shared>,
     posters: &Arc<Mutex<Posters>>,

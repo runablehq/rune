@@ -34,12 +34,17 @@ use super::live_leaf;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::el::PaintContain;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+use crate::runtime::types::Node;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::PaintSlotExt;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED};
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+/// Half a step of the 1/64 px grid that positions are kept on: two positions closer than this are the same.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const HALF_GRID_PX: f64 = 1.0 / 128.0;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -174,6 +179,24 @@ pub(super) fn try_open_spatial_rigid_translate(
     _: &mut Option<InhCold>, _: &[(usize, usize, usize)], _: bool, _: bool, _: f32,
 ) -> bool { false }
 
+/// Whether `nodes` can slide by `delta_pt` without a redraw. Letters and icons are drawn
+/// at the sub-pixel offset they had in the scope's first frame, and a scope slides by whole pixels,
+/// so a move that ends between two pixels would leave them beside where a redraw puts them. Boxes
+/// snap to whole pixels anyway.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn slides_exactly<'a>(delta_pt: [f64; 2], s: f32, mut nodes: impl Iterator<Item = &'a Node>) -> bool {
+    let whole = delta_pt.iter().all(|d| {
+        let px = d * f64::from(s);
+        (px - px.round()).abs() < HALF_GRID_PX
+    });
+    whole || !nodes.any(draws_glyphs)
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn draws_glyphs(n: &Node) -> bool {
+    n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some())
+}
+
 /// Opens a lazy `SpatialKind::RigidTranslate` container scope for `i` when eligible, hoisting
 /// `pinh_clips` into `SpatialEntry::local_clip_px` and rebasing `p` to frame-1 content-local coords.
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -277,6 +300,7 @@ pub(super) fn try_open_spatial_rigid_translate(
             let delta_pt = [f64::from(p.rect.x) - f64::from(ps.base_pos_pt[0]), f64::from(p.rect.y) - f64::from(ps.base_pos_pt[1])];
             let delta_px = [cur_lo[0] - ps.base_lo_px[0], cur_lo[1] - ps.base_lo_px[1]];
             if !(delta_pt[0].is_finite() && delta_pt[1].is_finite() && delta_px[0].is_finite() && delta_px[1].is_finite()) { return false; }
+            if !self_origin && !slides_exactly(delta_pt, s, (i..subtree_end).map(|j| rt.tree.node(j))) { return false; }
             if rt.paint.spatial.rigid.motion || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
             if !self_origin && pcold.snap_parent != ps.base_parent_snap { restore_snap = Some(ps.base_parent_snap); }
             let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
@@ -384,6 +408,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         { continue; }
         let d = [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])];
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
+        if !rs.self_origin && !slides_exactly(d, s, nodes[rs.node_idx..end].iter()) { continue; }
         for rel in 0..want {
             let (c, ch) = (first + rel, &mut prev_children[cs + rel]);
             let cn = &nodes[c];
@@ -396,10 +421,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if rp.has_rest { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
+            // A centred child can round to the next grid step while its scope does not, and a letter
+            // on the edge between two quarter-pixel masks then changes mask.
+            let at = if draws_glyphs(cn) { HALF_GRID_PX } else { wf };
             let pose_ok = |rect: Rect, anchor: Vec2| {
                 ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
-                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
-                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
+                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= at
+                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= at
                     && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
                     && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf
             };
