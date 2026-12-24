@@ -698,38 +698,48 @@ fn rigid_translate_text_matches_a_fresh_draw_at_every_width() {
 }
 
 #[test]
-fn rigid_translate_text_matches_a_fresh_draw_after_a_tiny_last_step() {
-    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
-        let line = row()
-            .key("line")
-            .w_full()
-            .justify_center()
-            .child(text("This chat has no messages yet.").key("words").color(Color::WHITE));
-        let column = col().key("column").w_full().max_w(180.0).h(50.0).fill(rgb(0.2, 0.2, 0.3)).child(line);
-        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(column);
+fn rigid_translate_text_matches_a_fresh_draw_after_a_drag_slows_to_rest() {
+    type Case = (Live<f32>, bool, f32);
+    fn view((w, contained, font): &Case, _: &mut Cx<Case>) -> El {
+        let words = text("This chat has no messages yet.").key("words");
+        let words = words.font(crate::TextStyle::new(*font, 450.0).lh(16.0).tracking(0.16)).color(Color::WHITE);
+        let line = row().key("line").w_full().justify_center().child(words);
+        let column = col().key("column").w_full().max_w(792.0).child(line);
+        let column = if *contained { column.paint_contained_self() } else { column };
+        let pane = row().key("pane").grow(1.0).min_w(0.0).h_full().justify_center().child(column);
         row()
-            .size(460.0, 80.0)
+            .size(1280.0, 24.0)
             .fill(rgb(0.05, 0.06, 0.08))
-            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
+            .child(el().key("side").w(273.0).h_full().shrink_by(0.0).live_width(w))
             .child(pane)
     }
-    let mk = |w: f32| {
+    let mk = |contained: bool, font: f32, w: f32| {
         with_spatial_nodes_enabled(true, || {
-            let mut rt = Runtime::new(Live::new(w), view, (460.0, 80.0), Env::new(true, 2.0));
+            let mut rt = Runtime::new((Live::new(w), contained, font), view, (1280.0, 24.0), Env::new(true, 2.0));
             rt.set_paint_keep_copies(true);
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             rt
         })
     };
-    for to in (0..32).map(|i| 60.0 + i as f32 * 0.068) {
-        let mut live = mk(40.0);
-        for w in [to - 3.1, to - 0.4, to - 0.001, to] {
-            with_spatial_nodes_enabled(true, || {
-                live.state.set(w);
-                live.frame(1.0 / 60.0);
-            });
+    let mut failed = Vec::new();
+    for contained in [false, true] {
+        for font in [12.0f32, 12.3, 13.0, 14.0] {
+            for to in (0..12).map(|i| 313.0 + i as f32 * 0.068) {
+                let fresh = render_cpu(&mk(contained, font, to), 2560, 48);
+                for run in 0..4 {
+                    let mut live = mk(contained, font, 273.0);
+                    for left in [3.1f32, 0.4, 0.13, 0.05, 0.02, 0.003, 0.001, 0.0].into_iter().skip(run) {
+                        let w = to - left;
+                        with_spatial_nodes_enabled(true, || {
+                            live.state.0.set(w);
+                            live.frame(1.0 / 60.0);
+                        });
+                    }
+                    if render_cpu(&live, 2560, 48) != fresh { failed.push((contained, font, to, run)); }
+                }
+            }
         }
-        assert_pixels_eq(&render_cpu(&live, 920, 160), &render_cpu(&mk(to), 920, 160), 920, &format!("text at rest at w={to}"));
     }
+    assert!(failed.is_empty(), "letters off a fresh draw: {failed:?}");
 }

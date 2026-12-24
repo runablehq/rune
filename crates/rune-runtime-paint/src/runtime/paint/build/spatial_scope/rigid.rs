@@ -423,7 +423,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
             // A centred child can round to the next grid step while its scope does not, and a letter
             // on the edge between two quarter-pixel masks then changes mask.
-            let at = if !rs.self_origin && draws_glyphs(cn) { HALF_GRID_PX } else { wf };
+            let at = if draws_glyphs(cn) { HALF_GRID_PX } else { wf };
             let pose_ok = |rect: Rect, anchor: Vec2| {
                 ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
                     && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= at
