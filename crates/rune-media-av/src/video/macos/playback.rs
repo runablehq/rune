@@ -348,6 +348,20 @@ pub(in crate::video) fn recreate_resume_time(
     best
 }
 
+/// The time nearest `at` that has a picture, half a `frame` inside the span so a decoder never
+/// lands past its last picture; `at` itself when it has one, or when no span is known.
+pub(in crate::video) fn nearest_picture(spans: &[(f64, f64)], at: f64, frame: f64) -> f64 {
+    let within = |&(start, end): &(f64, f64)| {
+        if (start..end).contains(&at) { at } else { at.clamp(start, (end - frame / 2.0).max(start)) }
+    };
+    spans.iter().map(within).min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs())).unwrap_or(at)
+}
+
+/// Whether the clip is known to have no picture at `at`, so none will come from the player.
+pub(in crate::video) fn lacks_picture(spans: &[(f64, f64)], at: f64) -> bool {
+    !spans.is_empty() && !spans.iter().any(|&(start, end)| (start..end).contains(&at))
+}
+
 /// Recovery step requested by [`StallTracker`] when a local video `AVPlayer` fails to advance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::video) enum StallAction {

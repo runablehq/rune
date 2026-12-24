@@ -779,3 +779,34 @@ fn poster_job_keeps_stream_delegate_alive_past_metadata_reads() {
         "poster job must release the stream loader delegate with no retain cycle or leak"
     );
 }
+
+/// The clip has 3 s of sound, with red then blue pictures only from 0.5 s to 1.5 s.
+#[test]
+fn a_poster_where_the_clip_has_no_picture_is_the_nearest_one() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/picture-inside-sound.mp4");
+    for (at, nearest, blue) in [(0.0, 0.5, false), (1.2, 1.2, true), (2.5, 1.5, true)] {
+        let v = Player::file(&path);
+        let (posters, decoded) = {
+            let native = v.shared.native.lock().unwrap();
+            let mut slot = native.posters.lock().unwrap();
+            slot.want = Some((at, Attempt(1)));
+            slot.busy = true;
+            (native.posters.clone(), native.decoded.clone())
+        };
+        run_poster_job(PosterJob {
+            posters: Arc::clone(&posters),
+            clip: Arc::downgrade(&v.shared),
+            source: v.shared.source.clone(),
+            headers: Vec::new(),
+            kind: v.shared.kind,
+            decoded,
+        });
+        let (_, result) = posters.lock().unwrap().done.take().expect("the poster job answers");
+        let (frame, meta) = result.expect("a clip that opens does not fail for a missing picture");
+        let (frame, pts) = frame.expect("the nearest picture");
+        assert!((pts - nearest).abs() < 0.05, "asked at {at}, got the picture at {pts}");
+        let pixel = &frame.planes[0][..4];
+        assert_eq!(pixel[0] > pixel[2], blue, "asked at {at}, got BGRA {pixel:?}");
+        assert!(meta.duration > 2.5, "the length covers the sound, got {}", meta.duration);
+    }
+}

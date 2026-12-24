@@ -404,6 +404,14 @@ pub(super) fn has_sound(asset: &AVAsset) -> bool {
     unsafe { first_track(asset, AVMediaTypeAudio) }.is_some()
 }
 
+/// When the first video track has pictures, as `(start, end)` seconds. A screen recording's can
+/// start after its sound or end before it. Blocks until tracks load.
+pub(super) fn pictures(asset: &AVAsset) -> Vec<(f64, f64)> {
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else { return Vec::new() };
+    track.media_ranges().into_iter().map(|range| (seconds(range.start), seconds(range.end()))).collect()
+}
+
 /// How the first video track's buffers turn upright. Blocks until tracks load; free once an
 /// item using the asset is ready to play.
 pub(super) fn orient(asset: &AVAsset) -> Orient {
