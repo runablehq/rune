@@ -634,6 +634,8 @@ impl AnyHost for OverlayHost {
         }
         core.poll_activation_tokens(crate::time::now());
         core.apply_cursor(app.rt());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        core.sync_drop_target(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {

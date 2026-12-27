@@ -153,6 +153,9 @@ impl MacosDragDestination for MacDropDestination {
     Some(register(key))
 }
 
+/// The content view of `window` takes no more drags.
+#[doc(hidden)] pub fn uninstall(window: &winit::window::Window) { window.set_drag_destination(&[], None); }
+
 /// The steps of drags over `window` since the last call.
 #[doc(hidden)] pub fn take(window: &winit::window::Window) -> Vec<FileStep> {
     super::geometry::rune_content_view(window).map_or_else(Vec::new, |v| take_key(Retained::as_ptr(&v) as usize))

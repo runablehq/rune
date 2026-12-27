@@ -83,6 +83,10 @@ impl OverlayCore {
             surface: Default::default(),
             release: Release::new(release_after),
             cursor: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            drop_target: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            drop_commit: None,
             #[cfg(target_os = "macos")]
             panel: None,
             #[cfg(target_os = "windows")]

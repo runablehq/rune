@@ -390,6 +390,8 @@ impl Panel {
     }
     #[doc(hidden)] pub fn pointer_state(&self) -> std::rc::Rc<PointerState> { self.pointer.clone() }
     pub fn pointer_captured(&self) -> bool { self.pointer.captured() }
+    /// A mouse button is down in a press this panel didn't get.
+    pub fn pressed_elsewhere(&self) -> bool { !self.pointer.captured() && NSEvent::pressed_mouse_buttons() != 0 }
     pub fn pointer_released(&self) {
         self.pointer.released();
         self.refresh_monitors();
