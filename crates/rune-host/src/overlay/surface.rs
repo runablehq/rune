@@ -538,6 +538,8 @@ impl OverlayCore {
             Some(SurfaceEffect::Parked(backing)) => Some(backing),
             None => None,
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.forget_drop_target();
         #[cfg(target_os = "macos")]
         self.panel.take();
         #[cfg(target_os = "windows")]

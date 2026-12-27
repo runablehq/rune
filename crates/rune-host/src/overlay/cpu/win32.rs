@@ -389,6 +389,7 @@ impl OverlayCore {
         let cpu = self.cpu.take();
         self.clear_screen_transform();
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
+            self.forget_drop_target();
             drop(a11y);
             drop(engine);
             self.native.take();

@@ -56,6 +56,9 @@ impl OverlayCore {
     /// it arrived with.
     #[doc(hidden)] pub fn apply_cursor(&mut self, rt: &RuntimeCore) {
         if self.pointer_owner.is_injected() { return; }
+        // Another app's drag shows its own cursor, such as the copy badge over a drop target.
+        #[cfg(target_os = "macos")]
+        if self.panel.as_ref().is_some_and(crate::platform::macos::Panel::pressed_elsewhere) { return; }
         let input = self.options.input.resolved(self.interactive);
         let (vw, vh) = self.view_size(rt);
         let over = rt.pointer().is_some_and(|(x, y)| {
@@ -154,8 +157,44 @@ impl OverlayCore {
         self.apply_cursor(rt);
     }
 
-    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
-    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
+    /// Registers the overlay's window for drags from other apps while its view has a drop target,
+    /// and only then: a registered window takes the drag from whatever is below it. Scans the
+    /// tree once per commit.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub fn sync_drop_target(&mut self, rt: &RuntimeCore) {
+        #[cfg(target_os = "macos")]
+        use crate::platform::macos::drop as native;
+        #[cfg(target_os = "windows")]
+        use crate::platform::win32::drop_target as native;
+        let Some(window) = self.live_window().cloned() else {
+            self.forget_drop_target();
+            return;
+        };
+        let commit = Some(rt.commit_generation());
+        if self.drop_commit != commit {
+            self.drop_commit = commit;
+            let (files, text) = rt.drop_target_kinds();
+            if !(files || text) {
+                self.drop_target = None;
+                #[cfg(target_os = "macos")]
+                native::uninstall(&window);
+            } else if self.drop_target.is_none() {
+                self.drop_target = native::install(&window);
+            }
+        }
+        if self.drop_target.is_some() { native::set_feedback(&window, rt.drop_feedback()); }
+    }
+
+    /// The window is going: its next one registers afresh.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub fn forget_drop_target(&mut self) {
+        self.drop_target = None;
+        self.drop_commit = None;
+    }
+
+    /// Dispatches file-drop steps gathered from the native drop target, or from winit
+    /// `HoveredFile` / `DroppedFile` events on X11, on a window-backed overlay, sampling the
+    /// system pointer while a winit drag hovers over it.
     #[doc(hidden)] pub fn flush_files(&mut self, app: &mut dyn OverlayApp) {
         let Some(window) = self.live_window().cloned() else {
             self.files = Default::default();
@@ -169,7 +208,13 @@ impl OverlayCore {
         };
         let rt = app.rt_mut();
         let zoom = rt.zoom();
-        let steps = std::mem::take(&mut self.files.steps);
+        #[cfg(target_os = "macos")]
+        let native = crate::platform::macos::drop::take(&window);
+        #[cfg(target_os = "windows")]
+        let native = crate::platform::win32::drop_target::take(&window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let native = Vec::new();
+        let steps: Vec<_> = native.into_iter().chain(std::mem::take(&mut self.files.steps)).collect();
         let mut queued = self.files.dispatch_steps(
             rt,
             steps,

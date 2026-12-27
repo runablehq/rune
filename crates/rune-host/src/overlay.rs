@@ -441,6 +441,15 @@ impl Backing {
     #[doc(hidden)] pub dialog_suspend: file_dialog::DialogSuspend,
     /// Last reconciled app-wide file-dialog activity state from the event loop.
     #[doc(hidden)] pub dialogs_active: bool,
+    /// Takes file and text drags from other apps while the view has a drop target. Declared
+    /// before the window so it unregisters while the window lives.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub drop_target: Option<crate::platform::macos::drop::DropTarget>,
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
+    /// The commit whose drop targets `drop_target` was last matched to.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub drop_commit: Option<u64>,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]
