@@ -15,6 +15,7 @@ pub mod command;
 pub mod dcomp;
 pub mod descriptor_heap;
 pub mod device;
+mod dxc;
 pub mod exports;
 pub mod pipeline;
 pub mod readback;
