@@ -69,6 +69,7 @@ fn round_layer(
     #[doc(hidden)] pub own_blend_mode: crate::render::BlendMode,
     #[doc(hidden)] pub own_layer_filter: crate::render::LayerFilter,
     #[doc(hidden)] pub own_layer_mips: bool,
+    #[doc(hidden)] pub own_layer_isolated: bool,
     #[doc(hidden)] pub ds_absorbs_opacity: bool,
     #[doc(hidden)] pub open_cache: bool,
 }
@@ -77,18 +78,20 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn prepare_dissolve_cold(&mut self) {
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.dissolve_scratch.resize(n_nodes, false);
         let focus_keyboard = self.kbd.focus.keyboard();
         let focus_path = self.kbd.focus.path();
-        let mut topo_it = (self.paint.layer_paint_order.is_empty() && self.tree.topo_is_synced())
-            .then(|| self.tree.walk_present().chain(self.tree.exiting_slots()));
-        for index in 0..n_nodes {
-            let Some(i) = (match &mut topo_it { Some(it) => it.next(), None => Some(self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize)) }) else { break };
+        let mut topo_it = self.paint.layer_paint_order.is_empty().then(|| iter_all_slots(&self.tree));
+        let mut index = 0usize;
+        while let Some(i) = match &mut topo_it {
+            Some(it) => it.next(),
+            None => self.paint.layer_paint_order.get(index).map(|&idx| { index += 1; idx as usize }),
+        } {
             let n = self.tree.node(i);
             let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
             let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
                 inherited_group
             };
@@ -98,7 +101,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             let Some(parent) = n.parent().filter(|&p| self.tree.node(p).vis_flags.blend() == crate::render::Blend::PlusLighter) else {
                 continue;
             };
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
             opacity *= group_factor(&self.scene, focus_keyboard, focus_path, n, group_lit(&self.scene, n, inherited_group));
             if fades(n.looping.as_deref().copied())
@@ -512,7 +515,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     fn emit_backdrop_effect_cold(
         &mut self,
         i: usize,
-        effect: crate::el::effect::EffectSlot,
+        mut effect: crate::el::effect::EffectSlot,
         mark: u32,
         bounds: [f32; 4],
         radii: [f32; 4],
@@ -525,10 +528,9 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         slot_o: f32,
         blur_hole: &mut Option<f32>,
     ) {
-        let effect = crate::runtime::paint::build::primitives::with_live_data(self, i, effect);
         let n = self.tree.node(i);
-        let continuous = n.vis_flags.continuous_corners();
-        let slant = n.vis.slant;
+        let (continuous, slant, id) = (n.vis_flags.continuous_corners(), n.vis.slant, n.id);
+        effect.data = paint_slots::resolve_effect_data(&self.scene, id, effect.data);
         let hole = paint_slots::push_backdrop_effect(
             &mut self.instances,
             &mut self.paint.effect_backdrops,
@@ -574,9 +576,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 clip_curve: crate::render::ClipCurve::Circular,
             },
         );
-        if a.blend_mode_isolate {
-            marker = marker.with_blend_mode(a.own_blend_mode);
-        }
+        if a.blend_mode_isolate { marker = marker.with_blend_mode(a.own_blend_mode); }
+        if a.own_layer_isolated { marker = marker.with_isolated(true); }
         if !a.own_layer_filter.is_linear() || a.own_layer_mips {
             marker = marker.with_layer_filter(a.own_layer_filter).with_layer_mips(a.own_layer_mips);
         }
@@ -588,7 +589,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             && !a.soft_fade_isolate
             && !a.text_fade_isolate
             && !a.shader_isolate
-            && !a.blend_mode_isolate
+            && !a.blend_mode_isolate && !a.own_layer_isolated
             && *fade == [0.0; 4]
             && n.vis.border_width() > 0.0
             && a.radii != [0.0; 4]
@@ -621,7 +622,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 self,
                 shader,
                 crate::runtime::paint::content::shader::ShaderLayerArgs {
-                    start_idx,
+                    node_id, start_idx,
                     rect: [a.r[0], a.r[1], a.w, a.h],
                     r_exact: a.r_exact,
                     eff_scale: (a.sc * a.s).max(1e-4),
@@ -655,7 +656,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 || a.dissolve
                 || a.additive_parent
                 || a.shader_isolate
-                || a.blend_mode_isolate
+                || a.blend_mode_isolate || a.own_layer_isolated
                 || !a.own_layer_filter.is_linear()
                 || a.own_layer_mips
                 || a.is_flight
@@ -753,9 +754,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             if frame.is_some() {
                 self.paint.scale_frame = frame;
             }
-            if matches!(pass, RasterPass::Elide { .. }) {
-                *skip_paint = true;
-            }
+            if matches!(pass, RasterPass::Elide { .. }) { *skip_paint = true; }
+            else { self.paint.cache_pixels.begin(); }
             *active_cache = Some(ActiveCache {
                 node_index: a.i,
                 node_id,

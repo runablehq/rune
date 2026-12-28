@@ -73,7 +73,10 @@ impl LayersPrepareFxExt for crate::Renderer {
         bindings_before: u64,
     ) {
         let has_layers = self.uploads.has_layers;
-        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+        let no_stale_img_cache = !self.layers.fx.layers_ref().is_some_and(|fx| fx.has_invalidated_image_cache);
+        let layers_kept = no_stale_img_cache && ((self.uploads.patched
+            && self.cycle_leaves_layers()
+            && self.can_keep_blur_atlas_pages_on_loop(staging))
             || (has_layers
                 && if !layers_touched {
                     self.can_keep_unchanged_layers(instances.len(), viewport, staging)
@@ -88,7 +91,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                             staging,
                             first_changed.unwrap_or(0),
                         )
-                });
+                }));
         if !layers_kept {
             let scoped = has_layers && same_layer_structure;
             self.prepare_layers_inner_impl(
@@ -108,7 +111,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             if self.surfaces.is_some() {
                 self.position_layer_surfaces(queue);
             }
-            self.sync_kept_layer_reuse(staging);
+            self.sync_kept_layer_reuse(instances, staging);
         }
         self.sync_resident_caches(atlas.resident_caches_mut());
         self.sync_resident_cache_tiles(atlas.resident_cache_tiles_mut());
@@ -166,7 +169,11 @@ impl LayersPrepareFxExt for crate::Renderer {
             return;
         }
         let staging = self.uploads.staging(device, queue);
-        let use_scoped = scoped_scan && self.layers.top_scopes_for(instances.len()).is_some();
+        let had_top_scopes = scoped_scan && self.layers.top_scopes_for(instances.len()).is_some();
+        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
+        let spare_policy = self.layers.spare_policy;
+        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
+        let max_targets = spare_policy.max_targets;
         let fx = self.layers.fx.layers_or_init();
         #[cfg(any(test, feature = "test-hooks"))]
         {
@@ -176,6 +183,8 @@ impl LayersPrepareFxExt for crate::Renderer {
         let before = fx.plan.len();
         super::filter::retain_cached_targets(fx);
         self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
+        let had_stale_img = fx.resolve_invalidated_image_caches(instances, spare_cap, max_targets);
+        let use_scoped = had_top_scopes && !had_stale_img;
         fx.plan.clear();
         fx.stack.clear();
         self.layers.plan.clear();
@@ -184,6 +193,7 @@ impl LayersPrepareFxExt for crate::Renderer {
         if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_motion_blurs, |a, b| a.layer_instance < b.layer_instance); }
         if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_scroll_fade_blurs, |a, b| a.layer_instance < b.layer_instance); }
         if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_drop_shadows, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_render_effects.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_render_effects, |a, b| a.layer_instance < b.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.fx.layers_mut().unwrap().scoped_scans += 1; }
@@ -213,13 +223,9 @@ impl LayersPrepareFxExt for crate::Renderer {
         if !self.layers.fx.layers_ref().unwrap().inline_cutouts.is_empty() {
             super::hooks::ensure_inline_cutout_pipelines(self, device);
         }
-        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
         }
-        let spare_policy = self.layers.spare_policy;
-        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
-        let max_targets = spare_policy.max_targets;
         let cache_budget = self.layers.cache_budget;
         let plan_empty = {
             let fx = self.layers.fx.layers_mut().unwrap();
@@ -268,7 +274,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 // Release shared blur scratch before committing new targets when no layer needs scratch
                 // this frame (including Small-sigma-only frames) so peak residency stays tight.
                 let has_own = fx.plan.iter().enumerate().any(|(i, l)| {
-                    l.blur > 0.0
+                    (l.blur > 0.0 || l.render_effect.is_some())
                         && matches!(fx.planner.dispositions.get(i), Some(Disposition::Render { .. }))
                 });
                 if atlas_primary.is_none() && !has_own {
@@ -279,6 +285,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging, atlas_primary, atlas_work);
+            encode::opaque::refresh_monolithic_opaque_rects(self, instances);
             self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan, has_own_target_blur);
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
@@ -288,6 +295,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
+            crate::render_effect::prepare_layer_render_effects(self, device, &staging);
             cold::finish_tiled_and_trim(self, device, &staging, instances, tiled_plan, spare_cap, max_targets);
             self.rebind_stale_slab_targets(device);
             let ctx = self.descriptor_ctx(&staging);
@@ -354,6 +362,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 masks: &core.pending_masks,
                 motion_blurs: &core.pending_motion_blurs,
                 drop_shadows: &core.pending_drop_shadows,
+                render_effects: &core.pending_render_effects,
                 scroll_fade_blurs: &core.pending_scroll_fade_blurs,
             };
             fx.record_hazards(
@@ -485,6 +494,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                         if preserve_cached_sync {
                             t.clear_uncached_render_reuse();
                         } else {
+                            t.opaque_rect = None;
                             t.invalidate_render_reuse();
                         }
                         t
@@ -527,6 +537,9 @@ impl LayersPreparePrivFxExt for crate::Renderer {
         blur_atlas_work: Option<[u32; 2]>,
     ) {
         let ctx = self.descriptor_ctx(staging);
+        let layer_fmt = self.layer_format();
+        let srgb_blend = self.srgb_blend;
+        let pending_re = &self.layers.pending_render_effects;
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
         };
@@ -552,7 +565,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             blur_atlas_work.map(|sz| cap_for(sz, fx.blur_pool.work_extent()));
         for index in 0..plan_len {
             let l = fx.plan[index];
-            if l.blur <= 0.0 {
+            if l.blur <= 0.0 && l.render_effect.is_none() {
                 continue;
             }
             let Disposition::Render { rect, .. } = fx.planner.dispositions[index] else {
@@ -565,29 +578,36 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                 continue;
             }
             let size = [rect[2], rect[3]];
-            let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
-            let reduced = layer_blur::reduced_extent(size, sigma);
             let cap = [t.texture.width(), t.texture.height()];
-            blur_primary = Some(match blur_primary {
-                Some((n, c)) => (
-                    [n[0].max(reduced[0]), n[1].max(reduced[1])],
-                    [c[0].max(cap[0]), c[1].max(cap[1])],
-                ),
-                None => (reduced, cap),
-            });
-            if reduced != size {
-                blur_work = Some(match blur_work {
-                    Some((n, c)) => (
-                        [n[0].max(reduced[0]), n[1].max(reduced[1])],
-                        [c[0].max(cap[0]), c[1].max(cap[1])],
-                    ),
-                    None => (reduced, cap),
+            let merge = |slot: &mut Option<([f32; 2], [u32; 2])>, need: [f32; 2]| {
+                *slot = Some(match *slot {
+                    Some((n, c)) => ([n[0].max(need[0]), n[1].max(need[1])], [c[0].max(cap[0]), c[1].max(cap[1])]),
+                    None => (need, cap),
                 });
+            };
+            if l.blur > 0.0 {
+                let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
+                let reduced = layer_blur::reduced_extent(size, sigma);
+                merge(&mut blur_primary, reduced);
+                if reduced != size {
+                    merge(&mut blur_work, reduced);
+                }
+            }
+            if let Some(re_idx) = l.render_effect
+                && let Some(draw) = pending_re.get(re_idx)
+            {
+                let sz = [rect[2].round().max(0.0) as u32, rect[3].round().max(0.0) as u32];
+                let (np, nw) = crate::render_effect::scratch_needs_in_place(sz, &draw.effect, srgb_blend);
+                let need = [sz[0] as f32, sz[1] as f32];
+                if np || nw { merge(&mut blur_primary, need); }
+                if nw { merge(&mut blur_work, need); }
             }
         }
         if let Some((primary_need, primary_cap)) = blur_primary {
-            let pipeline = fx.blur.as_ref().expect("prepared layer blur");
-            let (allocs, invalidated) = fx.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
+            let (allocs, invalidated) = match fx.blur.as_ref() {
+                Some(pipeline) => fx.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work),
+                None => fx.blur_pool.prepare_for_format(device, layer_fmt, primary_need, primary_cap, blur_work),
+            };
             fx.allocations += u64::from(allocs);
             if invalidated {
                 fx.clear_stale_blur_pool_bindings();
@@ -603,14 +623,29 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             match disp {
                 Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 Disposition::Cached { rect, cache } => {
-                    let t = self.layers.fx.layers_mut().unwrap().targets[index].as_mut().expect("a claimed cache has its target");
-                    t.cache = cache;
-                    if cache.is_some() { t.last_used = stamp; }
+                    let mut drop_cache = false;
+                    {
+                        let fx = self.layers.fx.layers_mut().unwrap();
+                        let t = fx.targets[index].as_mut().expect("a claimed cache has its target");
+                        if t.image_invalidated {
+                            t.cache = None;
+                            t.clear_cached_images();
+                            drop_cache = true;
+                            fx.planner.dispositions[index] = Disposition::Cached { rect, cache: None };
+                        } else {
+                            t.cache = cache;
+                            if cache.is_some() { t.last_used = stamp; }
+                        }
+                    }
+                    if drop_cache && let Some(wake) = &self.frame_wake {
+                        wake.notify();
+                    }
                     self.write_layer_quad(index, rect, true, ctx);
                 }
                 Disposition::Render { rect, cache } => {
                     let (slot, skip_render) = {
                         let t = self.layers.fx.layers_mut().unwrap().targets[index].as_mut().expect("a rendering layer has its target");
+                        t.image_invalidated = false;
                         t.cache = cache;
                         t.last_used = stamp;
                         t.content_size = [rect[2], rect[3]];

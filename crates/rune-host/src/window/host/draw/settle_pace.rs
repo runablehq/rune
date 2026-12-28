@@ -711,7 +711,6 @@ impl WindowFrame<'_> {
             || rt.stale() || rt.has_input_waiting() || rt.has_pending_input() || rt.keys_queued()
             || rt.drag_ends_pending() || rt.has_pending_frame_captures()
             || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
-            || rt.has_uncomposited_retained_frame() || rt.wants_pending_pose_arm()
             || h.poll_deadline().is_some_and(|d| d <= now);
         let deferred = if bypass { pace.clear_unchanged_cooldown(); false } else { pace.defer_unchanged_cooldown(now) };
         l.native.settle_pace.set(pace);
@@ -733,6 +732,8 @@ impl WindowFrame<'_> {
         #[cfg(any(target_os = "macos", target_os = "windows"))] {
             if self.state.hidden || self.state.live_resize { return false; }
             let Some(l) = self.host.win.as_ref() else { return false; };
+            #[cfg(target_os = "macos")]
+            if l.native.momentum_pace.has_pending() { return l.native.pacing.is_some(); }
             #[cfg(target_os = "macos")]
             let unphased_scroll = l.native.pacing.as_ref().is_some_and(|p| p.unphased_scroll_hold_deadline(at).is_some());
             #[cfg(not(target_os = "macos"))]
@@ -764,14 +765,11 @@ impl WindowFrame<'_> {
         #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
         #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
         let (rt, now) = (self.host.app.rt(), crate::time::now());
-        let armed_pose = !comp_own && rt.armed_pose_idle_unchanged();
-        if !armed_pose {
-            if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
-                && !rt.has_uncomposited_retained_frame() && !rt.has_active_scroll_coast()
-                && Presented::runtime_idle(rt, rt.animating || rt.retained_present_animating(), w.next_tick(now))) { return false; }
-        }
+        if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
+            && !rt.has_active_scroll_coast()
+            && Presented::runtime_idle(rt, rt.animating, w.next_tick(now))) { return false; }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if let Some(w) = self.host.win.as_mut() { if armed_pose { w.redraw_step(RedrawEvent::DrewOutsidePaint); } w.unclaim_pacing(); }
+        if let Some(w) = self.host.win.as_mut() { w.unclaim_pacing(); }
         let keep = self.gesture_keeps_pacing_active(now);
         if keep {
             self.schedule_quiet_keep_active(now, false);

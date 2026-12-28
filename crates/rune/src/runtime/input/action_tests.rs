@@ -304,7 +304,7 @@ fn async_clipboard_format_and_subtree_capture_replies_keep_input_and_commit_why_
 
     let mut q = ActionQueue::default();
     let fmts = Action::ClipboardFormats(1, vec!["text/plain".into()]);
-    let fmt_read = Action::ClipboardFormatRead(2, Some(b"ok".to_vec()));
+    let fmt_read = Action::ClipboardFormatRead(2, Ok(b"ok".to_vec()));
     let sub_cap = Action::SubtreeCapture(3, Err("cancelled".into()));
     assert_eq!(super::queue::handler_name(&fmts), "a `clipboard_formats` callback");
     assert_eq!(super::queue::handler_name(&fmt_read), "a `read_clipboard_format` callback");
@@ -421,8 +421,7 @@ fn action_live_only_takes_precedence_over_retained_only_and_strips_motion() {
     rt.frame(0.0);
     let btn = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("btn"))
         .expect("btn node")
         .path
@@ -518,8 +517,7 @@ fn bind_path_merged_pointer_and_hover_handlers_meet_retained_only() {
     rt.frame(0.0);
     let path = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("box"))
         .expect("box node")
         .path
@@ -622,9 +620,7 @@ fn drag_end_chains_flags_after_os_text_move() {
     rt.frame(1.0);
     let fi = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("a"))
+        .find_slot(|n| n.key.as_deref() == Some("a"))
         .expect("field node");
     let rect = rt
         .elements()
@@ -816,9 +812,7 @@ fn tx_took_and_declining_input_handlers_retract_retained_only() {
     rt.frame(0.0);
     let outer_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("outer"))
+        .find_slot(|n| n.key.as_deref() == Some("outer"))
         .expect("outer node");
     let down = KeyEvent { key: Key::Down, mods: Mods::default() };
 
@@ -926,15 +920,13 @@ fn continuous_actions_share_node_path_allocation() {
 
     let find = |k| {
         rt.tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(k))
+            .find_slot(|n| n.key.as_deref() == Some(k))
             .unwrap()
     };
     let (ti, ri, si) = (find("target"), find("rows"), find("scroll"));
-    let tptr = rt.tree.nodes[ti].path.as_str().as_ptr();
-    let rptr = rt.tree.nodes[ri].path.as_str().as_ptr();
-    let sid = rt.tree.nodes[si].id;
+    let tptr = rt.tree.node(ti).path.as_str().as_ptr();
+    let rptr = rt.tree.node(ri).path.as_str().as_ptr();
+    let sid = rt.tree.node(si).id;
 
     let (tx, ty) = rt.find("target").unwrap();
     rt.pointer_move(tx, ty);
@@ -960,11 +952,13 @@ fn continuous_actions_share_node_path_allocation() {
         .collect();
     assert_eq!(vq, [(rptr, 2..12)]);
 
+    let orig_drawn = rt.paint.drawn[ti];
     let (r1, r2) = ([12.0, 16.0, 80.0, 20.0], [24.0, 16.0, 80.0, 20.0]);
     for rect in [r1, r2] {
         rt.paint.drawn[ti] = rect;
         assert!(rt.core_mut().report_drawn());
     }
+    rt.paint.drawn[ti] = orig_drawn;
     let dq: Vec<_> = rt
         .frame
         .queue

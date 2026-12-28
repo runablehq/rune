@@ -20,6 +20,7 @@ use crate::runtime::semantic::SemanticView;
 #[doc(hidden)] pub fn own_content_print(n: &Node) -> u64 {
     if n.a11y.hidden
         || n.hidden()
+        || n.inert()
         || n.role() == "list-marker"
         || n.vis.opacity <= 0.01
         || n.is_secure()
@@ -156,7 +157,8 @@ fn repeats_control(
                 && t.cold.links.is_empty()
                 && !named_icon
                 && (name.contains(words)
-                    || (resolved_role == Role::Label
+                    || (!view.labelled_buttons_keep_text()
+                        && resolved_role == Role::Label
                         && matches!(slot.role, Role::Button | Role::DefaultButton)
                         && node::acc_author_name(view.node(c), |k| {
                             rels.keyed(view, c, k).map(|j| node::words(view, j))
@@ -223,13 +225,13 @@ fn control_words(
         w.flags.set(WalkFlags::SECURE);
     }
     if !w.flags.has(WalkFlags::GONE)
-        && (n.is_moved_stub()
-            || n.a11y.hidden
+        && (n.a11y.hidden
             || n.hidden()
+            || n.inert()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(view.nodes(), view.geom(), i))
+            || crate::runtime::is_elided_inline_child_tree(view.tree(), view.geom(), i))
     {
         w.flags.set(WalkFlags::GONE);
     }
@@ -391,7 +393,7 @@ fn control_words(
     modal_mask: Option<&A11yModalMask>,
     rels: &Relations<'_>,
 ) -> Found {
-    let n_nodes = view.nodes().len();
+    let (n_nodes, slot_cap) = (view.live_len(), view.slot_cap());
     let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
     let root_walk = Walk {
         clip_y: [0.0, view.viewport().1],
@@ -408,7 +410,7 @@ fn control_words(
         set_size: None,
     });
     let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
-    let mut walk_buf = vec![root_walk; n_nodes];
+    let mut walk_buf = vec![root_walk; slot_cap];
     let mut scrollers = Vec::new();
     let mut sticky_nodes = Vec::new();
     let mut long_fields = Vec::new();

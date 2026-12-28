@@ -85,6 +85,7 @@ impl RuntimeCore {
     /// `El::highlight_texts`, active link paints (`LinkPaint`), `Cx::mark_texts`, active selection
     /// highlights (merged per line without `extend_run` column bridging), and collapsed
     /// `caret_browsing` carets.
+    #[inline]
     #[doc(hidden)] pub fn paint_positioned_text(
         &mut self,
         i: usize,
@@ -93,6 +94,33 @@ impl RuntimeCore {
         link_fx: Option<&links::LinkFx>,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges, mark_ranges, selectable::range_in);
+    }
+
+    /// Like [`Self::paint_positioned_text`], using `O(log S)` lookup on a type-checked sorted slice.
+    #[inline]
+    #[doc(hidden)] pub fn paint_positioned_text_sorted(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges.as_slice(), mark_ranges, selectable::range_in_sorted);
+    }
+
+    fn paint_positioned_text_with(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        range_in: fn(&[(usize, usize, usize)], usize) -> Option<(usize, usize)>,
     ) {
         let collapsed = sel_ranges.is_empty().then(|| self.caret_browse_collapsed_on(i)).flatten();
         let focused = self.caret_window_focused();
@@ -162,7 +190,8 @@ impl RuntimeCore {
             for &(a, end, p, bg_pad, _) in &lfx.0 {
                 let has_bg = p.bg.is_some_and(|c| c.a > 0.0) || p.ring.is_some_and(|(c, w)| c.a > 0.0 && w > 0.0);
                 let ul = p.underline.filter(|c| c.a > 0.0);
-                if !has_bg && ul.is_none() { continue; }
+                let rep = p.replacement_decoration().map(|d| (d, d.decoration_color().or(p.color).or(text_color).unwrap_or(spec.color))).filter(|&(_, c)| c.a > 0.0);
+                if !has_bg && ul.is_none() && rep.is_none() { continue; }
                 let pad = bg_pad.max(0.0) * s * tk;
                 let bg_fill = has_bg.then(|| premul(p.bg.unwrap_or(Color::TRANSPARENT), b.o, srgb));
                 let ring = p.ring.filter(|&(c, w)| c.a > 0.0 && w > 0.0).map(|(c, w)| (premul(c, b.o, srgb), w * s * tk));
@@ -187,10 +216,24 @@ impl RuntimeCore {
                         }
                     }
                     if let Some(fill) = ul_fill {
-                        let ul_h = base_ul_h.min(pr[3]);
-                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h, pr[2], ul_h];
+                        let ul_h = p.underline_thickness.map_or(base_ul_h, |t| (t * s * tk).max(1.0)).min(pr[3]);
+                        let ul_off = p.underline_offset.unwrap_or(0.0) * s * tk;
+                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h + ul_off, pr[2], ul_h];
                         if super::visibility::rect_in_clip(ul_rect, b.clip) {
                             self.instances.push(rect_inst(ul_rect, fill, 0.0, b.clip, b.fade));
+                        }
+                    }
+                    if let Some((d, c)) = rep {
+                        let h = d.decoration_thickness().map_or(base_ul_h, |t| (t * s * tk).max(1.0)).min(pr[3]);
+                        let off = d.decoration_offset().unwrap_or(0.0) * s * tk;
+                        let y = match d.decoration_line() {
+                            crate::text::DecorationLine::Underline => pr[1] + pr[3] - h + off,
+                            crate::text::DecorationLine::Strikethrough => pr[1] + (pr[3] - h) * 0.5 + off,
+                            crate::text::DecorationLine::Overline => pr[1] + off,
+                        };
+                        let r = [pr[0], y, pr[2], h];
+                        if super::visibility::rect_in_clip(r, b.clip) {
+                            self.instances.push(rect_inst(r, premul(c, b.o, srgb), 0.0, b.clip, b.fade));
                         }
                     }
                 });
@@ -218,7 +261,7 @@ impl RuntimeCore {
             }
         }
 
-        if let Some((a, end)) = selectable::range_in(sel_ranges, i) {
+        if let Some((a, end)) = range_in(sel_ranges, i) {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;

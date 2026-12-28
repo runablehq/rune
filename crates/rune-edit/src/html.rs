@@ -3,7 +3,8 @@
 //! Supported elements:
 //! - Inline: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<ins>`, `<s>`, `<del>`, `<strike>`,
 //!   `<a href="...">`, `<code>`, `<font color="...">`, CSS `style` attributes (`font-weight`,
-//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`), `<span data-pill="id">`
+//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`, `white-space`,
+//!   `white-space-collapse`), `<span data-pill="id">`
 //!   for [`Mark::Pill`], and opt-in `<img src="..." alt="...">` mapping via [`HtmlOptions`].
 //! - Block: `<p>`, `<div>`, `<br>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`.
 //! - Stripped with content: `<script>`, `<style>`, `<head>`.
@@ -31,11 +32,24 @@ enum ListKind {
     Numbered,
 }
 
+/// Inline CSS whitespace-preservation mode inherited across HTML elements outside `<pre>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhiteSpace {
+    #[default]
+    Normal,
+    /// Preserves spaces, tabs, and line breaks (`white-space: pre | pre-wrap | break-spaces`,
+    /// `white-space-collapse: preserve | break-spaces`, or `<span class="Apple-tab-span">`).
+    Pre,
+    /// Preserves spaces and tabs while turning line breaks into spaces
+    /// (`white-space-collapse: preserve-spaces`).
+    PreserveSpaces,
+}
+
 /// Safe URL check for `<a href="...">`: allows `http:`, `https:`, `mailto:` and `tel:`, and
 /// scheme-less URLs. Browsers drop ASCII tabs and newlines anywhere in a URL and leading
 /// controls and spaces, so `java\tscript:` is checked as `javascript:`; anything else with a
 /// scheme (`javascript:`, `data:`, `file:`, app-specific schemes) is rejected.
-fn is_safe_href(url: &str) -> bool {
+pub(crate) fn is_safe_href(url: &str) -> bool {
     // Max allowed scheme is 6 bytes (`mailto`); a 7-byte stack buffer captures any longer scheme
     // as a non-match with zero heap allocation.
     let mut scheme = [0u8; 7];
@@ -58,63 +72,95 @@ fn is_safe_href(url: &str) -> bool {
     saw_any
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_LT20_BIAS: u64 = SWAR_LO * 0x60;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free).
+#[inline]
+const fn swar_eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline]
+fn swar_find(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_pred: impl Fn(u8) -> bool) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    tail.iter().position(|&b| byte_pred(b)).map(|lane| chunks.len() * 8 + lane)
+}
+
+/// Returns the offset of the first `needle` byte in `bytes` using 8-byte carry-free SWAR.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    swar_find(bytes, |w| swar_eq_byte(w, needle), |b| b == needle)
+}
+
 /// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`),
 /// borrowing `input` without allocating when it contains no `&`.
 fn decode_entities_cow(input: &str) -> Cow<'_, str> {
-    if !input.contains('&') {
+    let Some(first) = find_byte(input.as_bytes(), b'&') else {
         return Cow::Borrowed(input);
-    }
+    };
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp + 1..];
+    out.push_str(&input[..first]);
+    let mut rest = &input[first + 1..];
+    loop {
         // Entities are short: look for `;` in the next 33 bytes only, so a run of bare `&`s
         // stays linear.
         let window = &rest.as_bytes()[..rest.len().min(33)];
-        let Some(semi) = window.iter().position(|&b| b == b';') else {
-            out.push('&');
-            continue;
-        };
-        let entity = &rest[..semi];
-        if entity.is_empty() || entity.contains(char::is_whitespace) {
-            out.push('&');
-            continue;
-        }
-        let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-        } else if let Some(dec) = entity.strip_prefix('#') {
-            dec.parse::<u32>().ok().and_then(char::from_u32)
-        } else {
-            match entity {
-                "amp" | "AMP" => Some('&'),
-                "lt" | "LT" => Some('<'),
-                "gt" | "GT" => Some('>'),
-                "quot" | "QUOT" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" | "NBSP" => Some('\u{00a0}'),
-                "copy" => Some('©'),
-                "mdash" => Some('—'),
-                "ndash" => Some('–'),
-                "hellip" => Some('…'),
-                "lsquo" => Some('‘'),
-                "rsquo" => Some('’'),
-                "ldquo" => Some('“'),
-                "rdquo" => Some('”'),
-                "bull" => Some('•'),
-                // Browsers decode these in an `href` too, so `javascript&colon;` is still a scheme.
-                "colon" => Some(':'),
-                "Tab" => Some('\t'),
-                "NewLine" => Some('\n'),
-                _ => None,
+        let decoded = window.iter().position(|&b| b == b';').and_then(|semi| {
+            let entity = &rest[..semi];
+            if entity.is_empty() || entity.contains(char::is_whitespace) {
+                return None;
             }
-        };
-        if let Some(ch) = decoded {
+            let ch = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity {
+                    "amp" | "AMP" => Some('&'),
+                    "lt" | "LT" => Some('<'),
+                    "gt" | "GT" => Some('>'),
+                    "quot" | "QUOT" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" | "NBSP" => Some('\u{00a0}'),
+                    "copy" => Some('©'),
+                    "mdash" => Some('—'),
+                    "ndash" => Some('–'),
+                    "hellip" => Some('…'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "bull" => Some('•'),
+                    // Browsers decode these in an `href` too, so `javascript&colon;` is still a scheme.
+                    "colon" => Some(':'),
+                    "Tab" => Some('\t'),
+                    "NewLine" => Some('\n'),
+                    _ => None,
+                }
+            };
+            ch.map(|c| (c, semi))
+        });
+        if let Some((ch, semi)) = decoded {
             out.push(ch);
             rest = &rest[semi + 1..];
         } else {
             out.push('&');
         }
+        let Some(amp) = find_byte(rest.as_bytes(), b'&') else {
+            break;
+        };
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
     }
     out.push_str(rest);
     Cow::Owned(out)
@@ -147,9 +193,16 @@ fn is_safe_img_src(url: &str) -> bool {
 }
 
 fn escape_html(s: &str, out: &mut String) {
-    let mut last = 0;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        let esc = match b {
+    let bytes = s.as_bytes();
+    let (mut pos, mut last) = (0usize, 0usize);
+    while let Some(rel) = swar_find(
+        &bytes[pos..],
+        |w| swar_eq_byte(w, b'&') | swar_eq_byte(w, b'<') | swar_eq_byte(w, b'>') | swar_eq_byte(w, b'"'),
+        |b| matches!(b, b'&' | b'<' | b'>' | b'"'),
+    ) {
+        let i = pos + rel;
+        pos = i + 1;
+        let esc = match bytes[i] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
@@ -158,7 +211,7 @@ fn escape_html(s: &str, out: &mut String) {
         };
         out.push_str(&s[last..i]);
         out.push_str(esc);
-        last = i + 1;
+        last = pos;
     }
     out.push_str(&s[last..]);
 }
@@ -166,9 +219,20 @@ fn escape_html(s: &str, out: &mut String) {
 /// Escapes `s` for a double-quoted HTML attribute value: escapes `&`, `<`, `>`, `"`, and `'`,
 /// strips `\0`, and encodes `\t`, `\r`, and `\n` as numeric character references.
 fn escape_html_attr(s: &str, out: &mut String) {
-    let mut last = 0;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        let esc = match b {
+    let bytes = s.as_bytes();
+    let (mut pos, mut last) = (0usize, 0usize);
+    while let Some(rel) = swar_find(
+        &bytes[pos..],
+        |w| {
+            let lo = w & SWAR_LO7;
+            let lt20 = !w & !lo.wrapping_add(SWAR_LT20_BIAS) & SWAR_HI;
+            lt20 | swar_eq_byte(w, b'&') | swar_eq_byte(w, b'<') | swar_eq_byte(w, b'>') | swar_eq_byte(w, b'"') | swar_eq_byte(w, b'\'')
+        },
+        |b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'' | b'\0' | b'\t' | b'\r' | b'\n'),
+    ) {
+        let i = pos + rel;
+        pos = i + 1;
+        let esc = match bytes[i] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
@@ -182,7 +246,7 @@ fn escape_html_attr(s: &str, out: &mut String) {
         };
         out.push_str(&s[last..i]);
         out.push_str(esc);
-        last = i + 1;
+        last = pos;
     }
     out.push_str(&s[last..]);
 }
@@ -250,8 +314,16 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
     None
 }
 
-/// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, and `color`.
-fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
+const MARK_KIND_COUNT: usize = 8;
+
+/// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, `color`,
+/// and `white-space` / `white-space-collapse`.
+fn parse_style_marks(
+    style: &str,
+    add: &mut [Option<Mark>; MARK_KIND_COUNT],
+    remove: &mut u8,
+    white_space: &mut Option<WhiteSpace>,
+) {
     for decl in style.split(';') {
         let Some((prop, val)) = decl.split_once(':') else { continue };
         let prop = prop.trim();
@@ -264,37 +336,65 @@ fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
                 || v.eq_ignore_ascii_case("bolder")
                 || weight.is_some_and(|w| w >= 600.0)
             {
-                add.push(Mark::Bold);
+                add[Mark::Bold.kind_order() as usize] = Some(Mark::Bold);
             } else if v.eq_ignore_ascii_case("normal")
                 || v.eq_ignore_ascii_case("lighter")
                 || weight.is_some_and(|w| w < 600.0)
             {
-                remove.push(Mark::Bold);
+                *remove |= 1u8 << Mark::Bold.kind_order();
             }
         } else if prop.eq_ignore_ascii_case("font-style") {
             let v = val.split_whitespace().next().unwrap_or("");
             if v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique") {
-                add.push(Mark::Italic);
+                add[Mark::Italic.kind_order() as usize] = Some(Mark::Italic);
             } else if v.eq_ignore_ascii_case("normal") {
-                remove.push(Mark::Italic);
+                *remove |= 1u8 << Mark::Italic.kind_order();
             }
         } else if prop.eq_ignore_ascii_case("text-decoration")
             || prop.eq_ignore_ascii_case("text-decoration-line")
         {
             for tok in val.split_whitespace() {
                 if tok.eq_ignore_ascii_case("underline") {
-                    add.push(Mark::Underline);
+                    add[Mark::Underline.kind_order() as usize] = Some(Mark::Underline);
                 } else if tok.eq_ignore_ascii_case("line-through") {
-                    add.push(Mark::Strike);
+                    add[Mark::Strike.kind_order() as usize] = Some(Mark::Strike);
                 } else if tok.eq_ignore_ascii_case("none") {
-                    remove.push(Mark::Underline);
-                    remove.push(Mark::Strike);
+                    *remove |= (1u8 << Mark::Underline.kind_order()) | (1u8 << Mark::Strike.kind_order());
                 }
             }
         } else if prop.eq_ignore_ascii_case("color")
             && let Some(hex) = color::parse_css_color(val)
         {
-            add.push(Mark::Color(hex));
+            let mark = Mark::Color(hex);
+            let slot = mark.kind_order() as usize;
+            add[slot] = Some(mark);
+        } else if prop.eq_ignore_ascii_case("white-space")
+            || prop.eq_ignore_ascii_case("white-space-collapse")
+        {
+            let raw = val.split('!').next().unwrap_or("");
+            let mut parsed = None;
+            for v in raw.split_whitespace() {
+                if v.eq_ignore_ascii_case("pre")
+                    || v.eq_ignore_ascii_case("pre-wrap")
+                    || v.eq_ignore_ascii_case("break-spaces")
+                    || v.eq_ignore_ascii_case("preserve")
+                {
+                    parsed = Some(WhiteSpace::Pre);
+                } else if v.eq_ignore_ascii_case("preserve-spaces") {
+                    parsed = Some(WhiteSpace::PreserveSpaces);
+                } else if v.eq_ignore_ascii_case("normal")
+                    || v.eq_ignore_ascii_case("pre-line")
+                    || v.eq_ignore_ascii_case("collapse")
+                    || v.eq_ignore_ascii_case("preserve-breaks")
+                {
+                    parsed = Some(WhiteSpace::Normal);
+                } else if v.eq_ignore_ascii_case("nowrap") && parsed.is_none() {
+                    parsed = Some(WhiteSpace::Normal);
+                }
+            }
+            if parsed.is_some() {
+                *white_space = parsed;
+            }
         }
     }
 }

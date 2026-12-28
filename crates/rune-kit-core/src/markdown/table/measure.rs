@@ -4,7 +4,7 @@ use super::*;
 
 mod batch;
 pub(in crate::markdown) use batch::CodeCellTplCache;
-use batch::RowReq;
+pub(super) use batch::RowReq;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
@@ -104,9 +104,9 @@ pub(super) struct Columns {
 
 /// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
 /// measures only that row rather than every settled row in the table.
-struct RowWidths {
-    natural: Box<[f32]>,
-    fit: Box<[f32]>,
+pub(super) struct RowWidths {
+    pub(super) natural: Box<[f32]>,
+    pub(super) fit: Box<[f32]>,
 }
 
 /// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
@@ -189,7 +189,7 @@ pub(in crate::markdown) fn auto_layout(
             let k = (avail - narrowest) / (widest - narrowest);
             natural.iter().zip(fit).map(|(w, f)| f + (w - f).max(0.0) * k).collect()
         }
-        TableShrink::WidestFirst => widest_first_widths(natural, fit, avail),
+        TableShrink::WidestFirst | TableShrink::Optimal => widest_first_widths(natural, fit, avail),
     }
 }
 
@@ -203,7 +203,7 @@ struct PrefixWidths {
     fit: Box<[f32]>,
 }
 
-struct TableMetricCaches {
+pub(super) struct TableMetricCaches {
     widths: Budget<(u64, u64), Rc<Columns>>,
     row_widths: Budget<(u64, u64), Rc<RowWidths>>,
     prefix_widths: Budget<(u64, u64), PrefixWidths>,
@@ -231,7 +231,7 @@ impl TableMetricCaches {
     }
 }
 
-fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+pub(super) fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
     rune::runtime_slot_with_trim(
         TableMetricCaches::new,
         Some(TableMetricCaches::rest),
@@ -342,7 +342,8 @@ impl Renderer<'_> {
             && self.can_use_pre(pb.flags, pb.links())
             && (pb.links().is_empty()
                 || (self.link_look.is_none()
-                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())))
+                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())
+                    && (self.link_mark.is_none() || self.link_keys.link_mark.is_some())))
         {
             let head_rkey = self.table_row_width_key(
                 &t.head,
@@ -359,10 +360,13 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
+                self.s.link_icon.map(|v| v.map(f32::to_bits)),
                 cap.to_bits(),
                 self.s.table_pad.map(f32::to_bits),
                 head_pad.map(f32::to_bits),
                 self.s.table_flush_left,
+                self.word_break,
             )
                 .hash(&mut kh);
             if self.inline_text.is_some() {
@@ -582,16 +586,31 @@ pub(super) struct Geometry {
     pub(super) cols: Rc<Columns>,
     pub(super) total: f32,
     pub(super) center: bool,
+    /// How far a centred table moves off the column's middle, in points (positive toward the
+    /// right), so a table narrower than the prose measure starts at its edge; see
+    /// [`start_at_measure`].
+    pub(super) nudge: f32,
     pub(super) ring: Option<Color>,
     pub(super) fill: Option<Color>,
     pub(super) inset: f32,
     pub(super) fixed: Option<(Vec<f32>, bool)>,
     pub(super) dir: Option<rune::Direction>,
+    pub(super) optimal: Option<Box<optimal::OptimalGeom>>,
 }
 
 impl Geometry {
     pub(super) fn widths(&self) -> Option<&[f32]> {
         self.fixed.as_ref().map(|(w, _)| w.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn row_digest(&self) -> u64 {
+        self.optimal.as_deref().map_or(0, |o| o.digest)
+    }
+
+    #[inline]
+    pub(super) fn live_cols(&self, r: &Renderer<'_>) -> bool {
+        r.has_streaming_motion() || self.optimal.as_deref().is_some_and(|o| o.settle_motion)
     }
 }
 
@@ -616,12 +635,34 @@ impl Renderer<'_> {
         // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
         // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
         // inside it scrolls.
-        let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
-            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
+        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
+        if s.table_shrink == TableShrink::Optimal
+            && self.scroll_wide
+            && let Some(w) = s.text_width
+        {
+            let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
             let text = (col_w - self.flow.get().inset).max(0.0);
-            // Centred in a wider column, a table that fits the prose measure keeps that measure so
-            // it lines up with the text above and below; one wider than it widens toward the
-            // column and breaks out evenly on both sides before it has to scroll.
+            let out = self.solve_optimal(data, n, text, inset, top_level, center, dir);
+            return Geometry {
+                cols,
+                total,
+                center,
+                nudge: out.nudge,
+                ring,
+                fill,
+                inset,
+                fixed: Some((out.widths, out.over)),
+                dir,
+                optimal: Some(out.geom),
+            };
+        }
+        let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
+            let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            // In a wider column, a table that fits the prose measure keeps that measure (or hugs
+            // its content at the measure's start edge, see `start_at_measure`) so it lines up with
+            // the text above and below; one wider than it widens toward the column and breaks out
+            // evenly on both sides before it has to scroll.
             let target = match s.prose_width.filter(|_| center) {
                 Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
                 None => text,
@@ -629,9 +670,33 @@ impl Renderer<'_> {
             let avail = (target - 2.0 * inset).max(0.0);
             let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
             let over = widths.iter().sum::<f32>() > avail + 0.5;
-            (widths, over)
+            let card = widths.iter().sum::<f32>() + 2.0 * inset;
+            (widths, over, text, card)
         });
+        let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
+            (Some(&(_, _, text, card)), Some(pw)) => {
+                let hang = if s.table_hang_text { inset + self.pad_left(0, s.table_pad[0]) } else { 0.0 };
+                let off = match s.table_bleed {
+                    TableBleed::Symmetric => start_at_measure(text, pw, card, hang),
+                    TableBleed::EndFirst => optimal::end_first_nudge(text, pw, card, hang, None),
+                };
+                if dir == Some(rune::Direction::Rtl) { -off } else { off }
+            }
+            _ => 0.0,
+        };
+        let fixed = fixed.map(|(widths, over, _, _)| (widths, over));
 
-        Geometry { cols, total, center, ring, fill, inset, fixed, dir: pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir) }
+        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir, optimal: None }
     }
+}
+
+/// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end (a
+/// negative value moves it toward the start) so that, while it fits a centred `measure`, its start
+/// edge lines up with the measure's, less `hang` points it reaches into the start gutter (as far as
+/// the gutter allows). A table wider than the measure stays centred, breaking out evenly on both
+/// sides.
+pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32, hang: f32) -> f32 {
+    let measure = measure.min(text);
+    let hang = hang.clamp(0.0, (text - measure) * 0.5);
+    if card < measure { (card - measure) * 0.5 - hang } else { 0.0 }
 }

@@ -392,14 +392,17 @@ pub(crate) struct VerifiedSyntaxStream {
     pub(crate) source_id: u64,
     pub(crate) epoch: u64,
     pub(crate) src_start: u32,
-    pub(crate) flags: u8,
+    pub(crate) flags: u16,
 }
 
 #[derive(Clone)]
 enum CachedThemedSpans {
+    #[cfg(test)]
     Full { spans: Rc<[rune::Span]>, weighted: bool },
+    #[cfg(test)]
     Color(Rc<[rune::ColorSpan]>),
-    Both { color: Rc<[rune::ColorSpan]>, full: Rc<[rune::Span]> },
+    Certified { spans: rune::SharedSpans, weighted: bool },
+    Both { color: rune::SharedSpans, full: Rc<[rune::Span]> },
 }
 
 struct ThemedSpanEntry {

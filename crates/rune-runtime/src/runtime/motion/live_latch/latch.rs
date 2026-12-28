@@ -22,7 +22,7 @@ fn is_quiet_live_track_bound(bound: &Bound, is_present: bool, exiting_any: bool,
         && bound.enter.is_none()
         && bound.leave.is_none()
         && scene.contains(node_id)
-        && !(exiting_any && matches!(scene.phase(node_id), Some(PresencePhase::Exiting { .. })))
+        && !(exiting_any && scene_access::is_exiting_phase(scene, node_id))
 }
 
 #[inline]
@@ -31,6 +31,11 @@ fn is_plain_single(spec: &TextSpec) -> bool {
         && spec.cold.font_features.is_empty()
         && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS
         && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative
+        && spec.cold.word_break == crate::text::WordBreak::Normal
+        && spec.cold.text_box_trim == crate::text::TextBoxTrim::None
+        && spec.cold.word_spacing == 0.0
+        && spec.cold.font_width == crate::text::FontWidth::NORMAL
+        && spec.cold.font_synthesis.is_all()
 }
 
 #[inline(never)]
@@ -51,24 +56,18 @@ fn layout_plain_single(tn: &mut types::NodeText, rare: &mut types::NodeRare, tex
 
 #[inline]
 fn apply_direct<T: rune_motion::Animatable>(scene: &mut Scene, id: NodeId, p: Prop<T>, value: T, snap: bool) {
-    if snap { scene.snap(id, p, value); } else { scene.set(id, p, value); }
+    if snap { scene_access::snap_mounted(scene, id, p, value); } else { scene_access::set_mounted(scene, id, p, value); }
 }
 
 impl timer_wake::FrameState {
-    /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
-    /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
-    /// `i >= present_len` keep updating their text in place without touching `taffy`.
+    /// Latches live text and bindings on `live` (`NodeLists::live`) slots of `tree`.
+    /// Only present slots are mounted in `taffy`; retired exiting slots keep updating their text
+    /// in place without touching `taffy`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn latch_live(
         &mut self,
-        nodes: &mut [Node],
-        tables: &mut types::NodeTables,
-        local_overrides: &mut HashMap<NodeId, MRect>,
-        root_origins: &mut [[f32; 2]],
-        exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
-        hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
-        present_len: usize,
+        tree: &mut types::TreeState,
         live: &[usize],
         frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
         scene: &mut Scene,
@@ -85,15 +84,23 @@ impl timer_wake::FrameState {
         self.last_latch_direct_fills.clear();
         self.last_latch_only_quiet_tracks = false;
         self.last_latch_quiet_tracks.clear();
+        self.live.text_latch.clear();
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let (mut active, mut mutated) = (false, false);
-        let (mut only_direct_fills, mut only_quiet_tracks) = (true, true);
+        let (mut only_direct_fills, mut only_quiet_tracks, mut only_live_texts) = (true, true, true);
         let (mut text_changed, mut paint_text_changed, mut inline_placed) = (false, false, false);
-        let present_len = present_len.min(nodes.len());
+        if !tree.topo_is_synced() {
+            tree.sync_topo();
+        }
+        let types::TreeLayoutMut {
+            nodes, topo, alive, tables, local_overrides, root_origins, exiting_boxes, hidden_boxes,
+        } = tree.split_layout_mut();
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
-            if i >= nodes.len() { continue; }
-            let is_present = i < present_len;
+            if i >= nodes.len() || !alive.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0) {
+                continue;
+            }
+            let is_present = !nodes[i].geom_flags.is_exiting();
             let (live_dirty, wants_reflow) = {
                 let node = &nodes[i];
                 let seen = node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen);
@@ -112,12 +119,13 @@ impl timer_wake::FrameState {
                     mutated = true;
                     only_direct_fills = false;
                     only_quiet_tracks = false;
+                    only_live_texts = false;
                     paint_text_changed = true;
                     text_changed |= a11y;
                 }
             } else if live_dirty {
                 let (can_reflow, is_fixed_box) = if wants_reflow {
-                    cold::check_live_reflow(taffy, &nodes[..present_len], i, scene, exiting_any)
+                    cold::check_live_reflow(taffy, nodes, alive, i, scene, exiting_any)
                 } else {
                     (false, false)
                 };
@@ -179,9 +187,20 @@ impl timer_wake::FrameState {
                         mutated = true;
                         only_direct_fills = false;
                         only_quiet_tracks = false;
+                        if only_live_texts
+                            && !deferred_reflow
+                            && !has_inline_boxes
+                            && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, node_id))
+                        {
+                            if self.live.text_latch.nodes.last().is_none_or(|&(_, id)| id != node_id) {
+                                self.live.text_latch.nodes.push((i, node_id));
+                            }
+                        } else {
+                            only_live_texts = false;
+                        }
                         paint_text_changed = true;
                         node.epoch = crate::runtime::paint::state::next_epoch();
-                        if !node.is_secure() && scene.contains(node_id) { text_changed = true; }
+                        if !node.is_secure() && (node.is_implicit_static() || scene.contains(node_id)) { text_changed = true; }
                     }
                     if layout_text_in_place {
                         let geom = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes, root_origins);
@@ -191,9 +210,12 @@ impl timer_wake::FrameState {
                 if node_text_changed && has_inline_boxes && !deferred_reflow
                     && taffy.mounted_node_index(nodes[i].id.0) == Some(i)
                 {
+                    if root_origins.len() < nodes.len() {
+                        root_origins.resize(nodes.len(), [0.0; 2]);
+                    }
                     place_inline_children(
-                        taffy, text, &mut nodes[..present_len], tables, local_overrides,
-                        &mut root_origins[..present_len], (scene, i, scale),
+                        taffy, text, nodes, topo, tables, local_overrides,
+                        root_origins, (scene, i, scale),
                     );
                     inline_placed = true;
                 }
@@ -209,6 +231,7 @@ impl timer_wake::FrameState {
                             active = true;
                             mutated = true;
                             only_direct_fills = false;
+                            only_live_texts = false;
                             if only_quiet_tracks
                                 && !is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node.id)
                             {
@@ -236,6 +259,7 @@ impl timer_wake::FrameState {
             let Some(nc) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = nc.rare.get_mut_if_some() else { continue };
             let mut want_collapse: Option<bool> = None;
+            let mut bump_epoch = false;
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 let is_range = bound.property == Property::RangeValue;
@@ -243,6 +267,7 @@ impl timer_wake::FrameState {
                 active |= active_now;
                 mutated |= active_now || visual_op;
                 if active_now { only_direct_fills = false; }
+                if active_now || visual_op { only_live_texts = false; }
                 if (active_now || visual_op) && only_quiet_tracks {
                     if active_now && is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node_id) {
                         if op.is_some() {
@@ -261,20 +286,24 @@ impl timer_wake::FrameState {
                 }
                 let Some(op) = op else { continue };
                 let no_anim = bound.enter.is_none() && bound.leave.is_none();
-                if bound.property == Property::Fill {
+                let mut is_direct_fill = false;
+                let direct_prop = match bound.property {
+                    Property::Fill => Some(P_FILL),
+                    Property::Border => Some(P_BORDER),
+                    Property::TextColor => Some(P_TEXT),
+                    _ => None,
+                };
+                if let Some(prop_key) = direct_prop {
                     let is_direct = only_direct_fills && is_present && no_anim && !active_now
                         && matches!(op, LatchOp::Set(_) | LatchOp::Snap(_))
                         && scene.contains(node_id)
-                        && !(exiting_any && matches!(scene.phase(node_id), Some(PresencePhase::Exiting { .. })))
-                        && !scene.store().is_animating(node_id, P_FILL);
+                        && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, node_id))
+                        && !scene.store().is_animating(node_id, prop_key);
                     if is_direct {
-                        if !self.last_latch_direct_fills.iter().any(|&(_, id)| id == node_id) {
-                            if self.last_latch_direct_fills.len() < timer_wake::MAX_DIRECT_FILL_PATCHES {
-                                self.last_latch_direct_fills.push((i, node_id));
-                            } else {
-                                only_direct_fills = false;
-                            }
+                        if self.last_latch_direct_fills.last().is_none_or(|&(_, id)| id != node_id) {
+                            self.last_latch_direct_fills.push((i, node_id));
                         }
+                        is_direct_fill = true;
                     } else {
                         only_direct_fills = false;
                     }
@@ -291,10 +320,24 @@ impl timer_wake::FrameState {
                     }
                     (Property::Fill, LatchOp::Snap(b) | LatchOp::Set(b)) if no_anim => {
                         let c = Color::decode(b);
+                        if !is_direct_fill || c.a <= 0.0005 {
+                            bump_epoch = true;
+                        }
                         vis.fill = c;
                         apply_direct(scene, node_id, P_FILL, c, matches!(op, LatchOp::Snap(_)));
                     }
                     _ => {
+                        if matches!(
+                            bound.property,
+                            Property::Fill
+                                | Property::TextColor
+                                | Property::Border
+                                | Property::Shadow
+                                | Property::GradientTop
+                                | Property::GradientBottom
+                        ) && (!is_direct_fill || Color::decode(cold::op_rest_bits(op)).a <= 0.0005) {
+                            bump_epoch = true;
+                        }
                         let target = cold::BoundTarget {
                             id: node_id, vis: &mut *vis, text: &mut ex.text, a11y: &mut nc.a11y,
                             size: node_size, text_changed: &mut text_changed, a11y_active,
@@ -305,7 +348,11 @@ impl timer_wake::FrameState {
                     }
                 }
             }
-            if let Some(c) = want_collapse { node.set_collapsing(c); }
+            if let Some(c) = want_collapse && node.collapsing() != c {
+                node.set_collapsing(c);
+                bump_epoch = true;
+            }
+            if bump_epoch { node.epoch = crate::runtime::paint::state::next_epoch(); }
         }
         if text_changed { self.live_text_gen = self.live_text_gen.wrapping_add(1); }
         if paint_text_changed { self.live_paint_text_gen = self.live_paint_text_gen.wrapping_add(1); }
@@ -314,10 +361,26 @@ impl timer_wake::FrameState {
         self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.last_latch_only_direct_fills = only_direct_fills && !active && !paint_text_changed
             && !inline_placed && no_reflow_or_size && !self.last_latch_direct_fills.is_empty();
-        if !self.last_latch_only_direct_fills { self.last_latch_direct_fills.clear(); }
+        if !self.last_latch_only_direct_fills {
+            for &(slot, _) in &self.last_latch_direct_fills {
+                nodes[slot].epoch = crate::runtime::paint::state::next_epoch();
+            }
+            self.last_latch_direct_fills.clear();
+        } else if self.last_latch_direct_fills.len() > 1 {
+            self.last_latch_direct_fills.sort_unstable_by_key(|&(_, id)| id.0);
+            self.last_latch_direct_fills.dedup_by_key(|&mut (_, id)| id.0);
+        }
         self.last_latch_only_quiet_tracks = only_quiet_tracks && (active || mutated)
             && !paint_text_changed && !inline_placed && no_reflow_or_size;
         if !self.last_latch_only_quiet_tracks { self.last_latch_quiet_tracks.clear(); }
+        self.live.text_latch.only = only_live_texts && !active && paint_text_changed
+            && !inline_placed && no_reflow_or_size && !self.live.text_latch.nodes.is_empty();
+        if !self.live.text_latch.only {
+            self.live.text_latch.nodes.clear();
+        } else if self.live.text_latch.nodes.len() > 1 {
+            self.live.text_latch.nodes.sort_unstable_by_key(|&(_, id)| id.0);
+            self.live.text_latch.nodes.dedup_by_key(|&mut (_, id)| id.0);
+        }
         self.live.latch_end(active)
     }
 }
@@ -348,11 +411,12 @@ fn lay_out_text_in_place(text: &mut TextSystem, node: &mut Node, tables: &types:
 
 #[cold] #[inline(never)]
 fn place_inline_children(
-    taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables,
-    overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]], ctx: (&mut Scene, usize, f32),
+    taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], topo: &[types::SlotTopo],
+    tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]],
+    ctx: (&mut Scene, usize, f32),
 ) {
     crate::runtime::commit::inline::place_inline_children_live(
-        taffy, text, nodes, tables, overrides, origins, ctx.0, ctx.1, ctx.2,
+        taffy, text, nodes, topo, tables, overrides, origins, ctx.0, ctx.1, ctx.2,
     );
     taffy.clear_box_written();
 }
@@ -399,7 +463,7 @@ fn apply_size_bound(
     }
     let p = if is_height { P_LIVE_H } else { P_LIVE_W };
     if bound.is_auto_open() && matches!(op, LatchOp::Snap(b) if sanitize_live_size(f32::decode(b)).is_none()) {
-        if let Some(h) = sanitize_live_size(node_size.1) { scene.snap(id, p, h); }
+        if let Some(h) = sanitize_live_size(node_size.1) { scene_access::snap_mounted(scene, id, p, h); }
         return Some(false);
     }
     let fallback = scene.get(id, p).unwrap_or(if is_height { node_size.1 } else { node_size.0 });

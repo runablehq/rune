@@ -8,7 +8,7 @@ struct Keys {
 }
 
 #[derive(Default)]
-struct Menu { open: bool, checked: Option<usize>, picks: Vec<usize>, follows: bool, search: bool, field: crate::TextEdit }
+struct Menu { open: bool, checked: Option<usize>, picks: Vec<usize>, follows: bool, search: bool, field: crate::TextEdit, items: Option<&'static [&'static str]> }
 const ITEMS: [&str; 4] = ["Alpha", "Beta", "Bravo", "Charlie"];
 fn menu_view(s: &Menu, _: &mut Cx<Menu>) -> El {
     let mut root = col().key("root").size(300.0, 300.0)
@@ -21,7 +21,7 @@ fn menu_view(s: &Menu, _: &mut Cx<Menu>) -> El {
             .modal(true, |s: &mut Menu| s.open = false)
             .children(s.search.then(|| crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
                 .key("field").size(80.0, 20.0).on_edit(|s: &mut Menu| &mut s.field)))
-            .child(list.children(ITEMS.iter().enumerate().map(|(i, label)| {
+            .child(list.children(s.items.unwrap_or(&ITEMS).iter().enumerate().map(|(i, label)| {
                 el().key(*label).label(*label).size(80.0, 20.0).focusable(true)
                     .focus_selected(s.checked == Some(i)).focus_highlight(crate::Color::WHITE)
                     .on_press(move |s: &mut Menu| { s.picks.push(i); s.open = s.follows; })
@@ -34,8 +34,8 @@ fn menu_runtime(state: Menu) -> Runtime<Menu> {
     rt.frame(0.0); rt
 }
 fn highlighted(rt: &Runtime<Menu>) -> Option<String> {
-    (0..rt.tree.nodes.len()).find(|&i| rt.tree.nodes[i].focus.highlight.is_some() && rt.highlight_visible(i))
-        .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+    rt.tree.iter_slot_nodes().find(|&(i, n)| n.focus.highlight.is_some() && rt.highlight_visible(i))
+        .and_then(|(_, n)| n.key.as_deref().map(str::to_owned))
 }
 
 #[test]
@@ -85,6 +85,23 @@ fn type_select_matches_prefixes_and_cycles_a_repeated_letter() {
     press(&mut rt, Key::Text("b".into())); assert_eq!(focused(&rt), "Beta");
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.picks, [1]);
+    assert!(!rt.state.open);
+}
+
+#[test]
+fn type_select_includes_space_while_prefix_is_active() {
+    const OPTS: [&str; 3] = ["Pilates Basic", "Pilates Flow", "Pilates Sculpt"];
+    let mut rt = menu_runtime(Menu { open: true, items: Some(&OPTS), ..Default::default() });
+    for ch in "pilates sculpt".chars() {
+        press(&mut rt, Key::Text(ch.to_string()));
+    }
+    assert_eq!(focused(&rt), "Pilates Sculpt");
+    assert!(rt.state.open && rt.state.picks.is_empty(), "space inside active prefix must not choose");
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.open && rt.state.picks.is_empty(), "unmatched space inside active prefix must not choose");
+    rt.kbd.age_type_select(focus_machine::TYPE_SELECT_PAUSE + 0.1);
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.picks, [2], "space after pause chooses the highlighted option");
     assert!(!rt.state.open);
 }
 
@@ -589,7 +606,7 @@ fn page_keys_move_a_scrolling_listbox_highlight_by_what_it_shows() {
     }
     let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.set_focus(Some(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
+    rt.set_focus(Some(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
     rt.frame(0.0);
     let shown = |rt: &Runtime<()>, key: &str| {
         let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
@@ -686,10 +703,10 @@ fn fallback_in_new_skips_collapsed_zero_size_controls() {
     }
     let mut rt = Runtime::new((), view, (200.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let line = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
-    let visible = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
+    let line = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
+    let visible = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
     let gone = format!("{line}/comment");
-    let picked = rt.core().fallback_in_new(&gone, &rt.tree.nodes, rt.geom());
+    let picked = rt.core().fallback_in_new_tree(&gone, &rt.tree, rt.geom());
     assert_eq!(picked.as_deref(), Some(visible.as_str()), "fallback_in_new must skip collapsed zero-size controls");
 }
 

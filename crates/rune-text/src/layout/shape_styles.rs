@@ -2,6 +2,7 @@
 //! [`TextSystem::layout_input`](super::shape).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
@@ -22,7 +23,7 @@ pub(crate) use letter_spacing::SpanLetterSpacings;
 pub(crate) use spans::{ResolvedSpanStyles, resized_span_ranges};
 pub(super) use spans::{layout_has_notdef, record_layout_notdef};
 use spans::{SpanFamilyRef, engine_stack_bytes};
-pub(super) use variations::resolve_variations;
+pub(super) use variations::{resolve_span_style_variations, resolve_variations};
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -126,8 +127,8 @@ pub(super) struct ShapeScratch {
     pub(super) placed_boxes: Vec<crate::engine::InlineBox>,
     pub(super) span_axes: Vec<Option<Rc<[crate::engine::Variation]>>>,
     pub(super) resolved_styles: ResolvedSpanStyles,
-    pub(super) stacks: [Vec<FontFamilyName<'static>>; 6],
-    pub(super) stack_primary_lens: [usize; 6],
+    pub(super) stacks: [Vec<FontFamilyName<'static>>; 8],
+    pub(super) stack_primary_lens: [usize; 8],
     pub(super) routed: Vec<(Range<usize>, usize)>,
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
@@ -177,7 +178,7 @@ impl ShapeScratch {
             for stack in &mut self.stacks {
                 clear_vec(stack);
             }
-            self.stack_primary_lens = [0; 6];
+            self.stack_primary_lens = [0; 8];
             clear_vec(&mut self.routed);
         }
         if (d & DIRTY_LANG_OVERRIDES) != 0 {
@@ -276,9 +277,11 @@ impl ShapeScratch {
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
+            .saturating_add(vec_bytes(&r.word_spacings))
+            .saturating_add(vec_bytes(&r.widths))
             .saturating_add(vec_bytes(&r.scripts))
             .saturating_add(r.scripts.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
-            .saturating_add(vec_bytes(&r.family_primary_lens))
+            .saturating_add(vec_bytes(&r.family_primary_lens)).saturating_add(vec_bytes(&r.family_style_indices))
             .saturating_add(vec_bytes(&r.script_primary_lens))
             .saturating_add(fam_bytes(&r.math_script));
         [
@@ -332,7 +335,7 @@ pub(super) fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> u
 }
 
 #[inline]
-fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
+fn named_map_bytes<V>(map: &HashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
     let table = crate::layout::cache::hashbrown_map_bytes(map.capacity(), std::mem::size_of::<(Box<str>, V)>());
     let entries: usize = map.iter().map(|(k, v)| k.len().saturating_add(value_bytes(v))).sum();
     table.saturating_add(entries)
@@ -411,7 +414,7 @@ pub(crate) struct FamilyStackCache {
     pub(super) mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) system_mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) resolved_ids: [Option<crate::engine::FamilyStack>; 3],
-    named: FxHashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
+    named: HashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
@@ -508,7 +511,7 @@ impl FamilyStackCache {
         self.mono = None;
         self.system_mono = None;
         self.resolved_ids = Default::default();
-        self.named = FxHashMap::default();
+        self.named = HashMap::new();
         self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();

@@ -219,6 +219,7 @@ impl TextSystem {
     /// in `end_commit` within `STALE_BYTES`; at rest only what redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRest)
     }
 
@@ -227,6 +228,7 @@ impl TextSystem {
     /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
     #[doc(hidden)]
     pub fn rest_held_only(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRestHeldOnly)
     }
 
@@ -257,6 +259,7 @@ impl TextSystem {
     /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
     #[doc(hidden)]
     pub fn trim_after_view_close(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::ColdTrim)
     }
 
@@ -301,6 +304,7 @@ impl TextSystem {
             self.layouts.clear_recycled();
             self.paragraphs.clear_ghost();
             self.incremental_edit.clear();
+            self.stream_append.clear();
         }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
@@ -308,8 +312,10 @@ impl TextSystem {
             let g = self.generation.wrapping_sub(1);
             match mode {
                 TrimMode::IdleRest => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -321,7 +327,8 @@ impl TextSystem {
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::IdleRestHeldOnly => {
-                    self.layouts.retain_broken(|_, e| Rc::strong_count(&e.value) > 1);
+                    self.layouts
+                        .retain_broken(&self.shape_index, |_, e| Rc::strong_count(&e.value) > 1);
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -331,8 +338,10 @@ impl TextSystem {
                     self.runs.retain(|_, e| Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::LocalMeasurer => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -388,8 +397,10 @@ impl TextSystem {
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -447,6 +458,9 @@ impl TextSystem {
         self.line_scan = None;
         if mode == TrimMode::IdleRest {
             self.paragraphs.trim_idle_unpinned();
+        }
+        if idle_rest {
+            self.paragraphs.trim_idle_wrap_caches();
         }
         if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
@@ -536,6 +550,7 @@ impl TextSystem {
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
             crate::measure::ink::clear_cache();
+            crate::layout::decorations::skip_ink::clear_cache();
             crate::icon::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
             crate::raster::synthetic_bold::shrink_idle_scratch();

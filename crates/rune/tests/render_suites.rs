@@ -55,6 +55,7 @@ pub mod a11y {
     mod dump_tests;
     mod help_name_tests;
     mod ios_tests;
+    mod labelled_button_tests;
     mod lang_tests;
     mod macos_tests;
     mod perf_tests;
@@ -133,6 +134,8 @@ pub mod a11y {
         use std::fmt;
         #[path = "audit/tests.rs"]
         mod tests;
+        #[path = "audit/location_tests.rs"]
+        mod location_tests;
     }
     #[doc(hidden)]
     #[path = "."]
@@ -247,6 +250,10 @@ pub mod a11y {
         use std::borrow::Cow;
         #[path = "text/custom_tests.rs"]
         mod custom_tests;
+        #[path = "text/elided_runs_tests.rs"]
+        mod elided_runs_tests;
+        #[path = "text/grid_caret_tests.rs"]
+        mod grid_caret_tests;
         #[path = "text/link_runs_tests.rs"]
         mod link_runs_tests;
         #[path = "text/long_field_tests.rs"]

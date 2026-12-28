@@ -67,6 +67,8 @@ fn is_inline_url(url: &str) -> bool {
     url.starts_with("http://")
         || url.starts_with("https://")
         || url.starts_with("mailto:")
+        || url.starts_with("tel:")
+        || url.starts_with("sms:")
         || url.starts_with('/')
         || url.starts_with("./")
         || url.starts_with("../")
@@ -437,19 +439,18 @@ fn line_rect_css(ox: f32, oy: f32, m: crate::text::LineMetrics, min_h: f32, to_p
 }
 
 fn rel_box_pts(core: &RuntimeCore, root_idx: usize, j: usize) -> Option<[f32; 4]> {
-    let geom = core.geom();
-    let nodes = &core.tree.nodes;
-    let nj = nodes.get(j)?;
+    let nj = core.tree.get_node(j)?;
     if nj.geom_flags.is_zero_target() { return None; }
-    let lr = geom.local_of(nodes, nj);
+    let lr = core.node_local_of(nj);
     if lr.w <= 0.0 || lr.h <= 0.0 { return None; }
+    let limit = core.tree.live_len();
     let (mut x, mut y, mut cur, mut steps) = (0.0f64, 0.0f64, j, 0usize);
     while cur != root_idx {
         steps += 1;
-        if steps > nodes.len() { return None; }
-        let nc = nodes.get(cur)?;
+        if steps > limit { return None; }
+        let nc = core.tree.get_node(cur)?;
         if nc.scroll.is_some() || nc.above.is_some() { return None; }
-        let r = geom.local_of(nodes, nc);
+        let r = core.node_local_of(nc);
         x += f64::from(r.x);
         y += f64::from(r.y);
         cur = nc.parent()?;
@@ -500,15 +501,34 @@ fn push_leaf_control_runs(
     Some(trimmed.to_owned())
 }
 
+fn a11y_hidden_under(core: &RuntimeCore, root_idx: usize, mut j: usize) -> bool {
+    while j != root_idx {
+        let n = core.tree.node(j);
+        if n.a11y.hidden {
+            return true;
+        }
+        let Some(p) = n.parent() else { break };
+        j = p;
+    }
+    false
+}
+
 /// Populates a `button` or `link` item's primary font, positioned visible text runs, and
 /// `label_only` flag. Allows `.a11y_hidden()` visual label leaves (such as a combobox trigger's
 /// displayed value) while skipping nested interactive controls and secure/redacted nodes.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn populate_control_text(
-    core: &RuntimeCore, root_idx: usize, end_idx: usize,
+    core: &RuntimeCore, root_idx: usize, dfs: usize, end_dfs: usize, map: crate::dirty::DfsMap<'_>,
     mask: Option<&crate::a11y::node::A11yModalMask>, is_combobox: bool, item: &mut A11yItem, zoom: f32,
 ) {
     let root_scale = zoom * core.paint.drawn_scale.get(root_idx).copied().unwrap_or(1.0).max(1e-4);
     let (mut runs, mut visible, mut primary) = (Vec::new(), String::new(), None::<(f32, A11yFont)>);
+    let keep_extra = core.commit.defaults.labelled_buttons_keep_text
+        && item.kind == "button"
+        && item.role.is_none()
+        && core.mirror_name(root_idx).is_some();
+    let (label_name, existing_desc) = (item.text.as_str(), item.description.as_str());
+    let mut extra = String::new();
     let mut visit = |j: usize| -> bool {
         let nj = core.tree.node(j);
         if nj.is_secure() || nj.in_secure() { return false; }
@@ -535,25 +555,45 @@ fn push_leaf_control_runs(
                 }
                 if !visible.is_empty() { visible.push(' '); }
                 visible.push_str(&leaf);
+                if keep_extra
+                    && !label_name.contains(leaf.as_str())
+                    && !existing_desc.contains(leaf.as_str())
+                    && !a11y_hidden_under(core, root_idx, j)
+                {
+                    if !extra.is_empty() { extra.push(' '); }
+                    extra.push_str(&leaf);
+                }
                 primary.get_or_insert_with(|| (clean_zero(round1(spec.style.size * root_scale)), a11y_font_for(core, spec, root_scale)));
             }
         }
         true
     };
     if core.tree.topo_is_synced() {
-        if root_idx < end_idx && core.tree.get_node(root_idx).is_some() {
+        if dfs < end_dfs && core.tree.get_node(root_idx).is_some() {
             let rp = core.tree.is_present(root_idx);
             let mut cur = core.tree.walk_preorder_skip(root_idx);
             while let Some(j) = cur.next() {
-                if j >= end_idx { break; }
+                if map.dfs_of(j).is_none_or(|jd| jd >= end_dfs) { break; }
                 let skip = (rp && core.tree.is_exiting(j))
-                    || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene.contains(id) });
+                    || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene_contains_at(j, id) });
                 if skip || !visit(j) { cur.skip_subtree(j); }
             }
         }
     } else {
-        let mut j = root_idx;
-        while j < end_idx { j = if visit(j) { j + 1 } else { core.subtree_end(j).min(end_idx) }; }
+        let mut jd = dfs;
+        while jd < end_dfs {
+            let j = map.slot(jd);
+            if visit(j) {
+                jd += 1;
+            } else {
+                jd += 1;
+                while jd < end_dfs && core.tree.contains_descendant(j, map.slot(jd)) { jd += 1; }
+            }
+        }
+    }
+    if !extra.is_empty() {
+        if !item.description.is_empty() { item.description.push_str(", "); }
+        item.description.push_str(&extra);
     }
     if let Some((fs, font)) = primary {
         item.font_size = fs;

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use winit::window::Window;
 
-use super::gate::{CpuLoopStepGuard, evaluate_cpu_gate, settle_cache_counts, try_cpu_loop_step};
+use super::gate::{
+    CpuLoopStepGuard, evaluate_cpu_gate, restore_cpu_live_visible, settle_cache_counts,
+    try_cpu_loop_step,
+};
 use crate::frame::after_presented::WaitKind;
 use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
@@ -72,6 +75,8 @@ impl CpuFrameState {
         if !hidden {
             host.meter.redraw(meter_paced);
         }
+        let win = host.win.as_ref();
+        restore_cpu_live_visible(host.app.as_mut(), hidden, host.life, || win.is_some_and(Win::minimized));
         self.frame_decision = evaluate_cpu_gate(host, hidden, self.resizing, owed, force_full);
         self.ran_loop_step = false;
         (self.owed, self.hidden) = (owed, hidden);
@@ -373,6 +378,7 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
             if self.host.app.rt().has_pending_subtree_captures() {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();
+                let detached = rt.take_detached_captures();
                 let mut painter = (self.policy.painter_of)(l);
                 for (id, key, options) in requests {
                     let res = match (painter.as_deref_mut(), options) {
@@ -380,6 +386,13 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
                         (Some(p), None) => p.capture_subtree_core(rt, &key),
                         (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
                         (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
+                }
+                for (id, root, size, opts) in detached {
+                    let res = match painter.as_deref_mut() {
+                        Some(p) => p.capture_el_with_core(rt, *root, size, opts),
+                        None => rt.capture_el_pixels_with_core(*root, size, opts),
                     };
                     rt.resolve_subtree_capture(id, res);
                 }
@@ -539,6 +552,7 @@ fn build_cpu_scene(rt: &RuntimeCore, size: (u32, u32), has_gpu_only_comp: bool) 
     let mut scene = Scene::new(&rt.instances, atlas, &rt.images, size, clear)
         .lcd(!rt.transparent && atlas.lcd)
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
         .effect_backdrops(rt.effect_backdrops())
@@ -970,5 +984,53 @@ mod tests {
                 cause_idx: Some(6),
             }
         ));
+    }
+
+    #[test]
+    fn finish_gate_restores_live_visible_only_when_shown_uncovered_and_unminimized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::restore_cpu_live_visible;
+        use crate::window::DriverBridge;
+        use crate::window::state::Life;
+        use crate::window::state::sight::{Cover, Sight};
+
+        let mut app = TypedWindowApp::from_app(
+            App::new(AppSpec::new("Test", (64.0, 64.0), || (), |_, _| crate::el::el())),
+            Arc::new(|| {}),
+        );
+        let app: &mut dyn WindowApp = &mut app;
+        let seen = Life::Shown { sight: Sight::Seen };
+        let mut covered = seen;
+        covered.cover(Cover::System, true);
+        let hidden_life = Life::Hidden { at: 1 };
+
+        // Hidden, covered, non-shown, or minimized frames must leave live_visible false.
+        for (hidden, life, minimized) in [
+            (true, seen, false),
+            (false, covered, false),
+            (false, hidden_life, false),
+            (false, seen, true),
+        ] {
+            app.set_live_visible(false);
+            assert!(
+                !restore_cpu_live_visible(app, hidden, life, || minimized),
+                "hidden={hidden} life={life:?} minimized={minimized}"
+            );
+            assert!(!app.rt().live_visible());
+        }
+
+        // Visible, uncovered, unminimized frame restores live_visible to true.
+        app.set_live_visible(false);
+        assert!(restore_cpu_live_visible(app, false, seen, || false));
+        assert!(app.rt().live_visible());
+
+        // Steady live frame returns false without calling the minimized probe.
+        let calls = AtomicUsize::new(0);
+        assert!(!restore_cpu_live_visible(app, false, seen, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

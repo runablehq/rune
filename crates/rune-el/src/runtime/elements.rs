@@ -19,6 +19,21 @@ pub struct ResolvedTextStyle {
     pub italic: bool,
 }
 
+/// A reachable inline text link from the last presented frame
+/// ([`Runtime::links`](crate::Runtime::links), [`Tx::find_links`](crate::Tx::find_links)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLink {
+    /// The link identifier reported to [`El::on_link`](crate::El::on_link).
+    pub id: String,
+    /// One `[x, y, w, h]` box per reachable visual line the link spans, in window points,
+    /// clipped to enclosing clips and the window viewport.
+    pub lines: Vec<[f32; 4]>,
+    /// Whether the pointer currently hovers this link.
+    pub hovered: bool,
+    /// Whether this link currently holds focus.
+    pub focused: bool,
+}
+
 /// What tools see of one element.
 #[derive(Clone, Debug)]
 pub struct ElementInfo {
@@ -35,6 +50,10 @@ pub struct ElementInfo {
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
+    /// Airborne destination of an active [`El::matched`](crate::El::matched), [`Tx::launch`](crate::Tx::launch),
+    /// or [`Tx::fly_text`](crate::Tx::fly_text) flight (or a synthetic `flight-source/<target>` entry,
+    /// which retains `flying = true` while present); `false` at rest, once landed, or on destinations
+    /// under Reduce Motion.
     pub flying: bool,
     pub path: String,
     pub key: Option<String>,

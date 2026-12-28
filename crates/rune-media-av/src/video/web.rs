@@ -444,8 +444,12 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
-pub(super) fn is_waiting(shared: &Shared) -> bool {
-    lock(&shared.ctl).is_waiting()
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
@@ -522,3 +526,11 @@ mod media_stream_tests;
 #[cfg(test)]
 #[path = "web/custom_tests.rs"]
 mod custom_tests;
+
+#[cfg(test)]
+#[path = "web/buffering_tests.rs"]
+mod buffering_tests;
+
+#[cfg(test)]
+#[path = "web/rvfc_tests.rs"]
+mod rvfc_tests;

@@ -514,3 +514,345 @@ fn contains_esm_keyword_skips_comments_strings_keys_and_member_accesses() {
         );
     }
 }
+
+#[test]
+fn arena_handles_three_level_nested_jsx_and_nested_attr_elements() {
+    assert_eq!(std::mem::size_of::<text::Edit>(), 24);
+
+    let src = "export const view = <a>{<b>{<c pad={4} />}</b>}</a>;\nconst n: number = 1;\n";
+    let out = transform("init.tsx", src).expect("3-level nested jsx");
+    assert_eq!(out.lines().count(), src.lines().count(), "{out}");
+    assert!(out.contains("__rune_freeze({ pad: 4 })"), "{out}");
+    assert!(
+        out.contains(
+            "__rune_jsx(\"a\", null, __rune_jsx(\"b\", null, __rune_jsx_s(\"c\", __rune_t0, null)))"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("exports.view = view;"), "{out}");
+
+    let nested_attr = "const el = <box pad={8} icon={<box w={4} a={y} />} tail={z} />;";
+    let nested_out = transform("attr.tsx", nested_attr).expect("nested attr jsx");
+    assert!(
+        nested_out.contains(
+            "const __rune_t0 = __rune_freeze({ pad: 8 }); const __rune_t1 = __rune_freeze({ w: 4 });"
+        ),
+        "{nested_out}"
+    );
+    assert!(
+        nested_out.contains(
+            "__rune_jsx_s(\"box\", __rune_t0, { icon: __rune_jsx_s(\"box\", __rune_t1, { a: y }), tail: z })"
+        ),
+        "{nested_out}"
+    );
+
+    let multi = "const x = <box>{f(<a>{1 as number}</a>, <b/>)}</box>;";
+    let multi_out = transform("multi.tsx", multi).expect("multi jsx in expr");
+    assert!(
+        multi_out.contains(
+            "__rune_jsx(\"box\", null, f(__rune_jsx(\"a\", null, 1          ), __rune_jsx(\"b\", null)))"
+        ),
+        "{multi_out}"
+    );
+}
+
+#[test]
+fn interns_duplicate_hoisted_templates_with_deterministic_ids() {
+    let plain = "const els = [<box w={1} />, <box w={1} />];";
+    let plain_out = transform("plain.tsx", plain).expect("plain dup");
+    assert!(
+        plain_out.starts_with("const __rune_t0 = __rune_freeze({ w: 1 }); "),
+        "{plain_out}"
+    );
+    assert_eq!(
+        plain_out
+            .matches("__rune_jsx_s(\"box\", __rune_t0, null)")
+            .count(),
+        2,
+        "{plain_out}"
+    );
+
+    let src = "const __rune_t = 0;\nconst els = [<box w={4} h={8} />, <box pad={2} />, <box h={8} w={4} />];\n";
+    let (out, freeze) = transform_module("dup.tsx", src).expect("dup templates");
+    assert_eq!(freeze.as_deref(), Some("__rune_freeze"));
+    assert!(
+        out.starts_with(
+            "const __rune_t0_0 = __rune_freeze({ h: 8, w: 4 }); const __rune_t0_1 = __rune_freeze({ pad: 2 }); "
+        ),
+        "{out}"
+    );
+    assert_eq!(out.matches("__rune_freeze(").count(), 2, "{out}");
+    assert!(
+        out.contains(
+            "[__rune_jsx_s(\"box\", __rune_t0_0, null), __rune_jsx_s(\"box\", __rune_t0_1, null), __rune_jsx_s(\"box\", __rune_t0_0, null)]"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn write_js_string_literal_matches_char_by_char_escaping() {
+    let cases = [
+        "",
+        "plain ascii 123",
+        "quote\"and'apostrophe",
+        "back\\slash",
+        "lines\n\r\ttabs",
+        "\u{2028}\u{2029}",
+        "a\"b\\c\nd\re\tf\u{2028}g\u{2029}h",
+        "café — €100 🚀",
+        "\\\"\\\n\r\t\u{2028}\u{2029}\"",
+    ];
+    let mut buf = String::from("prefix:");
+    for s in cases {
+        let mut expected = String::from("\"");
+        for ch in s.chars() {
+            match ch {
+                '\\' => expected.push_str("\\\\"),
+                '"' => expected.push_str("\\\""),
+                '\n' => expected.push_str("\\n"),
+                '\r' => expected.push_str("\\r"),
+                '\t' => expected.push_str("\\t"),
+                '\u{2028}' => expected.push_str("\\u2028"),
+                '\u{2029}' => expected.push_str("\\u2029"),
+                c => expected.push(c),
+            }
+        }
+        expected.push('"');
+        let start = buf.len();
+        text::write_js_string_literal(s, &mut buf);
+        assert_eq!(&buf[start..], expected, "input: {s:?}");
+    }
+    assert!(buf.starts_with("prefix:"));
+}
+
+#[test]
+fn arena_ts_erasure_asi_semicolons_and_duplicate_static_attrs() {
+    let ts = "const a: number = 1 as number\n(foo)()\ntype T = string\n(bar)()\nexport default 42\n";
+    let js = transform("asi.ts", ts).expect("asi ts");
+    assert_eq!(js.lines().count(), ts.lines().count(), "{js}");
+    assert!(
+        js.contains("const a         = 1          ;\n(foo)()\n;\n(bar)()\nexports.__esModule = true; exports.default = 42;\n"),
+        "{js}"
+    );
+
+    let dup = "const el = [<box w={10} w={20} />, <box w={10} pad={4} w={20} />];";
+    let dup_js = transform("dup_attr.tsx", dup).expect("dup static attrs");
+    assert!(
+        dup_js.contains("__rune_jsx(\"box\", { w: 10, w: 20 })"),
+        "{dup_js}"
+    );
+    assert!(
+        dup_js.contains("__rune_jsx_s(\"box\", __rune_t0, { w: 10, w: 20 })"),
+        "{dup_js}"
+    );
+    assert_eq!(
+        dup_js.matches("__rune_freeze({ pad: 4 })").count(),
+        1,
+        "{dup_js}"
+    );
+}
+
+#[test]
+fn deep_jsx_member_chains_and_sibling_nesting_return_syntax_error_without_overflow() {
+    // Normal and moderately deep JSX member chains (both identifier and `this` roots) lower cleanly.
+    assert_eq!(
+        transform("ok.jsx", "<A.B.C />;").expect("A.B.C"),
+        "__rune_jsx(A.B.C, null);"
+    );
+    assert_eq!(
+        transform("this.jsx", "<this.Ui.Card.Header />;").expect("this.Ui.Card.Header"),
+        "__rune_jsx(this.Ui.Card.Header, null);"
+    );
+    let mid_chain = format!("<a{}/>;", ".b".repeat(200));
+    let mid_out = transform("mid.jsx", &mid_chain).expect("200-segment JSX member chain");
+    assert_eq!(
+        mid_out,
+        format!("__rune_jsx(a{}, null);", ".b".repeat(200))
+    );
+    assert!(
+        crate::precompile_module("mid.jsx", &mid_chain).is_ok(),
+        "200-segment JSX member chain must precompile"
+    );
+
+    // Iterative `collect_binding_names` keeps left-to-right declaration order across nested patterns.
+    let destr_out = transform(
+        "destr.ts",
+        "export const { a, b: [c, d = 1, ...e], ...f } = src;",
+    )
+    .expect("nested destructuring export");
+    assert!(
+        destr_out.contains(
+            "exports.a = a; exports.c = c; exports.d = d; exports.e = e; exports.f = f;"
+        ),
+        "{destr_out}"
+    );
+
+    // Exact issue #12059 repro (`<a.b.b...b/>` x 200_000) and `this`-rooted sibling.
+    for (path, src) in [
+        ("init.jsx", format!("<a{}/>;", ".b".repeat(200_000))),
+        ("this_deep.jsx", format!("<this{}/>;", ".b".repeat(200_000))),
+        ("member.tsx", format!("a{};", ".b".repeat(200_000))),
+        ("nonnull.ts", format!("a{};", "!".repeat(200_000))),
+        (
+            "esm_member.js",
+            format!("export const x = a{};", ".b".repeat(200_000)),
+        ),
+        ("sum.tsx", format!("1{};", "+1".repeat(10_000))),
+        ("calls.tsx", format!("f{};", "()".repeat(10_000))),
+        (
+            "multiline_jsx_expr.tsx",
+            format!("<box>{{\n  a{}\n}}</box>;", ".b".repeat(10_000)),
+        ),
+        (
+            "nested_jsx.jsx",
+            format!("{}x{};", "<a>".repeat(2_500), "</a>".repeat(2_500)),
+        ),
+        (
+            "nested_frag.jsx",
+            format!("{}x{};", "<>".repeat(2_500), "</>".repeat(2_500)),
+        ),
+    ] {
+        let err = transform(path, &src)
+            .expect_err(&format!("{path}: expected nesting Syntax error"));
+        assert_eq!(err.kind, ErrorKind::Syntax, "{path}: {err:?}");
+        assert!(
+            err.message.contains("nested more than 2000 levels deep"),
+            "{path}: unexpected message: {}",
+            err.message
+        );
+
+        let pre_err = crate::precompile_module(path, &src)
+            .expect_err(&format!("{path}: precompile_module must return Syntax error"));
+        assert_eq!(pre_err.kind, ErrorKind::Syntax, "{path}: {pre_err:?}");
+        assert!(
+            pre_err.message.contains("nested more than 2000 levels deep"),
+            "{path}: unexpected precompile message: {}",
+            pre_err.message
+        );
+    }
+
+    // `Sources::compile` path on the exact repro.
+    let deep_jsx = format!("<a{}/>;", ".b".repeat(200_000));
+    let src_err = crate::Sources::new()
+        .with("init.jsx", deep_jsx)
+        .compile()
+        .expect_err("Sources::compile must reject 200k JSX member chain");
+    assert_eq!(src_err.kind, ErrorKind::Syntax);
+    assert!(
+        src_err.message.contains("nested more than 2000 levels deep"),
+        "unexpected Sources::compile message: {}",
+        src_err.message
+    );
+}
+
+#[test]
+fn pick_fresh_ident_handles_gaps_overflows_overlaps_and_large_collision_runs() {
+    assert_eq!(
+        pick_fresh_ident("const x = 1;", "__rune_freeze"),
+        "__rune_freeze"
+    );
+    assert_eq!(
+        pick_fresh_ident("const __rune_freeze = 1;", "__rune_freeze"),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze0_ __rune_freeze2_",
+            "__rune_freeze"
+        ),
+        "__rune_freeze1_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze00_ __rune_freeze0x __rune_freeze0",
+            "__rune_freeze"
+        ),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze99999999999999999999999999999_ __rune_freeze18446744073709551615_",
+            "__rune_freeze"
+        ),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident("// __rune_t __rune_t0_0", "__rune_t"),
+        "__rune_t1_"
+    );
+    assert_eq!(pick_fresh_ident("aaa0_", "aa"), "aa1_");
+    assert_eq!(
+        pick_fresh_ident(
+            "const __rune_\\u0066reeze0_ = 1; const __rune_\\u{66}reeze1_ = 2;",
+            "__rune_freeze"
+        ),
+        "__rune_freeze2_"
+    );
+
+    const N: usize = 20_000;
+    let mut src = String::with_capacity(N * 38 + 64);
+    src.push_str("// __rune_freeze __rune_t");
+    for i in 0..N {
+        write!(src, " __rune_freeze{i}_ __rune_t{i}_").ok();
+    }
+    src.push_str("\nconst el = <box a=\"1\" />;\n");
+
+    let start = rune::time::now();
+    let (out, freeze) = transform_module("fresh_large.jsx", &src).expect("transform_module");
+    let elapsed = start.elapsed();
+
+    assert_eq!(freeze.as_deref(), Some("__rune_freeze20000_"));
+    assert!(
+        out.contains("const __rune_t20000_0 = __rune_freeze20000_({ a: \"1\" });"),
+        "unexpected hoisted preamble"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "pick_fresh_ident took {elapsed:?} for {N} collision tokens (expected linear time)"
+    );
+}
+
+#[test]
+fn split_static_attrs_deduplicates_multi_duplicates_and_scales_to_large_attr_lists() {
+    let multi = "const el = [<box z={1} dup={10} a={2} dup={20} m={3} dup={30} />, <box px={1} w={2} px={3} pl={4} />];";
+    let multi_js = transform("multi_dup.tsx", multi).expect("multi dup attrs");
+    assert!(
+        multi_js.contains("__rune_freeze({ a: 2, m: 3, z: 1 })"),
+        "{multi_js}"
+    );
+    assert!(
+        multi_js.contains("__rune_jsx_s(\"box\", __rune_t0, { dup: 10, dup: 20, dup: 30 })"),
+        "{multi_js}"
+    );
+    assert!(multi_js.contains("__rune_freeze({ w: 2 })"), "{multi_js}");
+    assert!(
+        multi_js.contains("__rune_jsx_s(\"box\", __rune_t1, { px: 1, px: 3, pl: 4 })"),
+        "{multi_js}"
+    );
+
+    const N: usize = 20_000;
+    let mut src = String::with_capacity(N * 8 + 64);
+    src.push_str("const el = <box dup={1}");
+    for i in 0..N {
+        write!(src, " a{i}").ok();
+    }
+    src.push_str(" dup={2} />;\n");
+
+    let start = rune::time::now();
+    let out = transform("many_attrs.jsx", &src).expect("transform many attrs");
+    let elapsed = start.elapsed();
+
+    assert!(
+        out.contains("__rune_jsx_s(\"box\", __rune_t0, { dup: 1, dup: 2 })"),
+        "duplicate attrs at opposite ends must stay dynamic"
+    );
+    assert!(
+        out.contains("a0: true, a1: true, a10: true") && out.contains("a19999: true"),
+        "unique static attrs must hoist in deterministic sorted order"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "split_static_attrs took {elapsed:?} for {N} attrs (expected O(A log A))"
+    );
+}

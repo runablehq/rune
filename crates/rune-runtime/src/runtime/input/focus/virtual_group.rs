@@ -132,7 +132,7 @@ impl RuntimeCore {
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
                 && TYPE_SELECT_ROLES.contains(&role)
-                && !t.trim().is_empty()
+                && (!t.trim().is_empty() || (t == " " && self.kbd.type_select.is_active(self.now_clock())))
             {
                 let labels = row_labels?;
                 let matched = self.virtual_type_select(
@@ -146,6 +146,10 @@ impl RuntimeCore {
                     physical_key,
                     tx,
                 );
+                if matched.is_none() && t == " " {
+                    tx.local_only = true;
+                    return Some(FocusKeyOutcome::Local);
+                }
                 return Some(matched.map_or(FocusKeyOutcome::Ignored, outcome));
             }
             return Some(FocusKeyOutcome::Ignored);
@@ -306,19 +310,19 @@ impl RuntimeCore {
         if self.commit.virtuals.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
         let g_present = self.tree.is_present(g);
         let mut found: Option<usize> = None;
         for j in self.tree.walk_preorder(g) {
             if g_present && self.tree.is_exiting(j) {
                 continue;
             }
-            if !self.commit.virtuals.contains_key(nodes[j].path.as_str()) {
+            let nj = self.tree.node(j);
+            if !self.commit.virtuals.contains_key(nj.path.as_str()) {
                 continue;
             }
             let owned_by_g = j == g
-                || (!nodes[j].focus.group
-                    && !self.takes_focus(&nodes[j])
+                || (!nj.focus.group
+                    && !self.takes_focus(nj)
                     && self.focus_group(j) == Some(g));
             if !owned_by_g {
                 continue;
@@ -326,9 +330,9 @@ impl RuntimeCore {
             if !self.allowed(j)
                 || self.subtree_exiting(j)
                 || self.subtree_unmounted(j)
-                || nodes[j].hidden()
-                || nodes[j].focus.disabled
-                || ancestor_disabled(nodes, j)
+                || nj.hidden()
+                || nj.focus.disabled
+                || ancestor_disabled_tree(&self.tree, j)
             {
                 continue;
             }
@@ -338,7 +342,7 @@ impl RuntimeCore {
             found = Some(j);
         }
         let vl = found?;
-        if !items.iter().all(|&j| path_inside(nodes, j, vl)) {
+        if !items.iter().all(|&j| path_inside(&self.tree, j, vl)) {
             return None;
         }
         Some(vl)
@@ -353,10 +357,9 @@ impl RuntimeCore {
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
     fn virtual_row_of_node(&self, vl: usize, v: &VirtualList, node_idx: usize) -> Option<usize> {
-        let nodes = &self.tree.nodes;
-        let row_node = ancestor_indices(nodes, Some(node_idx))
-            .find(|&p| nodes[p].parent() == Some(vl))?;
-        let key = nodes[row_node].key.as_deref()?;
+        let row_node = ancestor_indices(&self.tree, Some(node_idx))
+            .find(|&p| self.tree.parent_of(p) == Some(vl))?;
+        let key = self.tree.node(row_node).key.as_deref()?;
         v.index_of(key)
     }
 
@@ -568,13 +571,13 @@ impl RuntimeCore {
     ) -> bool {
         if let Some(target) = self.focused_index()
             && let Some(anchor) = self.live(row_path)
-            && path_inside(&self.tree.nodes, target, anchor)
+            && path_inside(&self.tree, target, anchor)
         {
             if target != anchor {
                 let target_path = self.tree.node(target).path.to_string();
                 tx.cold_mut()
                     .scroll_to
-                    .push(crate::runtime::ScrollReveal::into_view(None, target_path));
+                    .push(crate::runtime::ScrollReveal::for_focus(None, target_path));
             }
             if let Some(g) = self.live(group_path) {
                 let moved = self.tree.node(g).focus.on_group_move.is_some()
@@ -656,7 +659,7 @@ impl RuntimeCore {
             self.kbd.focus_cb_dirty = false;
             self.reveal_row_resolved(
                 app,
-                &crate::runtime::ScrollReveal::into_view(None, row_path.clone()),
+                &crate::runtime::ScrollReveal::for_focus(None, row_path.clone()),
                 true,
                 &[],
                 Some((list_path, &row_key)),

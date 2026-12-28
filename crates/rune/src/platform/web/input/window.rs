@@ -1,7 +1,6 @@
 //! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
 //! committed inside the DOM handler when the input needs a user activation.
 
-use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
@@ -13,30 +12,6 @@ use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
-    /// Runs the zero-dt frame a DOM event commits inside its handler and remembers the tracks
-    /// it started, so [`Self::settle_event_starts`] can keep the gap before the next display
-    /// frame off them.
-    pub(in crate::platform::web) fn frame_in_event(&mut self) {
-        self.app.frame(0.0);
-        self.event_starts.extend_from_slice(self.app.rt().scene.store().started());
-    }
-
-    /// Before the display frame at `now` steps: tracks an in-event frame started hold their
-    /// first pose for the catch-up that frame is about to charge running motion, so they move
-    /// one small step from it, as motion started on the frame does (native hosts hold the clock
-    /// in `step_immediate_input_core`). Motion that was already running keeps real time.
-    pub(in crate::platform::web) fn settle_event_starts(&mut self, now: crate::time::Instant) {
-        if self.event_starts.is_empty() {
-            return;
-        }
-        let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
-        let late = crate::frame::clock::split(gap, true).catch_up;
-        let rt = self.app.rt_mut();
-        let scale = f64::from(rt.time_scale);
-        rt.scene.store_mut().delay(&mut self.event_starts, late * scale);
-        self.event_starts.clear();
-    }
-
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
         // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
         // synthetic `wheel` event without polluting `wheelMetaQueue`.
@@ -167,7 +142,7 @@ impl Running {
                     | crate::input::host_events::ButtonAction::OtherUp(_) => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
+            WindowEvent::MouseWheel { delta, phase, inverted, .. } => {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
@@ -179,7 +154,7 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_with_inverted(self.app.rt_mut(), input, self.input.document, self.input.fit_height, *inverted);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }
             }
@@ -283,8 +258,7 @@ impl Running {
                         was_select_drag,
                     );
                     immediate = plan.immediate;
-                    touch_scroll_only = plan.scroll_only
-                        && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
+                    touch_scroll_only = false;
                 } else {
                     if web_math::focus_policy::should_skip_noop_web_touch_move(
                         matches!(touch.phase, TouchPhase::Moved),
@@ -304,7 +278,7 @@ impl Running {
         // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
-            self.frame_in_event();
+            self.commit_event_frame();
             if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
                 activate = web_math::focus_policy::resolve_web_touch_end_activate(
                     self.app.rt(),

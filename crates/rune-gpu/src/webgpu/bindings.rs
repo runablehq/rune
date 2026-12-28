@@ -63,6 +63,8 @@ extern "C" {
     pub fn destroy(this: &GpuDevice);
     #[wasm_bindgen(method, js_name = createBuffer)]
     pub fn create_buffer(this: &GpuDevice, descriptor: &Object) -> GpuBuffer;
+    #[wasm_bindgen(method, catch, js_name = createBuffer)]
+    pub fn try_create_buffer(this: &GpuDevice, descriptor: &Object) -> Result<GpuBuffer, JsValue>;
     #[wasm_bindgen(method, js_name = createTexture)]
     pub fn create_texture(this: &GpuDevice, descriptor: &Object) -> GpuTexture;
     #[wasm_bindgen(method, js_name = createSampler)]
@@ -207,6 +209,8 @@ extern "C" {
     pub type GpuCommandEncoder;
     #[wasm_bindgen(method, js_name = beginRenderPass)]
     pub fn begin_render_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuRenderPassEncoder;
+    #[wasm_bindgen(method, js_name = beginComputePass)]
+    pub fn begin_compute_pass_empty(this: &GpuCommandEncoder) -> GpuComputePassEncoder;
     #[wasm_bindgen(method, js_name = beginComputePass)]
     pub fn begin_compute_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuComputePassEncoder;
     #[wasm_bindgen(method, js_name = copyBufferToBuffer)]
@@ -365,10 +369,6 @@ pub(crate) mod hot {
             label: &JsValue,
         ) -> GpuCommandEncoder;
 
-        /// Whether `queue.writeTexture` can lose writes in this browser (WebKit).
-        #[wasm_bindgen(js_name = dropsTextureWrites)]
-        pub fn drops_texture_writes() -> bool;
-
         #[wasm_bindgen(js_name = queueWriteTexture)]
         pub fn queue_write_texture(
             queue: &GpuQueue,
@@ -387,7 +387,6 @@ pub(crate) mod hot {
             width: u32,
             height: u32,
             depth: u32,
-            copy_device: Option<&GpuDevice>,
         );
 
         #[wasm_bindgen(js_name = copyBufferToTexture)]

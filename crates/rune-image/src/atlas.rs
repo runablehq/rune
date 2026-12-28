@@ -159,6 +159,9 @@ pub struct ImageAtlas {
     pub(super) touched_pages: Vec<usize>,
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
+    pub(super) touched_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
+    pub(super) touched_cached_index: FxHashMap<u64, usize>,
+    pub(super) shown_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
     pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
@@ -275,7 +278,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -286,7 +289,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true)
     }
 
     #[cfg(test)]
@@ -297,7 +300,7 @@ impl ImageAtlas {
         now: Option<f64>,
         mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row, true).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -306,7 +309,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        on_copy_row: &mut dyn FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize), allow_reload: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -485,7 +488,7 @@ impl ImageAtlas {
                     let base_size = decoded.size()?;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                     let mut pre = pre_uploaded;
-                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                    if self.defer_standalone_upload(pixels, generation, Some(&decoded), &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(
@@ -508,7 +511,7 @@ impl ImageAtlas {
                     let base_size = handle.meta.size;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                     let mut pre = pre_uploaded;
-                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                    if self.defer_standalone_upload(pixels, generation, None, &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(
@@ -658,7 +661,10 @@ impl ImageAtlas {
                         if need_relocate { pixels.inner.request_gpu_only_reload(); }
                         return Some((placed, None, held));
                     }
-                    pixels.inner.request_gpu_only_reload();
+                    if allow_reload {
+                        pixels.inner.request_gpu_only_reload();
+                        if pixels.inner.generation.load(Ordering::Acquire) != generation || !pixels.inner.is_gpu_only_released() { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
+                    }
                     return None;
                 }
             },

@@ -292,11 +292,11 @@ impl Glides {
         self.easing = false;
     }
 
-    #[doc(hidden)] pub fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {
-        self.glides.retain(|id, _| node_index.contains_key(id));
+    #[doc(hidden)] pub fn rest(&mut self, tree: &crate::runtime::types::TreeState) {
+        self.glides.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
-        self.layers.retain(|id, _| node_index.contains_key(id));
-        self.rigid_tracks.retain(|id, _| node_index.contains_key(id));
+        self.layers.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.rigid_tracks.retain(|&id, _| tree.slot_of_id(id).is_some());
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_map(&mut self.rigid_tracks, 16);
@@ -389,6 +389,32 @@ impl Glides {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map_or([0.0; 2], |l| [l.rigid[0], l.shift[0]])
     }
 
+    /// XOR mask for `layer`'s current vertical `[rigid[1], shift[1]]` (`0` when unlayered).
+    #[inline(always)]
+    #[doc(hidden)] pub fn layer_snap_y_mix(&self, layer: u32) -> u64 {
+        layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map_or(0, LayerSnap::y_mix)
+    }
+
+    /// XOR mask for `layer`'s previous-frame vertical `[rigid[1], shift[1]]` (`0` when unlayered).
+    #[inline(always)]
+    #[doc(hidden)] pub fn prev_layer_snap_y_mix(&self, layer: u32) -> u64 {
+        layer.checked_sub(1).and_then(|i| self.prev_now.get(i as usize)).map_or(0, LayerSnap::y_mix)
+    }
+
+    /// True when `layer`'s vertical `[rigid[1], shift[1]]` matches the previous frame bit-for-bit.
+    #[inline(always)]
+    #[doc(hidden)] pub fn layer_snap_y_eq(&self, layer: u32) -> bool {
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return true };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => {
+                cur.rigid[1].to_bits() == prev.rigid[1].to_bits()
+                    && cur.shift[1].to_bits() == prev.shift[1].to_bits()
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Settled on both frames with identical non-X snap state and rigid X either steady or shifted by `ddx_px`.
     #[inline]
     #[doc(hidden)] pub fn layer_horizontal_shift_ok(&self, layer: u32, ddx_px: f32) -> bool {
@@ -396,6 +422,17 @@ impl Glides {
         let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
         match (self.now.get(idx), self.prev_now.get(idx)) {
             (Some(cur), Some(prev)) => cur.horizontal_shift_ok(prev, ddx_px),
+            _ => false,
+        }
+    }
+
+    /// Settled on both frames with identical non-Y snap state and vertical rigid shift matching `shift_y`.
+    #[inline]
+    #[doc(hidden)] pub fn layer_vertical_shift_ok(&self, layer: u32, old_ry: f32, new_ry: f32, shift_y: f32) -> bool {
+        if !shift_y.is_finite() || shift_y != shift_y.trunc() { return false; }
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => cur.vertical_shift_ok(prev, old_ry, new_ry, shift_y),
             _ => false,
         }
     }

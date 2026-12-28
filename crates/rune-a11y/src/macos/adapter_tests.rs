@@ -318,7 +318,98 @@ fn placeholder_promotion_unfocused_on_main() {
     run_placeholder_promotion(false);
 }
 
+#[test]
+fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
+    on_main();
+}
+
+fn platform_nodes_shrinks_with_2x_hysteresis_after_removals_on_main() {
+    let mut root = Node::new(Role::Window);
+    let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
+    root.set_children(child_ids.clone());
+    let mut nodes = Vec::with_capacity(257);
+    nodes.push((NodeId(0), root));
+    for &id in &child_ids {
+        nodes.push((id, Node::new(Role::Label)));
+    }
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let context =
+        Context::new(Weak::default(), tree, Rc::new(ActionHandlerWrapper::new(NoopActions)));
+    for &id in &child_ids {
+        drop(context.get_or_create_platform_node(id));
+    }
+    let peak_cap = context.platform_nodes_capacity();
+    assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
+
+    for &id in &child_ids[..250] {
+        assert!(context.remove_platform_node(id).is_some());
+    }
+    let shrunk_cap = context.platform_nodes_capacity();
+    assert!(
+        shrunk_cap < peak_cap && shrunk_cap >= 64,
+        "expected shrunk capacity in [64, {peak_cap}), got {shrunk_cap}",
+    );
+    assert!(context.remove_platform_node(NodeId(9_999)).is_none());
+    assert_eq!(context.platform_nodes_capacity(), shrunk_cap);
+
+    // Borrow ends before the caller drops the returned handle, and capacity stays stable.
+    let retained = context
+        .remove_platform_node(child_ids[250])
+        .expect("remaining cached node must be removed");
+    assert_eq!(context.platform_nodes_capacity(), shrunk_cap);
+    drop(retained);
+}
+
+
+#[test]
+fn hit_test_in_tree_returns_none_for_empty_window_and_outside_points() {
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(crate::Rect::new(0.0, 0.0, 400.0, 300.0));
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::TextInput);
+    field.set_bounds(crate::Rect::new(10.0, 10.0, 200.0, 40.0));
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), field)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+
+    assert_eq!(hit_test_in_tree(&tree, Point::new(50.0, 25.0)), Some(NodeId(1)));
+    assert_eq!(hit_test_in_tree(&tree, Point::new(300.0, 200.0)), None);
+    assert_eq!(hit_test_in_tree(&tree, Point::new(-5000.0, -5000.0)), None);
+
+    let mut doc_root = Node::new(Role::Document);
+    doc_root.set_bounds(crate::Rect::new(0.0, 0.0, 400.0, 300.0));
+    let doc_tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), doc_root)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    assert_eq!(hit_test_in_tree(&doc_tree, Point::new(50.0, 50.0)), Some(NodeId(0)));
+    assert_eq!(hit_test_in_tree(&doc_tree, Point::new(-10.0, -10.0)), None);
+}
+
 register_main_thread_tests! {
     placeholder_promotion_focused_retires_outside_borrow_and_under_guard => placeholder_promotion_focused_on_main,
     placeholder_promotion_unfocused_and_deactivate_retire_under_guard => placeholder_promotion_unfocused_on_main,
+    platform_nodes_shrinks_with_2x_hysteresis_after_removals => platform_nodes_shrinks_with_2x_hysteresis_after_removals_on_main,
 }

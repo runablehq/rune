@@ -15,15 +15,13 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
 fn subtree_range<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
     let idx = node_idx_by_key(rt, key);
-    let end = rt.paint.keep.or_init().recs[idx].end as usize;
+    let end = rt.paint.keep.or_init().recs[idx].end_from(idx);
     assert!(end > idx + 1, "expected {key:?} to have descendants (idx={idx}, end={end})");
     (idx, end)
 }
@@ -42,13 +40,13 @@ fn assert_subtree_keys_match_fresh<S: 'static>(
             copy.paint.keep.or_init().shift[idx].inh_base,
             fresh.paint.keep.or_init().shift[idx].inh_base,
             "{label}: node {idx} ({}) inh_base differs from fresh paint",
-            copy.tree.nodes[idx].path,
+            copy.tree.node(idx).path,
         );
         assert_eq!(
             copy.paint.keep.or_init().recs[idx].inh,
             fresh.paint.keep.or_init().recs[idx].inh,
             "{label}: node {idx} ({}) inh key differs from fresh paint",
-            copy.tree.nodes[idx].path,
+            copy.tree.node(idx).path,
         );
     }
 }
@@ -111,6 +109,7 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
 
 #[test]
 fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 112.0;
     const ROWS: usize = 60;
 
@@ -445,6 +444,7 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
 
 #[test]
 fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identically() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Part A: `has_sticky == true` reuses recorded `inh_base` identically to `inh_keys_for`,
     // including across sticky clamp (`y = 40`) and section push-off (`y = 640`) boundaries.
     fn sticky_view(_: &(), _: &mut Cx<()>) -> El {
@@ -640,6 +640,7 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
 
 #[test]
 fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_exact() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let inner = col()
             .key("vp")
@@ -839,8 +840,8 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
     fresh.frame(0.0);
 
     // Hold `held-hdr` inside `vp-a` while scrolling `vp-b`.
-    let hdr_path = copy.tree.nodes[node_idx_by_key(&copy, "held-hdr")].path.clone();
-    let vpa_path = copy.tree.nodes[node_idx_by_key(&copy, "vp-a")].path.clone();
+    let hdr_path = copy.tree.node(node_idx_by_key(&copy, "held-hdr")).path.clone();
+    let vpa_path = copy.tree.node(node_idx_by_key(&copy, "vp-a")).path.clone();
     let b_range = subtree_range(&copy, "b-2");
     for rt in [&mut copy, &mut fresh] {
         rt.scroll.requests.step(
@@ -859,6 +860,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
                         }),
                         fallbacks: Vec::new(),
                         explicit: false,
+                        viewport_was: None,
                     },
                 ),
             ),
@@ -888,6 +890,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
                     }),
                     fallbacks: Vec::new(),
                     explicit: false,
+                    viewport_was: None,
                 },
             ),
         )
@@ -895,8 +898,8 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
     copy.set_paint_keep_copies(false);
     for rt in [&mut copy, &mut fresh] {
         rt.scroll.requests.step(hold_ev());
-        let vpa_id = rt.tree.nodes[node_idx_by_key(rt, "vp-a")].id;
-        let vpb_id = rt.tree.nodes[node_idx_by_key(rt, "vp-b")].id;
+        let vpa_id = rt.tree.node(node_idx_by_key(rt, "vp-a")).id;
+        let vpb_id = rt.tree.node(node_idx_by_key(rt, "vp-b")).id;
         rt.scroll.scrolls.get_mut(&vpa_id).unwrap().offset = 16.0;
         rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 16.0;
     }
@@ -916,7 +919,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
     copy.set_paint_keep_copies(true);
     for rt in [&mut copy, &mut fresh] {
         rt.scroll.requests.step(hold_ev());
-        let vpb_id = rt.tree.nodes[node_idx_by_key(rt, "vp-b")].id;
+        let vpb_id = rt.tree.node(node_idx_by_key(rt, "vp-b")).id;
         rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 32.0;
     }
     copy.frame(1.0 / 60.0);

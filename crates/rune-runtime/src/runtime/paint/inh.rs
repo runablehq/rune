@@ -193,6 +193,8 @@ impl Inh {
     #[doc(hidden)] pub color_matrix: Option<crate::color_matrix::ColorMatrix>,
     /// Whether this subtree is currently pre-inverted for Smart Invert exemption.
     #[doc(hidden)] pub smart_invert_exempt: bool,
+    /// Inherited per-subtree font-smoothing override (`El::font_smoothing`; `None` = window mode).
+    #[doc(hidden)] pub font_smoothing: Option<crate::text::FontSmoothing>,
     /// The part of `dx`/`dy` from flights' covers above.
     #[doc(hidden)] pub cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -269,6 +271,7 @@ impl InhCold {
         brightness: 1.0,
         color_matrix: None,
         smart_invert_exempt: false,
+        font_smoothing: None,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -367,12 +370,12 @@ impl InhCold {
         let f2_zero = |a: [f32; 2]| (a[0].to_bits() | a[1].to_bits()) == 0;
         let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
         let Self {
-            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded: _, outer,
+            anchor: _, anchor_to: _, blur, brightness, color_matrix, smart_invert_exempt, font_smoothing, cover,
             pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
             snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
-            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            scroll_rigid_err, exact_anchor_y: _, exact_anchor_to_y: _, has_exact_anchor,
             in_scroll, rigid_corr: _, rigid_gliding: _, snap_layer, snap_parent, growth_bottom: _,
             screen_units, clip_spill: _,
         } = self;
@@ -383,9 +386,9 @@ impl InhCold {
             && !*has_exact_anchor
             && !*in_scroll
             && !*smart_invert_exempt
+            && font_smoothing.is_none()
             && *screen_units == crate::el::ScreenScale::NONE
             && color_matrix.is_none()
-            && rounded.is_none()
             && outer.is_none()
             && press_to.is_none()
             && snap_parent.is_none()
@@ -395,8 +398,6 @@ impl InhCold {
             && pressed.to_bits() == 0
             && scale_target.to_bits() == ONE
             && snap_phase.to_bits() == 0
-            && f2_zero(*anchor)
-            && f2_zero(*anchor_to)
             && f2_zero(*cover)
             && f2_zero(*press_off_by)
             && snap_steady[1].to_bits() == 0
@@ -405,9 +406,9 @@ impl InhCold {
             && f4_zero(*fade)
             && f4_zero(*paint_fade)
             && (snap_phase_err.to_bits() | snap_phase_exact.to_bits() | scroll_dy_err.to_bits()
-                | scroll_rigid_err.to_bits() | exact_anchor_y.to_bits() | exact_anchor_to_y.to_bits()) == 0
-            && still.0.to_bits() == ONE && f2_zero(still.1) && f2_zero(still.2)
-            && held.0.to_bits() == ONE && f2_zero(held.1) && f2_zero(held.2)
+                | scroll_rigid_err.to_bits()) == 0
+            && still.0.to_bits() == ONE
+            && held.0.to_bits() == ONE
     }
 
     /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
@@ -423,49 +424,55 @@ impl InhCold {
         }
     }
 
+    #[inline(always)]
+    fn eq_shared(&self, other: &Self) -> bool {
+        let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
+        let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
+        self.snap_layer == other.snap_layer && self.snap_shift_int == other.snap_shift_int
+            && self.group_hidden == other.group_hidden && self.scale_lands_at_one == other.scale_lands_at_one
+            && self.has_exact_anchor == other.has_exact_anchor && self.in_scroll == other.in_scroll
+            && self.smart_invert_exempt == other.smart_invert_exempt && self.font_smoothing == other.font_smoothing && self.rigid_gliding == other.rigid_gliding
+            && self.screen_units == other.screen_units && self.color_matrix == other.color_matrix
+            && f32_eq(self.first_fade, other.first_fade) && f32_eq(self.blur, other.blur)
+            && f32_eq(self.brightness, other.brightness) && f32_eq(self.pressed, other.pressed)
+            && f32_eq(self.scale_target, other.scale_target) && f32_eq(self.snap_phase, other.snap_phase)
+            && f2(self.anchor, other.anchor) && f2(self.anchor_to, other.anchor_to)
+            && f2(self.cover, other.cover) && f2(self.press_off_by, other.press_off_by)
+            && f32_eq(self.snap_steady[1], other.snap_steady[1]) && f32_eq(self.snap_contain[1], other.snap_contain[1])
+            && f2(self.snap_offset, other.snap_offset) && f2(self.rigid_corr, other.rigid_corr)
+            && f4(self.fade, other.fade) && f4(self.paint_fade, other.paint_fade)
+            && f64_eq(self.snap_phase_err, other.snap_phase_err) && f64_eq(self.snap_phase_exact, other.snap_phase_exact)
+            && f64_eq(self.scroll_dy_err, other.scroll_dy_err) && f64_eq(self.scroll_rigid_err, other.scroll_rigid_err)
+            && f64_eq(self.exact_anchor_y, other.exact_anchor_y) && f64_eq(self.exact_anchor_to_y, other.exact_anchor_to_y)
+            && f32_eq(self.still.0, other.still.0) && f2(self.still.1, other.still.1) && f2(self.still.2, other.still.2)
+            && f32_eq(self.held.0, other.held.0) && f2(self.held.1, other.held.1) && f2(self.held.2, other.held.2)
+            && match (self.rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
+            && match (self.outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
+            && match (self.press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
+            && match (self.growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
+    }
+
     /// Bit-for-bit equality ignoring `clip_spill` (rejects `NaN` and distinguishes `-0.0`/`+0.0`)
     /// so equality implies identical `inh_keys` without rehashing.
     #[inline]
     #[doc(hidden)] pub fn eq_sans_clip_spill(&self, other: &Self) -> bool {
         let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
-        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
-        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
         let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
-        let Self {
-            first_fade, fade, fade_origin, paint_fade, paint_fade_origin, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
-            pressed, press_to, group_rect, group_hidden, still, held, scale_target,
-            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
-            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
-            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
-            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
-            screen_units, clip_spill: _,
-        } = *self;
-        snap_layer == other.snap_layer && snap_shift_int == other.snap_shift_int
-            && group_hidden == other.group_hidden && scale_lands_at_one == other.scale_lands_at_one
-            && has_exact_anchor == other.has_exact_anchor && in_scroll == other.in_scroll
-            && smart_invert_exempt == other.smart_invert_exempt && rigid_gliding == other.rigid_gliding
-            && screen_units == other.screen_units && color_matrix == other.color_matrix
-            && f32_eq(first_fade, other.first_fade) && f32_eq(blur, other.blur)
-            && f32_eq(brightness, other.brightness) && f32_eq(pressed, other.pressed)
-            && f32_eq(scale_target, other.scale_target) && f32_eq(snap_phase, other.snap_phase)
-            && f2(anchor, other.anchor) && f2(anchor_to, other.anchor_to)
-            && f2(cover, other.cover) && f2(press_off_by, other.press_off_by)
-            && f2(snap_steady, other.snap_steady) && f2(snap_contain, other.snap_contain)
-            && f2(snap_offset, other.snap_offset) && f2(rigid_corr, other.rigid_corr)
-            && f4(fade, other.fade) && f4(fade_origin, other.fade_origin)
-            && f4(paint_fade, other.paint_fade) && f4(paint_fade_origin, other.paint_fade_origin)
-            && f4(group_rect, other.group_rect)
-            && f64_eq(snap_phase_err, other.snap_phase_err) && f64_eq(snap_phase_exact, other.snap_phase_exact)
-            && f64_eq(scroll_dy_err, other.scroll_dy_err) && f64_eq(scroll_rigid_err, other.scroll_rigid_err)
-            && f64_eq(exact_anchor_y, other.exact_anchor_y) && f64_eq(exact_anchor_to_y, other.exact_anchor_to_y)
-            && f32_eq(still.0, other.still.0) && f2(still.1, other.still.1) && f2(still.2, other.still.2)
-            && f32_eq(held.0, other.held.0) && f2(held.1, other.held.1) && f2(held.2, other.held.2)
-            && match (rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
-            && match (outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
-            && match (press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
-            && match (&snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
-            && match (growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
+        self.eq_shared(other)
+            && f32_eq(self.snap_steady[0], other.snap_steady[0]) && f32_eq(self.snap_contain[0], other.snap_contain[0])
+            && f4(self.fade_origin, other.fade_origin) && f4(self.paint_fade_origin, other.paint_fade_origin)
+            && f4(self.group_rect, other.group_rect)
+            && match (&self.snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
+    }
+
+    /// Bit-for-bit equality matching `eq_sans_clip_spill` while ignoring fields re-checked
+    /// separately by rigid layout-shift planning (`snap_parent`, `group_rect`, `fade_origin`,
+    /// `paint_fade_origin`, `snap_steady[0]`, `snap_contain[0]`), avoiding copying `Self`.
+    #[inline]
+    #[doc(hidden)] pub fn eq_modulo_layout(&self, other: &Self) -> bool {
+        self.eq_shared(other)
     }
 }
 
@@ -491,17 +498,21 @@ impl Default for InhCold {
 impl ScaleMotion {
     /// The scale text under `sc` rasterizes at. It draws at `sc`, filtered, when they differ.
     #[doc(hidden)] pub fn raster(self, sc: f32, rest: f32) -> f32 {
-        let k = match self {
-            ScaleMotion::Still => sc,
-            ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
-            ScaleMotion::Moving => rest,
-        };
-        if self == ScaleMotion::Still {
-            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
-        } else if (1.0 / 16.0..=4.0).contains(&k) {
-            k
-        } else {
-            1.0
+        match self {
+            ScaleMotion::Still => {
+                if sc.is_finite() && sc > 0.0 { sc.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
+            ScaleMotion::Live => {
+                if sc.is_finite() && sc > 0.0 {
+                    2.0f32.powf((sc.clamp(1.0 / 16.0, 4.0).log2() * 4.0).round() * 0.25)
+                        .clamp(1.0 / 16.0, 4.0)
+                } else {
+                    1.0
+                }
+            }
+            ScaleMotion::Moving => {
+                if rest.is_finite() && rest > 0.0 { rest.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
         }
     }
 }
@@ -708,7 +719,7 @@ mod keys;
 #[doc(hidden)] pub use keys::inh_key;
 #[doc(hidden)] pub use keys::{
     inh_base_key, inh_key_from_base, inh_keys, mix_eff_opacity, mix_growth_bottom,
-    mix_rigid_glide, rigid_glide_mask,
+    mix_rigid_glide, mix_round_mask, mix_scale_anchors, rigid_glide_mask,
 };
 #[doc(hidden)] pub use super::state::StickyFrameTable;
 
@@ -789,5 +800,42 @@ mod tests {
         assert_eq!(store_inh_cold_in(&mut table, 99, &last, false), 9);
         assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 10);
         assert_eq!(table.len(), 10);
+    }
+
+    #[test]
+    fn scale_motion_raster_clamps_live_and_moving_and_guards_invalid_inputs() {
+        for sc in [0.06, 0.058, 0.057, 0.01, 1e-6, f32::MIN_POSITIVE] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 1.0 / 16.0, "live low sc={sc}");
+        }
+        for sc in [4.0, 4.3, 4.4, 8.0, 100.0, f32::MAX] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 4.0, "live high sc={sc}");
+        }
+        assert_eq!(ScaleMotion::Live.raster(0.057, 6.0), 1.0 / 16.0);
+        assert_eq!(ScaleMotion::Live.raster(0.5, 1.0), 0.5);
+        assert_eq!(ScaleMotion::Live.raster(1.0, 1.0), 1.0);
+        assert_eq!(ScaleMotion::Live.raster(2.0, 1.0), 2.0);
+
+        for (rest, expected) in [
+            (f32::MIN_POSITIVE, 1.0 / 16.0),
+            (0.01, 1.0 / 16.0),
+            (0.05, 1.0 / 16.0),
+            (1.0 / 16.0, 1.0 / 16.0),
+            (0.75, 0.75),
+            (1.0, 1.0),
+            (4.0, 4.0),
+            (6.0, 6.0),
+            (8.0, 8.0),
+            (12.0, 8.0),
+            (f32::MAX, 8.0),
+        ] {
+            assert_eq!(ScaleMotion::Moving.raster(f32::NAN, rest), expected, "moving rest={rest}");
+            assert_eq!(ScaleMotion::Still.raster(rest, f32::NAN), expected, "still sc={rest}");
+        }
+
+        for bad in [0.0, -0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(ScaleMotion::Still.raster(bad, 2.0), 1.0, "still bad={bad}");
+            assert_eq!(ScaleMotion::Live.raster(bad, 2.0), 1.0, "live bad={bad}");
+            assert_eq!(ScaleMotion::Moving.raster(2.0, bad), 1.0, "moving bad={bad}");
+        }
     }
 }

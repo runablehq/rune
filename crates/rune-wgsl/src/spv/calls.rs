@@ -111,7 +111,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 name: callee.to_owned(),
                 mode: StructLayoutMode::Plain,
             })?;
-            let id = self.emit_composite(st_id, &vals);
+            let id = self.emit_composite(st_id, &vals)?;
             return Ok(Val { id, ty: Type::Struct(callee.to_owned()) });
         }
 
@@ -176,10 +176,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             let copy_backs = self.copy_in_ptr_call_args(&ptr_args, &mut arg_ids)?;
             let rty_id = self.b.intern_type(self.b.spv_type_for(&ret_ty, false)?)?;
             let id = self.b.alloc_id();
-            let mut w = Vec::with_capacity(3 + arg_ids.len());
-            w.extend_from_slice(&[rty_id, id, fn_id]);
-            w.extend_from_slice(&arg_ids);
-            push_inst(&mut self.body, OP_FUNCTION_CALL, &w);
+            layout::try_push_inst_parts(&mut self.body, OP_FUNCTION_CALL, &[rty_id, id, fn_id], &arg_ids)?;
             self.flush_ptr_copy_backs(&copy_backs)?;
             return Ok(Val { id, ty: ret_ty });
         }
@@ -250,24 +247,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if evals.len() == 1 && matches!(evals[0].ty, Type::Scalar(_)) {
             let sv = self.convert_value(evals.pop().unwrap(), &Type::Scalar(s))?;
             let elems = [sv.id; 4];
-            return Ok(finish(self.emit_composite(target_id, &elems[..usize::from(n)]), s));
+            return Ok(finish(self.emit_composite(target_id, &elems[..usize::from(n)])?, s));
         }
-        let mut comps = Vec::with_capacity(usize::from(n));
-        for v in evals {
-            match v.ty {
-                Type::Scalar(_) => comps.push(self.convert_value(v, &Type::Scalar(s))?.id),
-                Type::Vec(m, vs) => {
-                    let cv = if self.b.spv_scalar(vs) == s {
-                        v
-                    } else {
-                        self.convert_value(v, &Type::Vec(m, s))?
-                    };
-                    comps.push(cv.id);
-                }
-                _ => comps.push(v.id),
-            }
+        let (mut stack, mut heap) = ([0u32; 4], Vec::new());
+        let comps = if evals.len() <= stack.len() {
+            &mut stack[..evals.len()]
+        } else {
+            heap.resize(evals.len(), 0);
+            heap.as_mut_slice()
+        };
+        for (slot, v) in comps.iter_mut().zip(evals) {
+            *slot = match v.ty {
+                Type::Scalar(_) => self.convert_value(v, &Type::Scalar(s))?.id,
+                Type::Vec(_, vs) if self.b.spv_scalar(vs) == s => v.id,
+                Type::Vec(m, _) => self.convert_value(v, &Type::Vec(m, s))?.id,
+                _ => v.id,
+            };
         }
-        Ok(finish(self.emit_composite(target_id, &comps), s))
+        Ok(finish(self.emit_composite(target_id, comps)?, s))
     }
 
     fn emit_array_ctor(
@@ -324,7 +321,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         for e in elems {
             ids.push(self.coerce(e, &elem_ty)?.id);
         }
-        Ok(Val { id: self.emit_composite(arr_id, &ids), ty: arr_ty })
+        Ok(Val { id: self.emit_composite(arr_id, &ids)?, ty: arr_ty })
     }
 
     fn emit_dot(&mut self, a_expr: &Expr, b_expr: &Expr) -> Result<Val, WgslError> {
@@ -476,7 +473,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let bvec_id = self.b.intern_type(SpvType::Vec(n, Scalar::Bool))?;
                     let elems = [c.id; 4];
                     c = Val {
-                        id: self.emit_composite(bvec_id, &elems[..usize::from(n)]),
+                        id: self.emit_composite(bvec_id, &elems[..usize::from(n)])?,
                         ty: Type::Vec(n, Scalar::Bool),
                     };
                 }

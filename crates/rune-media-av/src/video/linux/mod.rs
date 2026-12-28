@@ -35,20 +35,27 @@ pub(crate) mod abi;
 mod audio_sink;
 #[cfg(test)]
 mod autoplug_tests;
+#[cfg(test)]
+mod buffering_tests;
 pub(crate) mod caps;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod dmabuf_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod ffi;
 mod gpu;
 pub(crate) mod lifecycle;
+mod mapped;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(target_os = "linux")]
 mod pipeline;
-pub(crate) mod pool;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod preroll_tests;
 pub(crate) mod state;
 #[cfg(target_os = "linux")]
 mod still;
@@ -182,6 +189,10 @@ impl LinuxMediaHost for GstHost<'_> {
         self.native.worker.as_ref().is_some_and(WorkerHandle::ended)
     }
 
+    fn buffering(&self) -> bool {
+        self.native.worker.as_ref().is_some_and(WorkerHandle::buffering)
+    }
+
     fn note_pulled(&mut self, now: Instant) {
         if let Some(worker) = &self.native.worker {
             worker.note_pulled(now);
@@ -295,8 +306,12 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn is_waiting(shared: &Shared) -> bool {
-    lock(&shared.ctl).is_waiting()
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let ctl = lock(&shared.ctl);
+    ctl.playing() && !ctl.failed() && !ctl.ended() && ctl.buffering
 }
 
 #[cfg(target_os = "linux")]
@@ -333,6 +348,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         let res = match frame {
             DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
             DecodedFrame::PooledBytes(pooled) => pooled.push_to(surface, frame_id),
+            DecodedFrame::MappedBytes(mapped) => surface.push_mapped_bytes(mapped, frame_id),
             DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
         };
         if let Err(err) = res {

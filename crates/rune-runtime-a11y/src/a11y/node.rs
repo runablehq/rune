@@ -350,9 +350,13 @@ fn role_with_text(
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), n.selection_group(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
+            .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
+            .hash(&mut h);
+    } else if n.input.is_none() && n.selection_group() {
+        text::group_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
@@ -478,7 +482,7 @@ fn role_with_text(
 /// own text or label, and its descendants', folded bottom-up. Zero for nodes whose role
 /// doesn't read it.
 #[doc(hidden)] pub fn content_prints(view: SemanticView<'_>) -> Vec<u64> {
-    let mut sub = vec![0u64; view.nodes().len()];
+    let mut sub = vec![0u64; view.slot_cap()];
     super::for_each_rev_preorder_all(view, |j| {
         let n = view.node(j);
         sub[j] = mix(sub[j], tree::own_content_print(n));
@@ -519,6 +523,9 @@ fn role_with_text(
     // A secret's text never reaches the tree; its label must describe it instead.
     match (spoken.as_deref(), resolved_role) {
         (Some(s), Role::Label) => node.set_value(s),
+        (None, Role::Label) => {
+            if let Some(label) = author.as_deref() { node.set_value(label); }
+        }
         (Some(s), _) if author.is_none() => node.set_label(s),
         _ => {}
     }
@@ -687,6 +694,9 @@ fn role_with_text(
         if !secure && let Some(sel) = text::caret_selection(view, i) {
             node.set_text_selection(sel);
         }
+    } else if !secure && n.selection_group() && let Some(sel) = text::group_selection(view, i) {
+        node.set_read_only();
+        node.set_text_selection(sel);
     }
     if !secure
         && n.role() != "list-marker"

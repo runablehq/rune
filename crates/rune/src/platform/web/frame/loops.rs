@@ -98,11 +98,7 @@ impl Running {
     /// `App::unfocused_fps`). When deferred, leaves `raf_wake` `Idle` so `about_to_wait` arms
     /// `ControlFlow::WaitUntil` until the cap deadline.
     pub(in crate::platform::web) fn request_redraw_capped(&mut self, window: &Window, now: Instant) {
-        use web_math::raf_wake::{WebRafEffect, request_web_redraw_capped};
-        if request_web_redraw_capped(&mut self.raf_wake, &mut self.frame_cap, now)
-            .into_iter()
-            .any(|e| e == WebRafEffect::RequestRedraw)
-        {
+        if self.note_redraw_requested_capped(now) {
             window.request_redraw();
         }
     }
@@ -461,8 +457,6 @@ impl Running {
         if all {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Rested;
             self.last_presented = None;
-            self.clear_retained_present_pending();
-            self.shutdown_retained_present();
             let had_images = !self.app.rt().images.pages.is_empty();
             self.app.rt_mut().drop_images();
             if had_images {
@@ -769,7 +763,7 @@ impl Running {
         }
         super::super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
-        let _ = rt.host.document_edited.take_change();
+        let _ = rt.host.document_edited.take_change(); let _ = rt.host.standard_undo_state.take_change();
         let _ = rt.host.system_chrome.take_change();
         if let Some(&confirm) = rt.host.confirm_leave.take_change() {
             self.lifecycle.set_confirm_leave(confirm);

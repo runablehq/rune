@@ -93,6 +93,7 @@ pub fn scope_is_tileable(
             && c.mask.is_none()
             && c.motion_blur.is_none()
             && c.drop_shadow.is_none()
+            && c.render_effect.is_none()
             && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
@@ -448,6 +449,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             }
             let mut tiles: Vec<ActiveTile> = Vec::with_capacity(cand.grid.visible_count());
             let missing_start = missing.len();
+            let mut woke_stale = false;
             for tp in cand.grid.visible_tiles() {
                 let key = TileKey {
                     node: cand.node,
@@ -460,8 +462,13 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     retained_indexed, key, cand.grid.tile_size, cand.grid.layer_size, want,
                 ) {
                     self.rebind_if_stale(device, &mut t);
-                    t.cache = Some((cand.node, cand.sig));
-                    t.last_used = stamp;
+                    let borrowed_stale = t.image_invalidated;
+                    t.cache = (!borrowed_stale).then_some((cand.node, cand.sig));
+                    if !borrowed_stale { t.last_used = stamp; }
+                    if borrowed_stale && !woke_stale && let Some(wake) = &self.frame_wake {
+                        wake.notify();
+                        woke_stale = true;
+                    }
                     total_hit_bytes = total_hit_bytes.saturating_add(Self::target_bytes(&t));
                     total_hit_count += 1;
                     tiles.push(ActiveTile {
@@ -536,6 +543,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                 t.invalidate_render_reuse();
                 t.blur = None;
                 t.shader = None;
+                t.image_invalidated = false;
                 t.cache = Some((node, sig));
                 t.last_used = stamp;
                 t.content_size = [tp.rect[2], tp.rect[3]];
@@ -616,6 +624,9 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     },
                 );
                 quad.fade = l.fade;
+                if !crate::layers_core::policy::is_sdr_8bit(tile.target.texture.format()) {
+                    quad = quad.with_layer_dither(l.dither);
+                }
                 fx.slabs.write_quad_cached(
                     tile.target.slab_slot.index(),
                     &quad,

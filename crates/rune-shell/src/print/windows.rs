@@ -95,10 +95,42 @@ use super::PrintMargins;
     GdiDestRect { x: dest_x, y: dest_y, width: dest_w, height: dest_h }
 }
 
+/// Returns `true` when `px` composites to opaque paper white (`0xFF` on all BGRX bytes).
+#[inline]
+fn is_paper_white(px: [u8; 4]) -> bool {
+    px[3] == 0 || px == [0xFF; 4]
+}
+
+/// Composites straight-alpha RGBA8 pixels onto opaque white paper and writes top-down 32-bit BGRX
+/// (`[B, G, R, 0xFF]`) into `out`, reusing its allocation and bulk-filling contiguous white or
+/// transparent spans with `0xFF`.
+fn rgba_to_top_down_bgrx_on_white_into(rgba: &[u8], out: &mut Vec<u8>) {
+    let mut rest = rgba.as_chunks::<4>().0;
+    out.clear();
+    out.reserve(rest.len() * 4);
+    while let Some((&first, tail)) = rest.split_first() {
+        if is_paper_white(first) {
+            let more = tail.iter().position(|px| !is_paper_white(*px)).unwrap_or(tail.len());
+            out.resize(out.len() + (1 + more) * 4, 0xFF);
+            rest = &tail[more..];
+        } else {
+            let [r, g, b] = if first[3] == 0xFF {
+                [first[0], first[1], first[2]]
+            } else {
+                crate::pixels::over_white(first)
+            };
+            out.extend_from_slice(&[b, g, r, 0xFF]);
+            rest = tail;
+        }
+    }
+}
+
 /// Composites straight-alpha RGBA8 pixels onto opaque white paper and converts to top-down 32-bit
 /// BGRX (`[B, G, R, 0xFF]`) for Win32 `StretchDIBits`.
 #[doc(hidden)] pub fn rgba_to_top_down_bgrx_on_white(rgba: &[u8]) -> Vec<u8> {
-    crate::pixels::to_bgrx_on_white(rgba)
+    let mut out = Vec::with_capacity((rgba.len() / 4) * 4);
+    rgba_to_top_down_bgrx_on_white_into(rgba, &mut out);
+    out
 }
 
 /// Encodes `text` as a NUL-terminated UTF-16 buffer, stripping interior NULs.
@@ -127,6 +159,204 @@ use super::PrintMargins;
     }
 }
 
+/// Subdirectory under `%TEMP%` holding temporary `.pdf` / `.html` spool files handed to
+/// `ShellExecuteW("print")`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const SPOOL_SUBDIR: &str = "rune-print";
+
+/// Age after which previously spooled `.pdf` / `.html` files in [`SPOOL_SUBDIR`] are swept on
+/// subsequent print calls so confidential documents do not accumulate permanently in `%TEMP%`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const SPOOL_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SPOOL_ATTEMPTS: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_safe_spool_dir(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
+}
+
+/// Ensures a dedicated spool subdirectory (`<base>/rune-print`) exists and is not a symlink or
+/// reparse point. Falls back to a randomized sibling directory if the default path is occupied by
+/// an unsafe entry.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn ensure_spool_dir(base: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let primary = base.join(SPOOL_SUBDIR);
+    match create_private_dir(&primary) {
+        Ok(()) => {
+            if is_safe_spool_dir(&primary) {
+                return Ok(primary);
+            }
+            std::fs::remove_dir(&primary).ok();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if is_safe_spool_dir(&primary) {
+                return Ok(primary);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    for _ in 0..MAX_SPOOL_ATTEMPTS {
+        let token = super::random_hex_128()?;
+        let fallback = base.join(format!("{SPOOL_SUBDIR}-{token}"));
+        match create_private_dir(&fallback) {
+            Ok(()) => {
+                if is_safe_spool_dir(&fallback) {
+                    return Ok(fallback);
+                }
+                std::fs::remove_dir(&fallback).ok();
+                return Err(std::io::Error::other(
+                    "created print spool directory failed safety verification",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate private print spool directory",
+    ))
+}
+
+/// Removes aged `rune-print-*.pdf` and `rune-print-*.html` regular files from `dir` whose
+/// modification time is at least `max_age` older than `now`. Returns the number of files removed.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn sweep_stale_spool_files(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_spool_file = name_str.starts_with("rune-print-")
+            && (name_str.ends_with(".pdf") || name_str.ends_with(".html"));
+        if !is_spool_file {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Creates a spool file exclusively (`create_new(true)`) inside `dir` with an unpredictable
+/// random suffix, retrying on `AlreadyExists`, writes `bytes`, flushes, and closes the handle.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn write_unique_spool_file_in(
+    dir: &std::path::Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    write_unique_spool_file_with(dir, bytes, || {
+        let token = super::random_hex_128()?;
+        Ok(format!("rune-print-{pid}-{seq}-{token}-{stem}.{ext}"))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_unique_spool_file_with(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    mut next_name: impl FnMut() -> std::io::Result<String>,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    for _ in 0..MAX_SPOOL_ATTEMPTS {
+        let path = dir.join(next_name()?);
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    std::fs::remove_file(&path).ok();
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique print spool file",
+    ))
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 #[doc(hidden)] pub mod native;
@@ -144,3 +374,7 @@ use super::PrintMargins;
         native::show_native(source, options)
     }
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;

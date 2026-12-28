@@ -32,10 +32,18 @@ use super::dnd::matches_pending_dnd_request;
 use super::input::DeviceValuators;
 use super::make_window_id;
 use super::window::inner::{
-    HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_UNMAPPED, WM_STATE_ICONIC, update_hidden_flag,
+    HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_UNMAPPED, OCCLUDED_OBSCURED, WM_STATE_ICONIC,
+    update_hidden_flag,
 };
 use super::window::{Visibility, X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
+
+/// X11 core protocol `VisibilityNotify` `state` value for `VisibilityFullyObscured`.
+pub(crate) const VISIBILITY_FULLY_OBSCURED: u8 = 2;
+
+/// Occlusion bits cleared on a self-targeted `MapNotify` so a remapped window never starts stuck
+/// in `OCCLUDED_OBSCURED`.
+pub(crate) const MAP_CLEAR_OCCLUSION_MASK: u8 = HIDDEN_UNMAPPED | OCCLUDED_OBSCURED;
 
 /// In-flight `XdndSelection` conversion request awaiting a matching `SelectionNotify`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +63,8 @@ pub(crate) struct X11EventProcessor {
     pub(crate) pending_dnd_request: Option<PendingDndRequest>,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
+    pub(crate) xim_needs_poll: bool,
     pub(crate) ime_rx: Receiver<ImeRequest>,
-    pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: FxHashSet<u32>,
     pub(crate) ime_generations: FxHashMap<u32, u64>,
@@ -76,6 +84,7 @@ impl X11EventProcessor {
         let mut valuators = DeviceValuators::default();
         valuators.refresh(&xconn);
         let dnd = Dnd::new(Arc::clone(&xconn));
+        let xim_needs_poll = xim.is_some();
         Self {
             xconn,
             xkb,
@@ -83,8 +92,8 @@ impl X11EventProcessor {
             pending_dnd_request: None,
             valuators,
             xim,
+            xim_needs_poll,
             ime_rx,
-            pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
             composing_windows: FxHashSet::default(),
             ime_generations: FxHashMap::default(),
@@ -95,9 +104,15 @@ impl X11EventProcessor {
         }
     }
 
+    #[inline]
+    pub(crate) fn mark_xim_dirty(&mut self) {
+        if self.xim.is_some() {
+            self.xim_needs_poll = true;
+        }
+    }
+
     pub(crate) fn has_pending_ime_events(&self) -> bool {
-        !self.pending_ime_events.is_empty()
-            || !self.pending_xim_drained.is_empty()
+        !self.pending_xim_drained.is_empty()
             || self.xim.as_ref().is_some_and(XimManager::has_queued_events)
     }
 
@@ -122,7 +137,8 @@ impl X11EventProcessor {
         if let Some(xim) = self.xim.as_ref() {
             while let Some((win, ev)) = xim.try_recv_event() {
                 let generation = self.ime_generation(win);
-                self.pending_ime_events.push_back((win, ev, generation));
+                self.pending_xim_drained
+                    .push_back((XimDrainedEvent::Ime(win, ev), generation));
             }
         }
     }
@@ -134,6 +150,7 @@ impl X11EventProcessor {
                 ImeRequest::Position(win, x, y) => {
                     if let Some(xim) = self.xim.as_mut() {
                         xim.set_spot(win, x, y);
+                        self.xim_needs_poll = true;
                     }
                 }
                 ImeRequest::Allow(win, allowed) => {
@@ -147,6 +164,7 @@ impl X11EventProcessor {
                     }
                     if let Some(xim) = self.xim.as_mut() {
                         xim.set_ime_allowed(win, allowed);
+                        self.xim_needs_poll = true;
                     }
                     self.collect_ime_events();
                     if !allowed {
@@ -164,11 +182,15 @@ impl X11EventProcessor {
     pub(crate) fn collect_xim_queue(&mut self) {
         let drained = match self.xim.as_mut() {
             Some(xim) => xim.drain_xim_events(),
-            None => return,
+            None => {
+                self.xim_needs_poll = false;
+                return;
+            }
         };
+        self.xim_needs_poll = false;
         for item in drained {
             let win = match &item {
-                XimDrainedEvent::Commit(w, _) => *w,
+                XimDrainedEvent::Ime(w, _) | XimDrainedEvent::Commit(w, _) => *w,
                 XimDrainedEvent::ReplayedKey { window, .. } => *window,
             };
             let generation = self.ime_generation(win);
@@ -186,56 +208,8 @@ impl X11EventProcessor {
         mut emit: impl FnMut(WindowId, WindowEvent),
     ) {
         self.process_ime_requests();
-        self.collect_xim_queue();
-
-        let ime_count = self.pending_ime_events.len();
-        for _ in 0..ime_count {
-            self.process_ime_requests();
-            let Some((win, ev, generation)) = self.pending_ime_events.pop_front() else {
-                break;
-            };
-            let is_current = generation == self.ime_generation(win);
-            let is_focused = self.active_window == Some(win);
-            let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
-            let wid = make_window_id(win);
-            let translated = match ev {
-                ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
-                ImeEvent::Start => {
-                    if !is_current || !is_focused || !is_allowed {
-                        self.composing_windows.remove(&win);
-                        continue;
-                    }
-                    self.composing_windows.insert(win);
-                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
-                }
-                ImeEvent::Update(text, pos) => {
-                    if !is_current
-                        || !is_focused
-                        || !is_allowed
-                        || !self.composing_windows.contains(&win)
-                    {
-                        continue;
-                    }
-                    WindowEvent::Ime(Ime::Preedit(text, Some((pos, pos))))
-                }
-                ImeEvent::End => {
-                    if !is_current {
-                        continue;
-                    }
-                    self.composing_windows.remove(&win);
-                    if !is_focused || !is_allowed {
-                        continue;
-                    }
-                    WindowEvent::Ime(Ime::Preedit(String::new(), None))
-                }
-                ImeEvent::Disabled => {
-                    if is_current {
-                        self.composing_windows.remove(&win);
-                    }
-                    WindowEvent::Ime(Ime::Disabled)
-                }
-            };
-            emit(wid, translated);
+        if self.xim_needs_poll {
+            self.collect_xim_queue();
         }
 
         let xim_count = self.pending_xim_drained.len();
@@ -245,6 +219,20 @@ impl X11EventProcessor {
                 break;
             };
             match item {
+                XimDrainedEvent::Ime(win, ev) => {
+                    let is_current = generation == self.ime_generation(win);
+                    let is_active = self.active_window == Some(win)
+                        && self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
+                    if let Some(translated) = translate_ime_event(
+                        &mut self.composing_windows,
+                        win,
+                        ev,
+                        is_current,
+                        is_active,
+                    ) {
+                        emit(make_window_id(win), translated);
+                    }
+                }
                 XimDrainedEvent::Commit(win, text) => {
                     let is_current = generation == self.ime_generation(win);
                     let is_focused = self.active_window == Some(win);
@@ -282,7 +270,7 @@ impl X11EventProcessor {
                     && let Some(action) = apply_map_notify_state(&win.state, &ev)
                 {
                     if matches!(action, X11MapOrVisibleAction::Apply { .. }) {
-                        self.update_window_occlusion(&win, HIDDEN_UNMAPPED, false);
+                        self.update_window_occlusion(&win, MAP_CLEAR_OCCLUSION_MASK, false);
                         if !win.is_minimized() {
                             win.redraw_requested.store(true, Ordering::Release);
                         }
@@ -304,9 +292,10 @@ impl X11EventProcessor {
             XrbEvent::DestroyNotify(ev) => {
                 self.on_window_destroyed(ev.window);
                 self.ime_generations.remove(&ev.window);
-                self.on_dnd_window_destroyed(ev.window);
+                self.on_dnd_window_destroyed(ev.window, windows);
                 if let Some(xim) = self.xim.as_mut() {
                     xim.remove_context(ev.window);
+                    self.xim_needs_poll = true;
                 }
                 if windows.contains_key(&ev.window) {
                     self.events_sink
@@ -316,7 +305,11 @@ impl X11EventProcessor {
             XrbEvent::PropertyNotify(ev) => self.on_property_notify(&ev, windows),
             XrbEvent::VisibilityNotify(ev) => {
                 if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    win.on_mapped_or_visible();
+                    let obscured = visibility_notify_obscured(&ev);
+                    self.update_window_occlusion(&win, OCCLUDED_OBSCURED, obscured);
+                    if !obscured {
+                        win.on_mapped_or_visible();
+                    }
                 }
             }
             XrbEvent::Expose(ev) => {
@@ -326,8 +319,14 @@ impl X11EventProcessor {
                     }
                 }
             }
-            XrbEvent::KeyPress(ev) => self.on_key_event(&ev, true, windows),
-            XrbEvent::KeyRelease(ev) => self.on_key_event(&ev, false, windows),
+            XrbEvent::KeyPress(ev) => {
+                self.on_key_event(&ev, true, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::KeyRelease(ev) => {
+                self.on_key_event(&ev, false, windows);
+                self.mark_xim_dirty();
+            }
             XrbEvent::XinputButtonPress(ev) => self.on_xi_button(&ev, true, windows),
             XrbEvent::XinputButtonRelease(ev) => self.on_xi_button(&ev, false, windows),
             XrbEvent::XinputMotion(ev) => self.on_xi_motion(&ev, windows),
@@ -348,8 +347,14 @@ impl X11EventProcessor {
                     );
                 }
             }
-            XrbEvent::XinputFocusIn(ev) => self.on_xi_focus_in(&ev, windows),
-            XrbEvent::XinputFocusOut(ev) => self.on_xi_focus_out(&ev, windows),
+            XrbEvent::XinputFocusIn(ev) => {
+                self.on_xi_focus_in(&ev, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::XinputFocusOut(ev) => {
+                self.on_xi_focus_out(&ev, windows);
+                self.mark_xim_dirty();
+            }
             XrbEvent::XinputTouchBegin(ev) => self.on_xi_touch(&ev, TouchPhase::Started, windows),
             XrbEvent::XinputTouchUpdate(ev) => self.on_xi_touch(&ev, TouchPhase::Moved, windows),
             XrbEvent::XinputTouchEnd(ev) => self.on_xi_touch(&ev, TouchPhase::Ended, windows),
@@ -411,9 +416,11 @@ impl X11EventProcessor {
                         u32::from(ev.latched_group.max(0) as u16),
                         u32::from(ev.locked_group),
                     );
+                    let mods = st.modifiers();
+                    self.xkb.sync_active_layout();
                     if let Some(active) = self.active_window {
                         self.events_sink.push_window_event(
-                            WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
+                            WindowEvent::ModifiersChanged(Modifiers::from(mods)),
                             make_window_id(active),
                         );
                     }
@@ -424,7 +431,9 @@ impl X11EventProcessor {
             }
             _ => {}
         }
-        self.collect_xim_queue();
+        if self.xim_needs_poll {
+            self.collect_xim_queue();
+        }
     }
 
     fn reload_keymap_from_x11(&mut self) {
@@ -573,6 +582,8 @@ impl X11EventProcessor {
                     win.redraw_requested.store(true, Ordering::Release);
                 }
             }
+        } else if ev.state == xproto::Property::NEW_VALUE {
+            self.on_dnd_property_notify(ev, windows);
         }
     }
 
@@ -647,9 +658,15 @@ pub(crate) fn apply_reparent_notify_state(
     st.has_focus
 }
 
-/// Filters `UnmapNotify` to non-synthetic events for the window itself (`ev.event == ev.window`)
-/// while visible (`Visibility != No`), setting `HIDDEN_UNMAPPED` and returning `Some(true)` when
-/// the window transitions into the occluded state.
+/// Returns `true` when `VisibilityNotify` reports `VisibilityFullyObscured` (`2`).
+#[inline]
+pub(crate) const fn visibility_notify_obscured(ev: &xproto::VisibilityNotifyEvent) -> bool {
+    ev.state == VISIBILITY_FULLY_OBSCURED
+}
+
+/// Filters `UnmapNotify` to non-synthetic events for the window itself (`ev.event == ev.window`),
+/// clears stale `OCCLUDED_OBSCURED`, and while visible (`Visibility != No`) sets
+/// `HIDDEN_UNMAPPED`, returning `Some(true)` when the window transitions into occlusion.
 pub(crate) fn apply_unmap_notify_state(
     state: &Mutex<X11WindowState>,
     hidden_state: &AtomicU8,
@@ -658,6 +675,7 @@ pub(crate) fn apply_unmap_notify_state(
     if (ev.response_type & X11_SEND_EVENT_MASK) != 0 || ev.event != ev.window {
         return None;
     }
+    hidden_state.fetch_and(!OCCLUDED_OBSCURED, Ordering::AcqRel);
     let guard = state.lock().unwrap();
     if guard.visibility == Visibility::No {
         return None;
@@ -692,6 +710,57 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
         XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
         XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
         _ => false,
+    }
+}
+
+/// Translates one XIM callback [`ImeEvent`] and updates `composing_windows`.
+///
+/// `is_active` is `true` when `win` is both focused and currently allowed to use IME.
+pub(super) fn translate_ime_event(
+    composing_windows: &mut FxHashSet<u32>,
+    win: u32,
+    ev: ImeEvent,
+    is_current: bool,
+    is_active: bool,
+) -> Option<WindowEvent> {
+    match ev {
+        ImeEvent::Enabled => Some(WindowEvent::Ime(Ime::Enabled)),
+        ImeEvent::Start => {
+            if !is_current || !is_active {
+                composing_windows.remove(&win);
+                return None;
+            }
+            composing_windows.insert(win);
+            Some(WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0)))))
+        }
+        ImeEvent::Update(text, pos) => {
+            if !is_current || !is_active {
+                return None;
+            }
+            if text.is_empty() {
+                if !composing_windows.contains(&win) {
+                    return None;
+                }
+            } else {
+                // XIM servers such as IBus Hangul can keep the preedit session open across
+                // `XIM_COMMIT` and send `XIM_PREEDIT_DRAW` without a fresh `Start`.
+                composing_windows.insert(win);
+            }
+            Some(WindowEvent::Ime(Ime::Preedit(text, Some((pos, pos)))))
+        }
+        ImeEvent::End => {
+            if !is_current {
+                return None;
+            }
+            composing_windows.remove(&win);
+            is_active.then(|| WindowEvent::Ime(Ime::Preedit(String::new(), None)))
+        }
+        ImeEvent::Disabled => {
+            if is_current {
+                composing_windows.remove(&win);
+            }
+            Some(WindowEvent::Ime(Ime::Disabled))
+        }
     }
 }
 

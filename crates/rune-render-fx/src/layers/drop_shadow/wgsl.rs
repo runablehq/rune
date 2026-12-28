@@ -5,7 +5,7 @@
 //!    shadows underneath the sharp layer texture with full clip/fade/hole/opacity/blend parity.
 
 /// Fullscreen-triangle alpha-only Gaussian blur shader targeting `wgpu::TextureFormat::R8Unorm`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const ALPHA_BLUR_WGSL: &str = r#"
 struct DropShadowBlurUniforms {
     config: vec4<f32>,
@@ -63,6 +63,26 @@ fn sample_zero_r8(q: vec2<f32>, used: vec2<f32>) -> f32 {
     return textureSampleLevel(source, linear, uv, 0.0).r * edge.x * edge.y;
 }
 
+fn ds_dither_r8(a: f32, p: vec2<f32>) -> f32 {
+    if (a <= 0.0 || a >= 1.0 || (bitcast<u32>(a) & 0x7F800000u) == 0x7F800000u) {
+        return a;
+    }
+    var vx = bitcast<u32>(i32(floor(p.x))) * 1664525u + 1013904223u;
+    var vy = bitcast<u32>(i32(floor(p.y))) * 1664525u + 1013904223u;
+    vx = vx + vy * 1664525u;
+    vy = vy + vx * 1664525u;
+    vx = vx ^ (vx >> 16u);
+    vy = vy ^ (vy >> 16u);
+    vx = vx + vy * 1664525u;
+    vy = vy + vx * 1664525u;
+    vx = vx ^ (vx >> 16u);
+    vy = vy ^ (vy >> 16u);
+    let n = (f32(vx >> 8u) + f32(vy >> 8u)) * (1.0 / 16777216.0) - 1.0;
+    let t = clamp(a * (255.0 / 4.0), 0.0, 1.0);
+    let gate = t * t * (3.0 - 2.0 * t);
+    return clamp(a + n * (3.0 / 255.0) * gate, 0.0, 1.0);
+}
+
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let mode = u32(u.config.z + 0.5);
@@ -114,11 +134,14 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
         acc = acc + (sample_zero_r8(p.xy + off, used)
             + sample_zero_r8(p.xy - off, used)) * u.taps[tap].y;
     }
+    if (mode == 1u && u.mapping.x > 1.5) {
+        acc = ds_dither_r8(acc, p.xy);
+    }
     return vec4<f32>(acc, 0.0, 0.0, 1.0);
 }
 "#;
-/// Fullscreen-triangle alpha-only Gaussian blur shader (pre-minified on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Fullscreen-triangle alpha-only Gaussian blur shader (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
 pub const ALPHA_BLUR_WGSL: &str = crate::fx_wgsl::DROP_SHADOW_ALPHA_BLUR;
 
 /// Composite quad shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
@@ -126,7 +149,7 @@ pub const ALPHA_BLUR_WGSL: &str = crate::fx_wgsl::DROP_SHADOW_ALPHA_BLUR;
 /// Shares group 0 (`Renderer::bind_layout`, bound via `Target::composite`) and vertex buffer 0
 /// (`Instance`, 128 bytes) with the uber shader; group 1 binds the dynamic-offset
 /// `DropShadowCompositeUniforms`, linear sampler, and up to 4 `R8Unorm` blurred alpha textures.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const COMPOSITE_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -300,7 +323,8 @@ fn ds_eval_shadows(screen: vec2<f32>, rect_xy: vec2<f32>, span: vec2<f32>, addit
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let mode = u32(ds.origin_meta.w + 0.5);
     let span = i.rect.zw;
-    let additive = i.params.x == 1.0;
+    let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+    let additive = (layer_flags & 1u) != 0u;
     if (mode == 1u) {
         let screen = ds.blur_size[0].zw + i.pos.xy * ds.blur_size[1].zw;
         return ds_eval_shadows(screen, i.rect.xy, span, additive);
@@ -320,16 +344,31 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else {
         acc = ds_eval_shadows(screen, i.rect.xy, span, additive);
     }
-    let sharp = ds_sample_sharp(screen - i.rect.xy, span, additive);
+    let local = screen - i.rect.xy;
+    var sharp = ds_sample_sharp(local, span, additive);
+    if (dither_target_on(g.pad.y, projection.z)) {
+        var has_blur = mode == 2u;
+        if (!has_blur) {
+            let count = min(u32(ds.origin_meta.z + 0.5), 16u);
+            for (var k = 0u; k < 16u; k = k + 1u) {
+                if (k >= count) { break; }
+                if (ds.shadow_geo[k].z >= -0.5) { has_blur = true; break; }
+            }
+        }
+        if (has_blur) {
+            acc = dither_layer(acc, 4096u, local, false);
+        }
+        sharp = dither_layer(sharp, layer_flags, local, g.flags.x > 0.5);
+    }
     let out_c = sharp + acc * (1.0 - sharp.a);
     return out_c * mask_a;
 }
 "#;
-/// Drop-shadow composite quad shader body (pre-minified on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Drop-shadow composite quad shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
 pub const COMPOSITE_WGSL: &str = crate::fx_wgsl::DROP_SHADOW_COMPOSITE;
 
 /// Complete WGSL source (`clip.wgsl` + [`COMPOSITE_WGSL`]) compiled for drop-shadow composites.
 pub fn composite_source() -> String {
-    [crate::CLIP_WGSL, "\n", COMPOSITE_WGSL].concat()
+    crate::fx_wgsl::clip_with(COMPOSITE_WGSL)
 }

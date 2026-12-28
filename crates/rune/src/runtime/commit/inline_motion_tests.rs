@@ -84,9 +84,9 @@ fn inline_instant_motion_skips_node_cold_and_unblocks_plain_reuse() {
 
     // Shared instant-motion `ElRare` borrows instead of cloning when `NodeRare` is needed.
     let empty_meta = || source::ColdMeta {
-        custom_role: None, trace_namespace: None, memo: None,
+        custom_role: None, trace_namespace: None, text_wrap: None, memo: None,
         window_drag: crate::el::WindowDrag::None, ime_purpose: crate::ImePurpose::Normal,
-        motion_overflow: None, hover_within_overflow: None, lang_overflow: None,
+        motion_overflow: None, hover_within_overflow: None, lang_overflow: None, font_synthesis: crate::text::FontSynthesis::ALL,
         mirror: false, mirror_shadows: false, pixel_aspect: None, aspect_fit: None,
         input: None, focus: crate::cold::Cold::NONE, static_scale: 1.0, time_scale: 1.0,
         scroll_chrome: None,
@@ -129,7 +129,7 @@ fn inline_instant_motion_skips_node_cold_and_unblocks_plain_reuse() {
     rt.frame(0.0);
     let mut t = 0.0;
     fn item_of(rt: &crate::Runtime<S>) -> &Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item")).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item")).unwrap()
     }
     let mut step = |rt: &mut crate::Runtime<S>, next_mode: u8| -> (u64, u32) {
         plain_reuse::reset_plain_slot_reuse_hits();
@@ -202,7 +202,7 @@ fn memo_reuse_distinguishes_instant_and_negative_zero_delay() {
             col().key("root").size(200.0, 100.0).child(card)
         }
         fn card_of(rt: &crate::Runtime<S>) -> &Node {
-            rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap()
+            rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap()
         }
         let check = |rt: &crate::Runtime<S>, expect_inline: bool, label: &str| {
             let n = card_of(rt);

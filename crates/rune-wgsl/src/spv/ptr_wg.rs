@@ -432,6 +432,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 "SPIR-V: workgroup type nesting exceeded maximum depth ({MAX_COMPOSITE_DEPTH})"
             )));
         }
+        self.charge_composite_expand()?;
         if !type_contains_atomic(self.b.module, ty)? {
             let zero = self.zero_value(ty)?;
             push_inst(&mut self.body, OP_STORE, &[ptr_id, zero.id]);
@@ -742,9 +743,10 @@ fn build_access_chain_map(body: &[u32]) -> HashMap<u32, (u32, &[u32])> {
 }
 
 fn const_index_val(b: &SpvBuilder<'_>, id: u32) -> Option<u32> {
-    if let Some((&v, _)) = b.const_u32.iter().find(|&(_, &cid)| cid == id) {
-        return Some(v);
-    }
+    if id == 0 { return None; }
+    if let Some(v) = b.const_u32_lo.iter().position(|&cid| cid == id) { return Some(v as u32); }
+    if let Some((&v, _)) = b.const_u32.iter().find(|&(_, &cid)| cid == id) { return Some(v); }
+    if let Some(v) = b.const_i32_lo.iter().position(|&cid| cid == id) { return Some(v as u32); }
     b.const_i32.iter().find(|&(_, &cid)| cid == id).and_then(|(&v, _)| u32::try_from(v).ok())
 }
 

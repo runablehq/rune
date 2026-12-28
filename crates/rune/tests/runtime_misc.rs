@@ -36,6 +36,7 @@ pub mod runtime {
     mod data_tests;
     mod drop_feedback_tests;
     mod drop_handles_tests;
+    mod drop_offer_tests;
     mod drop_tests;
     mod drop_text_tests;
     mod elements_tests;
@@ -119,8 +120,6 @@ pub mod runtime {
             #[allow(unused_imports)]
             use crate::el::{Flow, Pin};
             #[allow(unused_imports)]
-            use crate::runtime::memo_reuse::ReusedSpan;
-            #[allow(unused_imports)]
             pub use rune_runtime::runtime::anchor::layout::*;
             #[path = "anchor/layout/reused_tests.rs"]
             mod reused_tests;
@@ -135,8 +134,6 @@ pub mod runtime {
                     rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap,
                     zoomed_rect,
                 };
-                #[allow(unused_imports)]
-                use crate::runtime::memo_reuse::ReusedSpan;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::anchor::layout::deferred::*;
                 #[path = "anchor/layout/deferred_tests.rs"]
@@ -184,6 +181,8 @@ pub mod runtime {
         mod display_features_tests;
         #[path = "cx/edr_headroom_tests.rs"]
         mod edr_headroom_tests;
+        #[path = "cx/input_source_tests.rs"]
+        mod input_source_tests;
         #[path = "cx/network_status_tests.rs"]
         mod network_status_tests;
         #[path = "cx/provided_tests.rs"]
@@ -285,7 +284,7 @@ pub mod runtime {
             #[allow(unused_imports)]
             use super::super::{
                 Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
-                group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
+                group_paint_lit, over, paint, paint_tracks, premul, types,
             };
             #[allow(unused_imports)]
             use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
@@ -541,6 +540,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::layout_read::reports::*;
             #[allow(unused_imports)]
             use std::hash::{Hash, Hasher};
+            #[path = "layout_read/coalesce_tests.rs"]
+            mod coalesce_tests;
             #[path = "layout_read/fast_paths_tests.rs"]
             mod fast_paths_tests;
         }
@@ -617,6 +618,8 @@ pub mod runtime {
         mod glyph_trim_tests;
         #[path = "rest/paragraph_trim_tests.rs"]
         mod paragraph_trim_tests;
+        #[path = "rest/release_hidden_tests.rs"]
+        mod release_hidden_tests;
         #[path = "rest/text_release_tests.rs"]
         mod text_release_tests;
         #[path = "rest_tests.rs"]

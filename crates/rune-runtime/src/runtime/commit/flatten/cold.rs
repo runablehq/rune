@@ -9,11 +9,13 @@ use crate::runtime::types::{NodeLayoutFlags, NodeRare};
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.text_wrap.is_some()
         || meta.window_drag != crate::el::WindowDrag::None
         || meta.ime_purpose != crate::ImePurpose::Normal
         || meta.motion_overflow.is_some()
         || meta.hover_within_overflow.is_some()
         || meta.lang_overflow.is_some()
+        || !meta.font_synthesis.is_all()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -56,6 +58,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.transition_motion.is_some()
         || r.transition_opacity_motion.is_some()
         || r.enter_in_instant
+        || r.opacity_in_unprompted
         || r.mount_whole
         || r.modal_exempt
         || r.matched.is_some()
@@ -67,7 +70,10 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.scroll_edges != crate::el::ScrollEdges::default()
         || r.wheel_scrolls.is_some()
         || r.stick_bottom_stop.is_some()
+        || r.maintain_visible.is_some()
         || r.scroll_snap.is_some()
+        || r.scroll_physics.is_some()
+        || r.key_scroll.is_some()
         || r.sticky.is_some()
         || r.growth.is_some()
         || r.glide.is_some()
@@ -79,8 +85,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.help_delay.is_some()
         || r.help_anchor.is_some()
         || r.large_content.is_some()
-        || !r.data.is_empty()
-        || r.retained_layer.is_some();
+        || !r.data.is_empty();
     #[cfg(debug_assertions)]
     let base = base || r.scroll_source.is_some();
     base
@@ -95,6 +100,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             input: meta.input,
             trace_name: None,
             trace_namespace: meta.trace_namespace,
+            text_wrap: meta.text_wrap,
             ride_bottom: None,
             live: Vec::new(),
             retired_size_frac: 0,
@@ -110,6 +116,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             transition_motion: None,
             transition_opacity_motion: None,
             enter_in_instant: false,
+            opacity_in_unprompted: false,
             mount_whole: false,
             modal_exempt: false,
             matched: None,
@@ -122,7 +129,10 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             scroll_edges: crate::el::ScrollEdges::default(),
             wheel_scrolls: None,
             stick_bottom_stop: None,
+            maintain_visible: None,
             scroll_snap: None,
+            scroll_physics: None,
+            key_scroll: None,
             sticky: None,
             growth: None,
             glide: None,
@@ -137,12 +147,12 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_anchor: None,
             large_content: None,
             data: Vec::new(),
-            retained_layer: None,
             window_drag: meta.window_drag,
             ime_purpose: meta.ime_purpose,
             motion_overflow: meta.motion_overflow,
             hover_within_overflow: meta.hover_within_overflow,
             lang_overflow: meta.lang_overflow,
+            font_synthesis: meta.font_synthesis,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -228,6 +238,7 @@ macro_rules! build_node_rare {
             input: $m.input,
             trace_name: $trace_name,
             trace_namespace: $m.trace_namespace,
+            text_wrap: $m.text_wrap,
             ride_bottom: $r.ride_bottom,
             live: take_field!($mode, $r.live),
             retired_size_frac: 0,
@@ -243,6 +254,7 @@ macro_rules! build_node_rare {
             transition_motion: take_field!($mode, $r.transition_motion),
             transition_opacity_motion: take_field!($mode, $r.transition_opacity_motion),
             enter_in_instant: $r.enter_in_instant,
+            opacity_in_unprompted: $r.opacity_in_unprompted,
             mount_whole: $r.mount_whole,
             modal_exempt: $r.modal_exempt,
             matched,
@@ -255,7 +267,10 @@ macro_rules! build_node_rare {
             scroll_edges: $r.scroll_edges,
             wheel_scrolls: take_field!($mode, $r.wheel_scrolls),
             stick_bottom_stop: take_field!($mode, $r.stick_bottom_stop),
+            maintain_visible: $r.maintain_visible,
             scroll_snap: take_field!($mode, $r.scroll_snap),
+            scroll_physics: take_field!($mode, $r.scroll_physics),
+            key_scroll: $r.key_scroll,
             sticky,
             growth: take_field!($mode, $r.growth),
             glide: $r.glide,
@@ -270,12 +285,12 @@ macro_rules! build_node_rare {
             help_anchor: take_field!($mode, $r.help_anchor),
             large_content: take_field!($mode, $r.large_content),
             data: take_field!($mode, $r.data),
-            retained_layer: take_field!($mode, $r.retained_layer),
             window_drag: $m.window_drag,
             ime_purpose: $m.ime_purpose,
             motion_overflow: $m.motion_overflow,
             hover_within_overflow: $m.hover_within_overflow,
             lang_overflow: $m.lang_overflow,
+            font_synthesis: $m.font_synthesis,
             scroll_chrome: $m.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: $r.scroll_source,

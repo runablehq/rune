@@ -60,14 +60,14 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             && mask < 0.0
             && anchor == anchor_to
             && (own_sc - 1.0).abs() <= 1e-5
-            && { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i); (p.rect.x - t[0]).abs() < 0.5 && (p.rect.y - t[1]).abs() < 0.5 && (p.rect.x + p.rect.w - t[2]).abs() < 0.5 && (p.rect.y + p.rect.h - t[3]).abs() < 0.5 };
+            && { let t = self.node_target(i); (p.rect.x - t[0]).abs() < 0.5 && (p.rect.y - t[1]).abs() < 0.5 && (p.rect.x + p.rect.w - t[2]).abs() < 0.5 && (p.rect.y + p.rect.h - t[3]).abs() < 0.5 };
         if !clipped_cull && !unclipped_cull {
             return None;
         }
         if self.scene.store().active_len() != 0 {
             return None;
         }
-        let end = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
+        let end = subtree_end_fast(&self.tree, &self.paint.keep.or_init().recs, i);
         if end <= i + 1 {
             return None;
         }
@@ -85,6 +85,38 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         node: IsolatedNode<'_>,
         pcold_buf: &mut Option<InhCold>,
         next: Option<usize>,
+    ) -> Result<Option<usize>, String> {
+        self.paint_isolated_node_with(pass, target, node, pcold_buf, next, crate::runtime::selectable::SortedSelectionRanges::EMPTY)
+    }
+}
+
+#[inline]
+pub(super) fn paint_isolated_node_sorted(
+    core: &mut RuntimeCore,
+    pass: &mut PaintPass,
+    target: &mut CaptureTarget,
+    node: IsolatedNode<'_>,
+    pcold_buf: &mut Option<InhCold>,
+    next: Option<usize>,
+    sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
+) -> Result<Option<usize>, String> {
+    core.paint_isolated_node_with(pass, target, node, pcold_buf, next, sel_ranges)
+}
+
+trait PaintIsolatedNodeWith {
+    fn paint_isolated_node_with(&mut self, pass: &mut PaintPass, target: &mut CaptureTarget, node: IsolatedNode<'_>, pcold_buf: &mut Option<InhCold>, next: Option<usize>, sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>) -> Result<Option<usize>, String>;
+}
+
+impl PaintIsolatedNodeWith for RuntimeCore {
+    #[inline(never)]
+    fn paint_isolated_node_with(
+        &mut self,
+        pass: &mut PaintPass,
+        target: &mut CaptureTarget,
+        node: IsolatedNode<'_>,
+        pcold_buf: &mut Option<InhCold>,
+        next: Option<usize>,
+        sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
     ) -> Result<Option<usize>, String> {
         let IsolatedNode {
             index: i, subtree_key, p, mut pinh, mut pinh_clips, parent_cold, parent_clip_id, kids_fade,
@@ -109,13 +141,13 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let base_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
         let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
         let group = if hover_owner {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             pmod.group
         };
         let pcold_in = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
         let (pressed, press_to) = match n.vis.cold.get().and_then(|c| c.press_color) {
-            Some(c) => (self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
+            Some(c) => (self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
             None => (pcold_in.pressed, pcold_in.press_to),
         };
         let track = if n.looping.is_some() { self.motion.loop_track(n.id) } else { None };
@@ -149,19 +181,19 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let mut fade_origin = pcold_in.paint_fade_origin;
         let mut rounded = pcold_in.rounded;
 
-        let nt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i);
+        let nt = self.node_target(i);
         let press_k = pose::interaction_scale(&self.scene, n, nt);
         let press_xy = presented_press_scale_xy(&self.scene, n, nt);
         let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
         let press_off = if has_press_offset {
-            [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
+            [self.scene_get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene_get(n.id, P_PRESS_OY).unwrap_or(0.0)]
         } else {
             [0.0; 2]
         };
         let sequence = track.filter(|_| {
             matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::Sequence(_)))
         });
-        let static_k = (if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * n.vis.uniform_scale_xy();
+        let static_k = (if n.scale_track() { self.scene_get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * n.vis.uniform_scale_xy();
         let own_sc_rest = p.transform.scale.x
             * press_k
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
@@ -213,6 +245,12 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         raw_edges[3] += pinh.dy;
         if row_h >= 0.0 {
             raw_edges[3] = raw_edges[1] + row_h;
+        }
+        // Scaled anchored overlays rebase `pinh.dx`/`pinh.dy` around their scaled pivot
+        // (`anchored_inh_at` with `k != 1`), so refresh `sticky_frame` in this pass's `raw_edges`
+        // space rather than reading the live pass's bands (restored by `ScaledGuard::drop`).
+        if !mode.is_live() && self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.slot_cap() {
+            pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.geom(&self.commit.layout).inset(n), raw_edges);
         }
         raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
         let mut rect_pt = if let Some(dest) = flight_dest {
@@ -356,7 +394,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             None
         };
         let (faded_slot, text_start, border_inset) = if painted {
-            self.paint_node_box(primitives::NodePaint {
+            primitives::paint_node_box_with(self, primitives::NodePaint {
                 i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(pcold_ref), r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
                 radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0), baked_stroke_scale: 1.0,
@@ -376,15 +414,18 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                 direct_shape_turn: None,
                 caret,
                 video_clock: pass.video_clock,
-                sel_ranges: &pass.sel_ranges,
+                sel_ranges: sel_ranges.as_slice(),
                 mark_ranges: &pass.mark_ranges,
                 video_signature: &mut pass.video_signature,
                 glyph_count: &mut pass.glyph_count,
-            })
+            }, crate::runtime::paint::content::SelRanges::Sorted(sel_ranges))
         } else {
             (None, None, [0.0; 4])
         };
 
+        let eff_font_smoothing = self.tree.node(i).vis.cold.rare_extra_get()
+            .and_then(|e| e.font_smoothing)
+            .or(pcold_ref.font_smoothing);
         let (eff_brightness, smart_invert_exempt, eff_color_matrix) = {
             let n = self.tree.node(i);
             let store = self.scene.store();
@@ -527,6 +568,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             && eff_brightness == 1.0
             && eff_color_matrix.is_none()
             && !smart_invert_exempt
+            && eff_font_smoothing.is_none()
             && cover_offset == [0.0; 2]
             && pressed == 0.0
             && press_to.is_none()
@@ -539,7 +581,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             super::cold::store_non_default_isolated_inh_cold(&mut self.paint, &mut next_rigid, super::cold::IsolatedInhColdCtx {
                 pcold_ref, parent_cold: if is_sub_root { 0 } else { parent_cold }, base_clip_id, paint_contain,
                 full_clip, clip, kids_fade, hit_fade, hit_origin, fade, fade_origin, rounded, outer, anchor,
-                anchor_to, blur, eff_brightness, eff_color_matrix, smart_invert_exempt, cover_offset, pressed,
+                anchor_to, blur, eff_brightness, eff_color_matrix, smart_invert_exempt, eff_font_smoothing, cover_offset, pressed,
                 press_to, screen_units,
             })
         };

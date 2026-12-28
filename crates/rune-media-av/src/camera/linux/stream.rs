@@ -28,7 +28,7 @@ use crate::video::linux::ffi::{
     BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef, SampleUnpack,
 };
 use crate::video::linux::lifecycle::DmabufLifecycle;
-use crate::video::linux::pool::PlaneBufferPool;
+use crate::frame::plane_pool::PlaneBufferPool;
 use crate::video::linux::state::DecodedFrame;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -408,6 +408,7 @@ fn run_worker(
                         break;
                     }
                     BusEvent::AsyncDone
+                    | BusEvent::Buffering { .. }
                     | BusEvent::DurationChanged
                     | BusEvent::StreamCollection { .. }
                     | BusEvent::Other => {}
@@ -461,7 +462,7 @@ fn run_worker(
             let Some(ref lc) = pipeline.dmabuf_lifecycle else {
                 break 'capture;
             };
-            sample.unpack_frame(&pipeline.import_formats, lc, &pipeline.plane_pool)
+            sample.unpack_frame(&pipeline.import_formats, lc, &pipeline.plane_pool, None)
         };
         match unpacked {
             Ok(SampleUnpack::Frame { frame, .. }) => {
@@ -469,6 +470,7 @@ fn run_worker(
                 let pushed = match frame {
                     DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
                     DecodedFrame::PooledBytes(pooled) => pooled.push_to(&surface, frame_id),
+                    DecodedFrame::MappedBytes(mapped) => surface.push_mapped_bytes(mapped, frame_id),
                     DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
                 };
                 match pushed {

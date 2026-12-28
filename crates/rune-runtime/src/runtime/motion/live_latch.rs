@@ -106,13 +106,43 @@ impl LiveWake {
     h ^ (h >> 32)
 }
 
+/// Fixed-box (zero-layout) `LiveText` mutations recorded by the latest `latch_live` pass so
+/// `try_skip_idle_build` can splice replacement glyph instances in place without `build()`.
+#[derive(Default)]
+#[doc(hidden)] pub struct LiveTextLatch {
+    /// True when every visual mutation in the latest `latch_live` was a fixed-box, non-reflowing
+    /// `LiveText` update on a present node without inline boxes.
+    #[doc(hidden)] pub only: bool,
+    /// True during `step_motion` when `frame_step` permits in-place `LiveText` splicing.
+    #[doc(hidden)] pub candidate: bool,
+    /// Distinct `(node_idx, node_id)` entries mutated by fixed-box `LiveText`, sorted by `NodeId`.
+    #[doc(hidden)] pub nodes: Vec<(usize, NodeId)>,
+}
+
+impl LiveTextLatch {
+    #[inline]
+    #[doc(hidden)] pub fn clear(&mut self) {
+        self.only = false;
+        self.candidate = false;
+        self.nodes.clear();
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn rest(&mut self) {
+        self.clear();
+        crate::runtime::rest::shrink_vec(&mut self.nodes, 8);
+    }
+}
+
 /// A window's live wake: the state above and the shared [`crate::live::Wake`] publishers notify.
 #[doc(hidden)] pub struct LiveLane {
     #[doc(hidden)] pub wake: Arc<crate::live::Wake>,
     #[doc(hidden)] pub state: LiveWake,
+    #[doc(hidden)] pub text_latch: LiveTextLatch,
     dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
     dirty_range_len: u8,
     dirty_range_overflow: bool,
+    draws_while_covered: bool,
     range_hash_delta: u64,
 }
 
@@ -121,9 +151,11 @@ impl LiveLane {
         Self {
             wake: crate::live::Wake::new(waker),
             state: LiveWake::Idle,
+            text_latch: LiveTextLatch::default(),
             dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
             dirty_range_len: 0,
             dirty_range_overflow: false,
+            draws_while_covered: false,
             range_hash_delta: 0,
         }
     }
@@ -187,6 +219,14 @@ impl LiveLane {
     }
 
     #[doc(hidden)] pub fn visible(&self) -> bool { !matches!(self.state, LiveWake::Hidden { .. }) }
+
+    #[inline]
+    #[doc(hidden)] pub fn draws_while_covered(&self) -> bool { self.draws_while_covered }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.draws_while_covered = draws;
+    }
 
     #[doc(hidden)] pub fn dirty(&self) -> bool { self.state.dirty() }
 
@@ -291,14 +331,14 @@ impl PartialEq for SourceKey {
 impl timer_wake::FrameState {
     #[doc(hidden)] pub fn subscribe_live(
         &mut self,
-        nodes: &mut [Node],
+        tree: &mut types::TreeState,
         live: &[usize],
         live_sources: &[usize],
         scene: &Scene,
         clock: f64,
     ) {
         for &i in live {
-            if let Some(node) = nodes.get_mut(i) {
+            if let Some(node) = tree.get_node_mut(i) {
                 let node_id = node.id;
                 let mut collapse = false;
                 if let Some(rare) = node
@@ -316,8 +356,9 @@ impl timer_wake::FrameState {
                         }
                     }
                 }
-                if collapse {
+                if collapse && !node.collapsing() {
                     node.set_collapsing(true);
+                    node.epoch = crate::runtime::paint::state::next_epoch();
                 }
             }
         }
@@ -346,7 +387,7 @@ impl timer_wake::FrameState {
             // An element removed outright leaves the scene now but `nodes` only at the next
             // prune. Exiting elements and their children are still drawn, so their text and
             // pixels keep waking until the exit ends (commit already dropped their bindings).
-            if !scene.contains(node.id) { return; }
+            if !node.is_implicit_static() && !scene.contains(node.id) { return; }
             sampled |= text.is_some() || has_live;
             let pill_pixels = tc
                 .into_iter()
@@ -364,7 +405,7 @@ impl timer_wake::FrameState {
             }
         };
         for &i in live_sources {
-            if let Some(node) = nodes.get(i) { visit(node); }
+            if let Some(node) = tree.get_node(i) { visit(node); }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
         self.live.subscribed(sampled);
@@ -390,6 +431,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
+        self.frame.live.set_draws_while_covered(false);
         self.frame.live.set_visible(visible);
         if visible {
             self.host.covered_a11y.reset();
@@ -427,6 +469,21 @@ impl RuntimeCore {
     }
     #[inline]
     #[doc(hidden)] pub fn live_visible(&self) -> bool { self.frame.live.visible() }
+    /// Records whether the host still draws settled frames after state changes while
+    /// `!live_visible()` (Windows `CoveredDraw` for a shown, unminimized window covered only by
+    /// other windows). Cleared automatically by [`Self::set_live_visible`].
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.frame.live.set_draws_while_covered(draws);
+    }
+    /// Whether a state change should drop retained image handles immediately without waiting for
+    /// a view rebuild. True while `!live_visible()` unless the host still draws settled covered
+    /// frames, where the upcoming rebuild drops removed images and keeps still-displayed
+    /// `ImageCache` entries alive.
+    #[inline]
+    #[doc(hidden)] pub fn drops_images_on_state_change(&self) -> bool {
+        !self.frame.live.visible() && !self.frame.live.draws_while_covered()
+    }
     #[inline]
     pub fn live_pending(&self) -> bool {
         self.frame.live.pending()
@@ -435,7 +492,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn subscribe_live(&mut self) {
         let lists = self.tree.node_lists(self.commit.commit_gen());
-        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, &lists.live_sources, &self.scene, self.clock);
+        self.frame.subscribe_live(&mut self.tree, &lists.live, &lists.live_sources, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,
@@ -452,8 +509,11 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn latch_live_with_lead(&mut self, pending: bool, delay_lead: f64) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let a11y_active = self.host.a11y_slot().is_some();
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, &mut self.tree.local_overrides, &mut self.tree.root_origins, &self.tree.exiting_boxes, &self.tree.hidden_boxes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active)
+        self.frame.latch_live(
+            &mut self.tree, &lists.live, &self.edit.selectable.frozen_texts,
+            &mut self.scene, &mut self.text, &mut self.commit.layout,
+            self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active,
+        )
     }
 }

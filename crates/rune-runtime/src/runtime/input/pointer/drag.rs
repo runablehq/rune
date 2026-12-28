@@ -14,6 +14,27 @@ impl RuntimeCore {
         let _ = self.cancel_pointer_unended_with(true);
     }
 
+    /// Like [`Self::cancel_pointer`], preserving an active in-app payload drag owned by this
+    /// window (along with its hover/preview and held primary mouse button) while cancelling any
+    /// unrelated pointer/touch captures. Used on Wayland when `wl_data_device.start_drag` causes
+    /// the compositor to emit `wl_pointer.leave` (`CaptureLost`), `wl_keyboard.leave`, or
+    /// `wl_touch.cancel` while its DnD grab owns drop and cancellation.
+    #[doc(hidden)] pub fn cancel_pointer_keep_app_drag(&mut self) {
+        if !self.owns_active_app_drag() {
+            self.cancel_pointer();
+            return;
+        }
+        self.cancel_touch_contacts_keep_app_drag();
+        self.cancel_raw_touches();
+        self.cancel_gesture_arena();
+        self.clear_observed_pointer_down();
+        self.release_pointer_lock();
+        self.cancel_pointer_gestures_inner(true);
+        self.pointer.clear_non_primary_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.drag_files_leave();
+    }
+
     /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
     /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
     /// already lifted or the gesture came from a trackpad).
@@ -60,13 +81,17 @@ impl RuntimeCore {
     /// tint capture without clearing `buttons_down`, `gesture_owners`, `pointer.pos`, pointer
     /// lock, or file-drag hover (used when cancelling touch contacts for a modal opening).
     #[doc(hidden)] pub fn cancel_pointer_gestures(&mut self) {
+        self.cancel_pointer_gestures_inner(false);
+    }
+
+    #[doc(hidden)] pub fn cancel_pointer_gestures_inner(&mut self, keep_app_drag: bool) {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
         let _ = self.cancel_mouse_scroll_drag();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
-        self.cancel_drag();
+        let _ = self.cancel_drag_inner(false, keep_app_drag);
         self.drop_drag_out_request();
         self.release_handle_drag();
         self.edit.clear_input_click();
@@ -113,7 +138,13 @@ impl RuntimeCore {
     }
 
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
-        if self.cancel_app_drag_with(escaped) { return true; }
+        self.cancel_drag_inner(escaped, false)
+    }
+
+    #[doc(hidden)] pub fn cancel_drag_inner(&mut self, escaped: bool, keep_app_drag: bool) -> bool {
+        if !(keep_app_drag && self.owns_active_app_drag()) && self.cancel_app_drag_with(escaped) {
+            return true;
+        }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_mouse_scroll_drag().is_some() { return true; }
@@ -141,7 +172,9 @@ impl RuntimeCore {
     /// drag it was making, and with it the list's edge scroll. Returns the press.
     #[doc(hidden)] pub fn drop_press(&mut self) -> Option<Box<capture::Held>> {
         self.select_step(selectable::phase::Event::Release);
-        self.stop_drag_edge_scroll();
+        if self.pointer.file_drag_pos().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         self.pointer.long_press.disarm_mouse();
         self.pointer.end_press_repeat();
         let held = self.pointer.press.drop_held();
@@ -168,7 +201,7 @@ impl RuntimeCore {
         let (x, y) = point.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [held.drag.start_x + dx, held.drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
@@ -186,13 +219,13 @@ impl RuntimeCore {
     /// active `on_long_press_drag`'s path left `nodes` only because a sibling shifted an unkeyed
     /// ancestor's index, returns its unique new path so the gesture follows the element across
     /// the commit.
-    #[doc(hidden)] pub fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
+    #[doc(hidden)] pub fn rebound_press_path(&self, old: &types::OldTreeView<'_>) -> Option<String> {
         let (old_path, long_press_drag, is_drag, button) = if let Some(held) = self.pointer.press.held() {
             (held.path.as_str(), false, held.drag_handler.is_some(), held.button)
         } else {
             (self.pointer.long_press.active_drag_path()?, true, false, crate::PointerButton::Primary)
         };
-        if nodes.iter().any(|n| n.path == old_path) { return None; }
+        if self.tree.find_present_slot(|n| n.path == old_path).is_some() { return None; }
         let matches = |n: &Node| {
             selectable::same_keyed_path(old_path, &n.path)
                 && if long_press_drag {
@@ -203,13 +236,13 @@ impl RuntimeCore {
                             || n.handlers.gestures.as_ref().is_some_and(|g| g.buttons & button.bit() != 0)))
                 }
         };
-        let mut found = nodes.iter().filter(|n| matches(n));
-        let next = found.next()?;
+        let mut found = self.tree.walk_present_nodes().filter(|(_, n)| matches(n));
+        let (next_slot, next) = found.next()?;
         if found.next().is_some() { return None; }
         // Do not steal another element that was already live at `next.path` before this commit.
-        let already_live = self.tree.nodes.iter().enumerate()
-            .find(|(_, o)| o.id == next.id)
-            .is_some_and(|(oi, _)| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
+        let already_live = old
+            .old_slot_by_id(next.id, Some(next_slot))
+            .is_some_and(|oi| old.old_is_present(oi) && !matches!(self.scene_phase_at(next_slot, next.id), Some(PresencePhase::Exiting { .. })));
         (!already_live).then(|| next.path.to_string())
     }
 
@@ -308,6 +341,87 @@ impl RuntimeCore {
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart { path, item, rect, bounds: r, press });
         self.drop_press();
         self.pointer_leave();
+        true
+    }
+
+    /// Whether a primary-button pointer press currently held by this runtime is owned by an
+    /// `on_drag` handler (eligible for [`crate::Tx::start_drag_out`]).
+    #[inline]
+    #[doc(hidden)] pub fn has_held_primary_drag(&self) -> bool {
+        !self.edit.input_click.captured()
+            && self.pointer.press.held().is_some_and(|h| {
+                h.button == crate::PointerButton::Primary && h.drag_handler.is_some()
+            })
+    }
+
+    /// Starts an OS `drag_out` session carrying `item` from the currently held primary `on_drag`
+    /// press (from [`crate::Tx::start_drag_out`]), ending the `on_drag` gesture with a cancelled
+    /// `Phase::Up`. Returns `false` without disturbing the press when `item` is empty, OS drags
+    /// are unsupported, or no primary `on_drag` press is held.
+    #[doc(hidden)] pub fn start_drag_out_from_held_drag(&mut self, item: crate::DragItem) -> bool {
+        if !self.pointer.os_drag || item.is_empty() || self.edit.input_click.captured() {
+            return false;
+        }
+        let (path, press, activation) = {
+            let Some(held) = self.pointer.press.held() else { return false };
+            if held.button != crate::PointerButton::Primary || held.drag_handler.is_none() {
+                return false;
+            }
+            (held.path.clone(), held.at, held.activation)
+        };
+        let at = self.pointer.pos.unwrap_or(press);
+        let live = self.live_index(&path);
+        let (node_path, rect, bounds, on_start, on_end) = match live {
+            Some(i) => {
+                let n = self.tree.node(i);
+                let r = self.offset_xywh_for_presented(
+                    i,
+                    self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)),
+                );
+                let clip = self.presented_clip_for(
+                    i,
+                    self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale),
+                    false,
+                );
+                let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
+                let rect = [
+                    x0,
+                    y0,
+                    ((r[0] + r[2]).min(clip[2]) - x0).max(0.0),
+                    ((r[1] + r[3]).min(clip[3]) - y0).max(0.0),
+                ];
+                (
+                    n.path.clone(),
+                    rect,
+                    r,
+                    n.handlers.on_drag_start.clone(),
+                    n.handlers.on_drag_end.clone(),
+                )
+            }
+            None => (
+                types::NodePath::from(path.as_str()),
+                [at.0, at.1, 0.0, 0.0],
+                [at.0, at.1, 0.0, 0.0],
+                None,
+                None,
+            ),
+        };
+        if !self.cancel_drag_at_with(self.pointer.pos, false) {
+            return false;
+        }
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        self.pointer_leave();
+        self.pointer.app_drag.push_handoff_fallbacks(&path, on_start, on_end);
+        log_event!(self, "drag-out {path}");
+        self.drop_drag_out_request();
+        self.frame.queue.push_press(Action::DragStart(node_path), activation);
+        self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
+            path,
+            item,
+            rect,
+            bounds,
+            press,
+        });
         true
     }
 

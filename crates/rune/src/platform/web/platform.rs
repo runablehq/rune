@@ -44,6 +44,9 @@ extern "C" {
     /// false and CSS gave the canvas no height) `spec_height` from `AppSpec::size`.
     #[wasm_bindgen(js_name = styleInlineCanvas)]
     pub(super) fn style_inline_canvas(canvas: &web_sys::HtmlCanvasElement, spec_height: f32, fit_height: bool);
+    /// Detaches inline-canvas fallback height watchers and removes any Rune-applied fallback height.
+    #[wasm_bindgen(js_name = clearInlineCanvasStyle)]
+    pub(super) fn clear_inline_canvas_style(canvas: &web_sys::HtmlCanvasElement);
     #[wasm_bindgen(js_name = nextIdle)]
     pub(crate) fn next_idle(timeout: u32) -> js_sys::Promise;
     #[wasm_bindgen(js_name = scheduleIdleTask)]
@@ -131,6 +134,8 @@ extern "C" {
     pub(super) fn has_native_view_focus(handle: &JsValue) -> bool;
     #[wasm_bindgen(js_name = detachNativeViews)]
     pub(super) fn detach_native_views(handle: &JsValue);
+    #[wasm_bindgen(js_name = detachNativeViewsForCanvas)]
+    pub(super) fn detach_native_views_for_canvas(canvas: &JsValue);
 }
 
 /// Registers the `bridge.js` clipboard file callbacks in `rune-transfer`.

@@ -36,9 +36,8 @@ impl Host {
         self.reopen.clear_size();
         self.supersede_frame_move();
         self.frame_move = None;
+        self.revoke_stall_present();
 
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         let (min, max) = self.options.size_limits(self.geometry.min_size);
         let Some(w) = &self.win else {
             self.geometry.size = crate::window::frame::clamp_size(size, min, max);
@@ -111,8 +110,7 @@ impl Host {
 
     /// Applies `WindowHandle::zoom` to a shown native window.
     #[doc(hidden)] pub fn zoom(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
+        self.revoke_stall_present();
         let Some(w) = self.shown_win() else { return };
         if !w.zoom() {
             return;

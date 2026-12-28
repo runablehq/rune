@@ -31,12 +31,8 @@ const _: () = {
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
     // Keep `crates/rune-render/build.rs`'s `DXBC_PINNED_SPECS` table locked to `Kind` discriminants.
     assert!(
-        Kind::Rect.as_u8() == 0
-            && Kind::Shadow.as_u8() == 1
-            && Kind::Glyph.as_u8() == 2
-            && Kind::Triangle.as_u8() == 6
-            && Kind::Image.as_u8() == 7
-            && Kind::Layer.as_u8() == 8
+        Kind::Rect.as_u8() == 0 && Kind::Shadow.as_u8() == 1 && Kind::Glyph.as_u8() == 2
+            && Kind::Triangle.as_u8() == 6 && Kind::Image.as_u8() == 7 && Kind::Layer.as_u8() == 8
     );
 };
 
@@ -47,9 +43,10 @@ pub fn windfoil_wgsl() -> &'static str {
 }
 
 /// Windfoil's fragment entry, which the subpixel variant renames for its own entry to call.
-const FS_ENTRY: &str = shader_consts::FS_ENTRY_DECL;
+const FS_ENTRY: &str = super::uber_wgsl::FS_ENTRY;
 /// Mean subpixel coverage floor below which dual-source text emits zero (`DUAL_ENTRY`).
 pub use rune_paint::LCD_MEAN_EPSILON;
+#[cfg(not(target_arch = "wasm32"))]
 pub const DUAL_ENTRY: &str = r#"
 struct DualOut {
     @location(0) @blend_src(0) color: vec4<f32>,
@@ -73,6 +70,9 @@ fn fs(i: Out) -> DualOut {
     return DualOut(vec4<f32>(c.rgb * k, c.a), vec4<f32>(c.a * k, c.a));
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw entry.
+#[cfg(target_arch = "wasm32")]
+pub const DUAL_ENTRY: &str = "struct DualOut{@location(0)@blend_src(0)color:vec4<f32>,@location(0)@blend_src(1)blend:vec4<f32>,}@fragment fn fs(i:Out)->DualOut{let c=fs_premul(i);if(lcd_cov.w==0.0){return DualOut(c,vec4<f32>(c.a));}let e=i.params.w;let mean=pow((lcd_cov.x+lcd_cov.y+lcd_cov.z)/3.0,e);if(mean<1.0e-5){return DualOut(vec4<f32>(0.0),vec4<f32>(0.0));}let k=pow(lcd_cov.xyz,vec3<f32>(e))/mean;return DualOut(vec4<f32>(c.rgb*k,c.a),vec4<f32>(c.a*k,c.a));}";
 
 /// The original three kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`,
 /// `KIND_GLYPH`): retained at length 3 for public `PINNED_KINDS` API stability.
@@ -80,9 +80,9 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
-/// plain/circular-rounded rect).
-pub const PINNED_SLOTS: usize = 10;
+/// 7=Triangle (Windfoil DX12/Vulkan), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// plain/circular-rounded rect), 10=LayerOpaque (write-only `blend: None` Classic composite).
+pub const PINNED_SLOTS: usize = 11;
 pub const PINNED_SLOT_RECT: usize = 0;
 pub const PINNED_SLOT_SHADOW: usize = 1;
 pub const PINNED_SLOT_GLYPH: usize = 2;
@@ -93,6 +93,7 @@ pub const PINNED_SLOT_LAYER: usize = 6;
 pub const PINNED_SLOT_TRIANGLE: usize = 7;
 pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
 pub const PINNED_SLOT_RECT_FAST: usize = 9;
+pub const PINNED_SLOT_LAYER_OPAQUE: usize = 10;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
 /// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
@@ -137,7 +138,7 @@ const _: () = {
         assert!(slot < PINNED_SLOTS);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
         assert!(slot != PINNED_SLOT_RECT_OPAQUE);
-        assert!(slot != PINNED_SLOT_RECT_FAST);
+        assert!(slot != PINNED_SLOT_RECT_FAST && slot != PINNED_SLOT_LAYER_OPAQUE);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
@@ -179,7 +180,7 @@ pub const fn should_build_vulkan_pinned(backend: rune_gpu::Backend, device_type:
 }
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
-const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
+const PINNED_OFF: &str = super::uber_wgsl::PINNED_OFF;
 
 /// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`), or its pre-hashed
 /// `"b3:<64-hex>"` sentinel on lean direct native builds. Vertex stage is unchanged.
@@ -214,7 +215,7 @@ pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
-const SUBPIXEL_OFF: &str = shader_consts::OUTLINE_SUBPIXEL_OFF_DECL;
+const SUBPIXEL_OFF: &str = super::uber_wgsl::SUBPIXEL_OFF;
 
 /// The subpixel variant's WGSL: Windfoil's, with subpixel outline coverage and its fragment
 /// entry blending by a second output (or its pre-hashed `"b3:<64-hex>"` sentinel on lean direct
@@ -241,14 +242,9 @@ pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 8] {
         multisampled: false,
     };
     [
-        a,
-        b,
-        c,
-        d,
-        e,
+        a, b, c, d, e,
         rune_gpu::BindGroupLayoutEntry { binding: 5, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
-        plain,
-        spatial,
+        plain, spatial,
     ]
 }
 
@@ -505,7 +501,7 @@ impl Renderer {
                                     pipeline,
                                     source: cached.source,
                                 };
-                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
                                 Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &built_val);
                                 built = Some(built_val);
                                 event
@@ -537,7 +533,7 @@ impl Renderer {
                             }
                             #[cfg(any(target_os = "linux", target_os = "android"))]
                             if let Some(g) = fill_approval { g.approve(); }
-                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
                             Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &b);
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
@@ -553,7 +549,7 @@ impl Renderer {
                 }
                 Effect::Fallback(why) => {
                     let msg = format!("glyphs can't draw from outlines here ({why}); text draws from the atlas alone");
-                    eprintln!("rune: {msg}");
+                    rune_core::eprintln_lossy!("rune: {msg}");
                     rune_core::diagnostic::emit(
                         rune_core::diagnostic::DiagnosticSubsystem::Shader,
                         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -599,7 +595,7 @@ impl Renderer {
 
     /// Submits background `R8Unorm` fill-pipeline compilation on Linux/Android hardware Vulkan so
     /// the fill PSO warms concurrently alongside Frame 1 while `FillPass` GPU buffers stay lazy.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     fn warm_fill_pipeline_async(
         device: &rune_gpu::Device,
         device_cache: &Option<super::pipelines::cache::CacheHandle>,
@@ -612,7 +608,7 @@ impl Renderer {
         }
         let Some(shader) = built.shader.as_ref() else { return };
         let info = device.adapter_info();
-        if !should_build_vulkan_pinned(info.backend, info.device_type) {
+        if !super::pipelines::cache::fill_coord::should_warm_fill_pipeline(info.backend, info.device_type) {
             return;
         }
         c.submit_fill_pipeline_warmup(
@@ -722,7 +718,7 @@ impl Renderer {
         if let Some((shader, pipeline)) = windfoil_metallib::load(device, make_pipeline) {
             return Ok(Built { bind_layout, layout, shader: Some(dxbc::Shaders::one(shader)), pipeline, source: Source::Precompiled });
         }
-        let (shader, pipeline) = compile(device, windfoil_wgsl(), make_pipeline)?;
+        let (shader, pipeline) = dxbc::compile_windfoil(device, windfoil_wgsl(), make_pipeline)?;
         Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 

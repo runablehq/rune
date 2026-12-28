@@ -31,6 +31,39 @@ impl AvifOrientation {
     /// Identity transform (no rotation or mirroring).
     pub(crate) const IDENTITY: Self = Self { cw_turns: 0, flip_h: false };
 
+    /// Maps an ISO-BMFF `tkhd` 3x3 transformation matrix (16.16 fixed-point `a, b, c, d`) to the
+    /// matching `D4` rotation/mirror orientation, returning [`Self::IDENTITY`] for identity or
+    /// non-orthogonal matrices.
+    #[cfg_attr(
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn from_tkhd_matrix(m: [i32; 9]) -> Self {
+        const ONE: i32 = 0x0001_0000;
+        const NEG: i32 = -0x0001_0000;
+        // Row-vector convention: [x', y'] = [x, y] * [[a, b], [c, d]] where a=m[0], b=m[1], c=m[3], d=m[4].
+        match (m[0], m[1], m[3], m[4]) {
+            (ONE, 0, 0, ONE) => Self { cw_turns: 0, flip_h: false },
+            (0, ONE, NEG, 0) => Self { cw_turns: 1, flip_h: false },
+            (NEG, 0, 0, NEG) => Self { cw_turns: 2, flip_h: false },
+            (0, NEG, ONE, 0) => Self { cw_turns: 3, flip_h: false },
+            (NEG, 0, 0, ONE) => Self { cw_turns: 0, flip_h: true },
+            (0, ONE, ONE, 0) => Self { cw_turns: 1, flip_h: true },
+            (ONE, 0, 0, NEG) => Self { cw_turns: 2, flip_h: true },
+            (0, NEG, NEG, 0) => Self { cw_turns: 3, flip_h: true },
+            _ => Self::IDENTITY,
+        }
+    }
+
+    /// Returns `true` when this orientation swaps image width and height (90° or 270° rotation).
+    #[cfg_attr(
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn swaps_axes(self) -> bool {
+        (self.cw_turns & 1) != 0
+    }
+
     /// Composes an `irot` property (ISO/IEC 23008-12 §6.5.10) after the current transform.
     ///
     /// `angle` (2 LSBs, `0..=3`) specifies `angle * 90°` **counter-clockwise**.
@@ -55,18 +88,8 @@ impl AvifOrientation {
         self.flip_h = !self.flip_h;
     }
 
-    /// Returns `true` when the composed transform swaps width and height (90° or 270° turn).
-    pub(crate) const fn swaps_axes(self) -> bool {
-        (self.cw_turns & 1) == 1
-    }
-
-    /// Returns display `[width, height]` after applying this transform to encoded `(w, h)`.
-    pub(crate) const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
-        if self.swaps_axes() { [h, w] } else { [w, h] }
-    }
-
-    /// Applies this `D4` transform directly to a straight-alpha RGBA8 buffer in pure Rust,
-    /// without depending on the optional `image` crate.
+    /// Applies this `D4` transform to a straight-alpha RGBA8 buffer in pure Rust, sharing the
+    /// in-place and cache-tiled implementation in [`crate::decode::orient::Orientation::apply_rgba`].
     #[cfg_attr(
         not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
         allow(dead_code)
@@ -77,41 +100,16 @@ impl AvifOrientation {
         h: u32,
         rgba: Vec<u8>,
     ) -> Result<(u32, u32, Vec<u8>), crate::ImageError> {
-        let turns = self.cw_turns & 0x03;
-        if turns == 0 && !self.flip_h {
-            return Ok((w, h, rgba));
-        }
-        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
-        if expected != Some(rgba.len()) {
-            return Err(crate::ImageError("RGBA image dimensions or byte length are invalid".into()));
-        }
-        let [dw, dh] = self.upright_dimensions(w, h);
-        let mut out = vec![0u8; rgba.len()];
-        let (wu, hu, dwu) = (w as usize, h as usize, dw as usize);
-        for y in 0..hu {
-            for x in 0..wu {
-                let (dx, dy) = match (turns, self.flip_h) {
-                    (1, false) => (hu - 1 - y, x),
-                    (2, false) => (wu - 1 - x, hu - 1 - y),
-                    (3, false) => (y, wu - 1 - x),
-                    (0, true) => (wu - 1 - x, y),
-                    (1, true) => (y, x),
-                    (2, true) => (x, hu - 1 - y),
-                    (3, true) => (hu - 1 - y, wu - 1 - x),
-                    _ => unreachable!(),
-                };
-                let src = (y * wu + x) * 4;
-                let dst = (dy * dwu + dx) * 4;
-                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
-            }
-        }
-        Ok((dw, dh, out))
+        self.to_image_orientation().apply_rgba(w, h, rgba)
     }
 
     /// Converts this `D4` transform into [`crate::decode::orient::Orientation`]
     /// (`Rotate90FlipH` = rotate 90° CW then flip horizontally;
     /// `Rotate270FlipH` = rotate 270° CW then flip horizontally).
-    #[cfg(test)]
+    #[cfg_attr(
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+        allow(dead_code)
+    )]
     pub(super) const fn to_image_orientation(self) -> crate::decode::orient::Orientation {
         use crate::decode::orient::Orientation;
         match (self.cw_turns & 0x03, self.flip_h) {

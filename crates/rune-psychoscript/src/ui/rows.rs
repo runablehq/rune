@@ -1,23 +1,26 @@
 //! `ui.virtualList({ count, estimatedRowHeight, renderRow, rowKey?, version?, rowVersions?, onVisibleRows?, scrollToIndex?, key, ... })`:
-//! vertical virtualized list over `El::virtual_rows` using JS 0-based indexing (`0..count`).
+//! vertical virtualized list over `El::virtual_rows_key_with` using JS 0-based indexing (`0..count`).
 
-use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, GrowthSpec, col};
-use rune_core::fx::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
 use super::view::{
-    MAX_LIST_VERSION_ITEMS, mix, mix_salt, prefixed_id, version_hash, version_hash_budget,
+    MAX_LIST_VERSION_ITEMS, MemoKeyBuf, mix, mix_salt, prefixed_id, prefixed_key, version_hash,
+    version_hash_budget,
 };
-use super::{Callback, Event, top, wrap_handle};
+use super::{Callback, Event, StagedScrollKind, top, wrap_handle};
 use crate::script::Inner;
 
 const KEY_CACHE_CAP: usize = 65_536;
 const ROW_KEY_BATCH: usize = 64;
+const MAX_USIZE_BYTES: usize = 20;
+const _: () = assert!(ROW_KEY_BATCH <= u8::MAX as usize);
+const _: () = assert!(KEY_CACHE_CAP <= u32::MAX as usize);
+const _: () = assert!(usize::BITS <= 64);
 const SMALL_INDEX_KEYS_LEN: usize = 1024;
 const SMALL_INDEX_BYTES_LEN: usize = 10 + 90 * 2 + 900 * 3 + 24 * 4;
 
@@ -56,22 +59,24 @@ static SMALL_INDEX_STR: &str = match std::str::from_utf8(&SMALL_INDEX_BYTES) {
     Err(_) => panic!("ASCII decimal table is valid UTF-8"),
 };
 
+/// Formats `i` as decimal ASCII without allocating: `0..1024` borrow straight from the static
+/// table and larger indices format into the caller's stack buffer.
 #[inline]
-fn unkeyed_row_key(i: usize) -> Cow<'static, str> {
+fn format_index_key(buf: &mut [u8; MAX_USIZE_BYTES], mut i: usize) -> &str {
     if let Some(&(start, len)) = SMALL_INDEX_SPANS.get(i) {
         let start = usize::from(start);
-        let end = start + usize::from(len);
-        Cow::Borrowed(&SMALL_INDEX_STR[start..end])
-    } else {
-        Cow::Owned(i.to_string())
+        return &SMALL_INDEX_STR[start..start + usize::from(len)];
     }
-}
-
-/// `i` as an `Rc<str>` key: small indices copy straight from the static decimal table into one
-/// exact-size `Rc` allocation instead of formatting a temporary `String` first.
-#[inline]
-fn index_rc(i: usize) -> Rc<str> {
-    Rc::from(&*unkeyed_row_key(i))
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (i % 10) as u8;
+        i /= 10;
+        if i == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -239,12 +244,29 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         env.list_seq.set(seq.wrapping_add(1));
         let key = key.unwrap_or_else(|| format!("{}:list:{seq}", env.surface));
 
-        // Handle optional 0-based `scrollToIndex` natively.
+        // Scope `scrollToIndex` deduplication by active memo (`view.Memo` / `ui.each`) or surface
+        // so sibling lists reusing a user key like `"list"` track independently.
+        let track_key = top(|f| {
+            let mut buf = if let Some(scope) = f.memo_scope.as_ref() {
+                let mut b = MemoKeyBuf::new();
+                b.push_str(scope.as_str());
+                b
+            } else {
+                prefixed_key(&env.surface, "", env.event_tag)
+            };
+            buf.push_str("\0");
+            buf.push_str(&key);
+            buf
+        })
+        .ok_or("ui nodes can only be built while rendering")?;
+
+        // Stage optional 0-based `scrollToIndex` natively; committed only if placed and built ok.
+        let mut staged_scroll = None;
         if let Some(script) = env.script.upgrade() {
             match scroll_to_index {
                 Some(Some(raw)) if raw >= 0 && count > 0 => {
                     let idx = usize::try_from(raw).unwrap_or(usize::MAX).min(count - 1);
-                    if script.should_scroll_to(&key, idx) {
+                    if script.should_scroll_to(track_key.as_str(), idx) {
                         let resolved_row_key = match row_key_val {
                             Some(f) => {
                                 match ctx.call_fn_val(f, Val::UNDEFINED, &[Val::from(idx)]) {
@@ -262,11 +284,24 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                             }
                             None => idx.to_string(),
                         };
-                        script.queue_scroll_to(key.clone(), resolved_row_key, idx, !own);
+                        staged_scroll = Some(StagedScrollKind::Queue {
+                            id: script.alloc_scroll_to_id(),
+                            track_key: track_key.into_string(),
+                            list_key: key.clone(),
+                            row_key: resolved_row_key,
+                            idx,
+                            inline: !own,
+                        });
                     }
                 }
                 Some(_) | None => {
-                    script.clear_scroll_to(&key);
+                    if script.has_scroll_to(track_key.as_str())
+                        || top(|f| !f.staged_scrolls.is_empty()).unwrap_or(false)
+                    {
+                        staged_scroll = Some(StagedScrollKind::Clear {
+                            track_key: track_key.into_string(),
+                        });
+                    }
                 }
             }
         }
@@ -302,7 +337,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         top(|frame| {
             p.finish(&mut list, &frame.env, false, None, frame.attach);
             let el = (frame.attach.rows)(list, spec);
-            frame.put(el)
+            frame.put_with_scroll_op(el, staged_scroll)
         })
         .ok_or("ui nodes can only be built while rendering")?
     })();
@@ -335,74 +370,180 @@ fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, 
     Ok(out)
 }
 
-fn cached_row_key(
-    cache: &RefCell<FxHashMap<usize, Rc<str>>>,
+#[derive(Clone, Copy)]
+struct KeySpan {
+    start: u32,
+    len: u32,
+}
+
+impl KeySpan {
+    const FALLBACK: Self = Self {
+        start: 0,
+        len: u32::MAX,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct BatchSlot {
+    base: usize,
+    offset: u32,
+    len: u8,
+}
+
+impl BatchSlot {
+    const EMPTY: Self = Self {
+        base: 0,
+        offset: 0,
+        len: 0,
+    };
+}
+
+enum CachedKey<'a> {
+    Str(&'a str),
+    Index,
+}
+
+/// Multi-batch chunked arena storing aligned [`ROW_KEY_BATCH`] windows (up to [`KEY_CACHE_CAP`]
+/// total rows) in one flat UTF-8 buffer plus compact `(start, len)` spans, preserving
+/// once-per-row-per-build `rowKey` calls without per-key `Rc<str>` allocations or an `FxHashMap`.
+struct KeyCache {
+    arena: String,
+    spans: Vec<KeySpan>,
+    batches: Vec<BatchSlot>,
+    last_batch: Cell<BatchSlot>,
+}
+
+impl KeyCache {
+    const fn new() -> Self {
+        Self {
+            arena: String::new(),
+            spans: Vec::new(),
+            batches: Vec::new(),
+            last_batch: Cell::new(BatchSlot::EMPTY),
+        }
+    }
+
+    #[inline]
+    fn lookup_slot(&self, batch: BatchSlot, i: usize) -> Option<CachedKey<'_>> {
+        let slot = i.checked_sub(batch.base)?;
+        if slot >= usize::from(batch.len) {
+            return None;
+        }
+        let span = *self.spans.get(batch.offset as usize + slot)?;
+        if span.len == u32::MAX {
+            return Some(CachedKey::Index);
+        }
+        let start = span.start as usize;
+        Some(
+            start
+                .checked_add(span.len as usize)
+                .and_then(|end| self.arena.get(start..end))
+                .map_or(CachedKey::Index, CachedKey::Str),
+        )
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<CachedKey<'_>> {
+        if let Some(found) = self.lookup_slot(self.last_batch.get(), i) {
+            return Some(found);
+        }
+        let base = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
+        let pos = self.batches.binary_search_by_key(&base, |b| b.base).ok()?;
+        let batch = self.batches[pos];
+        let found = self.lookup_slot(batch, i)?;
+        self.last_batch.set(batch);
+        Some(found)
+    }
+
+    fn insert(&mut self, base: usize, width: usize, batch: &[String]) {
+        let width = width.min(ROW_KEY_BATCH);
+        let remaining = KEY_CACHE_CAP.saturating_sub(self.spans.len());
+        if width == 0 || width > remaining {
+            return;
+        }
+        let stored = batch.len().min(width);
+        let Some(added_bytes) = batch[..stored]
+            .iter()
+            .try_fold(0usize, |acc, key| acc.checked_add(key.len()))
+        else {
+            return;
+        };
+        let Some(new_arena_len) = self.arena.len().checked_add(added_bytes) else {
+            return;
+        };
+        // Keep `len < u32::MAX` so no valid key collides with `KeySpan::FALLBACK`.
+        if new_arena_len >= u32::MAX as usize {
+            return;
+        }
+        let offset = self.spans.len() as u32;
+        self.arena.reserve(added_bytes);
+        self.spans.reserve(width);
+        for key in &batch[..stored] {
+            let start = self.arena.len() as u32;
+            self.arena.push_str(key);
+            self.spans.push(KeySpan {
+                start,
+                len: key.len() as u32,
+            });
+        }
+        self.spans.resize(offset as usize + width, KeySpan::FALLBACK);
+        let slot = BatchSlot {
+            base,
+            offset,
+            len: width as u8,
+        };
+        match self.batches.binary_search_by_key(&base, |b| b.base) {
+            Ok(pos) => self.batches[pos] = slot,
+            Err(pos) => self.batches.insert(pos, slot),
+        }
+        self.last_batch.set(slot);
+    }
+}
+
+/// Passes row `i`'s cached key as a short-lived `&str` to `use_key`, fetching and retaining the
+/// aligned [`ROW_KEY_BATCH`] window on a miss (with the `RefCell` unborrowed while `compute_batch`
+/// runs) and falling back to decimal `i` when out of range, detached, or missing from a short
+/// batch.
+fn with_row_key<R>(
+    cache: &RefCell<KeyCache>,
     count: usize,
     i: usize,
     compute_batch: impl FnOnce(usize, usize) -> Option<Vec<String>>,
-) -> Rc<str> {
-    let cached = cache.borrow().get(&i).cloned();
-    if let Some(cached) = cached {
-        return cached;
-    }
-    if i >= count {
-        return index_rc(i);
-    }
-    let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
-    let end = (start + ROW_KEY_BATCH).min(count);
-    match compute_batch(start, end) {
-        Some(batch) => {
-            let mut target: Option<Rc<str>> = None;
-            let mut map = cache.borrow_mut();
-            for (offset, key) in batch.into_iter().enumerate() {
-                let idx = start + offset;
-                let is_target = idx == i;
-                let can_cache = map.len() < KEY_CACHE_CAP;
-                if !is_target && !can_cache {
-                    if target.is_some() {
-                        break;
-                    }
-                    continue;
-                }
-                let rc: Rc<str> = Rc::from(key);
-                if is_target {
-                    if can_cache {
-                        map.insert(idx, Rc::clone(&rc));
-                    }
-                    target = Some(rc);
-                } else {
-                    map.insert(idx, rc);
+    use_key: impl FnOnce(&str) -> R,
+) -> R {
+    if i < count {
+        let hit_index = {
+            let cache_ref = cache.borrow();
+            match cache_ref.get(i) {
+                Some(CachedKey::Str(key)) => return use_key(key),
+                Some(CachedKey::Index) => true,
+                None => false,
+            }
+        };
+        if !hit_index {
+            let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
+            let end = start.saturating_add(ROW_KEY_BATCH).min(count);
+            if let Some(fetched) = compute_batch(start, end) {
+                cache.borrow_mut().insert(start, end - start, &fetched);
+                if let Some(key) = fetched.get(i - start) {
+                    return use_key(key.as_str());
                 }
             }
-            target.unwrap_or_else(|| index_rc(i))
         }
-        None => index_rc(i),
     }
-}
-
-fn row_memo_id(prefix: &str, key: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 1 + key.len());
-    out.push_str(prefix);
-    out.push('/');
-    out.push_str(key);
-    out
-}
-
-fn row_memo_index_id(prefix: &str, i: usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(prefix.len() + 21);
-    out.push_str(prefix);
-    out.push('/');
-    write!(out, "{i}").ok();
-    out
+    let mut buf = [0u8; MAX_USIZE_BYTES];
+    use_key(format_index_key(&mut buf, i))
 }
 
 pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
     let keys = spec.clone();
     let rows = spec.clone();
-    let key_cache: Rc<RefCell<FxHashMap<usize, Rc<str>>>> = Rc::default();
-    let keys_cache = key_cache.clone();
-    let rows_cache = key_cache;
+    let (keys_cache, rows_cache) = if spec.key.is_some() {
+        let cache = Rc::new(RefCell::new(KeyCache::new()));
+        (Some(Rc::clone(&cache)), Some(cache))
+    } else {
+        (None, None)
+    };
     let (stack, viewport) = if spec.inline {
         (list, None)
     } else {
@@ -411,19 +552,25 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
     let mut stack = stack
         .gap(spec.gap)
         .growth(GrowthSpec::default())
-        .virtual_rows(
+        .virtual_rows_key_with(
             spec.count,
             spec.estimate,
-            move |s: &S, i| match &keys.key {
-                Some(cb) => cached_row_key(&keys_cache, keys.count, i, |start, end| {
-                    upgrade(&cb.script).and_then(|script| {
-                        script.around_read(s, || script.row_keys_batch(cb, start, end))
-                    })
-                })
-                .as_ref()
-                .to_owned()
-                .into(),
-                None => unkeyed_row_key(i),
+            move |s: &S, i, emit| match (&keys.key, &keys_cache) {
+                (Some(cb), Some(cache)) => with_row_key(
+                    cache,
+                    keys.count,
+                    i,
+                    |start, end| {
+                        upgrade(&cb.script).and_then(|script| {
+                            script.around_read(s, || script.row_keys_batch(cb, start, end))
+                        })
+                    },
+                    emit,
+                ),
+                _ => {
+                    let mut buf = [0u8; MAX_USIZE_BYTES];
+                    emit(format_index_key(&mut buf, i));
+                }
             },
             move |s: &S, i| {
                 let Some(script) = upgrade(&rows.render.script) else {
@@ -431,22 +578,33 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                 };
                 script
                     .around_read(s, || {
-                        let key = rows.key.as_ref().map(|cb| {
-                            cached_row_key(&rows_cache, rows.count, i, |start, end| {
-                                Some(script.row_keys_batch(cb, start, end))
-                            })
-                        });
-                        let make_id = || match &key {
-                            Some(k) => row_memo_id(&rows.id, k),
-                            None => row_memo_index_id(&rows.id, i),
+                        let memo_id = match (&rows.key, &rows_cache) {
+                            (Some(cb), Some(cache)) => with_row_key(
+                                cache,
+                                rows.count,
+                                i,
+                                |start, end| Some(script.row_keys_batch(cb, start, end)),
+                                |k| MemoKeyBuf::from_row_key(&rows.id, k),
+                            ),
+                            _ => {
+                                let mut buf = [0u8; MAX_USIZE_BYTES];
+                                MemoKeyBuf::from_row_key(&rows.id, format_index_key(&mut buf, i))
+                            }
                         };
                         let version = rows
                             .row_versions
                             .as_ref()
                             .and_then(|vs| vs.get(i).copied())
                             .unwrap_or(rows.version);
-                        rune::memo::memo_with_hash(make_id(), version, || {
-                            script.row::<S>(&rows, i).key(make_id())
+                        let id = memo_id.as_str();
+                        let row_key = &id[rows.id.len() + 1..];
+                        rune::memo::memo_with_hash(id, version, || {
+                            let (el, scroll_target) = script.row::<S>(&rows, i, id);
+                            // `virtual_rows` replaces the row root's key with `row_key`.
+                            if let Some(target_id) = scroll_target {
+                                script.rekey_scroll_to(target_id, row_key);
+                            }
+                            el.key(id)
                         })
                     })
                     .unwrap_or_else(rune::el)

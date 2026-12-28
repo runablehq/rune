@@ -114,6 +114,41 @@ fn an_inline_image_too_wide_for_the_rest_of_a_line_moves_whole_to_the_next() {
     assert!(!starts.iter().any(|&s| s > at && s < end), "never split: {starts:?}");
 }
 
+#[test]
+fn touching_inline_icons_stay_on_their_own_words_line() {
+    let body = "see Alpha/Beta here";
+    let first = body.find("Alpha").unwrap();
+    let second = body.find("Beta").unwrap();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let e = text(body)
+        .font(style)
+        .wrap()
+        .inline_icon(first, crate::InlineIcon::image(image(8, 8)).size(8.0).gap(4.0))
+        .inline_icon(second, crate::InlineIcon::image(image(8, 8)).size(8.0).gap(4.0));
+    let t = e.text.as_ref().unwrap();
+    let mut ts = TextSystem::default();
+    let full = ts.layout_for_spec(&t.as_text_input(1.0, false), 1.0, None, Alignment::Start).full_width();
+    for width in [None, Some(full * 0.75), Some(full * 0.55), Some(full * 0.45)] {
+        let layout = ts.layout_for_spec(&t.as_text_input(1.0, false), 1.0, width, Alignment::Start);
+        let mut boxes = Vec::new();
+        crate::text::bare_icons(&layout, &t.cold.pills, 1.0, [0.0, 0.0], &mut boxes);
+        assert_eq!(boxes.len(), 2, "width={width:?}: {boxes:?}");
+        for (idx, at, size) in boxes {
+            let start = t.cold.pills[idx].start as usize;
+            let line = layout.lines().find(|l| l.text_range().contains(&start)).expect("icon start on a line");
+            let m = line.metrics();
+            assert!(
+                at[1] >= m.block_min_coord - 1.0 && at[1] + size[1] <= m.block_max_coord + 1.0,
+                "width={width:?} idx={idx}: icon y={}..{} outside line {}..{}",
+                at[1],
+                at[1] + size[1],
+                m.block_min_coord,
+                m.block_max_coord,
+            );
+        }
+    }
+}
+
 // In a running app: selection, copy, wrapping and streaming over pilled text.
 
 mod live {
@@ -146,7 +181,7 @@ mod live {
 
     /// Each line's byte range in the text's layout.
     fn lines(rt: &Runtime<S>) -> Vec<Range<usize>> {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         n.text_layout().and_then(crate::text::TextLayout::single).unwrap().lines().map(|l| l.text_range()).collect()
     }
 
@@ -182,7 +217,7 @@ mod live {
         let rt = runtime(body, &pills, 260.0);
         let ls = lines(&rt);
         assert!(ls.len() >= 2, "narrow enough to wrap: {ls:?}");
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let t = n.text().unwrap();
         for (authored, chip) in pills.iter().zip(&t.cold.pills) {
             // Layout ranges include each pill's bidi isolate marks.
@@ -196,7 +231,7 @@ mod live {
     fn pills_survive_streaming_appends_and_bad_ranges_are_ignored() {
         let mut rt = runtime("ask @reviewer", std::slice::from_ref(&(4..13)), 400.0);
         let pilled = |rt: &Runtime<S>| {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
             let t = n.text().unwrap();
             t.cold.pills.iter().map(|p| (p.start..p.end, t.content[p.start as usize..p.end as usize].to_owned())).collect::<Vec<_>>()
         };
@@ -462,12 +497,12 @@ mod live {
         let mut rt_def = Runtime::new(PillStyle::new().bg(BG), static_view, (320.0, 60.0), Env::new(true, 1.0));
         rt_def.frame(0.0);
         let def_rect = chip_rect(&rt_def);
-        let def_w = rt_def.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout().unwrap().view().full_width();
+        let def_w = rt_def.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout().unwrap().view().full_width();
 
         let mut rt_tight = Runtime::new(TIGHT.bg(BG), static_view, (320.0, 60.0), Env::new(true, 1.0));
         rt_tight.frame(0.0);
         let tight_rect = chip_rect(&rt_tight);
-        let tight_w = rt_tight.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout().unwrap().view().full_width();
+        let tight_w = rt_tight.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout().unwrap().view().full_width();
 
         // Default at 15pt: pad=5.4, margin=1.8 (14.4pt total). Tight: pad=2.0, margin=0.0 (4.0pt total).
         let expected_chip_shrink = 2.0 * ((15.0f32 * 0.36).max(3.0) - 2.0);
@@ -665,13 +700,13 @@ mod live {
         );
         rt.frame(0.0);
         assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Image)), "no image before emoji loads");
-        let h_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
+        let h_before = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
 
         // Emoji finishes loading: switches from chip to taller 24x28 replaced image.
         rt.update(|s, _| s.emoji = Some(emoji_px.clone()));
         rt.frame(0.0);
         let img = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).expect("emoji image drawn").rect;
-        let h_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
+        let h_after = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
         assert!(h_after > h_before + 4.0, "taller inline emoji grew multi-paragraph height: before={h_before} after={h_after}");
         assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1), "chip rect disappears once replaced by image");
 

@@ -43,7 +43,10 @@ use crate::{class, msg_send};
     feature = "foundation"
 ))]
 use super::sys::finish_cf_create_err;
-use super::sys::{AVAsset, AVAssetImageGenerator, AVAssetResourceLoader, AVAssetTrack, AVURLAsset};
+use super::sys::{
+    AVAsset, AVAssetImageGenerator, AVAssetResourceLoader, AVAssetTrack, AVAssetTrackSegment,
+    AVURLAsset,
+};
 use super::types::AVAssetReferenceRestrictions;
 
 impl AVAsset {
@@ -181,6 +184,17 @@ impl AVAssetTrack {
         from_objc_bool(ok)
     }
 
+    /// Returns `true` if this track carries `characteristic`
+    /// (`-[AVAssetTrack hasMediaCharacteristic:]`).
+    #[inline]
+    pub fn has_media_characteristic(&self, characteristic: &NSString) -> bool {
+        // SAFETY: `self` is a valid `AVAssetTrack` and `characteristic` is a live `NSString`.
+        let ok: BOOL = unsafe {
+            msg_send![self.as_objc_ptr(), hasMediaCharacteristic: characteristic.as_objc_ptr()]
+        };
+        from_objc_bool(ok)
+    }
+
     /// Returns the track's time range (`-[AVAssetTrack timeRange]`;
     /// requires `core-media`).
     #[cfg(feature = "core-media")]
@@ -190,24 +204,15 @@ impl AVAssetTrack {
         unsafe { msg_send![self.as_objc_ptr(), timeRange] }
     }
 
-    /// Returns the parts of the track's time that hold media, leaving out empty edits
-    /// (`-[AVAssetTrack segments]`; requires `core-media` and `foundation`).
-    #[cfg(all(feature = "core-media", feature = "foundation"))]
-    pub fn media_ranges(&self) -> Vec<CMTimeRange> {
-        // SAFETY: `self` is a valid `AVAssetTrack`.
+    /// Returns the `NSArray` of [`AVAssetTrackSegment`]s presenting this track
+    /// (`-[AVAssetTrack segments]`; requires `foundation`), or `None` if `nil`.
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn segments(&self) -> Option<Retained<NSArray>> {
+        // SAFETY: `self` is a valid `AVAssetTrack`; returns a `+0` autoreleased `NSArray`.
         let raw: *mut NSArray = unsafe { msg_send![self.as_objc_ptr(), segments] };
-        // SAFETY: Retains the returned array.
-        let Some(segments) = (unsafe { Retained::retain_raw(raw) }) else { return Vec::new() };
-        (0..segments.count())
-            .filter_map(|i| segments.object_at_index(i))
-            .filter_map(|segment| {
-                // SAFETY: `segments` holds `AVAssetTrackSegment`s, which respond to `isEmpty`.
-                let empty: BOOL = unsafe { msg_send![segment.as_ptr(), isEmpty] };
-                // SAFETY: as above; `timeMapping` returns a `CMTimeMapping` by value.
-                let mapping: CMTimeMapping = unsafe { msg_send![segment.as_ptr(), timeMapping] };
-                (!from_objc_bool(empty)).then_some(mapping.target)
-            })
-            .collect()
+        // SAFETY: Retains the returned array when non-null.
+        unsafe { Retained::retain_raw(raw) }
     }
 
     /// Returns the encoded visual dimensions (`-[AVAssetTrack naturalSize]`).
@@ -238,6 +243,26 @@ impl AVAssetTrack {
     pub fn min_frame_duration(&self) -> CMTime {
         // SAFETY: `self` is a valid `AVAssetTrack`.
         unsafe { msg_send![self.as_objc_ptr(), minFrameDuration] }
+    }
+}
+
+impl AVAssetTrackSegment {
+    /// Returns `true` if this segment represents an empty edit
+    /// (`-[AVAssetTrackSegment isEmpty]`).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        // SAFETY: `self` is a valid `AVAssetTrackSegment`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isEmpty] };
+        from_objc_bool(ok)
+    }
+
+    /// Returns the source-to-target time mapping
+    /// (`-[AVAssetTrackSegment timeMapping]`; requires `core-media`).
+    #[cfg(feature = "core-media")]
+    #[inline]
+    pub fn time_mapping(&self) -> CMTimeMapping {
+        // SAFETY: `self` is a valid `AVAssetTrackSegment`.
+        unsafe { msg_send![self.as_objc_ptr(), timeMapping] }
     }
 }
 

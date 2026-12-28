@@ -12,7 +12,7 @@
 #[cfg(any(target_os = "android", target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod android;
 #[doc(hidden)] pub mod audit;
-pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 #[doc(hidden)] pub mod config;
 #[doc(hidden)]
 pub use config::env_a11y_disabled;
@@ -97,7 +97,7 @@ pub(crate) fn for_each_preorder_all(
             visit(i);
         }
     } else {
-        for i in 0..view.nodes().len() {
+        for (i, _) in view.walk_nodes() {
             visit(i);
         }
     }
@@ -162,7 +162,7 @@ pub(crate) fn for_each_rev_preorder_all(
             for_each_rev_preorder(view, root, visit);
         }
     } else {
-        for i in (0..view.nodes().len()).rev() {
+        for (i, _) in view.walk_nodes_rev() {
             visit(i);
         }
     }

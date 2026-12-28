@@ -93,6 +93,7 @@ impl Host {
                     }
                     WakeEvent::Zoom(_) => self.zoom(),
                     WakeEvent::Place(_, place) => self.place(event_loop, *place),
+                    WakeEvent::FullScreen(_, target) => self.set_full_screen_target(event_loop, target),
                     WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
                     WakeEvent::ExcludeFromCapture(_, exclude) => {
                         self.set_exclude_from_capture(exclude)
@@ -131,10 +132,6 @@ impl Host {
                 return;
             };
             if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
-                return;
-            }
-            if self.can_skip_host_draw_for_metal_pose_lease() {
-                self.drain_frame_presented();
                 return;
             }
             if let Some(w) = self.win.as_mut() {
@@ -189,11 +186,6 @@ impl Host {
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
             // same-turn input and wake events land in the current tick before drawing here.
             WakeEvent::DisplayTick(_) => {
-                #[cfg(target_os = "macos")]
-                if self.can_skip_host_draw_for_metal_pose_lease() {
-                    self.drain_frame_presented();
-                    return;
-                }
                 #[cfg(target_os = "macos")]
                 self.sync_macos_full_screen_if_changed();
                 #[cfg(target_os = "macos")]
@@ -256,19 +248,16 @@ impl Host {
                 self.set_logical_position(event_loop, position)
             }
             WakeEvent::OuterFrame(_, position, size) => {
-                #[cfg(target_os = "macos")]
-                self.revoke_metal_pose_lease();
                 self.set_outer_frame(event_loop, position, size);
             }
             WakeEvent::Zoom(_) => {
-                #[cfg(target_os = "macos")]
-                self.revoke_metal_pose_lease();
                 self.zoom();
             }
             WakeEvent::Place(_, place) => {
-                #[cfg(target_os = "macos")]
-                self.revoke_metal_pose_lease();
                 self.place(event_loop, *place);
+            }
+            WakeEvent::FullScreen(_, target) => {
+                self.set_full_screen_target(event_loop, target);
             }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
@@ -276,13 +265,9 @@ impl Host {
             WakeEvent::CollectionBehavior(_, behavior) => self.set_collection_behavior(behavior),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => {
-                #[cfg(target_os = "macos")]
-                self.revoke_metal_pose_lease();
                 self.set_window_backdrop(event_loop, backdrop);
             }
             WakeEvent::WindowTransparent(_, transparent) => {
-                #[cfg(target_os = "macos")]
-                self.revoke_metal_pose_lease();
                 self.set_window_transparent(event_loop, transparent);
             }
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
@@ -392,6 +377,8 @@ impl Host {
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(target_os = "windows")]
             WakeEvent::SessionRevalidate => {}
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            WakeEvent::AppIconChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
@@ -412,6 +399,7 @@ impl Host {
             | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
             | WakeEvent::NetworkStatus(..)
+            | WakeEvent::InputSourceChanged
             | WakeEvent::ClockChange(_) => {}
         }
     }

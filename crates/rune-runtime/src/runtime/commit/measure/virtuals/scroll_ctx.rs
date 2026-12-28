@@ -68,7 +68,9 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     // `El::disabled` gates focus like an inert subtree, so a field it holds is collected as
     // unfocused, never as a request that would bypass the gate in `sync_requested_focus`.
     let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
+    let parent_read_only = read_only;
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only());
+    let child_read_only = if el.text.as_deref().is_some_and(|t| !t.cold.line_widgets.is_empty()) { parent_read_only } else { read_only };
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
     let secure = secure || el.cold.a11y.secure;
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
@@ -91,7 +93,7 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         inputs.insert(path.clone(), input);
     }
     for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, secure, inputs);
+        collect_virtual_inputs_in(child, &path, i, inert, child_read_only, local_only, secure, inputs);
     }
 }
 
@@ -101,7 +103,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn track_focused_rows(&mut self) {
         if self.commit.virtual_items.is_empty() && self.commit.virtuals.is_empty() { return; }
         let focused = self.kbd.focus.path().and_then(|f| self.tree.find_path(f, |_| true));
-        self.commit.virtual_items.track_focused(&self.tree.nodes, self.kbd.focus.path(), focused);
+        self.commit.virtual_items.track_focused_tree(&self.tree, self.kbd.focus.path(), focused);
         if self.commit.virtuals.is_empty() { return; }
         for (path, v) in self.commit.virtuals.iter_mut() {
             let Some(rest) = self.kbd.focus.path().and_then(|f| f.strip_prefix(path.as_str())).and_then(|r| r.strip_prefix('/')) else {
@@ -109,12 +111,12 @@ impl RuntimeCore {
                 continue;
             };
             if let Some(mut i) = focused {
-                let mut limit = self.tree.nodes.len();
+                let mut limit = self.tree.live_len();
                 while limit > 0 {
                     limit -= 1;
-                    let Some(p) = self.tree.nodes[i].parent() else { break };
-                    if self.tree.nodes[p].path == *path {
-                        v.focused_row = self.tree.nodes[i]
+                    let Some(p) = self.tree.parent_of(i) else { break };
+                    if self.tree.get_node(p).is_some_and(|pn| pn.path == *path) {
+                        v.focused_row = self.tree.node(i)
                             .key
                             .as_deref()
                             .map(crate::el::virtual_list::RowKey::from);
@@ -537,17 +539,18 @@ pub(super) fn resolve_grid_x_prelayout<'a>(
         return disabled;
     }
     let prev_sx = m.committed_node(chosen.path);
-    let prev_sx_hidden = prev_sx.is_some_and(|i| m.nodes[i].hidden());
+    let prev_sx_hidden = prev_sx.is_some_and(|i| m.tree.node(i).hidden());
     let first_w = if chosen.bound_w.is_finite() { chosen.bound_w } else { m.viewport.0 };
     let meas_w = match prev_sx {
-        Some(i) if !m.nodes[i].hidden() => {
-            let mg = m.prev_geom(m.layout); let (old, root_old) = (mg.w(&m.nodes[i]), mg.w(&m.nodes[0]));
-            if relayout && old == root_old { first_w } else { old }
+        Some(i) if !m.tree.node(i).hidden() => {
+            let mg = m.prev_geom(m.layout);
+            let (old, root_old) = (mg.w(m.tree.node(i)), m.tree.root_slot().map(|r| mg.w(m.tree.node(r))));
+            if relayout && root_old == Some(old) { first_w } else { old }
         }
         _ => first_w,
     };
     let raw_x = if chosen.axes.x() {
-        m.path_ids
+        m.tree.path_ids
             .get(chosen.path)
             .and_then(|id| m.scrolls.get(id))
             .map_or(0.0, |s| s.x.offset)
@@ -568,20 +571,20 @@ pub(super) fn resolve_grid_x_prelayout<'a>(
 /// horizontal scroll/clip viewport `sxi`, returning `true` when layout uncovered columns or
 /// changed horizontal geometry past the overscan edge.
 pub(super) fn update_grid_x_measured(
-    nodes: &[Node],
+    tree: &super::types::TreeState,
     geom: super::types::NodeGeom<'_>,
     ci: usize,
     sxi: usize,
     scrolls: &HashMap<NodeId, ScrollState>,
     v: &mut crate::el::virtual_list::VirtualList,
 ) -> bool {
-    let sn = &nodes[sxi];
+    let sn = tree.node(sxi);
     if sn.hidden() {
         return false;
     }
     let (prev_vp_w, prev_left) = (v.grid_viewport_w, v.grid_left);
     let new_vp_w = geom.w(sn);
-    let new_left = f64::from(geom.target(nodes, ci)[0] - geom.target(nodes, sxi)[0]).max(0.0);
+    let new_left = f64::from(geom.target_tree(tree, ci)[0] - geom.target_tree(tree, sxi)[0]).max(0.0);
     v.grid_viewport_w = new_vp_w;
     v.grid_left = new_left;
     let raw_x = if sn.scroll_axes.x() {

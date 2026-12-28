@@ -2,10 +2,90 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
+
+/// Appends a SPIR-V instruction with `op` and operand `words` directly into `buf`.
+#[inline]
+pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
+    let wc = words.len() + 1;
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(words);
+}
+
+/// Appends a SPIR-V instruction whose operands are `head` followed by `tail` directly into `buf`.
+#[inline]
+pub(crate) fn push_inst_parts(buf: &mut Vec<u32>, op: u16, head: &[u32], tail: &[u32]) {
+    let wc = 1 + head.len() + tail.len();
+    debug_assert!(wc <= usize::from(u16::MAX), "SPIR-V instruction word count overflow: {wc}");
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    buf.extend_from_slice(tail);
+}
+
+/// Like [`push_inst_parts`], returning an error instead of silently wrapping SPIR-V's 16-bit
+/// instruction word count.
+#[inline]
+pub(super) fn try_push_inst_parts(
+    buf: &mut Vec<u32>,
+    op: u16,
+    head: &[u32],
+    tail: &[u32],
+) -> Result<(), WgslError> {
+    let wc = 1usize.saturating_add(head.len()).saturating_add(tail.len());
+    if wc > usize::from(u16::MAX) {
+        return Err(WgslError::msg(format!(
+            "SPIR-V: instruction (opcode {op}) word count {wc} exceeds 16-bit limit ({})",
+            u16::MAX
+        )));
+    }
+    push_inst_parts(buf, op, head, tail);
+    Ok(())
+}
+
+/// Appends a SPIR-V instruction whose operands are `head` followed by `count` copies of `val`.
+#[inline]
+pub(crate) fn push_inst_repeat(buf: &mut Vec<u32>, op: u16, head: &[u32], val: u32, count: usize) {
+    let wc = 1 + head.len() + count;
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    buf.resize(buf.len() + count, val);
+}
+
+/// Exact 32-bit word count of a SPIR-V NUL-terminated UTF-8 literal string.
+#[inline]
+pub(crate) const fn str_word_len(s: &str) -> usize {
+    s.len() / 4 + 1
+}
+
+/// Packs `s` as little-endian NUL-padded SPIR-V UTF-8 literal words directly into `buf`.
+#[inline]
+pub(crate) fn push_str_words(buf: &mut Vec<u32>, s: &str) {
+    let (chunks, rem) = s.as_bytes().as_chunks::<4>();
+    buf.reserve(chunks.len() + 1);
+    for &chunk in chunks {
+        buf.push(u32::from_le_bytes(chunk));
+    }
+    let mut tail = [0u8; 4];
+    tail[..rem.len()].copy_from_slice(rem);
+    buf.push(u32::from_le_bytes(tail));
+}
+
+/// Appends a SPIR-V instruction whose operands are `head`, NUL-padded `s`, and `tail`.
+#[inline]
+pub(crate) fn push_inst_str(buf: &mut Vec<u32>, op: u16, head: &[u32], s: &str, tail: &[u32]) {
+    let wc = 1 + head.len() + str_word_len(s) + tail.len();
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    push_str_words(buf, s);
+    buf.extend_from_slice(tail);
+}
 
 /// Maximum constituent count that fits in `OpCompositeConstruct`'s 16-bit word count (`65535 - 3`).
 pub(super) const MAX_COMPOSITE_CONSTITUENTS: u32 = u16::MAX as u32 - 3;
@@ -16,6 +96,13 @@ pub(super) const MAX_COMPOSITE_DEPTH: usize = 64;
 /// Fixed arrays longer than this threshold copy via a structured `OpLoopMerge` loop instead of
 /// unrolling into `OpCompositeConstruct`.
 const MAX_UNROLLED_ARRAY_COPY: u32 = 64;
+
+/// Maximum composite-expansion nodes (struct/array loads, stores, layout conversions, and
+/// workgroup zero-init steps) emitted per function, bounding shared struct DAG expansion.
+pub(super) const MAX_COMPOSITE_EXPAND_NODES: usize = 16_384;
+
+/// Maximum total function-body SPIR-V words permitted during composite expansion (~8 MiB).
+const MAX_COMPOSITE_EXPAND_WORDS: usize = 2 << 20;
 
 /// Iteratively verifies that `root` does not exceed [`MAX_COMPOSITE_DEPTH`] struct/array levels
 /// (and rejects cyclic struct graphs), memoizing per-struct subtree heights to avoid DAG blowup.
@@ -93,37 +180,61 @@ pub(super) fn check_composite_depth(
     Ok(())
 }
 
+/// Returns `(contains_fixed_array, leaf_cost)` for `ty` with `leaf_cost` saturated at
+/// `MAX_UNROLLED_ARRAY_COPY + 1`, memoized per struct so nested fixed-array products (e.g.
+/// `array<array<u32, 64>, 64>`) and struct DAGs are measured in linear time.
+fn array_unroll_cost<'a>(
+    module: &'a ValidatedModule,
+    ty: &'a Type,
+    memo: &mut HashMap<&'a str, (bool, u32)>,
+) -> (bool, u32) {
+    let cap = MAX_UNROLLED_ARRAY_COPY + 1;
+    match ty {
+        Type::Array { elem, len: Some(n), .. } => {
+            let (_, inner) = array_unroll_cost(module, elem, memo);
+            (true, n.saturating_mul(inner.max(1)).min(cap))
+        }
+        Type::Struct(sn) => {
+            if let Some(&cached) = memo.get(sn.as_str()) {
+                return cached;
+            }
+            let mut has_arr = false;
+            let mut total = 0u32;
+            if let Some(sl) = module.struct_layout(sn) {
+                for f in &sl.fields {
+                    let (fa, fc) = array_unroll_cost(module, &f.ty, memo);
+                    has_arr |= fa;
+                    total = total.saturating_add(fc).min(cap);
+                }
+            }
+            let res = (has_arr, total.max(1));
+            memo.insert(sn.as_str(), res);
+            res
+        }
+        _ => (false, 1),
+    }
+}
+
 fn has_large_array(module: &ValidatedModule, ty: &Type) -> bool {
     if check_composite_depth(module, ty).is_err() {
         return false;
     }
-    let mut seen_structs: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&Type> = vec![ty];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            Type::Array { elem, len: Some(n), .. } => {
-                if *n > MAX_UNROLLED_ARRAY_COPY {
-                    return true;
-                }
-                stack.push(elem);
-            }
-            Type::Struct(sn) => {
-                if !seen_structs.insert(sn.as_str()) {
-                    continue;
-                }
-                if let Some(sl) = module.struct_layout(sn) {
-                    for f in &sl.fields {
-                        stack.push(&f.ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    let (has_arr, cost) = array_unroll_cost(module, ty, &mut HashMap::new());
+    has_arr && cost > MAX_UNROLLED_ARRAY_COPY
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    pub(super) fn charge_composite_expand(&mut self) -> Result<(), WgslError> {
+        let words = self.b.functions.len().saturating_add(self.body.len());
+        if self.composite_budget == 0 || words > MAX_COMPOSITE_EXPAND_WORDS {
+            return Err(WgslError::msg(
+                "SPIR-V: composite expansion exceeded maximum codegen budget",
+            ));
+        }
+        self.composite_budget -= 1;
+        Ok(())
+    }
+
     pub(super) fn emit_index_loop(
         &mut self,
         len: u32,
@@ -175,6 +286,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if len == 0 {
             return Err(WgslError::msg("SPIR-V: cannot load zero-length array"));
         }
+        self.charge_composite_expand()?;
+        check_composite_depth(self.b.module, elem)?;
         let elem_spv = if sc == SC_UNIFORM && let Type::Mat(c, r, s) = *elem && matrix::is_split_uniform_mat(r, s) {
             SpvType::UniformMatCols(c, r, self.b.spv_scalar(s))
         } else {
@@ -184,7 +297,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let plain_ty = Type::Array { elem: Box::new(elem.clone()), len: Some(len), stride: 0 };
         let plain_spv_ty = self.b.spv_type_for(&plain_ty, false)?;
         let plain_spv = self.b.intern_type(plain_spv_ty.clone())?;
-        if len > MAX_UNROLLED_ARRAY_COPY {
+        if len > MAX_UNROLLED_ARRAY_COPY || has_large_array(self.b.module, &plain_ty) {
             let dst_ptr_ty = self.b.intern_type(SpvType::Ptr(SC_FUNCTION, Box::new(plain_spv_ty)))?;
             let dst_tmp = self.b.alloc_id();
             let dst_e_spv = self.b.spv_type_for(elem, false)?;
@@ -210,11 +323,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             vals.push(self.load_from_ptr(ac, elem, sc)?.id);
         }
         let id = self.b.alloc_id();
-        let mut words = Vec::with_capacity(2 + vals.len());
-        words.push(plain_spv);
-        words.push(id);
-        words.extend_from_slice(&vals);
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+        try_push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[plain_spv, id], &vals)?;
         Ok(Val { id, ty: plain_ty })
     }
 
@@ -233,6 +342,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             push_inst(&mut self.body, OP_STORE, &[ptr_id, src_id]);
             return Ok(());
         }
+        self.charge_composite_expand()?;
         if !has_large_array(self.b.module, ty) {
             let store_id = self.convert_layout_for_sc(src_id, ty, sc)?;
             push_inst(&mut self.body, OP_STORE, &[ptr_id, store_id]);
@@ -317,6 +427,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if !matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT) {
             return Ok(src_id);
         }
+        self.charge_composite_expand()?;
         let is_uniform = sc == SC_UNIFORM;
         match ty {
             Type::Struct(sn) => {
@@ -349,11 +460,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
                 let out = self.b.alloc_id();
-                let mut words = Vec::with_capacity(2 + fields.len());
-                words.push(dst_spv);
-                words.push(out);
-                words.extend_from_slice(&fields);
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                try_push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[dst_spv, out], &fields)?;
                 Ok(out)
             }
             Type::Array { elem, len: Some(n), .. } => {
@@ -379,11 +486,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
                 let out = self.b.alloc_id();
-                let mut words = Vec::with_capacity(2 + elems.len());
-                words.push(dst_spv);
-                words.push(out);
-                words.extend_from_slice(&elems);
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                try_push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[dst_spv, out], &elems)?;
                 Ok(out)
             }
             Type::Array { len: None, .. } => {

@@ -6,11 +6,11 @@ use super::bridge::{
 };
 use super::state::{
     AndroidMediaHost, FrameTimingDecision, JniSessionAction, JniSessionEvent, JniSessionState,
-    LATE_DROP_THRESHOLD_US, clamp_pts, compute_frame_delay_ms, decode_frame_to_byte_frame,
-    effective_gain, frame_duration_from_fps, meta_from_status, next_due, normalize_duration_us,
-    orient_from_rotation_degrees, resolve_source_for_open, run_android_turn,
-    sanitize_playback_rate, sanitize_time, secs_to_us, step_jni_session, us_to_secs,
-    validate_headers, validate_source_syntax, validate_url,
+    LATE_DROP_THRESHOLD_US, apply_background_pause, clamp_pts, compute_frame_delay_ms,
+    decode_frame_to_byte_frame, effective_gain, frame_duration_from_fps, meta_from_status,
+    next_due, normalize_duration_us, orient_from_rotation_degrees, resolve_source_for_open,
+    run_android_turn, sanitize_playback_rate, sanitize_time, secs_to_us, step_jni_session,
+    us_to_secs, validate_headers, validate_source_syntax, validate_url,
 };
 use super::yuv::{
     MAX_FRAME_PIXELS, MAX_VIDEO_DIM, Yuv420Planes, rgba8_to_bgra_frame, yuv420_888_to_bgra_frame,
@@ -540,6 +540,8 @@ struct MockAndroidHost {
 }
 
 impl AndroidMediaHost for MockAndroidHost {
+    type Frame = ByteFrame;
+
     fn has_session(&self) -> bool {
         self.running
     }
@@ -718,4 +720,276 @@ fn run_android_turn_drives_video_lifecycle_rotation_seek_loop_and_error_teardown
     assert_eq!(host.stops, 1);
     assert!(matches!(ctl.state(), PlayerState::Failed(_)));
     assert_eq!(next_due(&ctl, now + Duration::from_millis(64)), None);
+}
+
+fn scalar_android_yuv_rgb(y_raw: u8, u_raw: u8, v_raw: u8, full: bool, matrix: Matrix) -> [u8; 3] {
+    let (kr, kb) = match matrix {
+        Matrix::Bt601 => (0.299_f32, 0.114_f32),
+        Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
+        Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+    let (yf, uf, vf) = (f32::from(y_raw), f32::from(u_raw) - 128.0, f32::from(v_raw) - 128.0);
+    let (y, cb, cr) = if full {
+        (yf / 255.0, uf / 255.0, vf / 255.0)
+    } else {
+        ((yf - 16.0) / 219.0, uf / 224.0, vf / 224.0)
+    };
+    let r = (y + r_v * cr).clamp(0.0, 1.0);
+    let g = (y + g_u * cb + g_v * cr).clamp(0.0, 1.0);
+    let b = (y + b_u * cb).clamp(0.0, 1.0);
+    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]
+}
+
+#[test]
+fn convert_yuv420_888_odd_and_batch_boundary_dims_match_scalar() {
+    for (w, h) in [(1u32, 1u32), (3, 5), (63, 1), (64, 1), (65, 3)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let (uv_w, uv_h) = (wu.div_ceil(2), hu.div_ceil(2));
+        let y_stride = wu + 3;
+        let y_buf = build_strided_plane(wu, hu, y_stride, 1, |x, r| ((x * 23 + r * 37) % 256) as u8);
+        for (u_ps, v_ps) in [(1usize, 1usize), (2, 2), (2, 3)] {
+            let u_stride = (uv_w - 1) * u_ps + 1 + 2;
+            let v_stride = (uv_w - 1) * v_ps + 1 + 3;
+            let u_buf =
+                build_strided_plane(uv_w, uv_h, u_stride, u_ps, |x, r| ((x * 41 + r * 19 + 11) % 256) as u8);
+            let v_buf =
+                build_strided_plane(uv_w, uv_h, v_stride, v_ps, |x, r| ((x * 53 + r * 13 + 29) % 256) as u8);
+            for matrix in [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020] {
+                for full_range in [false, true] {
+                    let planes = Yuv420Planes {
+                        width: w,
+                        height: h,
+                        y: &y_buf,
+                        y_row_stride: y_stride,
+                        u: &u_buf,
+                        u_row_stride: u_stride,
+                        u_pixel_stride: u_ps,
+                        v: &v_buf,
+                        v_row_stride: v_stride,
+                        v_pixel_stride: v_ps,
+                        full_range,
+                        matrix,
+                    };
+                    let rgba = match yuv420_888_to_rgba8(&planes) {
+                        Ok(buf) => buf,
+                        Err(err) => panic!("RGBA {w}x{h} failed: {err}"),
+                    };
+                    let color = ColorInfo { matrix, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb };
+                    let bgra = match yuv420_888_to_bgra_frame(&planes, color) {
+                        Ok(frame) => frame,
+                        Err(err) => panic!("BGRA {w}x{h} failed: {err}"),
+                    };
+                    assert_eq!(bgra.format, Format::Bgra);
+                    assert_eq!((bgra.width, bgra.height), (w, h));
+                    assert!(bgra.planes[1].is_empty());
+                    let mut want_rgba = Vec::with_capacity(wu * hu * 4);
+                    let mut want_bgra = Vec::with_capacity(wu * hu * 4);
+                    for row in 0..hu {
+                        for col in 0..wu {
+                            let yv = y_buf[row * y_stride + col];
+                            let uv = u_buf[(row / 2) * u_stride + (col / 2) * u_ps];
+                            let vv = v_buf[(row / 2) * v_stride + (col / 2) * v_ps];
+                            let [r, g, b] = scalar_android_yuv_rgb(yv, uv, vv, full_range, matrix);
+                            want_rgba.extend_from_slice(&[r, g, b, 255]);
+                            want_bgra.extend_from_slice(&[b, g, r, 255]);
+                        }
+                    }
+                    assert_eq!(rgba, want_rgba);
+                    assert_eq!(bgra.planes[0], want_bgra);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rgba8_to_bgra_frame_odd_and_batch_boundary_dims_swizzle_exact() {
+    for (w, h) in [(1u32, 1u32), (3, 5), (63, 1), (64, 1), (65, 2)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let row_bytes = wu * 4;
+        let row_stride = row_bytes + 3;
+        let mut rgba = vec![0xCCu8; (hu - 1) * row_stride + row_bytes];
+        let mut want = Vec::with_capacity(row_bytes * hu);
+        for row in 0..hu {
+            for col in 0..wu {
+                let r = ((row * 29 + col * 7 + 5) % 256) as u8;
+                let g = ((row * 17 + col * 11 + 9) % 256) as u8;
+                let b = ((row * 13 + col * 19 + 3) % 256) as u8;
+                let a = ((row * 31 + col * 5 + 15) % 256) as u8;
+                let idx = row * row_stride + col * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[r, g, b, a]);
+                want.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+        let frame = match rgba8_to_bgra_frame(w, h, &rgba, row_stride, ColorInfo::default()) {
+            Ok(frame) => frame,
+            Err(err) => panic!("rgba8_to_bgra_frame {w}x{h} failed: {err}"),
+        };
+        assert_eq!(frame.format, Format::Bgra);
+        assert_eq!((frame.width, frame.height), (w, h));
+        assert_eq!(frame.planes[0], want);
+        assert!(frame.planes[1].is_empty());
+    }
+}
+
+fn start_playing_clip(
+    kind: Kind,
+    rate: f32,
+) -> (Control, MockAndroidHost, MediaSource, rune_core::time::Instant) {
+    let mut ctl = Control { kind, ..Control::default() };
+    let src = MediaSource::Url("https://example.com/clip.m4a".into());
+    let now = rune_core::time::now();
+    let status = match kind {
+        Kind::Audio => AndroidSessionStatus {
+            ready: true,
+            duration_us: 30_000_000,
+            has_audio: true,
+            ..AndroidSessionStatus::default()
+        },
+        Kind::Video => AndroidSessionStatus {
+            ready: true,
+            duration_us: 30_000_000,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: true,
+            ..AndroidSessionStatus::default()
+        },
+    };
+    let mut host = MockAndroidHost {
+        item: Some(Item::Ready),
+        meta: Some(meta_from_status(&status, kind).unwrap()),
+        ..MockAndroidHost::default()
+    };
+    step(&mut ctl, Event::Rate(rate));
+    step(&mut ctl, Event::Play);
+    let push_video = kind == Kind::Video;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, push_video));
+    assert!(run_android_turn(
+        &mut ctl,
+        &src,
+        &[],
+        &mut host,
+        now + Duration::from_millis(16),
+        push_video,
+    ));
+    assert_eq!((ctl.state(), host.rate, ctl.live()), (PlayerState::Playing, rate, true));
+    (ctl, host, src, now + Duration::from_millis(32))
+}
+
+#[test]
+fn background_pause_bumps_generation_resets_rate_and_play_resumes_audio_and_video() {
+    for (kind, rate) in [(Kind::Audio, 1.0_f32), (Kind::Audio, 1.5_f32), (Kind::Video, 1.0_f32)] {
+        let (mut ctl, mut host, src, now) = start_playing_clip(kind, rate);
+        let gen_before = ctl.generation;
+
+        // Advance the session ahead of the last turn so pause must preserve the live position.
+        assert_eq!(ctl.time, 0.0);
+        host.current_time = 4.12;
+        host.rate = 0.0;
+        assert!(apply_background_pause(&mut ctl, Some(4_120_000)));
+        assert_eq!((ctl.state(), ctl.playing(), ctl.live()), (PlayerState::Ready, false, false));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
+        assert_eq!(ctl.generation, gen_before.wrapping_add(1));
+
+        // Second background pause while already paused keeps position and generation unchanged.
+        assert!(!apply_background_pause(&mut ctl, Some(0)));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
+        assert_eq!(ctl.generation, gen_before.wrapping_add(1));
+
+        // Calling play() before any intervening player turn must still re-send SetRate(rate).
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video));
+        assert_eq!((ctl.state(), host.rate, ctl.live()), (PlayerState::Playing, rate, true));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn background_pause_handles_loading_unreconciled_pause_ended_and_failed_clips() {
+    let src = MediaSource::Url("https://example.com/clip.m4a".into());
+    let now = rune_core::time::now();
+
+    // 1. Playing while still Loading: pauses, bumps generation, and stays paused once Ready.
+    let mut loading_ctl = Control { kind: Kind::Audio, ..Control::default() };
+    let mut loading_host = MockAndroidHost::default();
+    step(&mut loading_ctl, Event::Play);
+    assert!(run_android_turn(&mut loading_ctl, &src, &[], &mut loading_host, now, false));
+    assert_eq!(loading_ctl.state(), PlayerState::Loading);
+    assert!(loading_ctl.playing());
+    let loading_gen = loading_ctl.generation;
+    assert!(apply_background_pause(&mut loading_ctl, Some(2_000_000)));
+    assert_eq!((loading_ctl.playing(), loading_ctl.time), (false, 0.0));
+    assert_eq!(loading_ctl.generation, loading_gen.wrapping_add(1));
+    let status = AndroidSessionStatus {
+        ready: true,
+        duration_us: 10_000_000,
+        has_audio: true,
+        ..AndroidSessionStatus::default()
+    };
+    loading_host.item = Some(Item::Ready);
+    loading_host.meta = Some(meta_from_status(&status, Kind::Audio).unwrap());
+    assert!(!run_android_turn(
+        &mut loading_ctl,
+        &src,
+        &[],
+        &mut loading_host,
+        now + Duration::from_millis(16),
+        false,
+    ));
+    assert_eq!((loading_ctl.state(), loading_host.rate), (PlayerState::Ready, 0.0));
+
+    // 2. Unreconciled Event::Pause (Run::Paused while Stage::Ready.rate is still 1.0) followed
+    //    by onStop: does not spuriously bump generation, yet clears Stage::Ready.rate so an
+    //    immediate play() still reconciles SetRate(1.0).
+    let (mut ctl, mut host, src, next_now) = start_playing_clip(Kind::Audio, 1.0);
+    step(&mut ctl, Event::Pause);
+    let gen_paused = ctl.generation;
+    host.current_time = 7.5;
+    host.rate = 0.0;
+    assert!(!apply_background_pause(&mut ctl, Some(7_500_000)));
+    assert_eq!((ctl.generation, ctl.live(), ctl.time), (gen_paused, false, 7.5));
+    step(&mut ctl, Event::Play);
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, next_now, false));
+    assert_eq!((ctl.state(), host.rate), (PlayerState::Playing, 1.0));
+
+    // Pending seek keeps its target; negative timestamps are ignored; past-end clamps to duration.
+    let (mut seek_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    step(&mut seek_ctl, Event::Seek { to: 12.0, exact: true });
+    assert!(apply_background_pause(&mut seek_ctl, Some(4_120_000)));
+    assert_eq!(seek_ctl.time, 12.0);
+    let (mut clamp_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    assert!(apply_background_pause(&mut clamp_ctl, Some(45_000_000)));
+    assert_eq!(clamp_ctl.time, 30.0);
+    let (mut neg_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    neg_ctl.time = 2.5;
+    assert!(apply_background_pause(&mut neg_ctl, Some(-1)));
+    assert_eq!(neg_ctl.time, 2.5);
+
+    // 3. Ended and Failed clips are left untouched without bumping generation.
+    host.ended = true;
+    host.current_time = 30.0;
+    assert!(!run_android_turn(
+        &mut ctl,
+        &src,
+        &[],
+        &mut host,
+        next_now + Duration::from_millis(16),
+        false,
+    ));
+    assert_eq!(ctl.state(), PlayerState::Ended);
+    let ended_gen = ctl.generation;
+    assert!(!apply_background_pause(&mut ctl, Some(1_000_000)));
+    assert_eq!((ctl.state(), ctl.generation, ctl.time), (PlayerState::Ended, ended_gen, 30.0));
+
+    ctl.fail("decoder error".into());
+    let failed_gen = ctl.generation;
+    assert!(!apply_background_pause(&mut ctl, Some(1_000_000)));
+    assert!(matches!(ctl.state(), PlayerState::Failed(_)));
+    assert_eq!((ctl.generation, ctl.time), (failed_gen, 30.0));
 }

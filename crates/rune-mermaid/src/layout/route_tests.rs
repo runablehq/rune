@@ -243,11 +243,41 @@ fn svg_open_stroke_polylines(svg: &str) -> Vec<Vec<[f32; 2]>> {
             continue;
         }
         let mut pts = Vec::new();
-        let mut tokens = d.split_whitespace();
-        while let (Some(xt), Some(yt)) = (tokens.next(), tokens.next()) {
-            let xs = xt.trim_start_matches(['M', 'L']);
-            if let (Ok(x), Ok(y)) = (xs.parse::<f32>(), yt.parse::<f32>()) {
-                pts.push([x, y]);
+        let bytes = d.as_bytes();
+        let (mut i, mut cur) = (0usize, [0.0f32; 2]);
+        let next_num = |i: &mut usize| -> Option<f32> {
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b',') {
+                *i += 1;
+            }
+            let start = *i;
+            while *i < bytes.len() && !matches!(bytes[*i], b' ' | b',' | b'M' | b'L' | b'H' | b'V') {
+                *i += 1;
+            }
+            d.get(start..*i)?.parse::<f32>().ok()
+        };
+        while i < bytes.len() {
+            let cmd = bytes[i];
+            i += 1;
+            match cmd {
+                b'M' | b'L' => {
+                    if let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) {
+                        cur = [x, y];
+                        pts.push(cur);
+                    }
+                }
+                b'H' => {
+                    if let Some(x) = next_num(&mut i) {
+                        cur[0] = x;
+                        pts.push(cur);
+                    }
+                }
+                b'V' => {
+                    if let Some(y) = next_num(&mut i) {
+                        cur[1] = y;
+                        pts.push(cur);
+                    }
+                }
+                _ => {}
             }
         }
         if pts.len() >= 2 {
@@ -257,6 +287,7 @@ fn svg_open_stroke_polylines(svg: &str) -> Vec<Vec<[f32; 2]>> {
     out
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn flowchart_retry_edge_stays_separate_from_incoming_edge_issue_4324() {
     let src = "flowchart LR\n    A[Request] --> B{Status?}\n    B -->|2xx| C([Done])\n    B -->|503| D[Wait backoff]\n    D --> A\n";
@@ -669,4 +700,40 @@ fn clear_segment_streaming_and_connector_spatial_cuts_match_bruteforce() {
     }
     let rendered = scene(&src, &paint, None).expect("72-edge flowchart renders");
     assert_eq!(rendered.pieces.iter().filter(|p| p.kind == Some(crate::canvas::parts::Kind::Edge)).count(), 72);
+}
+
+#[test]
+fn clear_segment_preflight_matches_bruteforce_on_empty_corridors() {
+    use crate::layout::draw::NodeShape;
+
+    let mut centers = Vec::with_capacity(96);
+    for row in 0..3 {
+        for col in 0..32 {
+            centers.push([col as f32 * 100.0, row as f32 * 180.0]);
+        }
+    }
+    let paths: Vec<Vec<[f32; 2]>> = (0..48)
+        .map(|k| vec![[k as f32 * 80.0, if k < 40 { 0.0 } else { 200.0 }], [k as f32 * 80.0, 360.0]])
+        .collect();
+    let label_pos: Vec<Option<[f32; 2]>> = (0..48).map(|k| Some([k as f32 * 80.0, if k < 40 { 0.0 } else { 200.0 }])).collect();
+    let label_sizes: Vec<Option<[f32; 2]>> = vec![Some([36.0, 16.0]); 48];
+    let clusters: Vec<[f32; 4]> = (0..48)
+        .map(|k| {
+            let y = if k < 40 { 0.0 } else { 200.0 };
+            [k as f32 * 80.0, y, k as f32 * 80.0 + 30.0, y + 10.0]
+        })
+        .collect();
+    let placed = Placed { centers, paths, labels: label_pos, loops: Vec::new(), clusters };
+    let ends: Vec<(usize, usize)> = (0..48).map(|k| (k % 32, 64 + (k % 32))).collect();
+    let ctx = Ctx::new(&placed, &[[40.0, 24.0]; 96], vec![NodeShape::Rect; 96], label_sizes, false, ends, 0.0);
+
+    let q = [-1e-3, 50.0 - 1e-3, 3_120.0 + 1e-3, 52.0 + 1e-3];
+    assert!(ctx.node_grid.query_span(q).cells > 4 && ctx.node_grid.query_span(q).entries > STREAM_THRESHOLD);
+    assert!(ctx.label_grid.query_span(q).cells > 4 && ctx.label_grid.query_span(q).entries > STREAM_THRESHOLD);
+    assert!(ctx.cluster_grid.query_span(q).cells > 4 && ctx.cluster_grid.query_span(q).entries > STREAM_THRESHOLD);
+    assert!(!ctx.node_boxes.iter().any(|&b| overlaps(b, q)));
+    assert!(!ctx.label_rects.iter().any(|&(_, r)| overlaps(r, q)));
+    assert!(!ctx.cluster_rects.iter().any(|&(_, r)| overlaps(r, q)));
+    assert!(ctx.clear_segment(0, [0.0, 50.0], [3_120.0, 52.0], 0.0, 0.0, (0, 95)));
+    assert!(!ctx.clear_segment(0, [0.0, 5.0], [3_120.0, 5.0], 0.0, 0.0, (0, 95)));
 }
