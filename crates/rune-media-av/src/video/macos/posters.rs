@@ -1,6 +1,6 @@
 //! Bounded background poster and audio-metadata worker pool for macOS AVFoundation clips.
 
-use super::{Decoded, asset, drive, playback, stream};
+use super::{Decoded, asset, drive, stream};
 use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::video::phases::Effect;
@@ -194,7 +194,6 @@ pub(super) fn run_poster_job(job: PosterJob) {
     let mut opened: Option<(
         Option<Retained<AVAssetImageGenerator>>,
         Meta,
-        Vec<(f64, f64)>,
         Option<stream::StreamHandle>,
     )> = None;
     while let Some((at, attempt)) = {
@@ -213,22 +212,18 @@ pub(super) fn run_poster_job(job: PosterJob) {
         let result = rune_objc::autoreleasepool(|| {
             if opened.is_none() {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                let generator =
-                    (kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX)));
-                let pictures = if generator.is_some() { asset::pictures(&asset) } else { Vec::new() };
+                let generator = (kind == Kind::Video && !asset::is_hls_source(&source))
+                    .then(|| asset::generator(&asset, Some(POSTER_MAX)));
                 let stream = if generator.is_some() {
                     asset.take_handle()
                 } else {
                     None
                 };
-                opened = Some((generator, meta, pictures, stream));
+                opened = Some((generator, meta, stream));
             }
-            let (generator, meta, pictures, _) = opened.as_ref().unwrap();
+            let (generator, meta, _) = opened.as_ref().unwrap();
             let frame = match generator {
-                Some(g) => {
-                    let at = meta.frame_time(meta.frame_index(at));
-                    Some(asset::image(g, playback::nearest_picture(pictures, at, meta.frame_step()))?)
-                }
+                Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
                 None => None,
             };
             Ok((frame, *meta))
@@ -273,7 +268,8 @@ pub(super) fn fail_poster_job(job: PosterJob) {
 
 /// Enqueues a clip on the bounded poster worker pool so it opens and decodes the newest
 /// requested poster (none for audio), then wakes its windows, or for audio drives it on the
-/// main queue. Called with no clip locks held.
+/// main queue. Called only while no player runs, with no clip locks held, so a video's poster
+/// may land.
 pub(super) fn request_poster(
     shared: &Arc<Shared>,
     posters: &Arc<Mutex<Posters>>,

@@ -32,6 +32,7 @@ pub use hit::LargeContentItem;
 #[doc(hidden)] pub mod paste;
 #[doc(hidden)] pub mod physical;
 #[doc(hidden)] pub mod pointer;
+#[doc(hidden)] pub mod scoped_pointer;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use pointer::PointerTarget;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -204,7 +205,7 @@ fn for_each_rev_present_safe_dyn(
         };
         for_each_rev_preorder_dyn(tree, root, visit)
     } else {
-        (0..tree.nodes.len()).rev().any(visit)
+        tree.walk_nodes_rev().any(|(i, _)| visit(i))
     }
 }
 

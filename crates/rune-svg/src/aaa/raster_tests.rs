@@ -1,10 +1,10 @@
-use crate::aaa::blit::STACK_SPAN;
+use crate::aaa::blit::{STACK_SPAN, blit_full_alpha, safely_add};
 use crate::aaa::edge::STACK_EDGES;
 use crate::aaa::flatten::{BoundsAcc, flatten_commands, flatten_path_buf};
 use crate::aaa::scan::{RenderPlan, STACK_ROW_ACCUM, ScanScratch, rasterize_segments};
 use crate::aaa::{
-    Mask, Rule, STACK_EDGE_ORDER, STACK_MASK_BYTES, Scratch, Style, fill_bounded,
-    fill_bounded_with_scratch,
+    AaaMask, Mask, Rule, STACK_EDGE_ORDER, STACK_MASK_BYTES, Scratch, Style, fill_bounded,
+    fill_bounded_with_scratch, fill_tight_with_scratch,
 };
 use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
 use crate::path_stroke::{PathBuf, PathBuilder, Stroke, Verb};
@@ -767,4 +767,195 @@ fn path_buf_copy_from_reuses_capacity_and_overwrites_conics() {
     assert_eq!((dst.verbs.as_ptr(), dst.verbs.capacity()), v_snap);
     assert_eq!((dst.points.as_ptr(), dst.points.capacity()), p_snap);
     assert_eq!((dst.weights.as_ptr(), dst.weights.capacity()), w_snap);
+}
+
+#[test]
+fn fill_tight_with_scratch_matches_fill_bounded_and_reuses_dirty_buffer() {
+    let mut scratch = Scratch::new();
+    let mut tight = Vec::new();
+
+    // Small shape inside a large canvas allocates only its clipped bounding box.
+    let small = rect_path(200.0, 300.0, 212.0, 316.0);
+    assert_eq!(
+        fill_tight_with_scratch(&small, Rule::NonZero, 512, 512, &mut scratch, &mut tight),
+        Some([200, 300, 212, 316])
+    );
+    assert_eq!(tight.len(), 12 * 16);
+    assert!(tight.capacity() < 512 * 512);
+    assert!(tight.iter().all(|&b| b == 255));
+
+    // Exercises stack-tier boundaries (16, 64, 512), heap spill, clipped edges, masked vs snapped,
+    // both fill rules, and dirty-prefix reuse across shrinking shapes.
+    let mut right_slope_pb = PathBuilder::new();
+    right_slope_pb.move_to(0.25, 0.0);
+    right_slope_pb.line_to(140.75, 0.0);
+    right_slope_pb.line_to(70.5, 1.0);
+    right_slope_pb.close();
+    let right_slope = right_slope_pb.finish().expect("triangle");
+
+    let cases: Vec<(PathBuf, Rule, usize, usize)> = vec![
+        (shallow_triangle(4.0, 0.25, 0.75, 1.0), Rule::NonZero, 32, 4),
+        (shallow_triangle(14.0, 0.25, 0.75, 1.0), Rule::NonZero, 32, 4),
+        (shallow_triangle(15.0, 0.25, 0.75, 1.0), Rule::NonZero, 32, 4),
+        (shallow_triangle(16.0, 0.25, 0.75, 1.0), Rule::NonZero, 32, 4),
+        (shallow_triangle(62.0, 0.25, 0.75, 1.0), Rule::NonZero, 96, 4),
+        (shallow_triangle(63.0, 0.25, 0.75, 1.0), Rule::NonZero, 96, 4),
+        (shallow_triangle(64.0, 0.25, 0.75, 1.0), Rule::NonZero, 96, 4),
+        (shallow_triangle(200.0, 0.0, 1.0, 1.0), Rule::NonZero, 256, 4),
+        (shallow_triangle(511.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(512.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(640.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (right_slope, Rule::NonZero, 160, 4),
+        (rect_path(-10.25, -5.5, 12.75, 8.25), Rule::NonZero, 64, 64),
+        (rect_path(50.25, 48.5, 90.0, 80.0), Rule::NonZero, 64, 64),
+        (rect_path(3.25, 4.5, 43.25, 44.5), Rule::NonZero, 128, 128),
+        (concentric_squares(), Rule::NonZero, 32, 32),
+        (concentric_squares(), Rule::EvenOdd, 32, 32),
+        (zigzag_polygon(24), Rule::EvenOdd, 160, 36),
+    ];
+
+    let mut expected_full = Vec::new();
+    for (idx, (path, rule, w, h)) in cases.iter().enumerate() {
+        let (rule, w, h) = (*rule, *w, *h);
+        expected_full.clear();
+        expected_full.resize(w * h, 0xA5);
+        tight.fill(0xA5);
+        let prev_len = tight.len();
+
+        let exp_rect = fill_bounded(path, rule, w, h, &mut expected_full);
+        let act_rect = fill_tight_with_scratch(path, rule, w, h, &mut scratch, &mut tight);
+        assert_eq!(act_rect, exp_rect, "rect mismatch case={idx}");
+        if let Some([x0, y0, x1, y1]) = exp_rect {
+            let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+            let cw = x1 - x0;
+            let tight_len = cw * (y1 - y0);
+            assert_eq!(tight.len(), prev_len.max(tight_len));
+            for y in y0..y1 {
+                let act_row = &tight[(y - y0) * cw..(y - y0 + 1) * cw];
+                let exp_row = &expected_full[y * w + x0..y * w + x1];
+                assert_eq!(act_row, exp_row, "row mismatch case={idx} y={y}");
+            }
+            assert!(tight[tight_len..].iter().all(|&b| b == 0xA5));
+        } else {
+            assert_eq!(tight.len(), prev_len);
+            assert!(tight.iter().all(|&b| b == 0xA5));
+        }
+    }
+
+    // Shrinking fill reuses allocation and skips shrinking len; invalid/offscreen inputs return None.
+    let snap = (tight.as_ptr(), tight.len(), tight.capacity());
+    let tiny = rect_path(1.0, 1.0, 5.0, 5.0);
+    assert_eq!(
+        fill_tight_with_scratch(&tiny, Rule::NonZero, 64, 64, &mut scratch, &mut tight),
+        Some([1, 1, 5, 5])
+    );
+    assert_eq!((tight.as_ptr(), tight.len(), tight.capacity()), snap);
+
+    let mut fresh = vec![0x5Au8; 8];
+    let empty = PathBuf::new();
+    let offscreen = rect_path(100.0, 100.0, 120.0, 120.0);
+    let over = rect_path(0.0, 0.0, 9000.0, 4.0);
+    for p in [&empty, &offscreen, &over] {
+        assert_eq!(fill_tight_with_scratch(p, Rule::NonZero, 32, 32, &mut scratch, &mut fresh), None);
+    }
+    assert_eq!(fill_tight_with_scratch(&tiny, Rule::NonZero, 0, 8, &mut scratch, &mut fresh), None);
+    assert_eq!(fill_tight_with_scratch(&tiny, Rule::NonZero, 8, 0, &mut scratch, &mut fresh), None);
+    assert_eq!(
+        fill_tight_with_scratch(&tiny, Rule::NonZero, usize::MAX, 2, &mut scratch, &mut fresh),
+        None
+    );
+    assert_eq!(fresh, vec![0x5Au8; 8]);
+}
+
+#[test]
+fn aaa_mask_span_mut_and_blit_full_alpha_match_at_on_sentinels_and_overflow() {
+    let (w, h, left, top) = (8usize, 3i32, -5i32, 3i32);
+    let mut seed = vec![0u8; w * h as usize + 2];
+    for (i, slot) in seed.iter_mut().enumerate() {
+        *slot = ((i * 37 + 11) & 0xFF) as u8;
+    }
+
+    for y in (top - 1)..=(top + h) {
+        for x in (left - 3)..=(left + w as i32 + 2) {
+            for len in -2i32..=12 {
+                for full in [0u8, 1, 7, 128, 250, 255] {
+                    let mut exp = seed.clone();
+                    let mut act = seed.clone();
+                    let mut exp_mask = AaaMask { w, left, top, data: &mut exp };
+                    for i in 0..len {
+                        safely_add(exp_mask.at(y, x + i), full);
+                    }
+                    let mut act_mask = AaaMask { w, left, top, data: &mut act };
+                    blit_full_alpha(&mut act_mask, y, x, len, full);
+                    assert_eq!(act, exp, "y={y} x={x} len={len} full={full}");
+                }
+            }
+        }
+    }
+
+    // Leading negative offsets return exact skip count and align with `data[0]`.
+    let mut buf = seed.clone();
+    let mut mask = AaaMask { w, left, top, data: &mut buf };
+    let (skip, span) = mask.span_mut_with_skip(top, left - 4, 8);
+    assert_eq!(skip, 3);
+    assert_eq!(&*span, &seed[..5]);
+    assert!(mask.span_mut(top, left, 0).is_empty());
+    assert!(mask.span_mut(top, left - 10, 4).is_empty());
+    assert!(mask.span_mut(top + h, left + w as i32, 4).is_empty());
+
+    // Extreme i32 differences never overflow or panic.
+    let mut extreme = AaaMask { w: 4, left: i32::MAX, top: i32::MAX, data: &mut buf };
+    assert!(extreme.span_mut(i32::MIN, i32::MIN, 16).is_empty());
+    extreme.left = i32::MIN;
+    extreme.top = i32::MIN;
+    assert!(extreme.span_mut(i32::MAX, i32::MAX, 16).is_empty());
+}
+
+#[test]
+fn dx_dy_f32_overflow_does_not_poison_scanline() {
+    let cmds = [
+        Command::MoveTo(Point::new(2e38, 0.0)),
+        Command::LineTo(Point::new(-2e38, 0.5)),
+        Command::LineTo(Point::new(-2e38, 8.0)),
+        Command::LineTo(Point::new(2e38, 8.0)),
+        Command::Close,
+    ];
+    let (pixels, _placement) = Mask::new(&cmds).size(8, 8).render();
+    assert!(pixels[32..40].iter().all(|&v| v == 255));
+    assert!(pixels[0..8].iter().all(|&v| v > 0), "row 0 was blanked: {:?}", &pixels[0..8]);
+}
+
+#[test]
+fn aaa_inverse_fill_rules_and_hairline_stroker() {
+    let rings = concentric_squares();
+    let mut nz = vec![0u8; 32 * 32];
+    let mut inv_nz = vec![0u8; 32 * 32];
+    let mut eo = vec![0u8; 32 * 32];
+    let mut inv_eo = vec![0u8; 32 * 32];
+    super::fill(&rings, Rule::NonZero, 32, 32, &mut nz);
+    super::fill(&rings, Rule::InverseNonZero, 32, 32, &mut inv_nz);
+    super::fill(&rings, Rule::EvenOdd, 32, 32, &mut eo);
+    super::fill(&rings, Rule::InverseEvenOdd, 32, 32, &mut inv_eo);
+    for i in 0..nz.len() {
+        assert_eq!(inv_nz[i], 255 - nz[i], "InverseNonZero mismatch at {i}");
+        assert_eq!(inv_eo[i], 255 - eo[i], "InverseEvenOdd mismatch at {i}");
+    }
+    let mut empty_inv = vec![0u8; 8 * 8];
+    let empty = crate::path_stroke::PathBuf::new();
+    assert_eq!(fill_bounded(&empty, Rule::InverseNonZero, 8, 8, &mut empty_inv), Some([0, 0, 8, 8]));
+    assert!(empty_inv.iter().all(|&v| v == 255));
+
+    // Hairline stroker expands width == 0.0 to 1.0 / res_scale while stroke_into still rejects it.
+    let mut pb = crate::path_stroke::PathBuilder::new();
+    pb.move_to(0.0, 5.0);
+    pb.line_to(10.0, 5.0);
+    let line = pb.finish().expect("line path");
+    let mut stroker = crate::path_stroke::PathStroker::default();
+    let mut out = crate::path_stroke::PathBuf::new();
+    let hair = crate::path_stroke::Stroke::hairline();
+    assert!(hair.is_hairline());
+    assert!(!stroker.stroke_into(&line, &hair, 2.0, &mut out));
+    assert!(stroker.stroke_or_hairline_into(&line, &hair, 2.0, &mut out));
+    let b = out.bounds();
+    assert!((b.bottom() - b.top() - 0.5).abs() <= 1e-4, "expected 0.5pt (=1px at 2x), got {b:?}");
 }

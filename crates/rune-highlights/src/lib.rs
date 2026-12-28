@@ -118,6 +118,92 @@ const _: () = {
     assert!(langs::name_bytes_eq(DISABLED_LANG_IDS[3], b"rst"));
 };
 
+const YAML_LANG_ID: u8 = 188;
+const NUMBER_TOKEN_ID: u8 = 24;
+const STRING_TOKEN_ID: u8 = 44;
+
+const _: () = {
+    assert!(langs::name_bytes_eq(YAML_LANG_ID, b"yaml"));
+    assert!(langs::token_bytes_eq(NUMBER_TOKEN_ID, b"number"));
+    assert!(langs::token_bytes_eq(STRING_TOKEN_ID, b"string"));
+};
+
+/// Returns `true` when `raw` (ignoring surrounding ASCII whitespace) matches one of the YAML 1.2.2
+/// Core Schema (section 10.3.2) numeric tag-resolution patterns (`int` or `float`).
+pub(crate) fn is_yaml_core_number(raw: &str) -> bool {
+    let b = raw.trim_ascii().as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if matches!(b, b".nan" | b".NaN" | b".NAN") {
+        return true;
+    }
+    if let Some(rest) = b.strip_prefix(b"0o") {
+        return !rest.is_empty() && rest.iter().all(|c| matches!(c, b'0'..=b'7'));
+    }
+    if let Some(rest) = b.strip_prefix(b"0x") {
+        return !rest.is_empty() && rest.iter().all(u8::is_ascii_hexdigit);
+    }
+    let b = match b {
+        [b'+' | b'-', rest @ ..] => rest,
+        _ => b,
+    };
+    if matches!(b, b".inf" | b".Inf" | b".INF") {
+        return true;
+    }
+    let (mantissa, exp) = match b.iter().position(|&c| c == b'e' || c == b'E') {
+        Some(pos) => (&b[..pos], Some(&b[pos + 1..])),
+        None => (b, None),
+    };
+    let mantissa_ok = match mantissa.iter().position(|&c| c == b'.') {
+        Some(dot) => {
+            let int_part = &mantissa[..dot];
+            let frac_part = &mantissa[dot + 1..];
+            (!int_part.is_empty() || !frac_part.is_empty())
+                && int_part.iter().all(u8::is_ascii_digit)
+                && frac_part.iter().all(u8::is_ascii_digit)
+        }
+        None => !mantissa.is_empty() && mantissa.iter().all(u8::is_ascii_digit),
+    };
+    if !mantissa_ok {
+        return false;
+    }
+    match exp {
+        None => true,
+        Some(e) => {
+            let digits = match e {
+                [b'+' | b'-', rest @ ..] => rest,
+                _ => e,
+            };
+            !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+        }
+    }
+}
+
+/// Reclassifies upstream YAML `number` tokens that are plain strings under YAML 1.2.2 Core Schema
+/// (for example `6dcc969c48` or `10Gi`) as `string`.
+#[inline]
+pub(crate) fn fix_token_for_lang(lang: Lang, text: &str, ty: u8) -> u8 {
+    if lang.0 == YAML_LANG_ID && ty == NUMBER_TOKEN_ID && !is_yaml_core_number(text) {
+        STRING_TOKEN_ID
+    } else {
+        ty
+    }
+}
+
+/// Applies [`fix_token_for_lang`] in place across decoded runs for `src`.
+#[inline]
+pub(crate) fn fix_runs_for_lang(lang: Lang, src: &str, runs: &mut [(Range<usize>, Token)]) {
+    if lang.0 != YAML_LANG_ID {
+        return;
+    }
+    for (range, tok) in runs {
+        if tok.0 == NUMBER_TOKEN_ID && !is_yaml_core_number(&src[range.clone()]) {
+            *tok = Token(STRING_TOKEN_ID);
+        }
+    }
+}
+
 #[inline]
 pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
     let mut i = 0;
@@ -321,6 +407,7 @@ impl Highlighter {
             match bridge::try_highlight_off_thread(lang, src) {
                 bridge::WorkerHighlightOutcome::Hit(runs) => {
                     out.extend(runs);
+                    fix_runs_for_lang(lang, src, out);
                     return false;
                 }
                 bridge::WorkerHighlightOutcome::Pending => {
@@ -342,7 +429,10 @@ impl Highlighter {
             let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             drop(wasm);
             match result {
-                Ok(()) => false,
+                Ok(()) => {
+                    fix_runs_for_lang(lang, src, out);
+                    false
+                }
                 // Out of fuel is settled: retrying would only spend the budget again.
                 Err(_) => {
                     out.clear();
@@ -362,7 +452,10 @@ impl Highlighter {
                 self.wasm = None;
             }
             match result {
-                Ok(()) => false,
+                Ok(()) => {
+                    fix_runs_for_lang(lang, src, out);
+                    false
+                }
                 // A trap is a bug in the lexers; the code draws plain rather than taking the app
                 // down, and marks the result provisional so host caches never pin empty highlights.
                 // A lexer that ran out of fuel (never returns on this input) is settled plain:
@@ -383,24 +476,51 @@ impl Default for Highlighter {
     }
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b`, with no cross-lane carry.
+#[inline]
+const fn swar_eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the byte offset of the first `\n` or `\r` in `bytes`, or `bytes.len()`.
+#[inline]
+pub(crate) fn find_eol(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = swar_eq_byte(w, b'\n') | swar_eq_byte(w, b'\r');
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
 fn push_non_eol_runs(
     out: &mut Vec<(Range<usize>, Token)>,
     src: &str,
     range: Range<usize>,
     token: Token,
 ) {
-    let mut seg_start = range.start;
-    for (rel, &b) in src.as_bytes()[range.clone()].iter().enumerate() {
-        if b == b'\n' || b == b'\r' {
-            let pos = range.start + rel;
-            if pos > seg_start {
-                out.push((seg_start..pos, token));
-            }
-            seg_start = pos + 1;
+    let slice = &src.as_bytes()[range.clone()];
+    let mut off = 0usize;
+    while off < slice.len() {
+        let rel = find_eol(&slice[off..]);
+        if rel > 0 {
+            out.push((range.start + off..range.start + off + rel, token));
         }
-    }
-    if range.end > seg_start {
-        out.push((seg_start..range.end, token));
+        off += rel + 1;
     }
 }
 
@@ -452,6 +572,18 @@ struct Utf16Cursor<'a> {
 impl Utf16Cursor<'_> {
     fn byte_at(&mut self, unit: usize) -> usize {
         if unit <= self.unit {
+            return self.byte;
+        }
+        let bytes = &self.src.as_bytes()[self.byte..];
+        let limit = (unit - self.unit).min(bytes.len());
+        for chunk in bytes[..limit].as_chunks::<8>().0 {
+            if (u64::from_le_bytes(*chunk) & SWAR_HI) != 0 {
+                break;
+            }
+            self.byte += 8;
+            self.unit += 8;
+        }
+        if self.unit >= unit {
             return self.byte;
         }
         for c in self.src[self.byte..].chars() {

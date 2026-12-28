@@ -432,9 +432,9 @@ impl Host {
     fn apply_pending_app_hide(&mut self, exiting: bool) {
         let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
         if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
-            #[cfg(target_os = "macos")]
-            self.revoke_metal_pose_lease();
             crate::platform::reopen::dispatch_app_hide_ordered(order, req);
+            #[cfg(target_os = "macos")]
+            self.on_macos_app_hide_applied(req);
         }
     }
 
@@ -597,14 +597,12 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             #[cfg(target_os = "macos")]
-            let prev_rest = {
-                self.sync_metal_surface_host_occluded(true);
-                self.revoke_metal_pose_lease();
-                self.rest
-            };
+            let prev_rest = self.rest;
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
-            if should_shrink_on_system_cover(was, prev_rest, self.is_minimized_now()) {
+            let away_now = self.is_minimized_now() || crate::platform::reopen::is_hidden();
+            #[cfg(target_os = "macos")]
+            if should_shrink_on_system_cover(was, prev_rest, away_now) {
                 self.shrink_macos_unseen_drawable();
             } else if !self.launcher()
                 && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
@@ -618,18 +616,22 @@ impl Host {
                         self.rest_after,
                     );
             }
+            #[cfg(target_os = "macos")]
+            if away_now { self.note_hidden_surface_away(crate::time::now()); }
             if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
             {
                 self.app.rt_mut().drop_images();
             }
+            #[cfg(target_os = "windows")]
+            self.sync_draws_while_covered();
             return;
         }
         // Its first frame uncovered draws what a covered one owed.
         #[cfg(target_os = "windows")]
         { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Drawn); }
-        #[cfg(target_os = "macos")]
-        self.sync_metal_surface_host_occluded(!live);
         self.app.set_live_visible(live);
+        #[cfg(target_os = "macos")]
+        let restored_surface = self.life.uncovered() && !crate::platform::reopen::is_hidden() && self.note_hidden_surface_shown();
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         {
@@ -642,11 +644,7 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         #[cfg(target_os = "macos")]
-        let restored = if crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) {
-            l.restore_hidden_drawable_internal()
-        } else {
-            false
-        };
+        let restored = restored_surface || (crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) && l.restore_hidden_drawable_internal());
         #[cfg(not(target_os = "macos"))]
         let restored = false;
         if was || restored {
@@ -686,8 +684,6 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         let (stale, comp_dropped) = super::app::trim_unused_app_with_drop(&mut *self.app);
         if stale {
             self.request_active_redraw();
@@ -722,8 +718,6 @@ impl Host {
         memory_warning: bool,
         rest_before: crate::window::Rest,
     ) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }

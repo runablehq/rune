@@ -108,6 +108,14 @@ impl Layers {
     }
 }
 
+/// Returns the index of the innermost `plan` entry strictly enclosing `at` (`begin < at < end`),
+/// exploiting `plan`'s ascending `begin` order to skip every layer starting at or after `at`.
+#[inline]
+pub(crate) fn innermost_enclosing_layer(plan: &[Layer], at: u32) -> Option<usize> {
+    let hi = plan.partition_point(|l| l.begin < at);
+    plan[..hi].iter().rposition(|l| at < l.end)
+}
+
 impl LayersEncodeFxExt for crate::Renderer {
     /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
@@ -143,7 +151,7 @@ impl LayersEncodeFxExt for crate::Renderer {
     /// device pixels.
     fn effect_target(&self, at: u32) -> Option<(Option<usize>, Option<[f32; 4]>)> {
         let Some(fx) = self.layers.fx.layers_ref() else { return Some((None, None)) };
-        let mut layer = fx.plan.iter().rposition(|l| at > l.begin && at < l.end);
+        let mut layer = innermost_enclosing_layer(&fx.plan, at);
         let mut clip: Option<[f32; 4]> = None;
         while let Some(index) = layer {
             let l = fx.plan[index];
@@ -463,7 +471,12 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
+                    if blend_mode.reads_backdrop()
+                        && l.turn.is_none()
+                        && super::difference::try_draw(self, fx, pass, format, blend_mode, target, disposition.rect(), t)
+                    {
+                        // Composited with exact W3C/Skia programmable blend via backdrop copy.
+                    } else if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);

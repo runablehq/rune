@@ -38,7 +38,6 @@ mod panic_hook;
 mod pipelines;
 pub(crate) mod platform;
 mod pointer_telemetry;
-mod present;
 mod readback;
 mod ready;
 mod recovery;
@@ -238,8 +237,11 @@ enum Wake {
     SyncUrl,
     /// Microtask redraw for a specific resized island canvas.
     IslandResizeRedraw(WindowId),
-    /// Re-evaluates `about_to_wait` / `ControlFlow` after a raw DOM hide without mutating app state.
+    /// Single shared rAF-stall watchdog wake that promotes overdue armed canvases and re-syncs timers.
     SyncTimer,
+    /// Dev-only in-page Wasm module swap teardown request (`window.__runeDevTeardown`).
+    #[cfg(debug_assertions)]
+    DevTeardown,
 }
 
 /// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
@@ -300,7 +302,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects: crate::PrewarmEffects::NONE, panic_target: None });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects: crate::PrewarmEffects::NONE, panic_target: None, #[cfg(debug_assertions)] dev_teardown: None });
     Ok(())
 }
 
@@ -339,13 +341,14 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
     let prewarm_effects = app.prewarm_effects;
     let panic_target = Some(panic_hook::register_target(app.canvas_id.clone(), None, shared.clone(), Rc::downgrade(&running)));
+    #[cfg(debug_assertions)] let dev_teardown = Some(dev_state::install_teardown(proxy.clone()));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects, panic_target });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects, panic_target, #[cfg(debug_assertions)] dev_teardown });
     Ok(())
 }
 
@@ -412,6 +415,8 @@ struct Browser {
     webgpu_err: Rc<RefCell<Option<String>>>,
     /// Primary app registration for Rune's web panic hook; cleared on retire/exit.
     panic_target: Option<panic_hook::TargetGuard>,
+    #[cfg(debug_assertions)]
+    dev_teardown: Option<dev_state::TeardownGuard>,
 }
 
 struct Running {
@@ -421,7 +426,6 @@ struct Running {
     proxy: EventLoopProxy<Wake>,
     resize_redraw: frame::ResizeRedraw,
     clock: crate::frame::clock::FrameClock,
-    event_starts: Vec<crate::TrackId>,
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
@@ -572,6 +576,15 @@ impl Running {
         self.teardown_handles(mark_invisible);
     }
 
+    /// Earliest pending wake deadline in seconds since `rt.wall_start`, merging runtime timers
+    /// and in-canvas subwindows.
+    pub(in crate::platform::web) fn merged_wake_deadline(&self) -> Option<f64> {
+        [self.app.rt().wake_deadline(), self.in_canvas.earliest_deadline()]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp)
+    }
+
     /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
     /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
     fn panic_teardown(self) {
@@ -583,7 +596,6 @@ impl Running {
         self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
-        self.shutdown_retained_present();
         self.in_canvas.shutdown();
         if mark_invisible {
             self.shared.set_visible(false);
@@ -600,7 +612,7 @@ impl Running {
 
 impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
-        if let Some(r) = &mut *self.running.borrow_mut() {
+        if let Ok(mut running) = self.running.try_borrow_mut() && let Some(r) = &mut *running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
         }
@@ -651,7 +663,7 @@ impl Browser {
     /// drawing skips), flushes requests and clipboard, and exits if a handler asked to quit.
     fn covered_wake(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.as_ref() else { return };
-        let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
+        let should_end = if let Ok(mut running) = self.running.try_borrow_mut() && let Some(r) = &mut *running {
             let _island = r.panic_target.enter();
             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
             r.app.covered_wake();

@@ -260,8 +260,6 @@ pub mod pipelines;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[doc(hidden)]
 pub mod pixel_check;
-#[doc(hidden)]
-pub mod pose;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod precompiled_check;
@@ -327,7 +325,7 @@ pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
     COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, CompactGlyphInstance, CompactGlyphRun,
-    CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    CompactGlyphStyle, ExternalSubmitGuard, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
     GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
     WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
@@ -349,7 +347,6 @@ pub use gpu_timer::{
     SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
 };
 pub use host::{DeviceKey, HostDeviceHooks};
-#[cfg(any(target_os = "macos", target_os = "android"))]
 #[doc(hidden)]
 pub use upload::PlainSubmitPinGuard;
 #[cfg(not(target_arch = "wasm32"))]
@@ -408,7 +405,7 @@ pub use residency::{
     residency_tracking_enabled, set_residency_tracking, texture_logical_bytes,
     window_residency_snapshot,
 };
-pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
+pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, SubtreePaint, effect_slots_in};
 pub use rune_paint::{
     MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
     SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
@@ -561,7 +558,7 @@ macro_rules! def_renderer {
             #[doc(hidden)]
             pub compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             #[doc(hidden)]
-            pub first_frame_submitted: AtomicBool,
+            pub first_frame_submitted: Arc<AtomicBool>,
             #[cfg(feature = "media")]
             #[doc(hidden)]
             pub surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,
@@ -682,8 +679,6 @@ macro_rules! def_renderer {
             #[doc(hidden)]
             pub damage: std::sync::Mutex<damaged::DamageState>,
             #[doc(hidden)]
-            pub pose: Option<Box<pose::PoseGpuState>>,
-            #[doc(hidden)]
             pub layer_encode_passes: std::sync::atomic::AtomicU64,
             #[doc(hidden)]
             pub gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
@@ -711,6 +706,12 @@ impl Renderer {
     #[inline]
     pub fn note_first_frame_submitted(&self) {
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Total offscreen layer render passes encoded by this renderer.
+    #[inline]
+    pub fn layer_encode_passes(&self) -> u64 {
+        self.layer_encode_passes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -859,7 +860,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, cfg!(any(target_os = "macos", target_os = "android")))
+        Self::try_create(device, format, pipelines::starts_classic(device))
     }
 
     pub fn set_srgb_blend(&mut self, enabled: bool) {
@@ -1109,7 +1110,7 @@ pub fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> St
     let mut hasher = DefaultHasher::new();
     std::hash::Hash::hash(&key, &mut hasher);
     if gpu_log_claim(hasher.finish()) {
-        eprintln!("{} (further identical warnings suppressed)", msg());
+        rune_core::eprintln_lossy!("{} (further identical warnings suppressed)", msg());
     }
 }
 
@@ -1136,3 +1137,6 @@ pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
     rune_wgsl_gpu::install();
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_gpu;

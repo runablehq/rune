@@ -54,7 +54,7 @@ pub struct DiffOutcome {
     /// Total instances written to the GPU buffer.
     pub uploaded_instances: u64,
     /// Conservative lower bound on the first differing index from the prior shadow (exact on
-    /// shadow diffs; first dirty span start on `write_patched_slots`), proving `[0..fc)` unchanged.
+    /// shadow diffs; minimum dirty slot index on `write_patched_slots`), proving `[0..fc)` unchanged.
     pub first_changed: Option<usize>,
 }
 
@@ -596,7 +596,14 @@ fn write_patched_slots_dyn(
     write_span: &mut dyn FnMut(u64, &[u8]),
 ) -> DiffOutcome {
     debug_assert!(
-        held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
+        {
+            let sorted = patched.is_sorted();
+            held.iter().zip(instances).enumerate().all(|(n, (h, i))| {
+                let s = n as u32;
+                (if sorted { patched.binary_search(&s).is_ok() } else { patched.contains(&s) })
+                    || same(std::slice::from_ref(h), std::slice::from_ref(i))
+            })
+        },
         "a loop-only frame changed an instance that isn't one of its slots"
     );
     let mut outcome = DiffOutcome {
@@ -609,14 +616,29 @@ fn write_patched_slots_dyn(
         first_changed: None,
     };
     let scopes = layer_scopes.unwrap_or(&[]);
+    let shared = instances.len().min(held.len());
     let mut k = 0;
     while k < patched.len() {
         let start = patched[k] as usize;
-        let mut end = start + 1;
-        while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
+        let Some(mut end) = start.checked_add(1) else {
+            k += 1;
+            continue;
+        };
+        let mut overflow = false;
+        while k + 1 < patched.len() && patched[k + 1] as usize == end {
+            k += 1;
+            if let Some(next_end) = end.checked_add(1) {
+                end = next_end;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
         k += 1;
-        if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
-        if outcome.first_changed.is_none() { outcome.first_changed = Some(start); }
+        if overflow || end > shared || same(&instances[start..end], &held[start..end]) {
+            continue;
+        }
+        outcome.first_changed = Some(outcome.first_changed.map_or(start, |prev| prev.min(start)));
         let scan = classify_patched_span_tracked(held, instances, start, end, scopes, &mut outcome, tracked.as_deref_mut());
         held[start..end].copy_from_slice(&instances[start..end]);
         outcome.uploaded_spans += 1;

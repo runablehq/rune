@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Align, Color};
+use crate::compat::{Align, Color};
 
 use super::{bold, hue, ink, small, solid};
 use crate::canvas::{Canvas, Measured, Scene, dist, ellipse, lerp, measure, rounded_rect, unit};
@@ -84,7 +84,7 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
                     if name.is_empty() || branch_by_name.contains_key(&name) {
                         continue;
                     }
-                    let order = get_str(&attrs(rest), "order").and_then(|o| o.parse::<f32>().ok()).filter(|o| o.is_finite());
+                    let order = get_str(&attrs(rest), "order").and_then(crate::syntax::parse_f32);
                     let idx = g.branches.len();
                     branch_by_name.insert(name.clone(), idx);
                     g.branches.push(Branch { name, order });

@@ -8,7 +8,7 @@ use rune::El;
 
 use super::nodes::take_node_or_fragment;
 use super::props::{self, Value};
-use super::{top, wrap_handle};
+use super::{rekey_memo_el, top, with_memo_scope, wrap_handle};
 
 /// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
 const MAX_VERSION_DEPTH: usize = 8;
@@ -48,15 +48,18 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     };
     let memo_key = memo_key.map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
+    let mut scroll_target = None;
     let el = rune::memo::memo_with_hash(memo_key.as_str(), mix(version, salt), || {
-        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(memo_key.as_str())
+        let (el, target) = build_el(ctx, build_fn, &[], memo_key.as_str(), &mut failed, "view.Memo build");
+        scroll_target = target;
+        rekey_memo_el(el, target, memo_key.as_str())
     });
     if let Some(message) = failed {
         top(|f| f.env.memo_failed.set(true));
         drop(el);
         return Err(ctx.error(&message));
     }
-    let handle = top(|f| f.put(el))
+    let handle = top(|f| f.put_with_scroll_target(el, scroll_target))
         .ok_or_else(|| ctx.error("view.Memo can only be called while rendering"))?
         .map_err(|m| ctx.error(&m))?;
     Ok(wrap_handle(handle))
@@ -138,21 +141,17 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             .map_err(|e| each_item_err(ctx, i, &e))?;
 
         let mut failed: Option<String> = None;
+        let mut scroll_target = None;
         let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
-            build_el(
-                ctx,
-                build_fn,
-                &[item, Val::from(i)],
-                &mut failed,
-                "ui.each build",
-            )
-            .key(id_buf.as_str())
+            let (el, target) = build_el(ctx, build_fn, &[item, Val::from(i)], id_buf.as_str(), &mut failed, "ui.each build");
+            scroll_target = target;
+            rekey_memo_el(el, target, id_buf.as_str())
         });
         if let Some(message) = failed {
             top(|f| f.env.memo_failed.set(true));
             return Err(ctx.error(&message));
         }
-        let handle = top(|f| f.put(el))
+        let handle = top(|f| f.put_with_scroll_target(el, scroll_target))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
         out.push(wrap_handle(handle));
@@ -216,22 +215,31 @@ fn build_el(
     ctx: &mut HostCtx<'_>,
     build_fn: Val,
     call_args: &[Val],
+    scope: &str,
     failed: &mut Option<String>,
     what: &str,
-) -> El {
-    match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
+) -> (El, Option<u64>) {
+    let checkpoint = top(|f| f.staged_scrolls.len()).unwrap_or(0);
+    let built = with_memo_scope(scope, || match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
         Err(e) => {
             *failed = Some(ctx.format_val(e));
-            rune::el()
+            (rune::el(), None)
         }
         Ok(out) => match take_node_or_fragment(ctx, out, what) {
-            Ok(el) => el,
+            Ok(built) => built,
             Err(message) => {
                 *failed = Some(message);
-                rune::el()
+                (rune::el(), None)
             }
         },
+    });
+    if failed.is_some() {
+        top(|f| {
+            f.staged_scrolls.truncate(checkpoint);
+            f.drop_taken_scrolls();
+        });
     }
+    built
 }
 
 /// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
@@ -446,7 +454,7 @@ pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: O
 }
 
 /// Inline stack capacity for formatted memo keys before spilling to a heap `String`.
-const INLINE_KEY_BYTES: usize = 128;
+pub(super) const INLINE_KEY_BYTES: usize = 128;
 /// Inline stack capacity for `ui.each` field-name pickers before spilling to a heap `String`.
 const INLINE_FIELD_BYTES: usize = 64;
 /// Maximum formatted byte length of a `u32` (`4294967295`).
@@ -505,15 +513,45 @@ pub(crate) enum MemoKeyBuf {
 
 impl MemoKeyBuf {
     #[inline]
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self::Inline {
             buf: [0; INLINE_KEY_BYTES],
             len: 0,
         }
     }
 
+    /// Builds `<prefix>/<suffix>` inline on the stack, spilling losslessly to a single-allocation
+    /// `String` only when the combined byte length exceeds [`INLINE_KEY_BYTES`].
     #[inline]
-    fn push_str(&mut self, s: &str) {
+    pub(super) fn from_row_key(prefix: &str, suffix: &str) -> Self {
+        let p = prefix.len();
+        let s = suffix.len();
+        if let Some(total) = p.checked_add(1).and_then(|n| n.checked_add(s))
+            && total <= INLINE_KEY_BYTES
+        {
+            let mut buf = [0u8; INLINE_KEY_BYTES];
+            buf[..p].copy_from_slice(prefix.as_bytes());
+            buf[p] = b'/';
+            buf[p + 1..total].copy_from_slice(suffix.as_bytes());
+            Self::Inline { buf, len: total }
+        } else {
+            Self::row_key_heap(prefix, suffix)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn row_key_heap(prefix: &str, suffix: &str) -> Self {
+        let mut owned =
+            String::with_capacity(prefix.len().saturating_add(1).saturating_add(suffix.len()));
+        owned.push_str(prefix);
+        owned.push('/');
+        owned.push_str(suffix);
+        Self::Heap(owned)
+    }
+
+    #[inline]
+    pub(crate) fn push_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         match self {
             Self::Inline { buf, len } if bytes.len() <= INLINE_KEY_BYTES - *len => {
@@ -571,6 +609,14 @@ impl MemoKeyBuf {
                 std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8")
             }
             Self::Heap(owned) => owned.as_str(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Inline { .. } => self.as_str().to_owned(),
+            Self::Heap(owned) => owned,
         }
     }
 }

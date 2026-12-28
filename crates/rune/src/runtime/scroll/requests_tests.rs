@@ -108,7 +108,7 @@ impl Old {
 
 fn drive(requests: &mut Requests, input: Input) -> Placement {
     let anchor = |v: &str, p: &str, header: Option<&str>| Keep { path: p.into(), viewport: v.into(), was: 7.0, virtual_row: None,
-        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false };
+        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false, viewport_was: None };
     let effects = match input {
         CaptureKey { viewport, virtualized, header } => requests.step(Event::Arrive(Request::Capture(Keep { virtual_row:
             virtualized.then(|| ("list".into(), "row".into(), 3.0)), ..anchor(viewport, "item", header) }))),
@@ -192,7 +192,7 @@ fn every_keep_release_matches_the_old_conditions() {
 #[test]
 fn stop_drops_only_the_target_viewports_reveals_and_keeps_holds() {
     let mut reqs = Requests::default();
-    let anchor = |v: &str| Keep { path: "item".into(), viewport: v.into(), was: 7.0, virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: true };
+    let anchor = |v: &str| Keep { path: "item".into(), viewport: v.into(), was: 7.0, virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: true, viewport_was: None };
     reqs.step(Event::Arrive(Request::Capture(anchor("a"))));
     reqs.step(Event::Arrive(Request::Capture(anchor("b"))));
     reqs.step(Event::Place { first: true, scope: None, key: "r1", highlight: None, viewport: "a", center: true, detach: false, at_end: false, from: 0.0, to: 100.0 });
@@ -394,8 +394,8 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
     }
 
     let scroll_offset = |rt: &Runtime<()>| -> f64 {
-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
-        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
+        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
+        rt.scroll.scrolls[&rt.tree.node(i).id].offset
     };
 
     let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
@@ -438,7 +438,7 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
         rt.scroll.requests.glide_reveal()
     );
     assert!(
-        !rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("r90")),
+        !rt.tree.find_slot(|n| n.key.as_deref() == Some("r90")).is_some(),
         "frame 0 must not mount destination row r90 before gliding into its window"
     );
 
@@ -612,8 +612,8 @@ fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without
     }
 
     let offset_of = |rt: &Runtime<()>, name: &str| -> f64 {
-        let i = rt.tree.nodes.iter().position(|n| n.named(name)).expect(name);
-        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
+        let i = rt.tree.find_slot(|n| n.named(name)).expect(name);
+        rt.scroll.scrolls[&rt.tree.node(i).id].offset
     };
 
     let mut rt = Runtime::new((), two_panes, (300.0, 200.0), Env::new(true, 1.0));
@@ -781,6 +781,7 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
         hold: None,
         fallbacks: Vec::new(),
         explicit: true,
+        viewport_was: None,
     };
     reqs.step(Event::Arrive(Request::Capture(anchor("left"))));
     reqs.step(Event::Arrive(Request::Capture(anchor("right"))));
@@ -824,10 +825,10 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
     rt.frame(1.0 / 120.0);
 
     let left_idx = rt.core().scroll_viewport("left").unwrap();
-    let left_id = rt.tree.nodes[left_idx].id;
-    let left_path = rt.tree.nodes[left_idx].path.to_string();
+    let left_id = rt.tree.node(left_idx).id;
+    let left_path = rt.tree.node(left_idx).path.to_string();
     let right_idx = rt.core().scroll_viewport("right").unwrap();
-    let right_path = rt.tree.nodes[right_idx].path.to_string();
+    let right_path = rt.tree.node(right_idx).path.to_string();
 
     {
         let st = rt.scroll.scrolls.get_mut(&left_id).unwrap();

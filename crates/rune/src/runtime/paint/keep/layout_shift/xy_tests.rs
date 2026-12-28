@@ -20,13 +20,11 @@ const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
-fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+fn assert_xy_parity<S: 'static>(rts: &[Box<Runtime<S>>; 3], label: &str) {
     assert_triple_parity(rts, label);
     #[cfg(debug_assertions)]
     {
@@ -53,7 +51,7 @@ fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     }
 }
 
-fn click_node<S: 'static>(rts: &mut [Runtime<S>; 3], key: &str, label: &str) {
+fn click_node<S: 'static>(rts: &mut [Box<Runtime<S>>; 3], key: &str, label: &str) {
     let idx = node_idx(&rts[1], key);
     let r = rts[1].paint.drawn[idx];
     let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
@@ -511,7 +509,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         r.update(|s, _| s.y = 200.0);
     }
     let card_idx = node_idx(&rts[1], "y-card");
-    let card_id = rts[1].tree.nodes[card_idx].id;
+    let card_id = rts[1].tree.node(card_idx).id;
     let mut gliding_steps = 0usize;
     for step in 1..=30 {
         let prev_y = rts[1].paint.drawn[card_idx][1];
@@ -565,7 +563,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
     assert_eq!(oc[1].paint.keep.or_init().stats.shifted_hits, 0);
 }
 
-fn assert_contain_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+fn assert_contain_parity<S: 'static>(rts: &[Box<Runtime<S>>; 3], label: &str) {
     assert_xy_parity(rts, label);
     let [_, copied, fresh] = rts;
     for idx in 0..copied.paint.inh_scratch.len() {

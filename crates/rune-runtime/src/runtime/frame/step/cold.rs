@@ -30,7 +30,7 @@ impl RuntimeCore {
             }
             // Replace handler trait objects before queued input can call an old vtable.
             // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
+            self.commit.clear_memo(&mut self.tree, &mut self.scene);
             self.commit(app, &Tx::default());
         }
     }
@@ -79,6 +79,7 @@ impl RuntimeCore {
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
+        self.fire_web_wheel_phase_timeout();
         let (wake, spell_marked) =
             hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
@@ -108,7 +109,7 @@ impl RuntimeCore {
         self.fire_touch_press_delay();
         self.fire_touch_hold(app);
         if !self.frame.queue.is_empty() {
-            let hold_queue = std::mem::take(&mut self.frame.queue);
+            let hold_queue = self.take_action_queue();
             self.run_action_queue(
                 app,
                 hold_queue,
@@ -190,7 +191,8 @@ impl RuntimeCore {
         let mut popup_input = StageGuard::enter(FrameStage::Input);
         if self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
-            for queued in std::mem::take(&mut self.frame.queue) {
+            let mut taken = self.take_action_queue().into_vec();
+            for queued in taken.drain(..) {
                 if !matches!(
                     queued.action,
                     Action::HoverChange(..)
@@ -225,10 +227,12 @@ impl RuntimeCore {
                     *why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
                 }
             }
+            self.recycle_action_vec(taken);
             popup_input.end();
             let cold_follow = tx.cold().is_some_and(|c| {
                 !c.keys.is_empty()
                     || !c.dispatch_actions.is_empty()
+                    || !c.scoped_pointers.is_empty()
                     || c.keymap_op.is_some()
                     || c.cancel_pending_key_sequence
             });
@@ -296,8 +300,7 @@ impl RuntimeCore {
             || !self.paint.materials().is_empty()
             || self.paint.videos_active()
             || self.paint.animated_icons()
-            || self.paint.shader_clocks_active()
-            || hooks::paint::has_active_retained_layers(&self.paint);
+            || self.paint.shader_clocks_active();
         let title = self.host.window_title.current();
         self.frame.idle_frame_ends(
             self.clock,
@@ -413,6 +416,7 @@ impl RuntimeCore {
             }
             self.scene.present();
             hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+            hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             self.commit.sync_scene_gauge(&self.scene);
             still_pending = (clamped || self.scroll_offset_changed_for_reads())
                 && self.layout_reads_moved_peek();

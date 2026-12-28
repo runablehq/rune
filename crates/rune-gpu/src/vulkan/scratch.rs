@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use rune_core::FxHashMap;
 
-use crate::vulkan::buffer::{UploadSlab, VulkanBuffer};
+use crate::vulkan::buffer::{RecordedBufferAccess, UploadSlab, VulkanBuffer};
 use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
 use crate::vulkan::device::framebuffer_cache::VulkanFramebuffer;
 use crate::vulkan::device::{ImageAccessState, VulkanTexture};
-use crate::vulkan::lock_unpoison;
+use crate::vulkan::{lock_unpoison, try_lock_unpoison};
 use crate::vulkan::pipeline::{ColorAttachmentKey, VulkanComputePipeline, VulkanRenderPipeline};
 use crate::vulkan::query::{QueryStateOp, VulkanQuerySet};
 use crate::vulkan::vk_ffi as vk;
@@ -50,6 +50,7 @@ pub(crate) struct SubresourceTransition {
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
     pub(crate) first_use_full_overwrite: bool,
+    pub(crate) skip_preamble_fixup: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -63,13 +64,14 @@ pub(crate) type DeferredMapEntry = (
 );
 
 /// Local per-`(tex_ptr, mip, layer)` transition tracker map:
-/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite)`.
+/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup)`.
 pub(crate) type LocalImagesMap = FxHashMap<
     (usize, u32, u32),
     (
         VulkanTexture,
         ImageAccessState,
         ImageAccessState,
+        bool,
         bool,
         bool,
     ),
@@ -90,6 +92,8 @@ pub(crate) type PostPassTransition = (VulkanTexture, u32, u32, u32, u32);
 #[derive(Default)]
 pub(crate) struct EncoderUses {
     pub(crate) buffers: Vec<VulkanBuffer>,
+    pub(crate) buffer_access: FxHashMap<usize, RecordedBufferAccess>,
+    pub(crate) has_transfer_writes: bool,
     pub(crate) textures: Vec<VulkanTexture>,
     // Declared and cleared before `views` so framebuffers drop before their attachment views.
     pub(crate) framebuffers: Vec<VulkanFramebuffer>,
@@ -121,9 +125,12 @@ impl EncoderUses {
         self.has_raw_vk_cmd.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_all_used(&self, serial: u64) {
+    pub(crate) fn mark_all_used(&mut self, serial: u64) {
         for b in &self.buffers {
             b.inner.mark_used(serial);
+        }
+        for entry in self.buffer_access.values_mut() {
+            entry.commit(serial);
         }
         for t in &self.textures {
             t.inner.mark_used(serial);
@@ -153,6 +160,8 @@ impl EncoderUses {
     pub(crate) fn clear(&mut self) {
         let Self {
             buffers,
+            buffer_access,
+            has_transfer_writes,
             textures,
             framebuffers,
             views,
@@ -169,6 +178,8 @@ impl EncoderUses {
             has_raw_vk_cmd,
         } = self;
         clear_and_cap_vec(buffers);
+        clear_and_cap_map(buffer_access);
+        *has_transfer_writes = false;
         clear_and_cap_vec(textures);
         clear_and_cap_vec(framebuffers);
         clear_and_cap_vec(views);
@@ -188,6 +199,8 @@ impl EncoderUses {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty()
+            && self.buffer_access.is_empty()
+            && !self.has_transfer_writes
             && self.textures.is_empty()
             && self.framebuffers.is_empty()
             && self.views.is_empty()
@@ -335,6 +348,18 @@ impl EncoderScratchPool {
         drop(drained);
     }
 
+    /// Drains and drops all idle pooled scratch boxes strictly outside `self.items` without
+    /// blocking. Returns `false` when `self.items` is currently held by another thread.
+    pub(crate) fn try_clear(&self) -> bool {
+        let Some(mut items) = try_lock_unpoison(&self.items) else {
+            return false;
+        };
+        let drained = core::mem::take(&mut *items);
+        drop(items);
+        drop(drained);
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock_unpoison(&self.items).len()
@@ -348,9 +373,17 @@ mod tests {
 
     use super::{
         ENCODER_SCRATCH_POOL_CAP, EncoderScratchPool, SCRATCH_MAP_RETAIN_CAP,
-        SCRATCH_VEC_RETAIN_CAP, VulkanEncoderScratch,
+        SCRATCH_VEC_RETAIN_CAP, VulkanEncoderScratch, lock_unpoison,
     };
+
     use crate::vulkan::vk_ffi as vk;
+
+    impl EncoderScratchPool {
+        pub(crate) fn with_locked_items_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.items);
+            f()
+        }
+    }
 
     #[test]
     fn encoder_scratch_clear_retains_bounded_capacity_and_drops_refs() {

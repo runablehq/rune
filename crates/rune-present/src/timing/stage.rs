@@ -15,7 +15,7 @@ use crate::timing::build::{
     FrameAcquireTiming, LayerTargetAllocEvent, PipelineBuildEvent, PresentWorkerTiming,
     clear_background_pipeline_builds, clear_background_present_workers,
 };
-use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, PresentMarginTiming};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::touch::{TouchEncodedTiming, TouchPresentTiming};
@@ -82,11 +82,14 @@ impl Drop for GateState {
 pub(super) struct WeakGate(Weak<GateState>);
 
 impl WeakGate {
+    /// Upgrades to a strong `FrameGate` without dropping it inside the caller's lock guard.
+    /// Callers must bind and drop the returned handle strictly outside any mutex so
+    /// `GateState::drop` cannot run while holding a lock.
     #[inline]
-    pub(super) fn state(&self) -> Option<(bool, u64)> {
-        let strong = self.0.upgrade()?;
-        let raw = strong.0.load(Ordering::Acquire);
-        Some(((raw & 1) != 0, raw >> 1))
+    pub(super) fn upgrade(&self) -> Option<FrameGate> {
+        Some(FrameGate {
+            state: self.0.upgrade()?,
+        })
     }
 
     #[inline]
@@ -173,6 +176,14 @@ impl FrameGate {
         ((raw & 1) != 0, raw >> 1)
     }
 
+    /// Returns `(enabled, epoch)` with acquire ordering so the caller observes all prior
+    /// transitions published by [`Self::set_enabled`].
+    #[inline]
+    pub(super) fn state_acquire(&self) -> (bool, u64) {
+        let raw = self.state.0.load(Ordering::Acquire);
+        ((raw & 1) != 0, raw >> 1)
+    }
+
     #[inline]
     pub(super) fn downgrade(&self) -> WeakGate {
         WeakGate(Arc::downgrade(&self.state))
@@ -196,6 +207,9 @@ pub enum FrameObservation<'a> {
     GpuMeta(&'a GpuMeta),
     /// An asynchronously completed display scanout/present timing sample correlated to `seq`.
     PresentedTime(CompletedPresentTime),
+    /// Asynchronously completed presentation margin and earliest-to-actual delay from
+    /// `VK_GOOGLE_display_timing` (currently Android Vulkan), correlated to `seq`.
+    PresentMargin(&'a PresentMarginTiming),
     /// A pacing gate-skip classification emitted when a frame tick was skipped before drawing.
     GateSkip(FramePacingCode),
     /// A GPU render pipeline compilation recorded on a pipeline-cache miss, element-shader build,

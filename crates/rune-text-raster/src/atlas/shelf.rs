@@ -157,26 +157,32 @@ impl Shelf {
     /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
     #[doc(hidden)] pub fn used_rows(&self) -> Option<(u32, u32)> {
         self.non_empty()
-            .then(|| (0, (self.y + self.h + 1).min(ATLAS_SIZE)))
+            .then(|| (0, self.y.saturating_add(self.h).saturating_add(1).min(ATLAS_SIZE)))
     }
 
     #[doc(hidden)] pub fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if self.x + w + 1 > ATLAS_SIZE {
-            self.y += self.h + 1;
+        if w == 0 || h == 0 || w > ATLAS_SIZE - 2 || h > ATLAS_SIZE - 2 {
+            return None;
+        }
+        let step_w = w.checked_add(1)?;
+        let step_h = h.checked_add(1)?;
+        if self.x.checked_add(step_w).is_none_or(|end| end > ATLAS_SIZE) {
+            self.y = self.y.saturating_add(self.h).saturating_add(1);
             self.x = 1;
             self.h = 0;
         }
-        if self.y + h + 1 > ATLAS_SIZE {
+        if self.y.checked_add(step_h).is_none_or(|end| end > ATLAS_SIZE) {
             self.full = true;
             return None;
         }
+        let texels = w.checked_mul(h)?;
         let pos = (self.x, self.y);
         if self.x == 1 {
             self.touched.start_row(self.y);
         }
-        self.packed_texels += w * h;
-        self.touch(self.x as u16, self.y as u16, w * h);
-        self.x += w + 1;
+        self.packed_texels = self.packed_texels.saturating_add(texels);
+        self.touch(self.x as u16, self.y as u16, texels);
+        self.x += step_w;
         self.h = self.h.max(h);
         Some(pos)
     }
@@ -295,22 +301,35 @@ impl Atlas {
     }
 
     #[doc(hidden)] pub fn evict_page(&mut self, page: usize) {
-        let (mut blanks, mut outline_fills) = (0, false);
+        let (mut blanks, mut outline_fills, mut evicted_pending) = (0, false, 0u32);
         self.map.retain(|_, v| {
             let keep = v.mask().is_none_or(|g| usize::from(g.page) != page);
             if keep {
                 blanks += matches!(v, Residency::Blank) as usize;
                 outline_fills |= v.outline_filled();
+            } else if matches!(v, Residency::Pending(..)) {
+                evicted_pending = evicted_pending.saturating_add(1);
             }
             keep
         });
         if blanks > MAX_BLANKS {
             self.map.retain(|_, v| !matches!(v, Residency::Blank));
         }
-        self.clear_page_gpu_only(page);
+        if evicted_pending > 0 {
+            self.pending_fill_total = self.pending_fill_total.saturating_sub(evicted_pending);
+        }
         if !outline_fills {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+            self.gpu_mask_counts = [0; MAX_OVERFLOW_PAGES];
+            self.pending_fill_total = 0;
             self.set_outline_fills(false);
+            self.gpu_keys.clear();
+            self.gpu_key_index.clear();
+        } else {
+            self.clear_page_gpu_only(page);
+            if let Some(keys) = self.gpu_keys.get_mut(page) {
+                *keys = Vec::new();
+            }
         }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();
@@ -392,6 +411,10 @@ impl Atlas {
                     break;
                 }
                 self.pages.pop();
+                let page_count = self.page_count();
+                if self.gpu_keys.len() > page_count {
+                    self.gpu_keys.truncate(page_count);
+                }
             }
             self.sync_gauge();
         }
@@ -413,7 +436,7 @@ impl Atlas {
             && !self.sparse(page).is_some_and(|s| s.external_data)
             && self.page_data(page).is_none_or(<[u8]>::is_empty);
         if !sparse {
-            let need_rows = (ay + h + 1).min(ATLAS_SIZE);
+            let need_rows = ay.saturating_add(h).saturating_add(1).min(ATLAS_SIZE);
             let data = if page == 0 {
                 &mut self.data
             } else {
@@ -426,7 +449,7 @@ impl Atlas {
     }
 
     #[doc(hidden)] pub fn place(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
-        if w == 0 || h == 0 || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
+        if w == 0 || h == 0 || w > ATLAS_SIZE - 2 || h > ATLAS_SIZE - 2 {
             return None;
         }
         let total = self.page_count();

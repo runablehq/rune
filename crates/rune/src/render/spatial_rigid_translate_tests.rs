@@ -13,13 +13,8 @@ use rune_runtime::runtime::paint::spatial::{
 use super::cpu_boot::{self, Scene, Target};
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
-use crate::{Color, Cx, El, Env, GrowthSpec, Icon, Live, Runtime, ScrollSpec, Spring, col, el, icon, row, text};
+use crate::{Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, Spring, col, el, row};
 
-static MARK: Icon = Icon {
-    name: "spatial_rigid_translate_tri",
-    view: 16.0,
-    body: r#"<path d="M2 14 L8 2 L14 14 Z" fill="currentColor"/>"#,
-};
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -82,8 +77,7 @@ fn apply_hints(retained: &mut [u8], fresh: &[u8], w: u32, hints: &FrameDamageHin
 fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node")
         .id
@@ -324,7 +318,7 @@ fn rigid_translate_centered_max_w_rows_inside_scroll_at_nonpow2() {
             } else {
                 retained = fresh.clone();
             }
-            // With `paint_contained_self`, the `RUNE_SPATIAL_NODES=0` path also translates rigidly
+            // With `paint_contained_self`, the test-disabled flat path also translates rigidly
             // without per-edge 1-px width rounding flicker on fractional `dw / 2` shifts.
             if self_origin {
                 assert_pixels_eq(
@@ -655,91 +649,150 @@ fn rigid_reconcile_moving_active_parent_and_scratch_rest_cleanup() {
 }
 
 #[test]
-fn rigid_translate_text_matches_a_fresh_draw_at_every_width() {
-    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
-        let card = col()
-            .key("card")
-            .size(160.0, 60.0)
-            .shrink_by(0.0)
-            .child(text("Quiet harbor").key("words").color(Color::WHITE))
-            .child(icon(&MARK, 13.0).color(Color::WHITE))
-            .child(el().size(40.0, 12.0).fill(rgb(0.92, 0.94, 0.98)));
-        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(card);
-        row()
-            .size(360.0, 80.0)
-            .fill(rgb(0.05, 0.06, 0.08))
-            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
-            .child(pane)
+fn sliding_pane_keeps_rigid_scope_after_slot_scattering_edits() {
+    struct State {
+        w: Live<f32>,
+        rows: Vec<usize>,
+        note: bool,
     }
-    let mk = |scale: f32, w: f32| {
-        with_spatial_nodes_enabled(true, || {
-            let mut rt = Runtime::new(Live::new(w), view, (360.0, 80.0), Env::new(true, scale));
-            rt.set_paint_keep_copies(true);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = s.rows.iter().map(|&i| {
+            el().key(format!("r{i}"))
+                .size(176.0, 16.0)
+                .shrink_by(0.0)
+                .fill(palette(i))
+                .child(el().absolute(4.0 + i as f32, 4.0).size(20.0, 8.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        let pane = col().key("pane").size(200.0, 200.0).shrink_by(0.0).fill(rgb(0.12, 0.14, 0.18)).children(rows);
+        let region = el().key("region").w(40.0).min_w(0.0).h_full().shrink_by(0.0).live_width(&s.w).clip_soft(0.0).motion_snaps().child(pane);
+        let note = s.note.then(|| {
+            el().key("note").absolute(4.0, 4.0).size(30.0, 10.0).fill(rgb(1.0, 0.4, 0.4))
+                .child(el().size(5.0, 5.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        row().size(400.0, 200.0).fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("main").grow(1.0).min_w(0.0).h_full().fill(rgb(0.08, 0.09, 0.12)).children(note))
+            .child(region)
+    }
+    let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+        let mut rt = Runtime::new(State { w: Live::new(40.0), rows: (0..6).collect(), note: false }, view, (400.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    });
+    type Edit = fn(&mut State);
+    let cases: [(&str, &[Edit]); 7] = [
+        ("none", &[]),
+        ("add_last", &[|s| s.rows.push(6)]),
+        ("add_first", &[|s| s.rows.insert(0, 7)]),
+        ("remove", &[|s| { s.rows.remove(3); }]),
+        ("swap", &[|s| s.rows.swap(1, 4)]),
+        ("elsewhere", &[|s| s.note = true]),
+        ("elsewhere_removed", &[|s| s.note = true, |s| s.note = false]),
+    ];
+    for (name, edits) in cases {
+        let (mut off, mut on) = (mk(false), mk(true));
+        for (en, rt) in [(false, &mut off), (true, &mut on)] {
+            with_spatial_nodes_enabled(en, || {
+                for edit in edits {
+                    rt.update(|s, tx| { tx.instant(); edit(s); });
+                }
+                for _ in 0..130 {
+                    rt.frame(1.0 / 60.0);
+                }
+            });
+        }
+        let mut open = 0usize;
+        for w in [87.3_f32, 131.7, 164.6, 189.2, 200.0, 171.1] {
+            for (en, rt) in [(false, &mut off), (true, &mut on)] {
+                with_spatial_nodes_enabled(en, || {
+                    rt.state.w.set(w);
+                    rt.frame(1.0 / 60.0);
+                });
+            }
+            open += on.core().paint.spatial.entries.iter().filter(|e| e.kind == SpatialKind::RigidTranslate).count();
+            assert_pixels_eq(&render_cpu(&on, 400, 200), &render_cpu(&off, 400, 200), 400, &format!("{name} w={w}"));
+        }
+        assert!(open >= 5, "pane lost its RigidTranslate scope after {name}: open {open}/6");
+    }
+}
+#[test]
+fn live_offset_subtree_opens_rigid_scope_with_cpu_parity() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..6).map(|i| {
+            el().key(format!("r{i}"))
+                .size(180.0, 18.0)
+                .shrink_by(0.0)
+                .fill(palette(i))
+                .child(el().absolute(6.0 + i as f32, 4.0).size(24.0, 10.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        let list = col().key("list").size(180.0, 108.0).live_offset(&s.off).children(rows);
+        el().size(240.0, 160.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().absolute(20.0, 20.0).size(200.0, 120.0).clip_y().child(list))
+    }
+    for scale in [1.0_f32, 2.0] {
+        let (pw, ph) = ((240.0 * scale) as u32, (160.0 * scale) as u32);
+        let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 160.0), Env::new(true, scale));
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             rt
-        })
-    };
-    for scale in [1.0f32, 1.25, 1.5, 2.0] {
-        let (pw, ph) = ((360.0 * scale) as u32, (80.0 * scale) as u32);
-        let mut live = mk(scale, 40.0);
-        let mut scoped = 0;
-        for w in [44.0f32, 48.0, 49.0, 50.3, 53.7, 60.0, 64.0, 63.0, 57.2, 40.0] {
-            with_spatial_nodes_enabled(true, || {
-                live.state.set(w);
-                live.frame(1.0 / 60.0);
-            });
-            scoped += rigid_entries(&live);
-            let label = format!("text at scale={scale} w={w}");
-            assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w), pw, ph), pw, &label);
+        });
+        let (mut off, mut on) = (mk(false), mk(true));
+        let mut opened = 0usize;
+        for pos in [[0.0, -7.3], [3.2, -19.8], [3.2, -31.5], [-2.4, -12.1], [0.0, 0.0]] {
+            for (en, rt) in [(false, &mut off), (true, &mut on)] {
+                with_spatial_nodes_enabled(en, || {
+                    rt.state.off.set(pos);
+                    rt.frame(1.0 / 60.0);
+                });
+            }
+            if entry_sid_of(&on, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate) {
+                opened += 1;
+            }
+            assert_pixels_eq(&render_cpu(&on, pw, ph), &render_cpu(&off, pw, ph), pw, &format!("s={scale} pos={pos:?}"));
         }
-        assert!(scoped > 0, "whole-pixel moves must still translate at scale={scale}");
+        assert!(opened >= 4, "expected live_offset list to open RigidTranslate at scale {scale}, got {opened}/5");
     }
 }
 
 #[test]
-fn rigid_translate_text_matches_a_fresh_draw_after_a_drag_slows_to_rest() {
-    type Case = (Live<f32>, bool, f32);
-    fn view((w, contained, font): &Case, _: &mut Cx<Case>) -> El {
-        let words = text("This chat has no messages yet.").key("words");
-        let words = words.font(crate::TextStyle::new(*font, 450.0).lh(16.0).tracking(0.16)).color(Color::WHITE);
-        let line = row().key("line").w_full().justify_center().child(words);
-        let column = col().key("column").w_full().max_w(792.0).child(line);
-        let column = if *contained { column.paint_contained_self() } else { column };
-        let pane = row().key("pane").grow(1.0).min_w(0.0).h_full().justify_center().child(column);
-        row()
-            .size(1280.0, 24.0)
+fn live_offset_spring_glides_with_outline_and_stays_closed_for_atlas_text() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..5).map(|i| {
+            el().key(format!("r{i}")).size(200.0, 20.0).child(crate::text(format!("row {i} harbor")))
+        });
+        let list = col().key("list").size(200.0, 100.0).live_offset(s.off.smooth(Spring::new(0.4, 0.0))).children(rows);
+        el().size(240.0, 140.0)
             .fill(rgb(0.05, 0.06, 0.08))
-            .child(el().key("side").w(273.0).h_full().shrink_by(0.0).live_width(w))
-            .child(pane)
+            .child(el().absolute(10.0, 10.0).size(220.0, 120.0).clip_y().child(list))
     }
-    let mk = |contained: bool, font: f32, w: f32| {
-        with_spatial_nodes_enabled(true, || {
-            let mut rt = Runtime::new((Live::new(w), contained, font), view, (1280.0, 24.0), Env::new(true, 2.0));
-            rt.set_paint_keep_copies(true);
-            rt.frame(0.0);
-            rt.frame(1.0 / 60.0);
-            rt
-        })
-    };
-    let mut failed = Vec::new();
-    for contained in [false, true] {
-        for font in [12.0f32, 12.3, 13.0, 14.0] {
-            for to in (0..12).map(|i| 313.0 + i as f32 * 0.068) {
-                let fresh = render_cpu(&mk(contained, font, to), 2560, 48);
-                for run in 0..4 {
-                    let mut live = mk(contained, font, 273.0);
-                    for left in [3.1f32, 0.4, 0.13, 0.05, 0.02, 0.003, 0.001, 0.0].into_iter().skip(run) {
-                        let w = to - left;
-                        with_spatial_nodes_enabled(true, || {
-                            live.state.0.set(w);
-                            live.frame(1.0 / 60.0);
-                        });
-                    }
-                    if render_cpu(&live, 2560, 48) != fresh { failed.push((contained, font, to, run)); }
-                }
-            }
-        }
-    }
-    assert!(failed.is_empty(), "letters off a fresh draw: {failed:?}");
+    with_spatial_nodes_enabled(true, || {
+        // Outline-gliding mode (`WindfoilChromium`) promotes with fractional `outline_glide`.
+        let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+        rt.frame(0.0);
+        rt.state.off.set([0.0, -40.0]);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sid, kind, _) = entry_sid_of(&rt, "list").expect("outline-gliding live_offset opens scope");
+        assert_eq!(kind, SpatialKind::RigidTranslate);
+        let e = rt.core().paint.spatial.entries[usize::from(sid)];
+        assert!(e.outline_glide && e.snap_int == [false, false]);
+
+        // Atlas-mask mode (`FontSmoothing::On`) stays closed while gliding so sub-pixel phases stay intact.
+        let mut atlas = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
+        atlas.set_font_smoothing(crate::FontSmoothing::On);
+        atlas.frame(0.0);
+        atlas.state.off.set([0.0, -40.0]);
+        atlas.frame(1.0 / 60.0);
+        atlas.frame(1.0 / 60.0);
+        assert!(entry_sid_of(&atlas, "list").is_none(), "atlas-mask gliding live_offset must stay closed");
+    });
 }

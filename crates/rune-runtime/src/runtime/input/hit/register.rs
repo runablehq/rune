@@ -32,6 +32,7 @@ impl RuntimeCore {
             || self.is_line_widget_child(i)
             || n.text().and_then(|t| t.cold.get()).is_some_and(|c| {
                 !c.links.is_empty()
+                    || !c.span_hovers.is_empty()
                     || c.on_hover_offset.is_some()
                     || (self.tree.has_text_help && !c.helps.is_empty())
                     || (self.tree.has_icon_help && !c.pills.is_empty())
@@ -64,7 +65,7 @@ impl RuntimeCore {
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && !n.inert() && effective_opacity > 0.001 && visible
         {
@@ -99,6 +100,9 @@ impl RuntimeCore {
                         ay + (rect_pt[3] - ay) / py,
                     ]
                 } else { rect_pt };
+                let rect_pt = if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+                    [rect_pt[0] - slop[3], rect_pt[1] - slop[0], rect_pt[2] + slop[1], rect_pt[3] + slop[2]]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),
@@ -110,7 +114,7 @@ impl RuntimeCore {
                 if modal_ok {
                     let full_text_hit = self.tree.node(i)
                         .text()
-                        .is_some_and(|t| t.cold.on_hover_offset.is_some());
+                        .is_some_and(|t| t.cold.on_hover_offset.is_some() || !t.cold.span_hovers.is_empty());
                     if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
                         self.hit.push_hit(node_id, rect);
                     }
@@ -213,8 +217,8 @@ impl RuntimeCore {
                 break;
             }
             let hk = pn.vis.cold.get().map_or(1.0, |vc| {
-                let h = if vc.hover_scale.is_some() { self.scene.get(pn.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-                let g = if vc.group_scale.is_some() { self.scene.get(pn.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let h = if vc.hover_scale.is_some() { self.scene_get_at(p, pn.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let g = if vc.group_scale.is_some() { self.scene_get_at(p, pn.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
                 h * g
             });
             if hk > 1e-5 && (hk - 1.0).abs() > 1e-5 {
@@ -267,8 +271,8 @@ impl RuntimeCore {
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
                 .map_or(1.0, |ph| self.paint.inh_mod_of(ph).scale);
-            let dx = self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0) * parent_scale;
-            let dy = self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0) * parent_scale;
+            let dx = self.scene_get_at(i, n.id, P_PRESS_OX).unwrap_or(0.0) * parent_scale;
+            let dy = self.scene_get_at(i, n.id, P_PRESS_OY).unwrap_or(0.0) * parent_scale;
             if dx != 0.0 || dy != 0.0 {
                 rect = [rect[0] - dx, rect[1] - dy, rect[2] - dx, rect[3] - dy];
             }

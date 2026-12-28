@@ -381,7 +381,6 @@ pub(super) fn try_prepare_range_value_only(
         if dirty.is_empty() || view.has_dirty_range_overflow() {
             return RangeOutcome::Fallback;
         }
-        let nodes = view.nodes();
         let rels = Relations::lazy();
         let mut updates = Vec::with_capacity(dirty.len());
         for &node_id in dirty {
@@ -393,12 +392,11 @@ pub(super) fn try_prepare_range_value_only(
             };
             if n.id != node_id
                 || !view.scene_contains(node_id)
-                || n.is_moved_stub()
                 || n.a11y.hidden
                 || n.hidden()
                 || n.vis.opacity <= 0.01
                 || view.is_exiting(node_id)
-                || crate::runtime::is_elided_inline_child(nodes, view.geom(), i)
+                || crate::runtime::is_elided_inline_child_tree(view.tree(), view.geom(), i)
                 || n.is_secure()
                 || view.node_is_secure(i)
                 || n.inert()
@@ -408,6 +406,7 @@ pub(super) fn try_prepare_range_value_only(
                 || n.vis.grid.is_some()
                 || n.scroll.is_some()
                 || view.is_caret_browsing_node(n)
+                || n.selection_group()
                 || cache::hash::node_has_relation(n)
             {
                 return RangeOutcome::Fallback;
@@ -621,6 +620,7 @@ pub(super) fn collect_geom_patch_slots(
     elem_kids: &mut Vec<(u64, u32)>,
     recycled_patches: &mut Vec<BatchGeomPatch>,
 ) -> (Vec<BatchGeomPatch>, Vec<u32>) {
+    let dfs_map = cache.dfs_map();
     let mut kids_ready = false;
     let mut patches = Vec::new();
     let mut sticky_indices = Vec::new();
@@ -644,7 +644,7 @@ pub(super) fn collect_geom_patch_slots(
             patches = std::mem::take(recycled_patches);
             patches.clear();
         }
-        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, i)) {
+        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, dfs_map, i)) {
             sticky_indices.push(patches.len() as u32);
         }
         patches.push(BatchGeomPatch {

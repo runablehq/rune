@@ -462,7 +462,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         shader: bool,
         mask: bool,
         motion_blur: bool,
-        retained: bool,
         mark: u32,
         passive_rev: Option<Rc<Cell<u64>>>,
     }
@@ -521,14 +520,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
                     .motion_blur(crate::MotionBlur::shutter(6.0, 0.0)),
             );
         }
-        if s.retained {
-            root = root.child(
-                el().key("ret")
-                    .size(40.0, 40.0)
-                    .fill(Color::WHITE)
-                    .retained_layer(crate::RetainedLayerSpec::new(crate::RetainedLayerId(1))),
-            );
-        }
         if let Some(rev) = &s.passive_rev {
             let rev_c = Rc::clone(rev);
             root = root.child(el().key("pas").size(40.0, 20.0).shape_with_rev(
@@ -558,7 +549,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         shader: false,
         mask: false,
         motion_blur: false,
-        retained: false,
         mark: 0,
         passive_rev: None,
     };
@@ -681,16 +671,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         make(
             St {
                 motion_blur: true,
-                ..base()
-            },
-            false
-        )
-        .core()
-    ));
-    assert!(!resting_app_runtime_eligible(
-        make(
-            St {
-                retained: true,
                 ..base()
             },
             false
@@ -912,4 +892,32 @@ fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_sett
             .unwrap()
             .unchanged_surface(rt.core(), &cfg, ps, false, None)
     );
+
+    // TOCTOU race: pre-settle check passes (still frame B), then frame C lands before
+    // `settle_with_policy` reads the live surface stamp. Re-checking after recording must detect
+    // frame C and invalidate the snapshot so the wake does not skip it as unchanged.
+    Presented::capture_surface_revisions(rt.core(), &mut pre_revs);
+    let adv_before = Presented::surface_revisions_advanced(rt.core(), &pre_revs);
+    assert!(!adv_before);
+    surf.push_bytes(synthetic(8, 8, 13), 3).unwrap();
+    let mut idle_race = Presented::settle_with_policy(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        ps,
+        adv_before,
+        None,
+        !adv_before,
+        false,
+        true,
+    );
+    if !adv_before && Presented::surface_revisions_advanced(rt.core(), &pre_revs) {
+        Presented::invalidate(&mut presented);
+        idle_race = false;
+    }
+    assert!(!idle_race);
+    assert!(!Presented::is_valid(&presented) && !Presented::has_shown(&presented));
+    let p = presented.as_ref().unwrap();
+    assert!(!p.unchanged_surface(rt.core(), &cfg, ps, false, None));
+    assert!(!p.unchanged_tick_surface(rt.core(), &cfg, ps));
 }

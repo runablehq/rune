@@ -155,8 +155,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
     let raw_userdata = unsafe { get_window_long(window, GWL_USERDATA) };
     match (raw_userdata, msg) {
         (0, WM_NCCREATE) => {
+            if lparam == 0 { return 0; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             let userdata = if create_param.is_null() {
                 hooks::take_standalone_init_flags()
@@ -180,8 +181,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         }
         (0, WM_CREATE) => return -1,
         (_, WM_CREATE) => {
+            if lparam == 0 { return -1; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             if create_param.is_null() {
                 // SAFETY: standalone window has no `InitData`; forward `WM_CREATE` cleanly.
@@ -354,7 +356,14 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_DESTROY => {
-                userdata.window_state_lock().pending_drag = None;
+                {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.active_pointer_down = None;
+                    state.promoted_drag_pointer = None;
+                    state.active_rune_pointers.clear();
+                    state.forwarded_drag_pointers.clear();
+                }
                 MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
@@ -403,8 +412,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_WINDOWPOSCHANGED => {
+                if lparam == 0 {
+                    result = ProcResult::Value(0);
+                    return;
+                }
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam as usize);
-                // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
+                // SAFETY: `lparam` is non-null (checked above) and addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
                 if (wp.flags & SWP_SHOWWINDOW) != 0 {
                     WindowState::sync_external_visibility(&userdata.window_state, window, true);

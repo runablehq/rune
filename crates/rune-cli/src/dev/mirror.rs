@@ -1,9 +1,13 @@
 //! Private compiler mirror management for guarded hot-patch builds.
 
 mod bins;
+mod fs_safe;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -14,9 +18,124 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::config::{canonical_or_self, find_workspace_root, parse_toml};
 use crate::glob;
-use crate::watch::{Snapshot, walk_files};
+use crate::watch::{
+    ArcSnapshot, FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, Snapshot,
+    SnapshotDiff, WatchEvent, diff_arc_snapshots, scan_incremental_paths, scan_sources_arc,
+    walk_files,
+};
 
+pub(super) use bins::{resolve_package_crate_key_map, touch_bin_entries_map};
 pub use bins::{resolve_bin_entry_keys, resolve_package_crate_key, touch_bin_entries};
+pub(crate) use fs_safe::{
+    checked_join_posix, prepare_mirror_write_path, resolve_mirror_dir_no_symlink,
+};
+use fs_safe::{
+    ensure_real_dir, private_temp_cache_root, read_regular_file_no_symlink,
+    remove_mirror_file_no_symlink, resolve_mirror_existing_file_no_symlink,
+    validate_posix_rel_segments,
+};
+
+#[derive(Debug, Default)]
+pub(super) enum PendingScan {
+    #[default]
+    None,
+    Paths(Vec<PathBuf>),
+    Full,
+}
+
+impl PendingScan {
+    /// Waits for the next watcher batch, or settles and merges follow-up events while retrying a
+    /// mid-save scan. Returns `None` on idle timeout so callers can re-check child liveness,
+    /// `Some(Some(paths))` for an incremental scan, or `Some(None)` for a full layout rescan.
+    pub(super) fn wait(&mut self, watcher: &FileWatcher) -> Option<Option<Vec<PathBuf>>> {
+        match std::mem::take(self) {
+            Self::None => match watcher.wait_for_events(IDLE_LIVENESS_INTERVAL) {
+                WatchEvent::Timeout => None,
+                WatchEvent::Paths(paths) => Some(Some(paths)),
+                WatchEvent::FullRescan => Some(None),
+            },
+            Self::Paths(mut paths) => match watcher.wait_for_events(SETTLE_WINDOW) {
+                WatchEvent::Timeout => Some(Some(paths)),
+                WatchEvent::Paths(more) => {
+                    for p in more {
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                    Some(Some(paths))
+                }
+                WatchEvent::FullRescan => Some(None),
+            },
+            Self::Full => {
+                drop(watcher.wait_for_events(SETTLE_WINDOW));
+                Some(None)
+            }
+        }
+    }
+
+    pub(super) fn retry(&mut self, scan_paths: Option<Vec<PathBuf>>) {
+        *self = match scan_paths {
+            Some(paths) => Self::Paths(paths),
+            None => Self::Full,
+        };
+    }
+}
+
+/// Applies watcher-reported `paths` incrementally to `snapshot` via [`scan_incremental_paths`],
+/// falling back to a full [`scan_sources_arc`] walk on `None` (`FullRescan`), directory events,
+/// or non-directory paths (missing, replaced by a regular file, or replaced by a symlink) whose
+/// prefix matches tracked keys in `snapshot`.
+///
+/// Mirrors `dev::cdylib::scan_cdylib_changes`, and also triggers a full scan when a tracked
+/// directory is replaced in place by a non-directory.
+pub(super) fn scan_layout_changes(
+    layout: &ProjectLayout,
+    cache: &mut FileCache,
+    snapshot: &mut ArcSnapshot,
+    paths: Option<&[PathBuf]>,
+) -> io::Result<SnapshotDiff> {
+    if let Some(changed_paths) = paths {
+        let mut candidates: Vec<(String, PathBuf)> = Vec::with_capacity(changed_paths.len());
+        let mut needs_full = false;
+        for path in changed_paths {
+            let is_real_dir = fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_real_dir {
+                needs_full = true;
+                break;
+            }
+            let Some(key) = layout.key_for_path(path) else {
+                continue;
+            };
+            let dir_prefix = [key.as_str(), "/"].concat();
+            let has_tracked_descendant =
+                snapshot.keys().any(|k| k.starts_with(dir_prefix.as_str()));
+            if has_tracked_descendant {
+                needs_full = true;
+                break;
+            }
+            candidates.push((key, path.clone()));
+        }
+        if !needs_full {
+            if candidates.is_empty() {
+                return Ok(SnapshotDiff {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    modified: Vec::new(),
+                });
+            }
+            return scan_incremental_paths(cache, snapshot, &candidates);
+        }
+    }
+
+    let current_sources = layout.source_entries();
+    let current = scan_sources_arc(cache, &current_sources)?;
+    let diff = diff_arc_snapshots(snapshot, &current);
+    if !diff.is_empty() {
+        *snapshot = current;
+    }
+    Ok(diff)
+}
 
 const WORKSPACE_TOP_FILES: &[&str] = &[
     "Cargo.toml",
@@ -42,8 +161,9 @@ impl ProjectLayout {
     pub fn source_entries(&self) -> Vec<(String, PathBuf)> {
         let mut map: BTreeMap<String, PathBuf> = BTreeMap::new();
         for top in &self.top_files {
-            let host = join_posix(&self.base, top);
-            if host.is_file() {
+            if let Ok(host) = checked_join_posix(&self.base, top)
+                && host.is_file()
+            {
                 map.insert(["external/", top.as_str()].concat(), host);
             }
         }
@@ -51,15 +171,20 @@ impl ProjectLayout {
             let pkg_root = if pkg.is_empty() {
                 self.base.clone()
             } else {
-                join_posix(&self.base, pkg)
+                let Ok(root) = checked_join_posix(&self.base, pkg) else {
+                    continue;
+                };
+                root
             };
             for rel in walk_files(&pkg_root) {
+                let Ok(host) = checked_join_posix(&pkg_root, &rel) else {
+                    continue;
+                };
                 let key = if pkg.is_empty() {
                     ["external/", rel.as_str()].concat()
                 } else {
                     ["external/", pkg.as_str(), "/", rel.as_str()].concat()
                 };
-                let host = join_posix(&pkg_root, &rel);
                 map.insert(key, host);
             }
         }
@@ -78,7 +203,10 @@ impl ProjectLayout {
             let dir = if pkg.is_empty() {
                 self.base.clone()
             } else {
-                join_posix(&self.base, pkg)
+                let Ok(dir) = checked_join_posix(&self.base, pkg) else {
+                    continue;
+                };
+                dir
             };
             if !non_recursive.contains(&dir) {
                 non_recursive.push(dir.clone());
@@ -87,7 +215,9 @@ impl ProjectLayout {
         }
 
         for top in &self.top_files {
-            let host = join_posix(&self.base, top);
+            let Ok(host) = checked_join_posix(&self.base, top) else {
+                continue;
+            };
             if let Some(parent) = host.parent()
                 && parent.is_dir()
                 && !non_recursive.iter().any(|d| d.as_path() == parent)
@@ -141,7 +271,9 @@ impl ProjectLayout {
         // On symlinked temp roots or workspaces, notify may report a
         // non-canonical path while `self.base` is canonicalized. Canonicalize the path (or its
         // parent when the file was just deleted) as a fallback.
-        if let Ok(canon) = fs::canonicalize(&stripped) {
+        let is_symlink =
+            fs::symlink_metadata(&stripped).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink && let Ok(canon) = fs::canonicalize(&stripped) {
             let canon = crate::config::strip_windows_verbatim(canon);
             if let Ok(rel) = canon.strip_prefix(&self.base) {
                 return Some(glob::normalize_rel(&rel.to_string_lossy()));
@@ -245,8 +377,9 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
     let mut top_set = BTreeSet::new();
     for r in &roots {
         for name in WORKSPACE_TOP_FILES {
-            let candidate = join_posix(r, name);
-            if candidate.is_file() {
+            if let Ok(candidate) = checked_join_posix(r, name)
+                && candidate.is_file()
+            {
                 top_set.insert(rel_posix(&candidate));
             }
         }
@@ -262,25 +395,41 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
 }
 
 /// Returns the user cache directory used for hot-patch mirrors and default build artifacts.
-pub fn cache_root() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("rune-dev");
+pub fn cache_root() -> Result<PathBuf, CliError> {
+    let xdg = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let local_app_data = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
+    #[cfg(not(windows))]
+    let local_app_data: Option<OsString> = None;
+    cache_root_from(xdg, local_app_data, crate::dx::home_dir(), &env::temp_dir())
+}
+
+fn cache_root_from(
+    xdg: Option<OsString>,
+    local_app_data: Option<OsString>,
+    home: Option<PathBuf>,
+    temp_base: &Path,
+) -> Result<PathBuf, CliError> {
+    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("rune-dev"));
     }
     #[cfg(windows)]
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(local_app_data).join("rune-dev");
+    if let Some(local_app_data) = local_app_data.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(local_app_data).join("rune-dev"));
     }
-    if let Some(home) = crate::dx::home_dir() {
-        return home.join(".cache").join("rune-dev");
+    #[cfg(not(windows))]
+    let _ = local_app_data;
+    if let Some(home) = home {
+        return Ok(home.join(".cache").join("rune-dev"));
     }
-    env::temp_dir().join("rune-dev")
+    private_temp_cache_root(temp_base)
 }
 
 /// Computes a stable short hash directory name for `manifest_path`.
-pub fn mirror_dir_for(manifest_path: &Path) -> PathBuf {
+pub fn mirror_dir_for(manifest_path: &Path) -> Result<PathBuf, CliError> {
     let hash = rune_core::blake3::hash(manifest_path.to_string_lossy().as_bytes());
     let short = &hash.to_hex()[..12];
-    cache_root().join(format!("mirror-{short}"))
+    Ok(cache_root()?.join(format!("mirror-{short}")))
 }
 
 /// Default Cargo target directory for hot-patch builds of `manifest_path`: the project
@@ -301,8 +450,17 @@ pub fn sync_generated_lockfile(
     workspace_root: &Path,
     snapshot: &Snapshot,
 ) -> Result<bool, CliError> {
+    sync_generated_lockfile_map(mirror_dir, layout, workspace_root, snapshot)
+}
+
+pub(super) fn sync_generated_lockfile_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    layout: &ProjectLayout,
+    workspace_root: &Path,
+    snapshot: &BTreeMap<String, V>,
+) -> Result<bool, CliError> {
     let host_lock = workspace_root.join("Cargo.lock");
-    if host_lock.exists() {
+    if fs::symlink_metadata(&host_lock).is_ok() {
         return Ok(false);
     }
     if compute_workspace_overrides(&layout.crate_key, snapshot)
@@ -319,16 +477,12 @@ pub fn sync_generated_lockfile(
     } else {
         format!("external/{ws_rel}/Cargo.lock")
     };
-    let mirror_lock = join_posix(mirror_dir, &mirror_lock_key);
-    let bytes = match fs::read(&mirror_lock) {
-        Ok(bytes) => bytes,
-        Err(err) if is_missing_or_dir(&err, &mirror_lock) => return Ok(false),
-        Err(err) => {
-            return Err(error_fmt(format_args!(
-                "failed to read generated {}: {err}",
-                mirror_lock.display()
-            )));
-        }
+    let Some(mirror_lock) = resolve_mirror_existing_file_no_symlink(mirror_dir, &mirror_lock_key)?
+    else {
+        return Ok(false);
+    };
+    let Some(bytes) = read_regular_file_no_symlink(&mirror_lock)? else {
+        return Ok(false);
     };
     atomic_write(&host_lock, &bytes)?;
     Ok(true)
@@ -393,42 +547,45 @@ pub fn sync_mirror(
     crate_key: &str,
     snapshot: &Snapshot,
 ) -> Result<(), CliError> {
-    fs::create_dir_all(mirror_dir).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to create mirror {}: {err}",
-            mirror_dir.display()
-        ))
-    })?;
+    sync_mirror_map(mirror_dir, crate_key, snapshot)
+}
+
+pub(super) fn sync_mirror_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+) -> Result<(), CliError> {
+    ensure_real_dir(mirror_dir)?;
+
+    for key in snapshot.keys() {
+        validate_posix_rel_segments(key)?;
+    }
 
     let inputs_manifest = mirror_dir.join(".inputs.json");
-    if let Ok(old_text) = fs::read_to_string(&inputs_manifest)
-        && let Ok(doc) = rune_json::parse(&old_text)
+    if let Some(old_bytes) = read_regular_file_no_symlink(&inputs_manifest)?
+        && let Ok(old_text) = std::str::from_utf8(&old_bytes)
+        && let Ok(doc) = rune_json::parse(old_text)
         && let Some(arr) = doc.root().iter_array()
         && let Some(old_keys) = arr
             .map(rune_json::Node::as_str)
             .collect::<Option<Vec<&str>>>()
     {
+        for old_key in &old_keys {
+            validate_posix_rel_segments(old_key)?;
+        }
         for old_key in old_keys {
             if !snapshot.contains_key(old_key) {
-                let stale = join_posix(mirror_dir, old_key);
-                fs::remove_file(stale).ok();
+                remove_mirror_file_no_symlink(mirror_dir, old_key)?;
             }
         }
     }
 
     let overrides = compute_workspace_overrides(crate_key, snapshot)?;
     for (key, data) in snapshot {
-        let bytes = overrides.get(key).unwrap_or(data);
-        let dest = join_posix(mirror_dir, key);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                error_fmt(format_args!(
-                    "failed to create {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
-        let unchanged = fs::read(&dest).is_ok_and(|existing| existing == *bytes);
+        let bytes = overrides.get(key).map_or(data.as_ref(), Vec::as_slice);
+        let dest = prepare_mirror_write_path(mirror_dir, key)?;
+        let unchanged = read_regular_file_no_symlink(&dest)?
+            .is_some_and(|existing| existing.as_slice() == bytes);
         if !unchanged {
             atomic_write(&dest, bytes)?;
         }
@@ -455,34 +612,19 @@ fn is_missing_or_dir(err: &io::Error, path: &Path) -> bool {
         || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied && path.is_dir())
 }
 
-/// Atomically writes `bytes` to `dest` via a sibling temporary file.
+/// Atomically writes `bytes` to `dest` via a unique `create_new` sibling temporary file.
 pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to create {}: {err}",
-                parent.display()
-            ))
-        })?;
-    }
-    let tmp = dest.with_file_name(format!(
-        ".{}.rune-tmp",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    ));
-    fs::write(&tmp, bytes)
-        .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", tmp.display())))?;
-    fs::rename(&tmp, dest).map_err(|err| {
-        fs::remove_file(&tmp).ok();
+    rune_core::fs::write_atomic_nosync(dest, bytes).map_err(|err| {
         error_fmt(format_args!(
-            "failed to replace {}: {err}",
+            "failed to atomically write {}: {err}",
             dest.display()
         ))
     })
 }
 
-fn compute_workspace_overrides(
+fn compute_workspace_overrides<V: AsRef<[u8]>>(
     crate_key: &str,
-    snapshot: &Snapshot,
+    snapshot: &BTreeMap<String, V>,
 ) -> Result<BTreeMap<String, Vec<u8>>, CliError> {
     let mut overrides = BTreeMap::new();
     let Some(ws_key) = find_staged_workspace_key(crate_key, snapshot) else {
@@ -501,7 +643,7 @@ fn compute_workspace_overrides(
         let Some(pkg_rel) = rest.strip_suffix("/Cargo.toml") else {
             continue;
         };
-        if let Ok(text) = std::str::from_utf8(bytes)
+        if let Ok(text) = std::str::from_utf8(bytes.as_ref())
             && let Ok(doc) = rune_toml::parse(text)
             && doc.get("package").is_some()
         {
@@ -509,7 +651,7 @@ fn compute_workspace_overrides(
         }
     }
     if let Some(ws_bytes) = snapshot.get(&ws_key)
-        && let Ok(ws_text) = std::str::from_utf8(ws_bytes)
+        && let Ok(ws_text) = std::str::from_utf8(ws_bytes.as_ref())
     {
         let pruned = prune_workspace_manifest(ws_text, &staged)?;
         overrides.insert(ws_key, pruned.into_bytes());
@@ -517,12 +659,15 @@ fn compute_workspace_overrides(
     Ok(overrides)
 }
 
-fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<String> {
+fn find_staged_workspace_key<V: AsRef<[u8]>>(
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+) -> Option<String> {
     let mut cur = crate_key;
     loop {
         let key = [cur, "/Cargo.toml"].concat();
         if let Some(bytes) = snapshot.get(&key)
-            && let Ok(text) = std::str::from_utf8(bytes)
+            && let Ok(text) = std::str::from_utf8(bytes.as_ref())
             && let Ok(doc) = rune_toml::parse(text)
             && doc.get("workspace").is_some()
         {
@@ -579,12 +724,4 @@ fn common_ancestor<'a>(mut paths: impl Iterator<Item = &'a PathBuf>) -> Option<P
         result.push(comp.as_os_str());
     }
     Some(result)
-}
-
-pub(crate) fn join_posix(base: &Path, posix_rel: &str) -> PathBuf {
-    let mut path = base.to_path_buf();
-    for seg in posix_rel.split('/').filter(|s| !s.is_empty()) {
-        path.push(seg);
-    }
-    path
 }

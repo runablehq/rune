@@ -12,7 +12,7 @@ use rune_win32::Win32::System::Com::SAFEARRAY;
 
 use crate::long_text::{drawn_lines, long_text};
 use crate::text::{InnerPosition, TextRange};
-use crate::{FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
+use crate::{Action, ActionRequest, FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
 
 use super::com::{
     IRawElementProviderSimple, IRawElementProviderSimpleVtbl, ITextChildProviderVtbl,
@@ -22,11 +22,11 @@ use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE, com_out_ptr};
 use super::table_scroll::providers_safe_array;
 use super::text::PlatformRange;
 use super::embedded::{
-    DocEndpoint, EpKey, ResolvedEp, child_embedded_span, is_embedded_object, is_textless_embedded,
+    DocEndpoint, EpKey, RelNode, ResolvedEp, child_embedded_span, is_embedded_object, is_textless_embedded,
     next_preorder,
 };
 use super::text_move::{State, uia_catch};
-use super::util::{element_not_available, invalid_arg, safe_array_from_com_slice};
+use super::util::{element_not_available, element_not_enabled, invalid_arg, safe_array_from_com_slice};
 
 const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_simple) == 0);
 
@@ -54,18 +54,30 @@ pub(super) fn enclosing_text_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef
     None
 }
 
-fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<State> {
-    if long_text(&root).is_some() || !is_strict_descendant_in_text_scope(child, root.id()) {
+fn range_state_from_child(
+    tree: &crate::A11yTree,
+    root: NodeRef<'_>,
+    child: &NodeRef<'_>,
+) -> ComResult<State> {
+    if long_text(&root).is_some() {
+        return Err(invalid_arg());
+    }
+    let is_self_doc =
+        child.id() == root.id() && matches!(root.role(), Role::Document | Role::RootWebArea);
+    if !is_self_doc && !is_strict_descendant_in_text_scope(child, root.id()) {
         return Err(invalid_arg());
     }
     if !root.supports_text_ranges() {
         return Err(element_not_available());
     }
-    // Per UIA `ITextProvider::RangeFromChild`, span the child's text runs when present; for a
-    // textless embedded control inside a document, return a non-collapsed 1-cell `U+FFFC` range so
-    // browse-mode readers do not treat it as collapsed/blank; otherwise return a degenerate
-    // insertion range.
-    if let Some((first, last)) = child_text_run_span(root.id(), child) {
+    if is_self_doc {
+        return Ok(super::embedded::document_range_state(tree, root));
+    }
+    let text_span = child_text_run_span(root.id(), child);
+    if let Some((first, last)) = text_span {
+        if let Some(st) = super::doc_unit::container_range_state(tree, root, child, Some((first, last)))? {
+            return Ok(st);
+        }
         Ok(State::Runs(span_range(root, first, last).downgrade()))
     } else if super::embedded::is_embedded_object(&root, child) {
         Ok(State::Mixed {
@@ -74,6 +86,10 @@ fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<S
             end: DocEndpoint::Embedded { child: child.id(), offset: 1 },
             empty_runs: false,
         })
+    } else if !is_text_boundary(child)
+        && let Some(st) = super::doc_unit::container_range_state(tree, root, child, None)?
+    {
+        Ok(st)
     } else {
         let range = insertion_range(root, child).ok_or_else(element_not_available)?;
         Ok(State::Runs(range.downgrade()))
@@ -177,16 +193,18 @@ fn container_text_run_span<'a>(
 
 pub(super) fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Option<TextRange<'a>> {
     let root_id = root.id();
-    let child_path = child.relative_index_path(root_id);
     let mut prev: Option<NodeRef<'a>> = None;
     for run in root.text_runs() {
-        if run.relative_index_path(root_id) > child_path {
+        if run.cmp_relative_order(child, root_id) == core::cmp::Ordering::Greater {
             return Some(degenerate_range(root, run, 0));
         }
         prev = Some(run);
     }
     prev.map(|run| degenerate_range(root, run, run.data().character_lengths().len()))
-        .or_else(|| (root.role() == Role::Document).then(|| root.document_range()))
+        .or_else(|| {
+            matches!(root.role(), Role::Document | Role::RootWebArea)
+                .then(|| root.document_range())
+        })
 }
 
 pub(super) fn included_ancestors_to_root(run: &NodeRef<'_>, root_id: NodeId) -> Vec<NodeId> {
@@ -379,13 +397,110 @@ impl PlatformNode {
             }
             let root = self.node(tree)?;
             let child_ref = child_node.node(tree).map_err(|_| invalid_arg())?;
-            let state = range_state_from_child(root, &child_ref)?;
+            let state = range_state_from_child(tree, root, &child_ref)?;
             Ok(PlatformRange::new_state(&self.context, state).into_com())
         })
     }
 }
 
+const MAX_WRAPPER_DEPTH: usize = 8;
+const MAX_FOCUS_ANCESTOR_DEPTH: usize = 4096;
+
+/// If `node` is a non-disabled `Role::ScrollView` or `Role::Pane` that exclusively wraps a single
+/// focusable, included `Role::Document` or `Role::RootWebArea` (ignoring `Role::ScrollBar`
+/// siblings and passive `Group` / `Region` / `Main` / `Section` wrappers), returns that document.
+///
+/// Prevents bare scroll viewports and pane wrappers (`ScrollView -> Document`,
+/// `Pane -> RootWebArea`) from trapping assistive-technology focus above the document while
+/// leaving standalone scrollable panes untouched.
+pub(super) fn primary_focusable_document_child<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    if !matches!(node.role(), Role::ScrollView | Role::Pane) || node.is_disabled() {
+        return None;
+    }
+    let mut cur = *node;
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let mut children = cur
+            .filtered_children(&filter)
+            .filter(|child| child.role() != Role::ScrollBar);
+        let first = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        match first.role() {
+            Role::Document | Role::RootWebArea => {
+                return (!first.is_disabled() && first.is_focusable(&filter)).then_some(first);
+            }
+            Role::Group | Role::Region | Role::Main | Role::Section
+                if !first.is_focusable(&filter)
+                    && !first.is_clickable(&filter)
+                    && !first.is_text_input()
+                    && !first.is_dialog() =>
+            {
+                cur = first;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn node_is_within(node: &NodeRef<'_>, ancestor_id: NodeId) -> bool {
+    let mut cur = Some(*node);
+    for _ in 0..MAX_FOCUS_ANCESTOR_DEPTH {
+        let Some(n) = cur else {
+            return false;
+        };
+        if n.id() == ancestor_id {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+/// Returns `true` when a `ScrollView` / `Pane` wrapping a focusable document should not emit a
+/// focus event because focus already sits inside (or just moved upward from) that document.
+pub(super) fn should_suppress_focus_event(
+    old_node: Option<&NodeRef<'_>>,
+    new_node: &NodeRef<'_>,
+) -> bool {
+    let Some(doc) = primary_focusable_document_child(new_node) else {
+        return false;
+    };
+    doc.tree
+        .focus()
+        .is_some_and(|focused| node_is_within(&focused, doc.id()))
+        || old_node.is_some_and(|old| node_is_within(old, doc.id()))
+}
+
 impl PlatformNode {
+    pub(super) fn set_focus(&self) -> ComResult<()> {
+        self.do_complex_action(|node, target_node, target_tree| {
+            if node.is_disabled() {
+                return Err(element_not_enabled());
+            }
+            let (target_node, target_tree) = match primary_focusable_document_child(&node) {
+                Some(doc) => {
+                    if doc
+                        .tree
+                        .focus()
+                        .is_some_and(|focused| node_is_within(&focused, doc.id()))
+                    {
+                        return Ok(None);
+                    }
+                    doc.locate()
+                }
+                None => (target_node, target_tree),
+            };
+            Ok(Some(ActionRequest {
+                action: Action::Focus,
+                target_tree,
+                target_node,
+                data: None,
+            }))
+        })
+    }
+
     pub(crate) fn text_child_container(&self) -> ComResult<*mut c_void> {
         self.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
@@ -397,12 +512,13 @@ impl PlatformNode {
     }
 
     pub(crate) fn text_child_range(&self) -> ComResult<*mut c_void> {
-        self.resolve_with_context(|node, context| {
+        self.with_tree_and_context(|tree, context| {
             context.mark_tree_traversed();
+            let node = self.node(tree)?;
             let Some(container) = enclosing_text_container(&node) else {
                 return Ok(ptr::null_mut());
             };
-            let state = range_state_from_child(container, &node)?;
+            let state = range_state_from_child(tree, container, &node)?;
             Ok(PlatformRange::new_state(&self.context, state).into_com().into_raw())
         })
     }
@@ -492,8 +608,8 @@ pub(super) fn get_children_for_range(
     let end_run = *end_pos.inner_node();
     let start_idx = start_pos.inner.character_index;
     let end_idx = end_pos.inner.character_index;
-    let start_key = (start_run.relative_index_path(root_id), start_idx);
-    let end_key = (end_run.relative_index_path(root_id), end_idx);
+    let start_key = (RelNode(root_id, Some(start_run)), start_idx);
+    let end_key = (RelNode(root_id, Some(end_run)), end_idx);
     if start_key >= end_key {
         return safe_array_from_com_slice(&[]);
     }
@@ -511,8 +627,8 @@ pub(super) fn get_children_for_range(
             continue;
         }
         let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
-            let c_start = (first.relative_index_path(root_id), 0);
-            let c_end = (last.relative_index_path(root_id), last.data().character_lengths().len());
+            let c_start = (RelNode(root_id, Some(first)), 0);
+            let c_end = (RelNode(root_id, Some(last)), last.data().character_lengths().len());
             if c_start < c_end {
                 start_key < end_key && c_start < end_key && c_end > start_key
             } else {
@@ -521,7 +637,7 @@ pub(super) fn get_children_for_range(
                     && (at_end || c_start.0 <= end_key.0)
             }
         } else {
-            let c_path = child.relative_index_path(root_id);
+            let c_path = RelNode(root_id, Some(child));
             (at_start || start_key.0 <= c_path) && (at_end || c_path <= end_key.0)
         };
         if included {
@@ -563,8 +679,8 @@ pub(super) fn mixed_enclosing_id<'a>(
     root: NodeRef<'a>,
     rs: &ResolvedEp<'a>,
     re: &ResolvedEp<'a>,
-    sk: &EpKey,
-    ek: &EpKey,
+    sk: &EpKey<'a>,
+    ek: &EpKey<'a>,
 ) -> NodeId {
     let root_id = root.id();
     if matches!(rs, ResolvedEp::DocStart(_) | ResolvedEp::DocEnd(_))
@@ -601,11 +717,11 @@ pub(super) fn mixed_enclosing_id<'a>(
         };
         while let Some(node) = cur {
             if lca.as_ref().is_some_and(|v| v.len() <= 1) { break; }
-            let np = node.relative_index_path(root_id);
+            let np = RelNode(root_id, Some(node));
             if np > ek.1 { break; }
             if is_textless_embedded(&root, &node) {
-                let cs = (0i8, np.clone(), 0usize, 0u8);
-                let ce = (0i8, np.clone(), 0usize, 1u8);
+                let cs = (0i8, np, 0usize, 0u8);
+                let ce = (0i8, np, 0usize, 1u8);
                 if &cs < ek && &ce > sk {
                     let mut ch = vec![node.id()];
                     ch.extend(included_ancestors_to_root(&node, root_id));
@@ -629,8 +745,8 @@ pub(super) fn get_children_for_keys<'a>(
     tree: &'a crate::A11yTree,
     root: NodeRef<'a>,
     enclosing_id: NodeId,
-    start_key: &EpKey,
-    end_key: &EpKey,
+    start_key: &EpKey<'a>,
+    end_key: &EpKey<'a>,
     context: &Arc<super::context::Context>,
 ) -> ComResult<*mut SAFEARRAY> {
     let root_id = root.id();
@@ -643,18 +759,18 @@ pub(super) fn get_children_for_keys<'a>(
         }
         let text_span = child_text_run_span(root_id, &child).map(|(first, last)| {
             (
-                (0i8, first.relative_index_path(root_id), 0usize, 0u8),
-                (0i8, last.relative_index_path(root_id), last.data().character_lengths().len(), 0u8),
+                (0i8, RelNode(root_id, Some(first)), 0usize, 0u8),
+                (0i8, RelNode(root_id, Some(last)), last.data().character_lengths().len(), 0u8),
             )
         });
         let emb_span = if text_span.is_none() && is_embedded_object(&root, &child) {
-            let p = child.relative_index_path(root_id);
-            Some(((0i8, p.clone(), 0usize, 0u8), (0i8, p, 0usize, 1u8)))
+            let p = RelNode(root_id, Some(child));
+            Some(((0i8, p, 0usize, 0u8), (0i8, p, 0usize, 1u8)))
         } else {
             child_embedded_span(tree, &root, &child).map(|(fe, le)| {
                 (
-                    (0i8, fe.relative_index_path(root_id), 0usize, 0u8),
-                    (0i8, le.relative_index_path(root_id), 0usize, 1u8),
+                    (0i8, RelNode(root_id, Some(fe)), 0usize, 0u8),
+                    (0i8, RelNode(root_id, Some(le)), 0usize, 1u8),
                 )
             })
         };
@@ -665,7 +781,7 @@ pub(super) fn get_children_for_keys<'a>(
             }
             (None, Some((cs, ce))) => &cs < end_key && &ce > start_key,
             (None, None) => {
-                let cp = (0i8, child.relative_index_path(root_id), 0usize, 0u8);
+                let cp = (0i8, RelNode(root_id, Some(child)), 0usize, 0u8);
                 start_key < &cp && &cp < end_key
             }
         };

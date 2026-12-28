@@ -9,6 +9,7 @@ use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
+use crate::video::source::looks_like_hls_url;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 #[cfg(target_os = "macos")]
@@ -112,7 +113,8 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
                 return Err(format!("not a file: {}", path.display()));
             }
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            Ok(NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy())))
+            NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
+                .ok_or_else(|| format!("invalid file path: {}", path.display()))
         }
         MediaSource::Stream(stream) => {
             Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
@@ -192,10 +194,22 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
     Ok(StreamAsset::plain(unsafe { AVURLAsset::with_url_options(&url, Some(&options)) }))
 }
 
+/// Whether `source` is an HLS playlist URL whose tracks AVFoundation populates only once an
+/// `AVPlayerItem` loads it.
+pub(super) fn is_hls_source(source: &MediaSource) -> bool {
+    matches!(source, MediaSource::Url(url) if looks_like_hls_url(url))
+}
+
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
 /// decoded from it: up front for a foreign extension, or when its own asset has no audio track
 /// and its bytes are Ogg or WebM.
 pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(StreamAsset, Meta), String> {
+    // AVFoundation lists an HLS playlist's tracks only after an AVPlayerItem loads it, so skip the
+    // eager track check and let the ready player item report duration, size, or the load error.
+    if is_hls_source(source) {
+        let meta = Meta { duration: f64::NAN, size: None, frame: None, sound: kind == Kind::Audio };
+        return Ok((asset(source, headers)?, meta));
+    }
     let opened = |asset: StreamAsset| meta(&asset, kind).map(|meta| (asset, meta));
     #[cfg(feature = "ogg-audio")]
     {
@@ -402,14 +416,6 @@ pub(super) fn frame_duration(asset: &AVAsset) -> Option<f64> {
 pub(super) fn has_sound(asset: &AVAsset) -> bool {
     // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *` constant.
     unsafe { first_track(asset, AVMediaTypeAudio) }.is_some()
-}
-
-/// When the first video track has pictures, as `(start, end)` seconds. A screen recording's can
-/// start after its sound or end before it. Blocks until tracks load.
-pub(super) fn pictures(asset: &AVAsset) -> Vec<(f64, f64)> {
-    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
-    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else { return Vec::new() };
-    track.media_ranges().into_iter().map(|range| (seconds(range.start), seconds(range.end()))).collect()
 }
 
 /// How the first video track's buffers turn upright. Blocks until tracks load; free once an

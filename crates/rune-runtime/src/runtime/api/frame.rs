@@ -45,6 +45,9 @@ impl<S: 'static> Runtime<S> {
     /// Advances animation time by `dt` real seconds, runs queued handlers, re-runs the view only
     /// if state changed, steps `Scene`, growth, scroll and reveals, and builds this frame's
     /// instances.
+    ///
+    /// Returns [`Self::animating`] (whether motion is still active after the frame), not whether a
+    /// pending `poll` wake is scheduled; inspect [`Self::next_wake`] or [`Self::wake_deadline`].
     pub fn frame(&mut self, dt: f64) -> bool {
         let mut out = false;
         self.run_frame_step(&mut |core, app| out = core.frame(app, dt));
@@ -66,8 +69,11 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Advances one frame without emitting GPU `Instance`s, `SnapshotFrame` commands, or
-    /// rasterizing into the glyph / image atlases, returning whether anything changed or another
-    /// frame is requested.
+    /// rasterizing into the glyph / image atlases, returning `true` when the frame changed state,
+    /// layout, or visuals, or another immediate frame is requested (active motion, pending work,
+    /// or a wake already due at [`Self::clock`], i.e. `next_wake() == Some(Duration::ZERO)`).
+    /// Returns `false` when resting, even if a future wake (`> Duration::ZERO`) is scheduled;
+    /// inspect [`Self::next_wake`] or [`Self::wake_deadline`] for later deadlines.
     ///
     /// Runs the full frame pipeline—clock, timers, polls, input dispatch, view commits, layout,
     /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
@@ -79,6 +85,9 @@ impl<S: 'static> Runtime<S> {
             changed = hooks::paint::step_headless(core, app, dt);
         });
         changed
+            || self.core().stale()
+            || self.core().has_immediate_wake_pending()
+            || self.wake_deadline().is_some_and(|due| due <= self.clock())
     }
 
     /// Advances one frame `gap` seconds after the previous frame using the same
@@ -303,6 +312,25 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn animating(&self) -> bool {
         self.core().animating
+    }
+
+    /// Names of the active sources that kept the last [`Self::frame`] returning `true` (matching
+    /// trace tags such as `"tracks"`, `"scroll"`, `"virtual-fill"`, and `"text-fill"`, plus
+    /// `"scroll-tell"` and `"scroll-read"` for deferred scroll follow-ups). Empty when
+    /// [`Self::animating`] is `false`.
+    pub fn animating_reasons(&self) -> Vec<&'static str> {
+        let core = self.core();
+        if !core.animating {
+            return Vec::new();
+        }
+        let mut out = crate::runtime::types::AnimSource::names(core.anim_sources());
+        if core.scroll_tell_pending() {
+            out.push("scroll-tell");
+        }
+        if core.commit.layout_seen.pending_unprompted_scroll_read {
+            out.push("scroll-read");
+        }
+        out
     }
 
     #[doc(hidden)]

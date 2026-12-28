@@ -63,6 +63,7 @@ impl Layers {
         self.slabs.clear();
         self.plan_guard = None;
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.has_invalidated_image_cache = false;
     }
 
     /// Makes every blurred or shaded layer write its uniforms again on its next prepare.
@@ -104,11 +105,13 @@ impl LayersRestFxExt for crate::Renderer {
 
     fn drop_layer_pipelines_impl(&mut self, targets: bool) {
         self.layers.core_composites.clear();
+        if targets { self.layers.scaled_pad = None; }
         if let Some(fx) = self.layers.fx.layers_mut() {
             fx.pipelines.clear();
             fx.blend_pipelines.clear();
             fx.affine = None;
             fx.filtered_affine = None;
+            fx.difference = None;
             fx.mipmap_gen = None;
             fx.mask = None;
             fx.cutout = None;
@@ -170,8 +173,8 @@ impl LayersRestFxExt for crate::Renderer {
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     fn invalidate_layer_format(&mut self, old_layer_fmt: rune_gpu::TextureFormat) {
-        self.disarm_pose();
         self.layers.core_composites.clear();
+        self.layers.scaled_pad = None;
         if let Some(h) = super::hooks::get() {
             (h.invalidate_layer_format_layers)(self);
         }
@@ -267,6 +270,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
     fn backdrop_frame(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> ([u32; 2], [u32; 2]) {
+        if super::difference::has_backdrop_blend(self) { return ([0, 0], [vw.max(1), vh.max(1)]); }
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
@@ -322,13 +326,13 @@ impl LayersRestFxExt for crate::Renderer {
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
     fn prepare_backdrops(&mut self, device: &rune_gpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
-        if self.effects.is_empty() && self.backdrops.is_empty() {
+        let (diff_main, diff_layer) = super::difference::backdrop_usage(self);
+        if self.effects.is_empty() && self.backdrops.is_empty() && !diff_main && !diff_layer {
             self.backdrop_used = false;
             return;
         }
         let bb_hooked = backdrop_blur::hooks::get().is_some();
-        let mut main_used = false;
-        let mut layer_used = false;
+        let (mut main_used, mut layer_used) = (diff_main, diff_layer);
         for &(at, ref i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
             if !is_blur && i.params[0] == 0.0 {
@@ -380,17 +384,17 @@ impl LayersRestFxExt for crate::Renderer {
             }
             keep
         });
+        super::difference::sync_after_prepare(self, device, diff_main || diff_layer);
     }
 
     /// What a window at rest gives back (`window::rest`): every spare target, cache textures no
-    /// layer drew last frame, GPU textures of emptied image atlas pages, the retained partial-damage
-    /// frame texture across all platforms (non-blocking — keeping blit/clear pipelines cached),
-    /// shared layer buffer slabs when zero targets remain, and idle backdrop copies, blur pyramids,
-    /// and `BackdropBlur` persistent handles. With `all`, also drops active uncached layer targets,
-    /// every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` additionally evicts
-    /// every active monolithic and tiled `El::cache` target so background tabs drop GPU render
-    /// targets under iOS Safari/WebKit Jetsam ceilings. Evicted cache nodes are removed from
-    /// `resident`.
+    /// layer drew last frame, active uncached layer targets plus `ScrollFadeBlur`, `DropShadow`,
+    /// `BlurAtlas`, and shared blur-pool textures (keeping active monolithic/tiled `El::cache`
+    /// targets resident and skipping targets with unsubmitted command buffers), emptied image atlas
+    /// textures, the retained partial-damage frame texture (keeping blit/clear pipelines cached),
+    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also drops image-backed
+    /// caches, every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` evicts
+    /// every active `El::cache` target. Evicted cache nodes leave `resident`.
     fn give_back(
         &mut self,
         all: bool,
@@ -482,8 +486,8 @@ impl LayersRestFxExt for crate::Renderer {
         if self.backdrop_blur.as_deref().is_some_and(crate::layers_core::BackdropBlurBackend::is_idle) {
             drop(self.backdrop_blur.take());
         }
+        self.trim_scaled_pad_scratch();
         self.shrink_idle_text_textures();
-        self.disarm_pose();
         self.uploads.trim_oversized();
         #[cfg(not(target_arch = "wasm32"))]
         let startup_settled = self.pinned.is_some()
@@ -537,59 +541,75 @@ impl LayersRestFxExt for crate::Renderer {
         let Some(fx) = self.layers.fx.layers_ref() else { return };
         for t in fx.targets.iter().flatten().chain(fx.retained.iter()) {
             if let Some((node, sig)) = t.cache
-                && super::filter::target_cache_ready(t)
+                && !t.image_invalidated && super::filter::target_cache_ready(t)
             {
                 out.insert(node, sig);
             }
         }
         for al in &fx.tiled.active {
-            if al.has_confirmed_tiles() {
+            if al.has_confirmed_tiles() && !al.has_stale_image() {
                 out.insert(al.node, al.sig);
             }
         }
         for rt in &fx.tiled.retained {
             let incomplete = fx.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
-            if rt.is_confirmed() && !incomplete {
+            if rt.is_confirmed() && !rt.target.image_invalidated && !incomplete {
                 out.entry(rt.key.node).or_insert(rt.key.sig);
             }
         }
     }
 
-    fn layer_stats(&self) -> LayerStats {
-        let Some(fx) = self.layers.fx.layers_ref() else { return LayerStats::default() };
-        let mut stats = LayerStats { allocations: fx.allocations, ..Default::default() };
-        for (index, t) in fx.targets.iter().enumerate() {
-            let Some(t) = t else { continue };
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
-            if matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
-            {
-                stats.extra_passes += 1
-                    + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
-                    + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
-            }
+    fn layer_stats(&self) -> LayerStats { collect_layer_stats(self, false) }
+}
+
+/// Extra offscreen passes excluding uncached `Disposition::Render` targets whose encoded contents
+/// are already confirmed on the GPU (used pre-`prepare_ui` by `UnchangedPresentBlit`).
+#[doc(hidden)]
+pub fn unconfirmed_extra_passes(renderer: &crate::Renderer) -> usize {
+    collect_layer_stats(renderer, true).extra_passes
+}
+
+fn collect_layer_stats(renderer: &crate::Renderer, skip_confirmed: bool) -> LayerStats {
+    let Some(fx) = renderer.layers.fx.layers_ref() else { return LayerStats::default() };
+    let mut stats = LayerStats { allocations: fx.allocations, ..Default::default() };
+    let allow_confirmed = skip_confirmed && !renderer.has_backdrop_blur();
+    for (index, t) in fx.targets.iter().enumerate() {
+        let Some(t) = t else { continue };
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
+        if let Some(Disposition::Render { rect, cache }) = fx.planner.dispositions.get(index).copied()
+            && ((!t.skip_render
+                && !(allow_confirmed && cache.is_none() && super::scan::reuse::render_target_confirmed_unchanged(renderer, fx, t, rect)))
+                || (skip_confirmed && cache.is_none() && super::scan::reuse::target_spatial_stale(renderer, t)))
+        {
+            stats.extra_passes += 1
+                + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
+                + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
         }
-        for t in &fx.retained {
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
-        }
-        for al in &fx.tiled.active {
-            for tile in &al.tiles {
-                stats.targets += 1;
-                stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&tile.target);
-                stats.extra_passes += usize::from(tile.needs_render);
-            }
-        }
-        for rt in &fx.tiled.retained {
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&rt.target);
-        }
-        stats.bytes += fx.blur_pool.bytes();
-        fx.blur_atlas.add_layer_stats(&mut stats);
-        fx.scroll_fade_blur.add_layer_stats(&mut stats);
-        fx.drop_shadow.add_layer_stats(&mut stats);
-        stats
     }
+    for t in &fx.retained {
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
+    }
+    for al in &fx.tiled.active {
+        for tile in &al.tiles {
+            stats.targets += 1;
+            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&tile.target);
+            stats.extra_passes += usize::from(tile.needs_render);
+        }
+    }
+    for rt in &fx.tiled.retained {
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&rt.target);
+    }
+    stats.bytes += fx.blur_pool.bytes();
+    fx.blur_atlas.add_layer_stats(&mut stats);
+    fx.scroll_fade_blur.add_layer_stats(&mut stats);
+    fx.drop_shadow.add_layer_stats(&mut stats);
+    if stats.extra_passes == 0 && spare::has_released_plan_target(fx) {
+        stats.extra_passes = 1;
+    }
+    stats
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -712,6 +732,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
         // the lightweight `BackdropBlur` shell when a blur was active on screen (two-step contract).
         let had_active_blur = self.has_backdrop_blur();
         self.backdrops.clear();
+        self.layers.scaled_pad = None;
         if let Some(blur) = &mut self.backdrop_blur {
             blur.give_back();
         }
@@ -723,7 +744,6 @@ impl LayersRestPrivFxExt for crate::Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
-        self.disarm_pose();
         self.trim_unused_surfaces();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_lcd_workers();

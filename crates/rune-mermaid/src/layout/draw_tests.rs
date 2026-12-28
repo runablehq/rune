@@ -503,3 +503,272 @@ fn lr_subgraph_contains_self_loops_below_title_band() {
     }
     assert_no_label_overlaps(&c, "lr_subgraph_self_loops");
 }
+
+#[test]
+fn crossings_index_matches_linear_across_sizes_and_edge_cases() {
+    use super::{CROSSING_SEG_THRESHOLD, CrossingsIndex, crossings};
+
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let mut next_f32 = |lo: f32, hi: f32| lo + (hi - lo) * (next_u32() as f32 / u32::MAX as f32);
+
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for n in [0usize, 1, 16, 32, 33, 64, 160] {
+        for across in [false, true] {
+            let mut paths = Vec::with_capacity(n);
+            let mut non_horiz = 0usize;
+            for i in 0..n {
+                let x = next_f32(-400.0, 2_800.0);
+                let y = next_f32(-200.0, 1_800.0);
+                let (ax, ay, bx, by) = if i % 11 == 0 {
+                    (x, y, x + 120.0, y)
+                } else if i % 17 == 0 {
+                    (x, y, x + 420.0, y + 360.0)
+                } else {
+                    (x, y, x + next_f32(-180.0, 180.0), y + next_f32(20.0, 240.0))
+                };
+                if (ay - by).abs() > 1e-3 {
+                    non_horiz += 1;
+                }
+                let p = if across { vec![[ay, ax], [by, bx]] } else { vec![[ax, ay], [bx, by]] };
+                paths.push(p);
+            }
+            let disabled = CrossingsIndex::new(&paths, across, false);
+            assert!(disabled.grid.is_none() && disabled.segs.is_empty() && disabled.seen.is_empty());
+
+            let mut index = CrossingsIndex::new(&paths, across, true);
+            if non_horiz <= CROSSING_SEG_THRESHOLD {
+                assert!(index.grid.is_none() && index.segs.is_empty() && index.seen.is_empty());
+            } else {
+                assert!(index.grid.is_some());
+            }
+
+            let mut queries = vec![
+                (-9_000.0, 0.0, 100.0),
+                (50.0, 200.0, 10.0),
+                (f32::NAN, 0.0, 100.0),
+                (50.0, f32::NEG_INFINITY, f32::INFINITY),
+                (400.0, -5_000.0, 5_000.0),
+            ];
+            for _ in 0..32 {
+                let qx = next_f32(-500.0, 3_000.0);
+                queries.push((next_f32(-300.0, 2_100.0), qx, qx + next_f32(0.0, 700.0)));
+            }
+            for &(y, x0, x1) in &queries {
+                index.query(y, x0, x1, &mut got);
+                crossings(&paths, across, y, x0, x1, &mut want);
+                let gb: Vec<u32> = got.iter().copied().map(f32::to_bits).collect();
+                let wb: Vec<u32> = want.iter().copied().map(f32::to_bits).collect();
+                assert_eq!(gb, wb, "n={n} across={across} q=({y},{x0},{x1})");
+            }
+            index.stamp = u32::MAX - 1;
+            for &(y, x0, x1) in queries.iter().take(4) {
+                index.query(y, x0, x1, &mut got);
+                crossings(&paths, across, y, x0, x1, &mut want);
+                let gb: Vec<u32> = got.iter().copied().map(f32::to_bits).collect();
+                let wb: Vec<u32> = want.iter().copied().map(f32::to_bits).collect();
+                assert_eq!(gb, wb, "wrap n={n} across={across}");
+            }
+        }
+    }
+
+    // Rounding overshoot near large `ax` and subnormal `(ay - y) * (by - y)` underflow to zero.
+    let mut edge_paths: Vec<Vec<[f32; 2]>> = (0..40)
+        .map(|i| vec![[i as f32 * 50.0, 100.0], [i as f32 * 50.0 + 10.0, 200.0]])
+        .collect();
+    edge_paths.push(vec![[1.0e7, 0.0], [0.3, 10.0]]);
+    edge_paths.push(vec![[5.0, 1.0e-43], [5.0, 2.0e-3]]);
+    let mut edge_idx = CrossingsIndex::new(&edge_paths, false, true);
+    assert!(edge_idx.grid.is_some());
+    for (y, x0, x1) in [(10.0, 0.0, 0.1), (0.0, 0.0, 10.0)] {
+        edge_idx.query(y, x0, x1, &mut got);
+        crossings(&edge_paths, false, y, x0, x1, &mut want);
+        assert_eq!(got.iter().copied().map(f32::to_bits).collect::<Vec<_>>(), want.iter().copied().map(f32::to_bits).collect::<Vec<_>>());
+    }
+
+    // Non-finite, overflowing span, and dense all-spanning segments fall back cleanly.
+    let mut bad_nan = edge_paths[..40].to_vec();
+    bad_nan[5] = vec![[f32::NAN, 0.0], [10.0, 20.0]];
+    let bad_span: Vec<Vec<[f32; 2]>> = (0..40)
+        .map(|i| vec![[if i % 2 == 0 { -3.0e38 } else { 3.0e38 }, 0.0], [0.0, 20.0]])
+        .collect();
+    let bad_dense = vec![vec![[0.0, 0.0], [10_000.0, 10_000.0]]; 40];
+    for case in [&bad_nan, &bad_span, &bad_dense] {
+        let mut ci = CrossingsIndex::new(case, false, true);
+        assert!(ci.grid.is_none());
+        ci.query(10.0, -100.0, 10_000.0, &mut got);
+        crossings(case, false, 10.0, -100.0, 10_000.0, &mut want);
+        assert_eq!(got.iter().copied().map(f32::to_bits).collect::<Vec<_>>(), want.iter().copied().map(f32::to_bits).collect::<Vec<_>>());
+    }
+
+    // End-to-end TD and LR diagrams with 12 titled subgraphs (> threshold) and 38 edges.
+    for dir in ["TD", "LR"] {
+        let mut src = format!("flowchart {dir}\n");
+        for g in 0..12 {
+            src.push_str(&format!("  subgraph G{g}[\"Group {g}\"]\n    A{g} --> B{g}\n  end\n"));
+        }
+        for g in 0..11 {
+            src.push_str(&format!("  B{g} --> A{}\n  A{g} --> B{}\n", g + 1, g + 1));
+        }
+        src.push_str("  A0 --> B11\n  B0 --> A11\n  A2 --> B9\n  A3 --> B8\n");
+        let c = canvas(&src, &paint_at(false, 4000.0));
+        for g in 0..12 {
+            assert!(c.labels.iter().any(|l| l.text == format!("Group {g}")), "{dir} missing Group {g}");
+        }
+    }
+}
+
+#[test]
+fn subgraph_direction_lays_out_members_in_its_own_direction() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      U[Client] --> API\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] --> B[Router]\n\
+        B --> C[Users]\n\
+        B --> D[Orders]\n\
+        B --> E[Billing]\n\
+      end\n\
+      API --> DB[(Database)]";
+    assert!(crate::skipped(src).is_empty(), "inner direction is not reported as skipped");
+    let c = canvas(src, &paint);
+    let (u, a, b, users, orders, billing, db) = (
+        label(&c, "Client"),
+        label(&c, "Gateway"),
+        label(&c, "Router"),
+        label(&c, "Users"),
+        label(&c, "Orders"),
+        label(&c, "Billing"),
+        label(&c, "Database"),
+    );
+    // Outer chart stays top-down.
+    assert!(u.at[1] < a.at[1] && u.at[1] < b.at[1], "Client above Service");
+    assert!(db.at[1] > users.at[1] && db.at[1] > orders.at[1] && db.at[1] > billing.at[1], "Database below Service");
+    // Service runs left-to-right.
+    assert!(a.at[0] < b.at[0], "Gateway left of Router: {a:?} vs {b:?}");
+    for leaf in [users, orders, billing] {
+        assert!(b.at[0] < leaf.at[0], "Router left of {}: {b:?} vs {leaf:?}", leaf.text);
+    }
+    let mut ys = [users.at[1], orders.at[1], billing.at[1]];
+    ys.sort_by(f32::total_cmp);
+    assert!(ys[1] - ys[0] > 10.0 && ys[2] - ys[1] > 10.0, "leaves stack vertically: {ys:?}");
+
+    // RL and BT inside TD, plus TB inside LR.
+    let rl = canvas("flowchart TD\n  subgraph S\n    direction RL\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&rl, "First").at[0] > label(&rl, "Second").at[0], "RL puts First right of Second");
+
+    let bt = canvas("flowchart TD\n  subgraph S\n    direction BT\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&bt, "First").at[1] > label(&bt, "Second").at[1], "BT puts First below Second");
+
+    let tb = canvas("flowchart LR\n  subgraph S\n    direction TB\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&tb, "First").at[1] < label(&tb, "Second").at[1], "TB puts First above Second");
+}
+
+#[test]
+fn nested_subgraph_directions_apply_independently() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      Top[Top] --> Outer\n\
+      subgraph Outer\n\
+        direction LR\n\
+        P[Left] --> Inner\n\
+        subgraph Inner\n\
+          direction TD\n\
+          X[Upper] --> Y[Lower]\n\
+        end\n\
+        Inner --> Q[Right]\n\
+      end\n\
+      Outer --> Bot[Bottom]";
+    let c = canvas(src, &paint);
+    let (top, p, x, y, q, bot) = (
+        label(&c, "Top"),
+        label(&c, "Left"),
+        label(&c, "Upper"),
+        label(&c, "Lower"),
+        label(&c, "Right"),
+        label(&c, "Bottom"),
+    );
+    assert!(top.at[1] < x.at[1] && y.at[1] < bot.at[1], "root stays TD");
+    assert!(p.at[0] < x.at[0] && x.at[0] < q.at[0], "Outer runs LR");
+    assert!(x.at[1] < y.at[1], "Inner runs TD");
+
+    // A non-isolated outer subgraph linked from outside still wraps an isolated inner subgraph.
+    let wrapped = "flowchart TD\n\
+      U[Caller] --> Outer\n\
+      subgraph Outer\n\
+        subgraph Inner\n\
+          direction LR\n\
+          X[One] --> Y[Two]\n\
+        end\n\
+      end";
+    let wc = canvas(wrapped, &paint);
+    assert!(label(&wc, "Caller").at[1] < label(&wc, "One").at[1]);
+    assert!(label(&wc, "One").at[0] < label(&wc, "Two").at[0]);
+}
+
+#[test]
+fn subgraph_direction_is_ignored_when_a_member_links_outside() {
+    let paint = paint_at(false, 1200.0);
+    let with_dir = "flowchart TD\n\
+      U[Client] --> A\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] --> B[Router]\n\
+      end";
+    let without_dir = "flowchart TD\n\
+      U[Client] --> A\n\
+      subgraph API[Service]\n\
+        A[Gateway] --> B[Router]\n\
+      end";
+    let (a, b) = (canvas(with_dir, &paint), canvas(without_dir, &paint));
+    assert_eq!(a.ops, b.ops, "leaking subgraph ignores its own direction");
+    assert_eq!(a.labels, b.labels);
+
+    // A leaking outer subgraph falls back while its self-contained inner subgraph keeps its own direction.
+    let partial = "flowchart TD\n\
+      U[Client] --> M[Entry]\n\
+      subgraph Outer\n\
+        direction LR\n\
+        M --> N[Exit]\n\
+        subgraph Inner\n\
+          direction LR\n\
+          X[One] --> Y[Two]\n\
+        end\n\
+      end";
+    let pc = canvas(partial, &paint);
+    assert!(label(&pc, "Entry").at[1] < label(&pc, "Exit").at[1], "Outer falls back to TD");
+    assert!(label(&pc, "One").at[0] < label(&pc, "Two").at[0], "Inner stays LR");
+
+    // A direction matching the enclosing graph also draws identically to omitting it.
+    let same = canvas("flowchart TD\n  subgraph S\n    direction TD\n    A --> B\n  end", &paint);
+    let plain = canvas("flowchart TD\n  subgraph S\n    A --> B\n  end", &paint);
+    assert_eq!(same.ops, plain.ops);
+    assert_eq!(same.labels, plain.labels);
+}
+
+#[test]
+fn subgraph_direction_preserves_piece_keys_and_hover() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      U[Client] --> API\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] -->|ok| B[Router]\n\
+        A --> A\n\
+      end\n\
+      API --> DB[(Database)]";
+    let s = crate::scene(src, &paint, Some((crate::Hover::Edges, paint.text))).expect("scene");
+    let keys: Vec<&str> = s.pieces.iter().map(|p| p.key.as_str()).collect();
+    for want in ["n:U", "n:A", "n:B", "n:DB", "g:API", "e:A>B"] {
+        assert!(keys.contains(&want), "missing piece {want} in {keys:?}");
+    }
+    assert!(keys.iter().all(|k| !k.contains('\x01')), "no proxy key leaks: {keys:?}");
+    assert!(!s.hovers.is_empty(), "hover spots stay populated");
+}

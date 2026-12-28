@@ -321,7 +321,7 @@ impl Running {
     }
 
     fn commit_dom_frame(&mut self, window: &Arc<Window>, activate: bool) {
-        self.frame_in_event();
+        self.commit_event_frame();
         self.commit_requests(window);
         self.sync_input(activate);
         self.sync_native_views();
@@ -341,8 +341,6 @@ impl Running {
         // retained hit target or property splice can reference dropped atlas/image handles.
         self.frame_cap.reset_timing();
         let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Unseen);
-        self.clear_retained_present_pending();
-        self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
         {
@@ -453,7 +451,7 @@ impl Running {
                     return false;
                 }
                 self.frame_touch.mark_full();
-                self.frame_in_event();
+                self.commit_event_frame();
                 self.commit_requests(window);
                 if self.app.rt_mut().take_tab_exit().is_some() {
                     sync_tab_exit(&self.input.handle);
@@ -533,6 +531,7 @@ impl Running {
         if event["kind"].as_str() != Some("wheel_page") { self.frame_touch.mark_full(); }
         let (mut activate, mut a11y_press, mut flush_a11y, mut escape_blur) = (false, false, false, false);
         let is_key = event["kind"].as_str() == Some("key");
+        let is_nv_key = is_key && event["native_view"].as_bool() == Some(true);
         // What a person typed, scrolled, hovered, pasted or activated through the page's own
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
         let _input = event["kind"].as_str().is_some_and(crate::input::time::is_web_dom_input)
@@ -709,6 +708,7 @@ impl Running {
                     rt.take_tab_exit();
                 }
                 activate = self.app.web_key(event);
+                if is_nv_key && !activate { return false; }
             }
             Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
@@ -757,13 +757,15 @@ impl Running {
             _ => {}
         }
         // Commit within the DOM event: clipboard, link and soft-keyboard APIs need activation.
-        self.frame_in_event();
+        self.commit_event_frame();
         if is_key {
             let rt = self.app.rt_mut();
-            sync_key(&self.input.handle, rt.take_key_consumed());
+            let consumed = rt.take_key_consumed();
+            sync_key(&self.input.handle, consumed);
             if rt.take_tab_exit().is_some() {
                 sync_tab_exit(&self.input.handle);
             }
+            if is_nv_key && !consumed { return false; }
         } else if escape_blur && web_math::focus_policy::has_rune_focus(self.app.rt()) {
             sync_key(&self.input.handle, true);
             activate = true;

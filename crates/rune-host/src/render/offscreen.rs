@@ -25,136 +25,6 @@ impl super::Renderer {
         let _ = self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), &mut |_| {});
     }
 
-    /// Arms and draws the single-layer GPU pose fast path into `target` through the reconciled
-    /// default UI pass (`StagedPoseOp::ArmAndDraw`).
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn arm_retained_pose_to_offscreen<S: 'static>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        rt: &mut crate::Runtime<S>,
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.arm_retained_pose_core_to_offscreen(device, queue, target, rt.core_mut())
-    }
-
-    #[inline(never)]
-    fn arm_retained_pose_core_to_offscreen(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        core: &mut crate::runtime::RuntimeCore,
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        let size = (target.width, target.height);
-        self.upload_images(device, queue, &mut core.images);
-        #[cfg(feature = "native-surface")]
-        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
-        let (atlas_epoch, binding_epoch) = self.pose_epochs();
-        let (plan, base_stream_rev) = {
-            let bridge = core
-                .paint
-                .present
-                .as_deref()
-                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-            let frame = bridge
-                .latest_frame()
-                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-            let (_, plan) = bridge.plan_arm_single_layer(
-                &frame,
-                [size.0, size.1],
-                atlas_epoch,
-                binding_epoch,
-            )?;
-            (plan, bridge.base_stream_rev())
-        };
-        self.stage_pose_op_if_latched(
-            device,
-            super::pose::StagedPoseOp::ArmAndDraw {
-                plan,
-                base_stream_rev,
-            },
-        );
-        let clear = core.clear_color_for([size.0 as f32, size.1 as f32]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        crate::compose::draw_default_ui(
-            self,
-            device,
-            queue,
-            &mut encoder,
-            &target.view,
-            core,
-            size,
-            clear,
-        );
-        target.copy(&mut encoder);
-        let _ = self.submit(queue, encoder);
-        self.sync_confirmed_tiled_residency(&mut core.text.atlas);
-        if !self.is_pose_armed() {
-            return Err(crate::present::PoseRejectReason::SubmitFailed);
-        }
-        Ok(plan)
-    }
-
-    /// Steps one `PoseOnly` runtime frame, encodes its 16-byte content projection + bounded
-    /// scroll-chrome instance writes into `target`, submits, and settles telemetry.
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn step_retained_pose_to_offscreen<S: 'static>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        rt: &mut crate::Runtime<S>,
-    ) -> Result<
-        (crate::present::PosePlan, crate::present::PoseSubmit),
-        crate::present::PoseRejectReason,
-    > {
-        self.step_retained_pose_core_to_offscreen(device, queue, target, rt.core_mut())
-    }
-
-    #[inline(never)]
-    fn step_retained_pose_core_to_offscreen(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        core: &mut crate::runtime::RuntimeCore,
-    ) -> Result<
-        (crate::present::PosePlan, crate::present::PoseSubmit),
-        crate::present::PoseRejectReason,
-    > {
-        core.can_pose_only_frame()?;
-        let size = (target.width, target.height);
-        let (atlas_epoch, binding_epoch) = self.pose_epochs();
-        let plan = core.step_retained_pose_only([size.0, size.1], atlas_epoch, binding_epoch)?;
-        let clear = core.clear_color_for([size.0 as f32, size.1 as f32]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let Some(submit) =
-            self.draw_pose_only_with_stats(device, queue, &mut encoder, &target.view, clear, plan)
-        else {
-            self.disarm_pose();
-            core.retire_and_reconcile_failed_pose(
-                plan.encoded_frame_id,
-                crate::present::PoseRejectReason::SubmitFailed,
-            );
-            for id in core.take_after_presented() {
-                core.answer_after_presented(id, crate::PresentedOutcome::Discarded);
-            }
-            return Err(crate::present::PoseRejectReason::SubmitFailed);
-        };
-        target.copy(&mut encoder);
-        let _ = self.submit(queue, encoder);
-        if let Some(bridge) = core.paint.present.as_deref_mut() {
-            bridge.note_pose_submit_succeeded_with_stats(plan.encoded_frame_id, submit);
-        }
-        for id in core.take_after_presented() {
-            core.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-        }
-        Ok((plan, submit))
-    }
-
     #[inline(always)]
     pub fn render_runtime_to_offscreen_with<S: 'static>(
         &mut self,
@@ -186,6 +56,7 @@ impl super::Renderer {
         #[cfg(feature = "native-surface")]
         super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
+        self.set_dither(rt.dither());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
         self.set_layer_motion_blurs(rt.layer_motion_blurs());
@@ -247,7 +118,7 @@ pub fn write_png(
     height: u32,
     rgba: &[u8],
 ) -> std::io::Result<()> {
-    #[cfg(feature = "png")]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -273,12 +144,16 @@ pub fn write_png(
         })?;
         std::fs::write(path, bytes)
     }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(all(target_arch = "wasm32", any(target_os = "unknown", not(feature = "png"))))]
     {
         let _ = (path, width, height, rgba);
+        #[cfg(target_os = "unknown")]
+        let message = "write_png is unsupported on browser wasm32";
+        #[cfg(not(target_os = "unknown"))]
+        let message = "write_png is unsupported on wasm32 without the `png` feature";
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "write_png is unsupported on wasm32 without the `png` feature",
+            message,
         ))
     }
 }
@@ -313,12 +188,261 @@ impl super::Renderer {
     ) -> Result<crate::Pixels, String> {
         crate::el::used::mark_subtree_capture();
         let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
-        self.capture_prepared_subtree_pixels(
+        self.capture_subtree_paint_pixels(
             device,
             queue,
             &mut core.images,
             &mut core.text.atlas,
             &capture,
         )
+    }
+}
+
+/// Per-frame timing summary returned by [`super::Renderer::render_instances_to_offscreen_timed`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffscreenFrameReport {
+    /// Rendered target width in device pixels.
+    pub width: u32,
+    /// Rendered target height in device pixels.
+    pub height: u32,
+    /// CPU time spent preparing instances, encoding the command buffer, and submitting it, in
+    /// milliseconds.
+    pub cpu_record_ms: f64,
+    /// GPU duration measured via timestamp queries, in milliseconds, or `None` when no timer was
+    /// supplied, the adapter lacks `TIMESTAMP_QUERY`, or the resolved tick pair was invalid.
+    pub gpu_ms: Option<f64>,
+}
+
+/// Readback pixels and timing report from a single window-free offscreen frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffscreenFrame {
+    /// Tightly packed pixel bytes (`width * height * bytes_per_pixel`) when the target has a
+    /// readback buffer ([`Offscreen::has_readback`]), or empty otherwise.
+    pub pixels: Vec<u8>,
+    /// Per-frame CPU record and GPU timestamp query timings.
+    pub report: OffscreenFrameReport,
+}
+
+/// Converts a resolved `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None`
+/// when ticks are reversed, both zero, equal to the `u64::MAX` error sentinel, or `period_ns` is
+/// not finite and positive.
+#[doc(hidden)]
+#[inline]
+pub fn decode_offscreen_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
+    if end >= begin
+        && (begin != 0 || end != 0)
+        && begin != u64::MAX
+        && end != u64::MAX
+        && period_ns.is_finite()
+        && period_ns > 0.0
+    {
+        let ms = (end - begin) as f64 * f64::from(period_ns) / 1e6;
+        (ms.is_finite() && ms >= 0.0).then_some(ms)
+    } else {
+        None
+    }
+}
+
+/// Reusable 2-slot GPU timestamp query helper for window-free offscreen rendering.
+///
+/// On Metal, query resolution is deferred to a follow-up command buffer after the render
+/// submission finishes so Apple Silicon counter resolves cannot race the final fragment sample.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OffscreenTimer {
+    queries: rune_gpu::QuerySet,
+    resolve: rune_gpu::Buffer,
+    read: rune_gpu::Buffer,
+    period_ns: f32,
+    inside_encoders: bool,
+    deferred_resolve: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_offscreen_timer_read_buffer(device: &rune_gpu::Device) -> rune_gpu::Buffer {
+    device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: Some("rune-offscreen-timestamps-read"),
+        size: 16,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OffscreenTimer {
+    /// Allocates a 2-slot timestamp query set and staging buffers when `device` supports
+    /// `Features::TIMESTAMP_QUERY` and `queue` reports a finite positive timestamp period.
+    pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Option<Self> {
+        let features = device.features();
+        if !features.contains(rune_gpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let period_ns = queue.get_timestamp_period();
+        if !period_ns.is_finite() || period_ns <= 0.0 {
+            return None;
+        }
+        let inside_encoders = features.contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let deferred_resolve = device.adapter_info().backend == rune_gpu::Backend::Metal;
+        let queries = device.create_query_set(&rune_gpu::QuerySetDescriptor {
+            label: Some("rune-offscreen-timestamps"),
+            ty: rune_gpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let resolve = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("rune-offscreen-timestamps-resolve"),
+            size: 16,
+            usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = create_offscreen_timer_read_buffer(device);
+        Some(Self {
+            queries,
+            resolve,
+            read,
+            period_ns,
+            inside_encoders,
+            deferred_resolve,
+        })
+    }
+
+    /// Returns `true` when this timer brackets the full frame with encoder-level timestamps
+    /// (`Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`), capturing offscreen layer passes as well as
+    /// the final pass.
+    #[inline]
+    pub fn supports_inside_encoders(&self) -> bool {
+        self.inside_encoders
+    }
+
+    /// Returns `true` when query resolution is deferred until after the render submission
+    /// completes (Metal).
+    #[inline]
+    pub fn needs_deferred_resolve(&self) -> bool {
+        self.deferred_resolve
+    }
+
+    fn pass_writes(&self) -> rune_gpu::RenderPassTimestampWrites<'_> {
+        rune_gpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        }
+    }
+
+    fn resolve_into(&self, encoder: &mut rune_gpu::CommandEncoder) {
+        encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+    }
+
+    fn resolve_and_read_ms(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+    ) -> Option<f64> {
+        if self.deferred_resolve {
+            if rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).is_err() {
+                return None;
+            }
+            let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                label: Some("rune-offscreen-timestamps-resolve"),
+            });
+            self.resolve_into(&mut encoder);
+            queue.submit([encoder.finish()]);
+        }
+        let map_status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let map_slot = std::sync::Arc::clone(&map_status);
+        let slice = self.read.slice(..);
+        slice.map_async(rune_gpu::MapMode::Read, move |res| {
+            *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
+        });
+        let poll_ok =
+            rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).is_ok();
+        let map_result = crate::sync::lock_unpoisoned(&map_status).take();
+        let is_mapped = matches!(map_result, Some(Ok(())));
+        let should_read = poll_ok && is_mapped;
+        let ticks = if should_read {
+            slice.get_mapped_range().ok().and_then(|data| {
+                let bytes: &[u8] = &data;
+                let begin: [u8; 8] = bytes.get(0..8)?.try_into().ok()?;
+                let end: [u8; 8] = bytes.get(8..16)?.try_into().ok()?;
+                Some([u64::from_le_bytes(begin), u64::from_le_bytes(end)])
+            })
+        } else {
+            None
+        };
+        if is_mapped {
+            self.read.unmap();
+        }
+        if !should_read {
+            self.read = create_offscreen_timer_read_buffer(device);
+        }
+        let [begin, end] = ticks?;
+        decode_offscreen_timestamp_ms(begin, end, self.period_ns)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl super::Renderer {
+    /// Renders a raw [`super::Instance`] slice directly into `target` without an `App` or
+    /// `Runtime`, records CPU encode/submit time and optional GPU timestamp query duration, and
+    /// reads back tightly packed pixels when `target` owns a readback buffer.
+    ///
+    /// Upload any referenced images and configure per-frame layer sidecars on `self` before
+    /// calling this method.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instances_to_offscreen_timed(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        target: &Offscreen,
+        atlas: &mut crate::text::Atlas,
+        instances: &[super::Instance],
+        clear: [f32; 4],
+        timer: Option<&mut OffscreenTimer>,
+    ) -> OffscreenFrame {
+        let size = (target.width, target.height);
+        let record_start = crate::time::now();
+        self.core
+            .prepare_offscreen_instances(device, queue, atlas, instances, size);
+        let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+            label: Some("rune-offscreen-timed"),
+        });
+        if let Some(t) = timer.as_deref()
+            && t.supports_inside_encoders()
+        {
+            encoder.write_timestamp(&t.queries, 0);
+            self.draw(&mut encoder, &target.view, clear);
+            encoder.write_timestamp(&t.queries, 1);
+        } else {
+            let timestamps = timer.as_deref().map(OffscreenTimer::pass_writes);
+            self.draw_timed(&mut encoder, &target.view, clear, timestamps);
+        }
+        target.copy(&mut encoder);
+        if let Some(t) = timer.as_deref()
+            && !t.needs_deferred_resolve()
+        {
+            t.resolve_into(&mut encoder);
+        }
+        let _ = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(atlas);
+        let elapsed_ms = record_start.elapsed().as_secs_f64() * 1000.0;
+        let cpu_record_ms = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+            elapsed_ms
+        } else {
+            0.0
+        };
+        let gpu_ms = timer.and_then(|t| t.resolve_and_read_ms(device, queue));
+        let pixels = if target.has_readback() {
+            target.read(device)
+        } else {
+            Vec::new()
+        };
+        OffscreenFrame {
+            pixels,
+            report: OffscreenFrameReport {
+                width: size.0,
+                height: size.1,
+                cpu_record_ms,
+                gpu_ms,
+            },
+        }
     }
 }

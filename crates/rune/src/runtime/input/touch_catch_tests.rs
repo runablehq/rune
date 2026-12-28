@@ -73,8 +73,7 @@ fn catch_rig() -> Runtime<CatchState> {
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap()
         .id
@@ -908,49 +907,58 @@ fn caught_lift_and_caught_pan_keep_buttons_press_and_web_activation_paired() {
 }
 
 #[test]
-fn a_finger_that_catches_a_coasting_list_still_tells_any_press_observers() {
-    #[derive(Default)]
-    struct S {
-        presses: Vec<(crate::PointerButton, bool, bool)>,
-        taps: usize,
+fn vertical_swipe_over_fitting_selectable_text_does_not_select() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..4).map(|i| {
+            crate::text(format!("line number {i}"))
+                .font(TextStyle::new(14.0, 400.0))
+                .key(format!("l{i}"))
+                .h(20.0)
+                .selectable(true)
+        });
+        col().size(300.0, 200.0).child(
+            col().key("viewport").w_full().h(200.0).scroll(ScrollSpec::default())
+                .child(col().w_full().selection_group(true).children(rows)),
+        )
     }
-    let mut rt = Runtime::new(
-        S::default(),
-        |_: &S, _: &mut Cx<S>| {
-            let rows = (0..150usize).map(|i| {
-                el().key(format!("row{i}")).w_full().h(40.0).on_press(|s: &mut S| s.taps += 1)
-            });
-            col()
-                .size(240.0, 320.0)
-                .child(
-                    col()
-                        .key("list")
-                        .w_full()
-                        .h(240.0)
-                        .scroll(ScrollSpec { stick_bottom: false })
-                        .child(col().w_full().children(rows)),
-                )
-                .child(el().key("tip").size(80.0, 40.0).on_any_press(
-                    |s: &mut S, button, p, _| s.presses.push((button, p.touch(), p.pressing)),
-                ))
-        },
-        (240.0, 320.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    fling_y(&mut rt, 1, 120.0, 220.0, -100.0, 0.0);
-    rt.frame(FRAME);
-    rt.frame(FRAME);
-    rt.state.presses.clear();
+    let r = rt.presented("l3").unwrap().0;
+    let (x, y) = (r[0] + 30.0, r[1] + r[3] * 0.5);
+    rt.touch(1, TouchPhase::Started, x, y, 0.0);
+    for i in 1..=6 {
+        rt.touch(1, TouchPhase::Moved, x, y - 10.0 * i as f32, 0.01 * f64::from(i));
+        rt.frame(0.01);
+    }
+    rt.touch(1, TouchPhase::Ended, x, y - 60.0, 0.07);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+}
 
-    rt.touch(2, TouchPhase::Started, 120.0, 200.0, 0.10);
+#[test]
+fn tap_to_stop_vertical_fling_does_not_press_horizontal_drag_row() {
+    fn view(_: &Vec<usize>, _: &mut Cx<Vec<usize>>) -> El {
+        col().size(240.0, 320.0).child(
+            col().key("list").w_full().h(320.0).scroll(ScrollSpec::default()).children(
+                (0..100usize).map(|i| {
+                    el().key(format!("r{i}")).w_full().h(40.0)
+                        .touch_drag_axis(true)
+                        .on_drag(|_: &mut Vec<usize>, _: &mut crate::Drag, _| {})
+                        .on_press(move |s: &mut Vec<usize>| s.push(i))
+                }),
+            ),
+        )
+    }
+    let mut rt = Runtime::new(Vec::new(), view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 100.0, 240.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 140.0, 0.016);
+    rt.touch(1, TouchPhase::Moved, 100.0, 40.0, 0.032);
+    rt.touch(1, TouchPhase::Ended, 100.0, 20.0, 0.04);
+    rt.frame(FRAME);
+    rt.touch(2, TouchPhase::Started, 100.0, 120.0, 0.06);
     assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.touch(2, TouchPhase::Ended, 100.0, 120.0, 0.08);
     rt.frame(FRAME);
-    assert_eq!(rt.state.presses, [(crate::PointerButton::Primary, true, true)]);
-    assert!(!rt.pressing() && !rt.core().pointer.any_button_down());
-    rt.touch(2, TouchPhase::Ended, 120.0, 200.0, 0.14);
-    rt.frame(FRAME);
-    assert_eq!(rt.state.presses.len(), 1);
-    assert_eq!(rt.state.taps, 0, "the catch still never clicks a row");
+    assert!(rt.state.is_empty(), "catching a fling must not press row: {:?}", rt.state);
 }

@@ -27,7 +27,7 @@ use crate::{A11yTree, FilterResult, NodeId, NodeRef, Rect, Role, common_filter a
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::document::{
-    child_text_run_span, get_children_for_keys, insertion_range,
+    child_text_run_span, get_children_for_keys, included_ancestors_to_root, insertion_range,
     is_strict_descendant_in_text_scope, is_text_boundary, mixed_enclosing_id,
 };
 use super::document_search::style_id_for_node;
@@ -35,14 +35,12 @@ use super::text::{PlatformRange, attribute_value_for_range, write_range_text};
 use super::text_move::{
     State, position_from_endpoint, uia_catch, upgrade_range, validate_live_range,
 };
+use super::table_scroll::providers_safe_array;
 use super::util::{
     AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
     locale_lcid_variant, reserved_not_supported_value, safe_array_from_com_slice,
     safe_array_from_f64_slice,
 };
-
-const OBJ_REPLACEMENT: u16 = 0xFFFC;
-pub(super) const OBJ_REPLACEMENT_STR: &str = "\u{FFFC}";
 
 /// Range endpoint inside a document preserving embedded-control identity and strict bounds.
 #[derive(Clone, PartialEq)]
@@ -57,7 +55,23 @@ pub(crate) enum DocEndpoint {
     DocEnd,
 }
 
-pub(super) type EpKey = (i8, Vec<usize>, usize, u8);
+/// Zero-allocation document-order key for a node relative to `root_id` (`None` = empty path).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RelNode<'a>(pub(super) NodeId, pub(super) Option<NodeRef<'a>>);
+impl PartialEq for RelNode<'_> { fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal } }
+impl Eq for RelNode<'_> {}
+impl PartialOrd for RelNode<'_> { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for RelNode<'_> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self.1, o.1) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp_relative_order(&b, self.0),
+        }
+    }
+}
+pub(super) type EpKey<'a> = (i8, RelNode<'a>, usize, u8);
 
 pub(super) enum ResolvedEp<'a> {
     DocStart(TextPosition<'a>),
@@ -114,7 +128,10 @@ pub(super) fn resolve_root<'a>(
     if !root_node.supports_text_ranges() || long_text(&root_node).is_some() {
         return Err(element_not_available());
     }
-    if empty_runs && root_node.text_runs().next().is_some() {
+    if empty_runs
+        && !matches!(root_node.role(), Role::Document | Role::RootWebArea)
+        && root_node.text_runs().next().is_some()
+    {
         return Err(element_not_available());
     }
     Ok(root_node)
@@ -145,7 +162,13 @@ pub(super) fn resolve_ep<'a>(
         DocEndpoint::DocStart => Ok(ResolvedEp::DocStart(root.document_range().start())),
         DocEndpoint::DocEnd => Ok(ResolvedEp::DocEnd(root.document_range().end())),
         DocEndpoint::Embedded { child, offset } => {
-            let child_node = resolve_child(tree, root.id(), *child)?;
+            let Ok(child_node) = resolve_child(tree, root.id(), *child) else {
+                return if matches!(root.role(), Role::Document | Role::RootWebArea) {
+                    Ok(ResolvedEp::DocStart(root.document_range().start()))
+                } else {
+                    Err(element_not_available())
+                };
+            };
             let anchor = anchor_range(root, &child_node)?.start();
             Ok(ResolvedEp::Embedded {
                 child: child_node,
@@ -224,18 +247,18 @@ pub(super) fn cmp_run_positions<'a>(
     let (na, ia) = normalize_text_before_embedded(tree, &root, a);
     let (nb, ib) = normalize_text_before_embedded(tree, &root, b);
     let root_id = root.id();
-    Some((na.relative_index_path(root_id), ia).cmp(&(nb.relative_index_path(root_id), ib)))
+    Some(na.cmp_relative_order(&nb, root_id).then_with(|| ia.cmp(&ib)))
 }
 
-pub(super) fn ep_key<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedEp<'a>) -> EpKey {
+pub(super) fn ep_key<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedEp<'a>) -> EpKey<'a> {
     let root_id = root.id();
     match ep {
-        ResolvedEp::DocStart(_) => (-1, Vec::new(), 0, 0),
-        ResolvedEp::DocEnd(_) => (1, Vec::new(), 0, 0),
-        ResolvedEp::Embedded { child, offset, .. } => (0, child.relative_index_path(root_id), 0, *offset),
+        ResolvedEp::DocStart(_) => (-1, RelNode(root_id, None), 0, 0),
+        ResolvedEp::DocEnd(_) => (1, RelNode(root_id, None), 0, 0),
+        ResolvedEp::Embedded { child, offset, .. } => (0, RelNode(root_id, Some(*child)), 0, *offset),
         ResolvedEp::Text(p) => {
             let (node, idx) = normalize_text_before_embedded(tree, root, *p);
-            (0, node.relative_index_path(root_id), idx, 0)
+            (0, RelNode(root_id, Some(node)), idx, 0)
         }
     }
 }
@@ -361,7 +384,7 @@ pub(super) fn last_preorder<'a>(root: &NodeRef<'_>, container: NodeRef<'a>) -> O
     Some(cur)
 }
 
-fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
+pub(super) fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
     let (root_id, mut cur) = (root.id(), last_preorder(root, *root));
     while let Some(node) = cur {
         if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return false; }
@@ -544,10 +567,11 @@ fn state_to_ep<'a>(
             end,
             empty_runs,
         } => {
-            let root_node = resolve_root(tree, *root, *empty_runs)?;
+            let (root_node, ns, ne, _, _) =
+                super::range_recovery::resolve_mixed(tree, *root, start, end, *empty_runs)?;
             let chosen = match ep {
-                TextPatternRangeEndpoint_Start => start,
-                TextPatternRangeEndpoint_End => end,
+                TextPatternRangeEndpoint_Start => &ns,
+                TextPatternRangeEndpoint_End => &ne,
                 _ => return Err(invalid_arg()),
             };
             Ok((root_node, resolve_ep(tree, root_node, chosen)?))
@@ -655,16 +679,19 @@ impl PlatformRange {
         Some(uia_catch(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
-            let root_node = resolve_root(&tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, _) =
+                super::range_recovery::resolve_mixed(&tree, root, &start, &end, empty_runs)?;
             f(&tree, root_node, &start, &end, empty_runs, &context)
         }))
     }
 
     pub(super) fn mixed_enclosing(&self) -> Option<ComResult<ComPtr<IRawElementProviderSimple>>> {
         self.read_mixed(|tree, root, start, end, _, context| {
-            let id = if let Some((child, _, _)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                child
+            let id = if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                if s < e && super::doc_unit::is_value_embedded(&node) {
+                    included_ancestors_to_root(&node, root.id()).first().copied().unwrap_or(root.id())
+                } else { child }
             } else {
                 let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
                 let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
@@ -676,9 +703,11 @@ impl PlatformRange {
 
     pub(super) fn mixed_children(&self) -> Option<ComResult<*mut SAFEARRAY>> {
         self.read_mixed(|tree, root, start, end, _, context| {
-            if let Some((child, _, _)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                return safe_array_from_com_slice(&[]);
+            if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                return if s < e && super::doc_unit::is_value_embedded(&node) {
+                    providers_safe_array(context, vec![child])
+                } else { safe_array_from_com_slice(&[]) };
             }
             let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
             let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
@@ -691,12 +720,8 @@ impl PlatformRange {
     pub(super) fn mixed_get_text(&self, max_length: i32) -> Option<ComResult<BStr>> {
         self.read_mixed(|tree, root, start, end, empty_runs, _| {
             if let Some((child, s, e)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                return if s < e && max_length != 0 {
-                    BStr::from_wide(&[OBJ_REPLACEMENT])
-                } else {
-                    BStr::from_wide(&[])
-                };
+                let node = resolve_child(tree, root.id(), child)?;
+                return super::doc_unit::single_embedded_text(&node, root.id(), s < e, max_length);
             }
             if empty_runs {
                 return BStr::from_wide(&[]);

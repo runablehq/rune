@@ -107,6 +107,8 @@ pub struct LayersCore {
     pub descriptor_commit: DescriptorCommit,
     #[doc(hidden)]
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -145,6 +147,7 @@ impl Default for LayersCore {
             blur_cohort: Vec::new(),
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
+            scaled_pad: None,
             fx: None,
         }
     }
@@ -339,6 +342,7 @@ impl LayersCore {
         self.hazards.clear();
         self.top_scopes = Vec::new();
         self.core_composites.clear();
+        self.scaled_pad = None;
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -348,6 +352,13 @@ impl LayersCore {
     pub fn invalidate_caches_for_image_page(&mut self, page: usize) {
         if let Some(fx) = &mut self.fx {
             fx.invalidate_caches_for_image_page(page);
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_caches_for_image_rect(page, rect);
         }
     }
 
@@ -366,28 +377,6 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
-    }
-
-    #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(
-        &self,
-        plan: &rune_present::PosePlan,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
-    }
-
-    #[inline]
     pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool {
         self.explicit_formats.contains(&f)
     }
@@ -396,18 +385,6 @@ impl LayersCore {
         if !self.explicit_formats.contains(&f) {
             self.explicit_formats.push(f);
         }
-    }
-
-    pub fn plan_disjoint_from_pose_range(&self, start: usize, end: usize) -> bool {
-        start <= end
-            && self.pending_backdrop_filters.is_empty()
-            && self.effect_backdrops.pending.is_empty()
-            && self.pending_scroll_fade_blurs.is_empty()
-            && self.pending_shaders.is_empty()
-            && self
-                .fx
-                .as_deref()
-                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]

@@ -113,10 +113,27 @@ pub fn prewarm_system_fonts() {
     platform::prewarm();
 }
 
-/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+/// Releases idle process-wide and thread-local platform font caches: unreferenced system font
+/// blobs, memoized optical-scale face lookups, Linux fontconfig `SYSTEM`, Windows DirectWrite
+/// system font collections and fallback table, and Apple CoreText Chinese fallback cascades and
+/// hidden-family public-name lookups. Cleared caches repopulate lazily on next demand; held
+/// `FontBlob` handles and recorded per-family optical scales stay intact.
 pub fn rest_platform() {
+    blobs::rest();
+    super::optical_scale::rest();
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     fontconfig::rest();
+    #[cfg(windows)]
+    direct_write::rest();
+    #[cfg(target_vendor = "apple")]
+    core_text::rest();
+}
+
+#[cfg(test)]
+/// Serializes unit tests that invoke `rest_platform()` or assert against shared platform caches.
+pub(crate) fn lock_rest_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
@@ -367,7 +384,7 @@ impl super::FontState {
             self.fonts.family(id).is_some_and(|fam| {
                 fam.fonts().iter().any(|face| {
                     face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
-                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| face.allows_char(ch) && map.map(ch).is_some_and(|gid| gid != 0))
                     })
                 })
             })
@@ -538,6 +555,17 @@ impl super::FontState {
 /// gains only the files of the families text asks for, and its own families still come first.
 pub fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
+}
+
+/// The files of the fonts the platform falls back to for `chars` in `locale` (a BCP 47 tag),
+/// using CoreText on Apple platforms, DirectWrite on Windows, fontconfig on Linux/BSD, and
+/// `font_fallback.xml` / `fonts.xml` on Android. Returns an empty `Vec` when system fonts are
+/// disabled (`RUNE_SYSTEM_FONTS=off` or [`set_system_fonts`]`(false)`) or on `wasm32`.
+pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    if !system_fonts_enabled() || chars.is_empty() {
+        return Vec::new();
+    }
+    platform::fallback_family_files(chars, locale)
 }
 
 pub use loaded_files::LoadedFiles;

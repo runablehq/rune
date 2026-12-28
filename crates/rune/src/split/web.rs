@@ -10,7 +10,7 @@
 //! and [`load_chunk`] fail closed with [`SplitError::Compile`]. Any missing, malformed (not 16
 //! lowercase ASCII hex characters), or mismatched build ID fails closed with [`SplitError::Stale`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -21,6 +21,7 @@ use rune_core::machine::Attempt;
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
+use super::hook::SplitHookFuture;
 use super::loader::{
     CallerId, ChunkState, SplitEffect, SplitEvent, SplitLoader, is_valid_build_id,
     note_stale_build, stale_build, validate_chunk_build_id,
@@ -86,6 +87,14 @@ thread_local! {
     static RUNTIME: RefCell<Option<WebSplitRuntime>> = const { RefCell::new(None) };
 }
 
+rune_core::tls::thread_local! {
+    /// Positive-only cache for `typeof window.__runeSplitLoad === "function"`.
+    ///
+    /// Only `true` is cached so a late-attached loader is still observed; `start_js_load` and
+    /// `prefetch_idle_cancel` clear it if the hook is removed (for example on `destroy()`).
+    static JS_SPLIT_LOAD_PRESENT: Cell<bool> = const { Cell::new(false) };
+}
+
 fn with_runtime<R>(f: impl FnOnce(&mut WebSplitRuntime) -> R) -> R {
     RUNTIME.with(|slot| {
         let mut borrow = slot.borrow_mut();
@@ -99,14 +108,65 @@ pub fn set_deadline(deadline: Duration) {
     with_runtime(|rt| rt.loader.set_deadline(deadline));
 }
 
+fn apply_sync_loads(records: &[super::sync_load::SyncLoad]) -> bool {
+    if records.is_empty() {
+        return false;
+    }
+    let (changed, effects) = with_runtime(|rt| {
+        let mut changed = false;
+        let mut effects = rune_core::machine::Effects::none();
+        for rec in records {
+            if !rt.loader.is_loaded(&rec.chunk) {
+                changed = true;
+                for eff in rt.loader.mark_loaded_sync(rec.chunk.clone()) {
+                    effects.push(eff);
+                }
+            }
+        }
+        (changed, effects)
+    });
+    dispatch_effects(effects);
+    changed
+}
+
+fn reconcile_sync_loads() -> bool {
+    apply_sync_loads(&super::sync_load::read_js_sync_loads())
+}
+
+/// Returns every synchronous early-call chunk load recorded by `window.__runeSplitSyncLoads()`,
+/// and reconciles those chunks into the Rust [`SplitLoader`] as [`ChunkState::Loaded`].
+pub fn sync_loads() -> Vec<super::sync_load::SyncLoad> {
+    let records = super::sync_load::read_js_sync_loads();
+    apply_sync_loads(&records);
+    records
+}
+
 /// Returns the observable [`ChunkState`] for `chunk` in the browser split loader.
 pub fn chunk_state(chunk: &str) -> ChunkState {
-    with_runtime(|rt| rt.loader.state(chunk))
+    let state = with_runtime(|rt| rt.loader.state(chunk));
+    if state == ChunkState::Loaded || chunk.is_empty() {
+        return state;
+    }
+    if reconcile_sync_loads() {
+        return with_runtime(|rt| rt.loader.state(chunk));
+    }
+    state
 }
 
 /// Returns `true` when `chunk` has already been loaded and verified in the browser.
 pub fn is_chunk_loaded(chunk: &str) -> bool {
-    with_runtime(|rt| rt.loader.is_loaded(chunk))
+    matches!(chunk_state(chunk), ChunkState::Loaded)
+}
+
+/// Returns `true` when `chunk` was loaded by a synchronous early-call fallback.
+pub fn is_chunk_loaded_sync(chunk: &str) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if with_runtime(|rt| rt.loader.is_loaded_sync(chunk)) {
+        return true;
+    }
+    reconcile_sync_loads() && with_runtime(|rt| rt.loader.is_loaded_sync(chunk))
 }
 
 /// Reads the logical split chunk names exposed by `window.__runeSplitChunks()` (installed by
@@ -149,6 +209,9 @@ pub fn prefetch(chunk: &str) {
     if chunk.is_empty() || !has_js_split_load() {
         return;
     }
+    if !with_runtime(|rt| rt.loader.is_loaded(chunk)) {
+        reconcile_sync_loads();
+    }
     let effects = with_runtime(|rt| {
         rt.refresh_main_build_id();
         let now = rt.now_secs();
@@ -187,6 +250,7 @@ where
     if collected.is_empty() {
         return;
     }
+    reconcile_sync_loads();
     let should_schedule = with_runtime(|rt| {
         rt.idle_queue
             .enqueue_all_with_policy(collected, policy, &rt.loader);
@@ -200,6 +264,7 @@ where
 /// Cancels any armed idle prefetch timer (`cancelIdleCallback` / `clearTimeout`) and clears the
 /// pending idle prefetch queue.
 pub fn prefetch_idle_cancel() {
+    JS_SPLIT_LOAD_PRESENT.with(|cached| cached.set(false));
     let timer = with_runtime(|rt| {
         rt.idle_queue.clear();
         rt.idle_timer.take()
@@ -236,13 +301,22 @@ fn read_connection_hints() -> ConnectionHints {
     }
 }
 
+fn lookup_js_split_load() -> Option<(web_sys::Window, js_sys::Function)> {
+    let window = web_sys::window()?;
+    let prop = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad")).ok()?;
+    let func = prop.dyn_into::<js_sys::Function>().ok()?;
+    Some((window, func))
+}
+
 fn has_js_split_load() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
-        .ok()
-        .is_some_and(|prop| prop.dyn_into::<js_sys::Function>().is_ok())
+    if JS_SPLIT_LOAD_PRESENT.with(Cell::get) {
+        return true;
+    }
+    let present = lookup_js_split_load().is_some();
+    if present {
+        JS_SPLIT_LOAD_PRESENT.with(|cached| cached.set(true));
+    }
+    present
 }
 
 fn drain_one_idle_chunk() {
@@ -251,6 +325,7 @@ fn drain_one_idle_chunk() {
         with_runtime(|rt| rt.idle_queue.clear());
         return;
     }
+    reconcile_sync_loads();
     let hints = read_connection_hints();
     let (effects, more) = with_runtime(|rt| {
         rt.refresh_main_build_id();
@@ -317,62 +392,113 @@ pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
 /// Ensures `logical_name` is loaded in the browser, deduplicating concurrent callers through
 /// [`SplitLoader`] and enforcing the configured deadline and build-ID check.
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
-    super::hook::check(logical_name).await?;
-    let (caller, effects) = with_runtime(|rt| {
+    EnsureLoaded::new(logical_name).await
+}
+
+enum EnsureLoadedState {
+    Init(&'static str),
+    Hook {
+        logical_name: &'static str,
+        fut: SplitHookFuture,
+    },
+    Waiting(CallerId),
+    Done,
+}
+
+/// Concrete, non-generic future driving [`ensure_loaded`] so synchronous split wrappers share one
+/// monomorphized poll/drop state machine without retaining return-value storage.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(super) struct EnsureLoaded(EnsureLoadedState);
+
+impl EnsureLoaded {
+    pub(super) const fn new(logical_name: &'static str) -> Self {
+        Self(EnsureLoadedState::Init(logical_name))
+    }
+}
+
+fn begin_load(logical_name: &'static str) -> Option<CallerId> {
+    if with_runtime(|rt| rt.loader.is_loaded(logical_name)) {
+        return None;
+    }
+    reconcile_sync_loads();
+    let pending = with_runtime(|rt| {
+        if rt.loader.is_loaded(logical_name) {
+            return None;
+        }
         rt.refresh_main_build_id();
         let caller = rt.loader.next_caller();
-        rt.waiters.insert(
-            caller,
-            WaiterSlot {
-                result: None,
-                waker: None,
-            },
-        );
+        rt.waiters.insert(caller, WaiterSlot { result: None, waker: None });
         let now = rt.now_secs();
-        let effects = rt.loader.request(caller, logical_name, now);
-        (caller, effects)
+        Some((caller, rt.loader.request(caller, logical_name, now)))
     });
+    let (caller, effects) = pending?;
     dispatch_effects(effects);
-    ChunkLoadFuture {
-        caller,
-        done: false,
-    }
-    .await
+    Some(caller)
 }
 
-struct ChunkLoadFuture {
-    caller: CallerId,
-    done: bool,
-}
-
-impl Future for ChunkLoadFuture {
+impl Future for EnsureLoaded {
     type Output = Result<(), SplitError>;
 
+    #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let caller = self.caller;
-        let polled = with_runtime(|rt| {
-            let Some(slot) = rt.waiters.get_mut(&caller) else {
-                return Poll::Ready(Err(SplitError::Fetch(0)));
+        loop {
+            let logical_name = match &mut self.0 {
+                EnsureLoadedState::Init(name) => {
+                    let logical_name = *name;
+                    if super::hook::is_installed() {
+                        self.0 = EnsureLoadedState::Hook {
+                            logical_name,
+                            fut: Box::pin(super::hook::check(logical_name)),
+                        };
+                        continue;
+                    }
+                    logical_name
+                }
+                EnsureLoadedState::Hook { logical_name, fut } => {
+                    let logical_name = *logical_name;
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            self.0 = EnsureLoadedState::Done;
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(())) => logical_name,
+                    }
+                }
+                EnsureLoadedState::Waiting(caller) => {
+                    let caller = *caller;
+                    let polled = with_runtime(|rt| {
+                        let Some(slot) = rt.waiters.get_mut(&caller) else {
+                            return Poll::Ready(Err(SplitError::Fetch(0)));
+                        };
+                        if let Some(res) = slot.result.take() {
+                            rt.waiters.remove(&caller);
+                            Poll::Ready(res)
+                        } else {
+                            slot.waker = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    });
+                    if polled.is_ready() {
+                        self.0 = EnsureLoadedState::Done;
+                    }
+                    return polled;
+                }
+                EnsureLoadedState::Done => panic!("EnsureLoaded polled after completion"),
             };
-            if let Some(res) = slot.result.take() {
-                rt.waiters.remove(&caller);
-                Poll::Ready(res)
-            } else {
-                slot.waker = Some(cx.waker().clone());
-                Poll::Pending
+            // Drop any finished hook future before borrowing the runtime or invoking JS.
+            self.0 = EnsureLoadedState::Done;
+            match begin_load(logical_name) {
+                None => return Poll::Ready(Ok(())),
+                Some(caller) => self.0 = EnsureLoadedState::Waiting(caller),
             }
-        });
-        if polled.is_ready() {
-            self.done = true;
         }
-        polled
     }
 }
 
-impl Drop for ChunkLoadFuture {
+impl Drop for EnsureLoaded {
     fn drop(&mut self) {
-        if !self.done {
-            let caller = self.caller;
+        if let EnsureLoadedState::Waiting(caller) = self.0 {
             with_runtime(|rt| {
                 rt.waiters.remove(&caller);
             });
@@ -548,12 +674,11 @@ async fn invoke_js_load(
 /// Invokes `window.__runeSplitLoad(logical_name)`, emitted by `scripts/web-build.sh --split`
 /// (`#6720`), failing closed with [`SplitError::Compile`] if the browser shell hook is absent.
 fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
-    let window = web_sys::window().ok_or(SplitError::Compile)?;
-    let prop = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
-        .map_err(|_| SplitError::Compile)?;
-    let func = prop
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| SplitError::Compile)?;
+    let Some((window, func)) = lookup_js_split_load() else {
+        JS_SPLIT_LOAD_PRESENT.with(|cached| cached.set(false));
+        return Err(SplitError::Compile);
+    };
+    JS_SPLIT_LOAD_PRESENT.with(|cached| cached.set(true));
     let ret = func
         .call1(&window, &JsValue::from_str(logical_name))
         .map_err(|err| classify_js_error(&err))?;

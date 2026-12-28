@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{Align, oklch};
+use crate::compat::{Align, oklch};
 
 use super::{bold, dark, hue, section_bands, small, soft, solid, strong};
 use crate::canvas::{Canvas, Measured, Scene, arc, arrowhead, ellipse, measure, measure_wrap, rounded_rect};
@@ -51,14 +51,10 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey
             skipped.record(line.line, l);
             continue;
         };
-        let Ok(score) = score.trim().parse::<f32>() else {
+        let Some(score) = crate::syntax::parse_f32(score.trim()) else {
             skipped.record(line.line, l);
             continue;
         };
-        if !score.is_finite() {
-            skipped.record(line.line, l);
-            continue;
-        }
         if j.tasks.len() + j.sections.len() + j.actors.len() >= max_items {
             return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
         }
@@ -100,7 +96,7 @@ fn actor_hue(i: usize) -> f32 {
 }
 
 /// Green for 5 down to red for 1.
-fn mood(score: f32, paint: &DiagramStyle) -> rune::Color {
+fn mood(score: f32, paint: &DiagramStyle) -> crate::compat::Color {
     let h = 25.0 + (score - 1.0) / 4.0 * 125.0;
     if dark(paint) { oklch(0.7, 0.14, h) } else { oklch(0.8, 0.14, h) }
 }

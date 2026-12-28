@@ -14,8 +14,9 @@ use super::stage::StageBuf;
 use crate::TextCase;
 use crate::a11y::Role;
 use crate::el::Flow;
-use crate::runtime::memo_reuse::A11yReusedSpan;
-use crate::runtime::{HashMap, HashSet, Node};
+use crate::dirty::{A11yDirtyTracker, DfsMap};
+use crate::runtime::types::SlotTopo;
+use crate::runtime::{HashMap, HashSet};
 use crate::text::Language;
 use crate::tok::TextStyle;
 
@@ -74,6 +75,7 @@ use crate::tok::TextStyle;
 #[doc(hidden)] pub const INH_PARENT_INLINE_WIDGETS: u16 = 1 << 8;
 #[doc(hidden)] pub const INH_PARENT_UNKEYED: u16 = 1 << 9;
 #[doc(hidden)] pub const INH_PAGE_SELECT: u16 = 1 << 10;
+#[doc(hidden)] pub const INH_IN_TABLIST: u16 = 1 << 11;
 
 /// Deterministic walk counters for unit tests verifying clean-subtree reuse and `O(dirty)` work.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -103,6 +105,9 @@ use crate::tok::TextStyle;
     #[doc(hidden)] pub owner: u32,
     /// Total items covered by this container's `open` scope (including itself), or `1` for leaves.
     #[doc(hidden)] pub skip_len: u32,
+    /// Whether a descendant inside this container's `open` scope was lifted to an outer parent
+    /// (for example, a non-tab child or custom action lifted out of a `tablist`).
+    #[doc(hidden)] pub has_lifted: bool,
 }
 
 #[inline]
@@ -116,6 +121,7 @@ use crate::tok::TextStyle;
         rev: ci.rev,
         owner: ci.owner,
         skip_len: ci.skip_len,
+        has_lifted: ci.has_lifted,
     }
 }
 
@@ -157,6 +163,7 @@ use crate::tok::TextStyle;
     #[doc(hidden)] pub is_page: bool,
     #[doc(hidden)] pub web_automation: bool,
     #[doc(hidden)] pub web_focus_default: bool,
+    #[doc(hidden)] pub labelled_buttons_keep_text: bool,
     #[doc(hidden)] pub has_portal: bool,
 }
 
@@ -177,7 +184,7 @@ impl WebInh {
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct CachedInline {
-    /// `NONE` -> `None`, `OUTER_NODE` -> `nodes[i].parent()`, else `Some(i + rel_parent)`.
+    /// `NONE` -> `None`, `OUTER_NODE` -> `tree.parent_of(slot)`, else `Some(dfs_to_slot[dfs + rel_parent])`.
     #[doc(hidden)] pub rel_parent: u32,
     #[doc(hidden)] pub rel_item: u32,
     #[doc(hidden)] pub right: f32,
@@ -192,12 +199,18 @@ impl WebInh {
 
 impl CachedInline {
     #[inline]
-    #[doc(hidden)] pub fn from_inline(nodes: &[Node], node: usize, end: usize, items_start: usize, inl: Inline) -> Self {
+    pub(super) fn from_inline_with_parent(
+        node_parent: Option<usize>, node_dfs: usize, end_dfs: usize, slot_to_dfs: &[u32], items_start: usize, inl: Inline,
+    ) -> Self {
         let rel_parent = match inl.parent {
             None => NONE,
-            Some(p) if Some(p) == nodes[node].parent() => OUTER_NODE,
-            Some(p) if p >= node && p < end => (p - node) as u32,
-            _ => NONE,
+            Some(p) if Some(p) == node_parent => OUTER_NODE,
+            Some(p) => match slot_to_dfs.get(p).copied() {
+                Some(raw) if raw != NONE && (raw as usize) >= node_dfs && (raw as usize) < end_dfs => {
+                    (raw as usize - node_dfs) as u32
+                }
+                _ => NONE,
+            },
         };
         Self {
             rel_parent, rel_item: (inl.item - items_start) as u32,
@@ -300,6 +313,17 @@ impl CachedWebNode {
     #[doc(hidden)] pub inlines: HashMap<NodeId, CachedInline>,
     #[doc(hidden)] pub scroller_nodes: Vec<u32>,
     #[doc(hidden)] pub scroll_subtrees: Vec<u32>,
+    #[doc(hidden)] pub dfs_to_slot: Vec<u32>,
+    #[doc(hidden)] pub slot_to_dfs: Vec<u32>,
+    #[doc(hidden)] pub topo: Vec<SlotTopo>,
+    #[doc(hidden)] pub identity_dfs: bool,
+}
+
+impl CachedBuf {
+    #[inline(always)]
+    pub(crate) fn dfs_map(&self) -> DfsMap<'_> {
+        DfsMap::new(&self.dfs_to_slot, &self.slot_to_dfs, self.identity_dfs)
+    }
 }
 
 /// In-place persistent web mirror walk cache owned by [`super::super::super::A11yMirror`].
@@ -316,7 +340,11 @@ impl CachedWebNode {
     #[doc(hidden)] pub content_id: u64,
     #[doc(hidden)] pub unchanged: bool,
     #[doc(hidden)] pub stage: StageBuf,
-    #[doc(hidden)] pub node_spans: Vec<A11yReusedSpan>,
+    #[doc(hidden)] pub dirty: A11yDirtyTracker,
+    pub(crate) refresh_slot_cap: usize,
+    #[doc(hidden)] pub next_dfs_to_slot: Vec<u32>,
+    #[doc(hidden)] pub next_slot_to_dfs: Vec<u32>,
+    #[doc(hidden)] pub next_identity_dfs: bool,
     #[doc(hidden)] pub spatial_dirty: Vec<usize>,
     #[doc(hidden)] pub last_touch_seq: u64,
     #[doc(hidden)] pub prev_has_growth: bool,
@@ -346,7 +374,6 @@ impl MirrorTreeCache {
     #[inline] #[doc(hidden)] pub fn reused_spans(&self) -> &[ReusedItemSpan] { &self.reused_spans }
     #[inline] #[doc(hidden)] pub fn last_sync_unchanged(&self) -> bool { self.unchanged }
     #[inline] #[doc(hidden)] pub fn content_id(&self) -> u64 { self.content_id }
-    #[inline] #[doc(hidden)] pub fn scratch_node_spans_mut(&mut self) -> &mut Vec<A11yReusedSpan> { &mut self.node_spans }
     #[inline] #[doc(hidden)] pub fn fresh_id_counts(&self, commits: u64, nodes_gen: u64, live_layout_gen: u64) -> Option<&IdKeyCounts> {
         self.id_counts.matches_stamp(commits, nodes_gen, live_layout_gen).then_some(&self.id_counts)
     }
@@ -384,10 +411,16 @@ impl MirrorTreeCache {
 
     #[doc(hidden)] pub fn release_oversized_scratch(&mut self) {
         let n_cap = self.cur.nodes.len().saturating_mul(2).max(OVERSIZED_FLOOR);
+        let s_cap = self.cur.slot_to_dfs.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         let i_cap = self.cur.items.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         self.stage.trim(n_cap, i_cap);
         self.id_counts.trim(n_cap);
-        clear_if_over(&mut self.node_spans, n_cap);
+        self.dirty.clear_and_cap(s_cap);
+        clear_if_over(&mut self.next_dfs_to_slot, n_cap);
+        clear_if_over(&mut self.next_slot_to_dfs, s_cap);
+        trim_keep(&mut self.cur.dfs_to_slot);
+        trim_keep(&mut self.cur.slot_to_dfs);
+        trim_keep(&mut self.cur.topo);
         clear_if_over(&mut self.spatial_dirty, n_cap);
         clear_if_over(&mut self.open_tmp, n_cap);
         clear_if_over(&mut self.open_stack, n_cap);
@@ -518,9 +551,11 @@ impl MirrorTreeCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn restore_inline(
     prev_flags: u32, prev_id: NodeId, inlines: &HashMap<NodeId, CachedInline>,
-    i: usize, node_parent: Option<usize>, new_is: usize, inline: &mut Option<Inline>, inline_gen: &mut u64,
+    i: usize, node_parent: Option<usize>, dfs_to_slot: &[u32], new_is: usize,
+    inline: &mut Option<Inline>, inline_gen: &mut u64,
 ) {
     if (prev_flags & F_END_INLINE_NONE) != 0 {
         *inline = None;
@@ -528,7 +563,7 @@ impl MirrorTreeCache {
     } else if (prev_flags & F_END_INLINE_SOME) != 0 && let Some(&ci) = inlines.get(&prev_id) {
         let parent = if ci.rel_parent == NONE { None }
             else if ci.rel_parent == OUTER_NODE { node_parent }
-            else { Some(i + ci.rel_parent as usize) };
+            else { dfs_to_slot.get(i + ci.rel_parent as usize).map(|&s| s as usize) };
         *inline = Some(Inline {
             parent, item: new_is + ci.rel_item as usize,
             right: ci.right, top: ci.top, bottom: ci.bottom,

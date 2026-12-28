@@ -68,6 +68,10 @@ pub(crate) type NoopThunk = Box<dyn FnOnce() + 'static>;
 pub(crate) type NoopMapCb = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type NoopMapCb = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + 'static>;
+#[cfg(not(target_arch = "wasm32"))]
+type SharedMipmapCache = Arc<crate::mipmap::DeviceMipmapCache>;
+#[cfg(target_arch = "wasm32")]
+type SharedMipmapCache = std::rc::Rc<crate::mipmap::DeviceMipmapCache>;
 
 pub(crate) enum PendingCallback {
     Map(NoopThunk),
@@ -160,7 +164,7 @@ impl NoopInstance {
         let enabled = if cfg!(feature = "test-gpu-noop") {
             desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         } else {
-            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         };
         Self {
             id: DeviceKey::next(),
@@ -286,6 +290,7 @@ impl NoopAdapter {
         ready(Ok((
             NoopDevice {
                 inner: Arc::clone(&inner),
+                mipmap_cache: SharedMipmapCache::default(),
             },
             NoopQueue { inner },
         )))
@@ -296,6 +301,8 @@ impl NoopAdapter {
 #[derive(Clone)]
 pub struct NoopDevice {
     pub(crate) inner: Arc<NoopDeviceInner>,
+    /// Held outside `NoopDeviceInner` so `NoopRenderPipeline -> Arc<NoopDeviceInner>` never cycles.
+    mipmap_cache: SharedMipmapCache,
 }
 
 impl fmt::Debug for NoopDevice {
@@ -322,6 +329,8 @@ impl core::hash::Hash for NoopDevice {
 
 impl NoopDevice {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.inner.key }
+    #[allow(dead_code)]
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.mipmap_cache }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.hub.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.inner.features }
@@ -348,6 +357,7 @@ impl NoopDevice {
     /// [`Self::poll`] (matching `window/gpu_surface_tests.rs`).
     pub fn destroy(&self) {
         self.inner.hub.destroy();
+        self.mipmap_cache.destroy();
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {

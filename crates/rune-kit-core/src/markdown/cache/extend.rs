@@ -8,7 +8,7 @@ use super::super::transform;
 use super::super::{Block, Dialect, InputTransform, TaskState};
 #[cfg(test)]
 use super::{PARSES, REPARSED_BLOCKS};
-use super::{Chunks, Meta, Parsed, bytes, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
+use super::{Chunks, Meta, Parsed, bytes, code_tail, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
 
 #[cfg(test)]
 thread_local! {
@@ -42,6 +42,7 @@ pub(super) enum ExtendPlan {
         min_cols: usize,
         cut_fallback: Option<(usize, Cut, ref_def::ScanState)>,
     },
+    CodeTail { base_len: usize, line_state: code_tail::LineState, eof_scan: ref_def::ScanState },
     TableTail { base_len: usize, open: table_tail::OpenTableTail, eof_scan: ref_def::ScanState },
     Cut { base_len: usize, cut_idx: usize, cut: Cut, eof_scan: ref_def::ScanState },
 }
@@ -53,7 +54,13 @@ pub(super) fn plan_extend(
     allow_deep_tail: bool,
     allow_table_tail: bool,
     has_transform: bool,
+    code_tail: Option<&code_tail::OpenCodeTail>,
 ) -> Option<ExtendPlan> {
+    if let Some(open) = code_tail
+        && let Some((line_state, eof_scan)) = code_tail::plan_code_tail(base, base_len, src, open)
+    {
+        return Some(ExtendPlan::CodeTail { base_len, line_state, eof_scan });
+    }
     if allow_deep_tail && let Some((cut_start, min_cols)) = can_extend_eof_deep_tail(base, base_len, src) {
         let cut_fallback = if has_transform { find_extend_cut(base, base_len, src) } else { None };
         return Some(ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback });
@@ -88,7 +95,7 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
                 m = item_maps.last()?;
                 pb = item_pb.inner.last()?.as_ref();
             }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => {
                 let pb_inner = pb.inner();
                 if pb_inner.len() != inner.len() { return None; }
                 spine.push(Spine::Quote(pb));
@@ -145,7 +152,7 @@ fn can_extend_eof_deep_tail(base: &Parsed, base_len: usize, src: &str) -> Option
     loop {
         match (b, m) {
             (Block::List { items, .. }, BlockMap::List(imaps)) => { b = items.last()?.last()?; m = imaps.last()?.last()?; }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => { b = inner.last()?; m = imaps.last()?; }
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => { b = inner.last()?; m = imaps.last()?; }
             (Block::Para(_), BlockMap::DeepTail { .. }) => return Some((cut_start, min_cols)),
             _ => return None,
         }

@@ -5,7 +5,7 @@
 /// `MotionBlurUniforms` block. Integrates premultiplied RGBA taps along the local clamped affine
 /// velocity field over the centered shutter `[-0.5, +0.5]`, preserving the premultiplied
 /// invariant (`rgb <= a`) in both sRGB and linear blend modes.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -116,7 +116,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
     let span = select(i.rect.zw, i.uv.zw, scaled);
-    let additive = i.params.x == 1.0;
+    let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+    let additive = (layer_flags & 1u) != 0u;
 
     var color = vec4<f32>(0.0);
     if (clamped_len < 0.25) {
@@ -146,14 +147,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         }
         color = acc / max(wsum, 1e-4);
     }
-    return color * mask_a;
+    let out_c = color * mask_a;
+    if (dither_target_on(g.pad.y, projection.z)) {
+        let dither_flags = select(layer_flags, layer_flags | 8192u, clamped_len >= 0.25);
+        return dither_layer(out_c, dither_flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
-/// Motion-blur layer composite shader body (pre-minified on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Motion-blur layer composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
 pub const WGSL: &str = crate::fx_wgsl::MOTION_BLUR;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for shutter motion-blur layer composites.
 pub fn source() -> String {
-    [crate::CLIP_WGSL, "\n", WGSL].concat()
+    crate::fx_wgsl::clip_with(WGSL)
 }

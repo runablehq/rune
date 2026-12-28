@@ -1,1 +1,0 @@
-- Deliver file and text drags from other apps to overlays on macOS and Windows. An overlay whose view has a drop target now registers its window for drags, as windows do, so `on_drop_files`, `on_drop_file_handles` and `on_drop_hover` run there. An overlay with no drop target still leaves drags alone.

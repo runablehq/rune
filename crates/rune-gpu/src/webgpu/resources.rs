@@ -20,7 +20,7 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuBuffer, GpuDevice, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
+    GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
     build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
     set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
@@ -299,8 +299,6 @@ impl WebGpuExternalTexture {
 
 pub(crate) struct QueueInner {
     pub(crate) raw: GpuQueue,
-    /// Set where `queue.writeTexture` can lose writes, so texture writes are buffer copies.
-    texture_copy_device: Option<GpuDevice>,
     next_submission: Cell<u64>,
     in_flight: Cell<u32>,
     pub(super) retained_scratch_pool: RefCell<Vec<Vec<WebGpuBuffer>>>,
@@ -309,9 +307,8 @@ pub(crate) struct QueueInner {
 }
 
 impl QueueInner {
-    pub(crate) fn new(raw: GpuQueue, device: &GpuDevice) -> Self {
-        let texture_copy_device = hot::drops_texture_writes().then(|| device.clone());
-        Self { raw, texture_copy_device, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
+    pub(crate) fn new(raw: GpuQueue) -> Self {
+        Self { raw, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
     }
     #[inline] pub(super) fn pop_retained_scratch(&self) -> Vec<WebGpuBuffer> { pop_retained_scratch(&self.retained_scratch_pool) }
     #[inline] pub(super) fn recycle_retained_scratch(&self, buffers: Vec<WebGpuBuffer>) { recycle_retained_scratch(&self.retained_scratch_pool, &self.retained_pool_closed, buffers); }
@@ -376,7 +373,6 @@ impl WebGpuQueue {
                 data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
                 data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
                 size.width, size.height, size.depth_or_array_layers,
-                self.inner.texture_copy_device.as_ref(),
             );
         });
     }
@@ -411,21 +407,27 @@ impl WebGpuQueue {
     /// and texture-only submits), triggers deferred `map_buffer_on_submit` mappings, and retires
     /// deferred buffer `.destroy()` requests + `on_submitted_work_done` callbacks on completion.
     #[inline] pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_batch(command_buffers.into_iter().collect()) }
-    #[inline(never)] fn submit_batch(&self, batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
-        let js_arr = Array::new();
-        let mut pending_maps = Vec::new();
-        let mut work_done = Vec::new();
+    #[inline(never)] fn submit_batch(&self, mut batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
         let mut retained_buffers = Vec::new();
-        let mut cmd_count = 0u32;
-
-        for mut cmd in batch {
+        let (js_arr, pending_maps, work_done, cmd_count) = if batch.len() == 1 && let Some(mut cmd) = batch.pop() {
             let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
-            js_arr.push(raw.as_ref());
-            pending_maps.extend(maps);
-            work_done.extend(callbacks);
             merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
-            cmd_count += 1;
-        }
+            (Array::of1(raw.as_ref()), maps, callbacks, 1u32)
+        } else {
+            let js_arr = Array::new();
+            let mut pending_maps = Vec::new();
+            let mut work_done = Vec::new();
+            let mut cmd_count = 0u32;
+            for mut cmd in batch {
+                let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
+                js_arr.push(raw.as_ref());
+                pending_maps.extend(maps);
+                work_done.extend(callbacks);
+                merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
+                cmd_count += 1;
+            }
+            (js_arr, pending_maps, work_done, cmd_count)
+        };
 
         self.inner.raw.submit(&js_arr);
 

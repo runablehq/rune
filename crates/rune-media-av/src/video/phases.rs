@@ -43,6 +43,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 return Effects::none();
             }
             clear_autoplay_blocked(c);
+            c.focus_interrupted = false;
             match c.run {
                 Run::Failed { .. } => return Effects::none(),
                 Run::Ended => {
@@ -62,10 +63,16 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 }
                 *cursor = FrameCursor::OffBoundary;
             }
+            c.play_pending_focus_sync = true;
             c.run = Run::Playing { anchor: None };
         }
         Event::Pause => {
             clear_autoplay_blocked(c);
+            c.focus_interrupted = false;
+            c.play_pending_focus_sync = false;
+            if std::mem::take(&mut c.buffering) {
+                c.generation = c.generation.wrapping_add(1);
+            }
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Paused;
             }
@@ -94,6 +101,11 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Step(frames) => {
             if c.kind == Kind::Audio || c.failed() || c.live_stream {
                 return Effects::none();
+            }
+            c.focus_interrupted = false;
+            c.play_pending_focus_sync = false;
+            if std::mem::take(&mut c.buffering) {
+                c.generation = c.generation.wrapping_add(1);
             }
             let was_playing = c.playing();
             if matches!(c.run, Run::Playing { .. } | Run::Ended) {
@@ -183,30 +195,15 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                         opened(c, meta);
                     }
                     // A late poster never covers a frame a player made, or one a seek moved past.
-                    let wanted = match c.stage {
-                        Stage::Poster => true,
-                        // Asked for by `NoPicture`.
-                        Stage::Ready { settle, .. } => c.presented.is_none() && !settle.waiting(),
-                        _ => false,
-                    };
-                    if current && !overtaken(c) && wanted {
+                    if current && !overtaken(c) && c.stage == Stage::Poster {
                         if c.poster_seeking == Some(attempt) {
                             c.poster_seeking = None;
                         }
                         return Effects::one(Effect::ShowPoster);
                     }
                 }
-                Err(error) if current && !overtaken(c) => {
-                    let old_news = match c.kind {
-                        // A clip that plays needs no still.
-                        Kind::Video => c.stage.has_player(),
-                        // Audio's load only opens it, which another open did.
-                        Kind::Audio => c.opened(),
-                    };
-                    if !old_news {
-                        failed(c, error);
-                    }
-                }
+                // Audio's load only opens it: once another open did, its error is old news.
+                Err(error) if current && !overtaken(c) && (c.kind == Kind::Video || !c.opened()) => failed(c, error),
                 Err(_) => {}
             }
         }
@@ -264,24 +261,6 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 c.presented = Some(c.clamp_time(at));
             }
         }
-        Event::NoPicture { at } => {
-            if let Stage::Ready { has_shown, shown_at, settle, .. } = &mut c.stage {
-                *has_shown = true;
-                *shown_at = at;
-                settle.framed();
-                if c.presented.is_some() {
-                    c.presented = Some(c.clamp_time(at));
-                } else {
-                    // Nothing is on the surface, so the nearest picture stands in.
-                    return request_poster(c, at);
-                }
-            }
-        }
-        Event::Starved(now_starved) => {
-            if let Stage::Ready { starved, .. } = &mut c.stage {
-                *starved = now_starved;
-            }
-        }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
         #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
         Event::WebFollow { current, ended, now } => {
@@ -295,20 +274,31 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 }
             }
         }
+        Event::HoldSeek { now } => {
+            if let Stage::Ready { settle, .. } = &mut c.stage {
+                settle.hold(now);
+            }
+        }
         Event::Finish { now } => {
             if let Stage::Ready { settle, .. } = &mut c.stage {
                 settle.expire(now);
             }
         }
         Event::Release => {
+            c.focus_interrupted = false;
+            c.play_pending_focus_sync = false;
+            c.buffering = false;
             if c.stage.has_player() {
                 c.stage = Stage::Bare;
                 return Effects::one(Effect::DropPlayer);
             }
         }
         Event::Parked => {
+            c.focus_interrupted = false;
+            c.play_pending_focus_sync = false;
+            c.buffering = false;
             // A video that never showed a frame shows a poster instead.
-            let shown = c.stage.shown().is_some() && (c.presented.is_some() || c.failed());
+            let shown = c.stage.shown().is_some();
             if c.stage.has_player() {
                 c.stage = if c.kind == Kind::Video && !shown { Stage::Unasked } else { Stage::Bare };
             }
@@ -361,6 +351,9 @@ fn failed(c: &mut Control, error: String) {
     if !c.failed() {
         c.run = Run::Failed { error, drawn: false };
         c.autoplay_blocked = false;
+        c.focus_interrupted = false;
+        c.play_pending_focus_sync = false;
+        c.buffering = false;
         c.poster_seeking = None;
         c.presented = None;
         c.generation += 1;
@@ -412,19 +405,15 @@ fn advance(c: &mut Control, now: f64) {
     }
 }
 
-/// Audio has no poster, so its worker only opens it. Called only while no player runs.
+/// Audio has no poster, so its worker only opens it. Called only while no player runs. A video's
+/// request for a new time supersedes the ones before it, which may still be decoding an older
+/// time; one for the same time shares their attempt.
 fn ask_poster(c: &mut Control, at: f64) -> Effects<Effect> {
-    c.stage = if c.kind == Kind::Video { Stage::Poster } else { Stage::Bare };
-    request_poster(c, at)
-}
-
-/// A video's request for a new time supersedes the ones before it, which may still be decoding
-/// an older time; one for the same time shares their attempt.
-fn request_poster(c: &mut Control, at: f64) -> Effects<Effect> {
     if c.kind == Kind::Video && c.poster_at != Some(at) {
         c.posters.next();
         c.poster_at = Some(at);
     }
+    c.stage = if c.kind == Kind::Video { Stage::Poster } else { Stage::Bare };
     Effects::one(Effect::AskPoster(at, c.posters.current()))
 }
 
@@ -506,11 +495,11 @@ fn item_reports(c: &mut Control, item: Item, now: Instant) -> Effects<Effect> {
             rate: 0.0,
             muted,
             has_shown: false,
-            starved: false,
             cursor: FrameCursor::OffBoundary,
         };
         let mut effects = Effects::one(Effect::Orient);
-        if !c.opened() {
+        // A playlist opens before its tracks are known; the ready item supplies duration and size.
+        if !c.opened() || c.duration.is_none() || (c.kind == Kind::Video && c.size.is_none()) {
             effects.push(Effect::ReadFacts);
         }
         return effects;
@@ -673,6 +662,9 @@ impl Control {
         }
         self.run = Run::Ended;
         self.autoplay_blocked = false;
+        self.focus_interrupted = false;
+        self.play_pending_focus_sync = false;
+        self.buffering = false;
         self.pending = None;
         if let Stage::Ready { rate, settle, .. } = &mut self.stage {
             *rate = 0.0;
@@ -723,18 +715,6 @@ impl Control {
         self.pending.is_some() || self.is_seeking_stage()
     }
 
-    /// Whether `play` is in effect but nothing can move yet: the player is still being made or
-    /// loading, its first picture or a seek's hasn't landed, or it ran out of stream.
-    pub(super) fn is_waiting(&self) -> bool {
-        self.playing()
-            && match self.stage {
-                Stage::Ready { settle, starved, has_shown, .. } => {
-                    starved || settle.waiting() || (self.kind == Kind::Video && !has_shown)
-                }
-                _ => true,
-            }
-    }
-
     /// Whether the player's own position is the one to read: it runs, and no seek is under way.
     pub(super) fn live(&self) -> bool {
         matches!(self.stage, Stage::Ready { rate, settle, .. } if rate > 0.0 && !settle.waiting())
@@ -772,6 +752,7 @@ impl Control {
             return true;
         }
         self.run = Run::Ended;
+        self.buffering = false;
         self.generation += 1;
         false
     }

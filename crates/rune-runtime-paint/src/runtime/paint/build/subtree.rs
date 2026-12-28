@@ -67,15 +67,15 @@ fn no_mounted_element(key: &str) -> String {
 
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
-fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
-    let n = nodes.len();
+fn mark_subtree(tree: &crate::runtime::types::TreeState, root_idx: usize) -> (Vec<u8>, usize) {
+    let n = tree.slot_cap();
     // 0 = unknown, 1 = outside, 2 = inside
     let mut state = vec![0u8; n];
     state[root_idx] = 2;
     let mut inside_count = 1usize;
     let mut stack = Vec::new();
     for i in 0..n {
-        if state[i] != 0 {
+        if state[i] != 0 || !tree.is_alive(i) {
             continue;
         }
         stack.clear();
@@ -85,7 +85,7 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
                 break state[cur];
             }
             stack.push(cur);
-            match nodes[cur].parent() {
+            match tree.node(cur).parent() {
                 Some(p) => cur = p,
                 None => break 1,
             }
@@ -103,11 +103,11 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
 /// appears first when present.
 #[doc(hidden)] pub fn collect_subtree_order(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
-    let (in_subtree, inside_count) = mark_subtree(nodes, root_idx);
+    let (in_subtree, inside_count) = mark_subtree(tree, root_idx);
     let mut order = Vec::with_capacity(inside_count);
     if !layer_paint_order.is_empty() {
         for &i_u32 in layer_paint_order {
@@ -136,12 +136,12 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
 /// (preserving present pre-order followed by retained exiting tail slots when `layer_paint_order`
 /// is empty, and falling back to [`collect_subtree_order`] when `topo` is stale).
 pub(super) fn collect_subtree_order_tree(
-    tree: &types::TreeState,
+    tree: &crate::runtime::types::TreeState,
     layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
-    if !tree.topo_is_synced() || root_idx >= tree.nodes.len() {
-        return collect_subtree_order(&tree.nodes, layer_paint_order, root_idx);
+    if !tree.topo_is_synced() || !tree.is_alive(root_idx) {
+        return collect_subtree_order(tree, layer_paint_order, root_idx);
     }
     let mut order = if layer_paint_order.is_empty() {
         if tree.is_present(root_idx) {
@@ -164,7 +164,7 @@ pub(super) fn collect_subtree_order_tree(
             tree.walk_preorder(root_idx).collect()
         }
     } else {
-        let mut in_subtree = vec![false; tree.nodes.len()];
+        let mut in_subtree = vec![false; tree.slot_cap()];
         let mut inside_count = 0usize;
         for i in tree.walk_preorder(root_idx) {
             in_subtree[i] = true;
@@ -476,26 +476,30 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
         let guard = SubtreeCaptureGuard::enter(self, walk_order);
         let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
         let mut instances = std::mem::take(&mut guard.core.instances);
-        let has_surfaces = !guard.core.surfaces.is_empty();
+        let mut surfaces = std::mem::take(&mut guard.core.surfaces);
+        let has_surfaces = !surfaces.is_empty();
         drop(guard);
 
         let mut out = walk_res?;
-        out.translate_to_origin(&mut instances, &mut []);
+        out.translate_to_origin(&mut instances, &mut surfaces);
 
         Ok(SubtreeCapture {
-            instances,
-            size: out.size,
-            srgb_blend: self.paint.srgb_blend(),
-            fade_stops: self.fade_stops(),
-            font_smoothing: self.text.font_smoothing(),
-            has_surfaces,
-            element_shaders: out.element_shaders,
-            layer_masks: out.layer_masks,
-            layer_motion_blurs: out.layer_motion_blurs,
-            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-            layer_drop_shadows: out.layer_drop_shadows,
-            backdrop_filters: out.backdrop_filters,
-            effect_backdrops: out.effect_backdrops,
+            paint: rune_paint::SubtreeCapture {
+                instances,
+                size: out.size,
+                srgb_blend: self.paint.srgb_blend(),
+                fade_stops: self.fade_stops(),
+                font_smoothing: self.text.font_smoothing(),
+                has_surfaces,
+                element_shaders: out.element_shaders,
+                layer_masks: out.layer_masks,
+                layer_motion_blurs: out.layer_motion_blurs,
+                layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+                layer_drop_shadows: out.layer_drop_shadows,
+                backdrop_filters: out.backdrop_filters,
+                effect_backdrops: out.effect_backdrops,
+            },
+            surfaces,
         })
     }
 
@@ -529,16 +533,16 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
             max_bytes: options.max_bytes.min(MAX_CAPTURE_BYTES),
         });
         let walk_order = WalkOrder::Subtree(&order);
-        let (walk_res, mut instances, has_surfaces, font_smoothing) = match scale_override {
+        let (walk_res, mut instances, mut surfaces, font_smoothing) = match scale_override {
             None => {
                 let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop };
                 let guard = SubtreeCaptureGuard::enter(self, walk_order);
                 let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
                 let instances = std::mem::take(&mut guard.core.instances);
-                let has_surfaces = !guard.core.surfaces.is_empty();
+                let surfaces = std::mem::take(&mut guard.core.surfaces);
                 let font_smoothing = guard.core.text.font_smoothing();
                 drop(guard);
-                (walk_res, instances, has_surfaces, font_smoothing)
+                (walk_res, instances, surfaces, font_smoothing)
             }
             Some((target_scale, ratio)) => {
                 root_pmod.scale *= ratio;
@@ -556,30 +560,34 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 let font_smoothing = guard.core.text.font_smoothing();
                 let walk_res = guard.core.run_isolated_paint_walk(walk_order, mode, scope, write_drawn);
                 let instances = std::mem::take(&mut guard.core.instances);
-                let has_surfaces = !guard.core.surfaces.is_empty();
+                let surfaces = std::mem::take(&mut guard.core.surfaces);
                 drop(guard);
                 if !instances.is_empty() {
                     self.paint.isolated_instance_cap = instances.len();
                 }
-                (walk_res, instances, has_surfaces, font_smoothing)
+                (walk_res, instances, surfaces, font_smoothing)
             }
         };
+        let has_surfaces = !surfaces.is_empty();
         let mut out = walk_res?;
-        out.translate_to_origin(&mut instances, &mut []);
+        out.translate_to_origin(&mut instances, &mut surfaces);
         Ok(SubtreeCapture {
-            instances,
-            size: out.size,
-            srgb_blend: self.paint.srgb_blend(),
-            fade_stops: self.fade_stops(),
-            font_smoothing,
-            has_surfaces,
-            element_shaders: out.element_shaders,
-            layer_masks: out.layer_masks,
-            layer_motion_blurs: out.layer_motion_blurs,
-            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-            layer_drop_shadows: out.layer_drop_shadows,
-            backdrop_filters: out.backdrop_filters,
-            effect_backdrops: out.effect_backdrops,
+            paint: rune_paint::SubtreeCapture {
+                instances,
+                size: out.size,
+                srgb_blend: self.paint.srgb_blend(),
+                fade_stops: self.fade_stops(),
+                font_smoothing,
+                has_surfaces,
+                element_shaders: out.element_shaders,
+                layer_masks: out.layer_masks,
+                layer_motion_blurs: out.layer_motion_blurs,
+                layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+                layer_drop_shadows: out.layer_drop_shadows,
+                backdrop_filters: out.backdrop_filters,
+                effect_backdrops: out.effect_backdrops,
+            },
+            surfaces,
         })
     }
 }

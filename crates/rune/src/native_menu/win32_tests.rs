@@ -2,8 +2,8 @@ use crate::{Key, KeyEvent, KeyPlatform, MenuItem, Mods, PhysicalKeyCode, Shortcu
 
 use super::{
     COMMAND_BASE, COMMAND_MAX, CommandTable, EntryPlan, FLAG_CHECKED, FLAG_GRAYED, FLAG_POPUP,
-    FLAG_STRING, action_flags, escape_title, find_accelerator, format_item_label, menu_command_id,
-    plan_menu_bar, submenu_flags, top_menu_flags,
+    FLAG_STRING, MAX_SUBMENU_DEPTH, action_flags, escape_title, find_accelerator, format_item_label,
+    menu_command_id, plan_menu_bar, plan_menu_bar_from, submenu_flags, top_menu_flags,
 };
 use crate::native_menu::Description;
 
@@ -206,34 +206,34 @@ fn accelerator_matching_respects_keys_first_enabled_and_layouts() {
     // Logical letter match works even when physical key differs (e.g. Dvorak Ctrl+B).
     let logical_b = KeyEvent { key: Key::Command('b'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyN), Some(&logical_b), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyN), Some(&logical_b), ctrl, false),
         Some(("sidebar", false)),
     );
     // Physical KeyB typing 'x' on Dvorak must NOT falsely fire Ctrl+B.
     let logical_x = KeyEvent { key: Key::Command('x'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyB), Some(&logical_x), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyB), Some(&logical_x), ctrl, false),
         None,
     );
     // keys_first propagates cleanly.
     let logical_i = KeyEvent { key: Key::Command('i'), mods: ctrl_shift };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyI), Some(&logical_i), ctrl_shift),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyI), Some(&logical_i), ctrl_shift, false),
         Some(("inspector", true)),
     );
     // Non-letter keys (F5, Ctrl+=) match by physical key + modifiers.
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::F5), None, Mods::default()),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::F5), None, Mods::default(), false),
         Some(("reload", false)),
     );
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::Equal), None, ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::Equal), None, ctrl, false),
         Some(("zoom-in", false)),
     );
     // Disabled item never matches.
     let logical_d = KeyEvent { key: Key::Command('d'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&logical_d), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&logical_d), ctrl, false),
         None,
     );
 }
@@ -522,4 +522,89 @@ fn plan_menu_bar_app_menu_title_places_app_items_at_slot_zero() {
     assert!(matches!(&plan.tops[0].entries[0], EntryPlan::Action { label, .. } if label == "About App"));
     assert_eq!(plan.accelerators.len(), 1);
     assert_eq!(plan.accelerators[0].id, "settings");
+}
+
+#[test]
+fn submenu_nesting_is_bounded_by_max_depth() {
+    let mut item = MenuItem::new("DeepLeaf", |_, _| {})
+        .id("deep-leaf")
+        .key_equivalent(win_shortcut("ctrl+d"));
+    for level in 0..(MAX_SUBMENU_DEPTH + 4) {
+        item = MenuItem::submenu(format!("Sub{level}"), [item]).id(format!("sub-{level}"));
+    }
+    let plan = plan_menu_bar(&split_items(vec![item.menu("File")]), None, str::to_owned);
+    assert!(plan.accelerators.is_empty(), "descendants deeper than MAX_SUBMENU_DEPTH must be omitted");
+    assert_eq!(plan.commands.lookup(1), None);
+}
+#[test]
+fn command_table_rotates_and_wraps_without_colliding_with_previous_bar() {
+    let before = split_items(vec![
+        MenuItem::new("Close", |_, _| {}).id("close").menu("File"),
+        MenuItem::new("Undo", |_, _| {}).id("undo").menu("Edit"),
+        MenuItem::new("Redo", |_, _| {}).id("redo").menu("Edit"),
+    ]);
+    let after = split_items(vec![
+        MenuItem::new("Reopen", |_, _| {}).id("reopen").menu("File"),
+        MenuItem::new("Close", |_, _| {}).id("close").menu("File"),
+        MenuItem::new("Undo", |_, _| {}).id("undo").menu("Edit"),
+        MenuItem::new("Redo", |_, _| {}).id("redo").menu("Edit"),
+    ]);
+
+    let first = plan_menu_bar(&before, None, str::to_owned);
+    let second = plan_menu_bar_from(&after, None, first.commands.next_start(), str::to_owned);
+
+    // Old Redo id resolves to Redo in the previous table and never maps to Undo in the new table.
+    let old_redo_id = COMMAND_BASE + 2;
+    assert_eq!(first.commands.lookup(old_redo_id), Some("redo"));
+    assert_eq!(second.commands.lookup(old_redo_id), None);
+    assert!(second.commands.has_enabled("redo"));
+    assert!(!second.commands.has_enabled("missing"));
+    assert_eq!(second.commands.lookup(COMMAND_BASE + 3), Some("reopen"));
+    assert_eq!(second.commands.lookup(COMMAND_BASE + 6), Some("redo"));
+
+    // Wrapping past COMMAND_MAX returns cleanly to COMMAND_BASE and rejects out-of-range ids.
+    let mut wrapped = CommandTable::with_start(COMMAND_MAX - COMMAND_BASE);
+    let last = wrapped.alloc("last".into(), true);
+    let first_wrapped = wrapped.alloc("wrapped".into(), true);
+    let disabled = wrapped.alloc("disabled".into(), false);
+    assert_eq!(last, Some(COMMAND_MAX));
+    assert_eq!(first_wrapped, Some(COMMAND_BASE));
+    assert_eq!(disabled, Some(COMMAND_BASE + 1));
+    assert_eq!(wrapped.lookup(COMMAND_MAX), Some("last"));
+    assert_eq!(wrapped.lookup(COMMAND_BASE), Some("wrapped"));
+    assert_eq!(wrapped.lookup(COMMAND_BASE + 1), None);
+    assert_eq!(wrapped.lookup(COMMAND_BASE + 2), None);
+    assert_eq!(wrapped.lookup(COMMAND_BASE - 1), None);
+    assert_eq!(wrapped.lookup(COMMAND_MAX + 1), None);
+    assert!(!wrapped.has_enabled("disabled"));
+    assert_eq!(wrapped.next_start(), 2);
+}
+
+#[test]
+fn shortcut_hint_overrides_display_without_registering_accelerator() {
+    use super::format_item_label_with_hint;
+
+    let ctrl_s = win_shortcut("mod+s");
+    assert_eq!(
+        format_item_label_with_hint("Palette", Some('p'), None, Some("Ctrl+Shift+P / F1")),
+        "&Palette\tCtrl+Shift+P / F1",
+    );
+    assert_eq!(
+        format_item_label_with_hint("Save", None, Some(&ctrl_s), Some("Ctrl+S & F2\tAlt")),
+        "Save\tCtrl+S && F2 Alt",
+    );
+    assert_eq!(
+        format_item_label_with_hint("Save", None, Some(&ctrl_s), Some("")),
+        format!("Save\t{}", ctrl_s.menu_keycaps().join("+")),
+    );
+
+    let item: MenuItem<()> = MenuItem::new("Palette", |_, _| {})
+        .menu("View")
+        .shortcut_hint("Ctrl+Shift+P / F1");
+    assert_eq!(item.shortcut_hint_text(), Some("Ctrl+Shift+P / F1"));
+    assert_eq!(item.key_equivalent_shortcut(), None);
+    assert_eq!(item.clone().shortcut_hint("").shortcut_hint_text(), None);
+
+    let plan = plan_menu_bar(&split_items(vec![item]), None, str::to_owned);
+    assert!(plan.accelerators.is_empty(), "display-only shortcut_hint must not register accelerators");
 }

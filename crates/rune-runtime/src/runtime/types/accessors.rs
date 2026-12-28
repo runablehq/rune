@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeGeomFlags, NodeId, NodeKey, NodeLayoutFlags, NodePath, NodeTables, ParentIdx, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -135,6 +135,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
     #[inline(always)] #[doc(hidden)] pub const fn in_whole_rows(&self) -> bool { self.flags.has(NodeFlags::IN_WHOLE_ROWS) }
     #[inline(always)] #[doc(hidden)] pub const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
+    #[inline(always)] #[doc(hidden)] pub const fn is_implicit_static(&self) -> bool { self.flags.has(NodeFlags::IMPLICIT_STATIC) }
     #[inline(always)] #[doc(hidden)] pub const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW
@@ -175,6 +176,9 @@ impl Node {
         } else {
             true
         }
+    }
+    #[inline] #[doc(hidden)] pub fn font_synthesis(&self) -> crate::text::FontSynthesis {
+        self.cold.get().and_then(|c| c.rare.get()).map_or(crate::text::FontSynthesis::ALL, |r| r.font_synthesis)
     }
     #[inline(always)] #[doc(hidden)] pub const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
@@ -236,28 +240,27 @@ impl Node {
             })
     }
 
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
+    /// Zero-allocation placeholder stored in dead, free, or parked slot entries.
+    /// Dropping a tombstone performs zero heap or TLS-pool work.
     #[inline]
-    #[doc(hidden)] pub fn moved_stub(old: &Self) -> Self {
+    #[doc(hidden)] pub fn tombstone() -> Self {
         Node {
-            id: old.id,
+            id: NodeId(0),
             path: NodePath::empty(),
             key: NodeKey::NONE,
-            handlers: Default::default(),
+            handlers: crate::cold::Cold::NONE,
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
-            taffy: old.taffy,
-            epoch: old.epoch,
-            flags: NodeFlags::moved_stub(old.flags),
-            parent_idx: old.parent_idx,
+            taffy: rune_layout::SlotId(u32::MAX),
+            epoch: 0,
+            flags: NodeFlags(0),
+            parent_idx: ParentIdx::NONE,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
-            motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            geom_flags: old.geom_flags,
-            layout_flags: old.layout_flags.without_inline_cold(),
+            motion_idx: NodeTables::DEFAULT_MOTION,
+            geom_flags: NodeGeomFlags::ZERO,
+            layout_flags: NodeLayoutFlags::default(),
             lang_idx: NodeTables::NO_LANG,
         }
     }
@@ -344,11 +347,6 @@ impl Node {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn is_moved_stub(&self) -> bool {
-        self.flags.has(NodeFlags::MOVED_STUB)
-    }
-
-    #[inline]
     #[doc(hidden)] pub fn epoch(&self) -> u32 {
         self.epoch
     }
@@ -370,6 +368,7 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
             r.live.iter().any(|b| {
                 !b.property.is_color()
+                    && !b.property.is_shader_uniform()
                     && !matches!(
                         b.property,
                         crate::live::Property::Blur
@@ -380,7 +379,6 @@ impl Node {
                             | crate::live::Property::IconProgress
                             | crate::live::Property::ConicAngle
                             | crate::live::Property::DashPhase
-                            | crate::live::Property::EffectData(_)
                             | crate::live::Property::Opacity
                     )
             })
@@ -525,5 +523,23 @@ impl Node {
     /// a key path such as `msg-42/body` (see `flight::selects`).
     #[doc(hidden)] pub fn named(&self, selector: &str) -> bool {
         self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_tombstone_is_empty_and_drops_cleanly() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Node>(), 104);
+        let t = Node::tombstone();
+        assert_eq!(t.id, NodeId(0));
+        assert!(!t.in_secure());
+        assert!(t.parent().is_none());
+        assert_eq!(t.taffy, rune_layout::SlotId(u32::MAX));
+        assert!(t.cold.is_empty());
+        drop(t);
     }
 }

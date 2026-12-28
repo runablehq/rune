@@ -6,13 +6,13 @@
 //! providers on `send`, fires `ClipboardOffer::on_lost` immediately on `cancelled`, enumerates
 //! advertised MIME types, and reads any MIME type with bounded non-blocking pipe I/O.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use rune_core::fx::FxHashMap;
 use rune_wayland::globals::{GlobalList, registry_queue_init};
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::{Connection, EventQueue, Proxy, QueueHandle};
@@ -27,9 +27,10 @@ use super::protocol::{
 };
 use crate::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded, make_pipe,
-    read_fd_bounded,
+    read_fd_bounded, read_fd_bounded_idle,
 };
-use crate::pipe::{ReadOutcome, drain_queue};
+use super::super::{ClipboardReadError, ClipboardReadOptions};
+use crate::pipe::drain_queue;
 use crate::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 
@@ -60,17 +61,17 @@ impl ActiveWriter {
 /// Tracks clipboard and primary-selection offers per seat, returning offers to destroy only
 /// once no seat references them in either slot.
 pub(super) struct OfferTable<O> {
-    seats: FxHashMap<u32, (Option<u32>, Option<u32>)>,
+    seats: HashMap<u32, (Option<u32>, Option<u32>)>,
     seat_order: Vec<u32>,
-    offers: FxHashMap<u32, (O, Vec<String>)>,
+    offers: HashMap<u32, (O, Vec<String>)>,
 }
 
 impl<O> OfferTable<O> {
     pub(super) fn new() -> Self {
         Self {
-            seats: FxHashMap::default(),
+            seats: HashMap::new(),
             seat_order: Vec::new(),
-            offers: FxHashMap::default(),
+            offers: HashMap::new(),
         }
     }
 
@@ -161,7 +162,9 @@ impl<O> OfferTable<O> {
     pub(super) fn drain_offers(&mut self) -> Vec<O> {
         self.seats.clear();
         self.seat_order.clear();
-        self.offers.drain().map(|(_, (o, _))| o).collect()
+        let mut drained: Vec<_> = self.offers.drain().collect();
+        drained.sort_unstable_by_key(|(pid, _)| *pid);
+        drained.into_iter().map(|(_, (o, _))| o).collect()
     }
 }
 
@@ -174,12 +177,12 @@ struct SeatEntry {
 struct OwnedSelection {
     offer: ClipboardOffer,
     secret: bool,
-    sources: FxHashMap<u64, DataControlSource>,
+    sources: HashMap<u64, (u32, DataControlSource)>,
 }
 
 pub(super) struct WlState {
     manager: DataControlManager,
-    seats: FxHashMap<u32, SeatEntry>,
+    seats: HashMap<u32, SeatEntry>,
     table: OfferTable<DataControlOffer>,
     owned: Option<OwnedSelection>,
     owned_primary: Option<OwnedSelection>,
@@ -197,7 +200,7 @@ impl WlState {
     ) -> Self {
         Self {
             manager,
-            seats: FxHashMap::default(),
+            seats: HashMap::new(),
             table: OfferTable::new(),
             owned: None,
             owned_primary: None,
@@ -228,6 +231,7 @@ impl WlState {
     }
 
     fn sync_ownership(&self) {
+        crate::clipboard::watch::set_own_wayland_data_control(self.owned.is_some());
         self.ownership.set_active(
             self.owned.is_some() || self.owned_primary.is_some() || !self.writers.is_empty(),
         );
@@ -249,7 +253,9 @@ impl WlState {
 
     fn drop_owned(&mut self, kind: SelectionKind, fire_lost: bool) {
         if let Some(owned) = self.owned_slot_mut(kind).take() {
-            for (_, src) in owned.sources {
+            let mut sources: Vec<_> = owned.sources.into_iter().collect();
+            sources.sort_unstable_by_key(|(sid, _)| *sid);
+            for (_, (_, src)) in sources {
                 src.destroy();
             }
             if fire_lost {
@@ -272,8 +278,7 @@ impl WlState {
             offer.fire_lost();
             return Err("no Wayland seats available".into());
         }
-        let mut sources =
-            FxHashMap::with_capacity_and_hasher(self.table.seat_order.len(), Default::default());
+        let mut sources = HashMap::with_capacity(self.table.seat_order.len());
         let mimes = offer.format_names();
         // Loop-invariant: scan the formats for the password hint once, not once per seat.
         let add_hint = secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT);
@@ -302,7 +307,7 @@ impl WlState {
                     }
                 }
             }
-            sources.insert(sid, source);
+            sources.insert(sid, (seat_id, source));
         }
         if sources.is_empty() {
             offer.fire_lost();
@@ -331,6 +336,28 @@ impl WlState {
         }
     }
 
+    /// Clears only seats whose non-secret clipboard source is still owned (not yet cancelled by
+    /// the compositor), leaving any peer's selection untouched and firing `on_lost` once.
+    fn clear_if_owned(&mut self) -> bool {
+        if self.owned.as_ref().is_none_or(|o| o.secret) {
+            return false;
+        }
+        let Some(owned) = self.owned.take() else {
+            return false;
+        };
+        let mut sources: Vec<_> = owned.sources.into_iter().collect();
+        sources.sort_unstable_by_key(|(sid, _)| *sid);
+        for (_, (seat_id, src)) in sources {
+            if let Some(entry) = self.seats.get(&seat_id) {
+                entry.device.set_selection(None);
+            }
+            src.destroy();
+        }
+        owned.offer.fire_lost();
+        self.sync_ownership();
+        true
+    }
+
     fn current_offer(&self, kind: SelectionKind) -> Option<(&DataControlOffer, &[String])> {
         self.table.current_offer(kind)
     }
@@ -344,7 +371,9 @@ impl WlState {
         for offer in self.table.drain_offers() {
             offer.destroy();
         }
-        for (_, entry) in self.seats.drain() {
+        let mut seats: Vec<_> = self.seats.drain().collect();
+        seats.sort_unstable_by_key(|(seat_id, _)| *seat_id);
+        for (_, entry) in seats {
             entry.device.destroy();
             if entry.seat.version() >= 5 {
                 entry.seat.release();
@@ -457,7 +486,7 @@ impl DataControlHandler for WlState {
     fn on_source_cancelled(&mut self, source_id: u64) {
         for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
             let lost_all = if let Some(owned) = self.owned_slot_mut(kind) {
-                if let Some(src) = owned.sources.remove(&source_id) {
+                if let Some((_, src)) = owned.sources.remove(&source_id) {
                     src.destroy();
                     owned.sources.is_empty()
                 } else {
@@ -489,11 +518,14 @@ pub(super) enum Cmd {
     ReadFormat {
         kind: SelectionKind,
         mime: String,
-        max_bytes: usize,
-        reply: mpsc::Sender<Option<Vec<u8>>>,
+        options: ClipboardReadOptions,
+        reply: mpsc::Sender<Result<Vec<u8>, ClipboardReadError>>,
     },
     Clear {
         reply: mpsc::Sender<Result<(), String>>,
+    },
+    ClearIfOwned {
+        reply: mpsc::Sender<Result<bool, String>>,
     },
     Shutdown,
 }
@@ -530,27 +562,34 @@ fn read_offer_bytes(
     state: &mut WlState,
     kind: SelectionKind,
     mime: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
+    opts: &ClipboardReadOptions,
+) -> Result<Vec<u8>, ClipboardReadError> {
+    if opts.is_cancelled() {
+        return Err(ClipboardReadError::Cancelled);
+    }
     if let Some(owned) = state.owned_slot(kind) {
-        return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
+        return opts.apply_to_bytes(owned.offer.resolve(mime));
     }
-    if !roundtrip_bounded(conn, queue, state, READ_TIMEOUT) {
-        return None;
+    let rt_timeout = opts.idle_timeout.map_or(READ_TIMEOUT, |d| d.min(READ_TIMEOUT));
+    if !roundtrip_bounded(conn, queue, state, rt_timeout) {
+        return Err(ClipboardReadError::TimedOut);
     }
-    let (read_fd, write_fd) = make_pipe()?;
+    let (read_fd, write_fd) = make_pipe().ok_or(ClipboardReadError::Failed)?;
     {
-        let (offer, mimes) = state.current_offer(kind)?;
-        let matched = match_mime(mimes, mime)?;
+        let (offer, mimes) = state.current_offer(kind).ok_or(ClipboardReadError::Unavailable)?;
+        let matched = match_mime(mimes, mime).ok_or(ClipboardReadError::Unavailable)?;
         offer.receive(matched.to_owned(), write_fd.as_fd());
     }
     drop(write_fd);
-    queue.flush().ok()?;
-    let cancel = CancelToken::new()?;
-    match read_fd_bounded(read_fd, &cancel, max_bytes, READ_TIMEOUT) {
-        Some(ReadOutcome::Bytes(bytes)) => Some(bytes),
-        _ => None,
-    }
+    queue.flush().map_err(|_| ClipboardReadError::Failed)?;
+    let cancel = CancelToken::new().ok_or(ClipboardReadError::Failed)?;
+    let max_bytes = opts.effective_max_bytes();
+    let outcome = if opts.idle_timeout.is_some() || opts.cancel_flag().is_some() {
+        read_fd_bounded_idle(read_fd, &cancel, max_bytes, opts.idle_timeout.unwrap_or(READ_TIMEOUT), opts.cancel_flag())
+    } else {
+        read_fd_bounded(read_fd, &cancel, max_bytes, READ_TIMEOUT)
+    };
+    ClipboardReadError::from_pipe_outcome(outcome)
 }
 
 pub(super) fn run_loop(
@@ -599,17 +638,22 @@ pub(super) fn run_loop(
                 Cmd::ReadFormat {
                     kind,
                     mime,
-                    max_bytes,
+                    options,
                     reply,
                 } => {
-                    let bytes =
-                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, max_bytes);
-                    reply.send(bytes).ok();
+                    let res =
+                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, &options);
+                    reply.send(res).ok();
                 }
                 Cmd::Clear { reply } => {
                     state.clear();
                     queue.flush().ok();
                     reply.send(Ok(())).ok();
+                }
+                Cmd::ClearIfOwned { reply } => {
+                    let cleared = state.clear_if_owned();
+                    if cleared { queue.flush().ok(); }
+                    reply.send(Ok(cleared)).ok();
                 }
                 Cmd::Shutdown => {
                     should_exit = true;

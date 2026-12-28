@@ -381,6 +381,11 @@ impl TypeSelect {
         }
     }
 
+    /// Whether a typed prefix is still active at `now` (has not timed out).
+    #[doc(hidden)] pub fn is_active(&self, now: f64) -> bool {
+        matches!(self, Self::Typing { at, .. } if now - at <= TYPE_SELECT_PAUSE)
+    }
+
     /// A key that moves by position (an arrow, Home, End) ends the prefix.
     #[doc(hidden)] pub fn reset(&mut self) {
         *self = Self::Idle;
@@ -580,8 +585,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     #[doc(hidden)] pub keys_lost: bool,
-    /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
-    /// `FocusLost` until window focus returns.
+    /// The queued window-deactivation `FocusLost` already ran for the current focus; suppress one
+    /// duplicate element-move `FocusLost` until focus moves or window focus returns.
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
@@ -596,9 +601,11 @@ impl ArmedSpace {
     /// Active [`KeyPlatform`](crate::KeyPlatform) for chords, keymaps, and built-in editing
     /// shortcuts (`Runtime::set_key_platform`, defaulting to `KeyPlatform::current()`).
     #[doc(hidden)] pub key_platform: crate::KeyPlatform,
-    /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
-    /// doesn't take as where focus was.
-    focus_returned: bool,
+    /// Whether `Shift+Insert` triggers built-in paste off macOS (`Runtime::set_shift_insert_pastes`).
+    #[doc(hidden)] pub shift_insert_pastes: bool,
+    /// This commit's focus is a `Tx::return_focus` hand-back (ignored as a new modal's restore
+    /// target), or an explicit `Tx::blur` (which keeps a closing modal from restoring its opener).
+    focus_returned: bool, pub(crate) focus_blurred: bool,
     /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
     /// surface (resolved false in `web_document` mode and on native targets by default).
     #[doc(hidden)] pub preserve_host_focus: bool,
@@ -615,6 +622,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
     /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
     #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
+    pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
 }
 
 impl KeyboardState {
@@ -647,13 +655,14 @@ impl KeyboardState {
             tab_visits_controls: false,
             media_keys: false,
             key_platform: crate::KeyPlatform::current(),
+            shift_insert_pastes: true,
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
             pending_virtual_focus: None,
             pending_focus_step: None,
-            focus_returned: false,
+            focus_returned: false, focus_blurred: false,
             preserve_host_focus: false,
             last_tab_exit: None,
             last_key_consumed: false,
@@ -665,6 +674,7 @@ impl KeyboardState {
             synced_inputs_gen: 0,
             modal_scope: None,
             swap_topo: Vec::new(),
+            focus_index: Default::default(),
         }
     }
 
@@ -710,20 +720,20 @@ impl KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        self.focus.shown() && self.focus.is(&nodes[i].path)
+        self.focus.shown() && self.focus.is(&tree.node(i).path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        let path = nodes[i].path.as_str();
+        let path = tree.node(i).path.as_str();
         self.focus.path().is_some_and(|f| {
             f.strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -773,20 +783,9 @@ impl KeyboardState {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn focus_returned(&self) -> bool {
-        self.focus_returned
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) {
-        self.focus_returned = returned;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool {
-        std::mem::take(&mut self.focus_returned)
-    }
+    #[inline] #[doc(hidden)] pub fn focus_returned(&self) -> bool { self.focus_returned }
+    #[inline] #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) { self.focus_returned = returned; }
+    #[inline] #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool { std::mem::take(&mut self.focus_returned) }
 
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]

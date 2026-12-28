@@ -14,7 +14,8 @@ use crate::El;
 fn text_extra_heap_bytes(ex: &crate::el::TextExtra) -> usize {
     let link_closures = usize::from(ex.on_link_hover.is_some())
         + usize::from(ex.on_link_focus.is_some())
-        + usize::from(ex.on_hover_offset.is_some());
+        + usize::from(ex.on_hover_offset.is_some())
+        + usize::from(ex.word_at.is_some());
     (2 * std::mem::size_of::<usize>())
         .saturating_add(ex.retained_bytes())
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
@@ -116,7 +117,6 @@ pub(super) fn cold_heap_bytes(
             .saturating_add(opt_box_bytes(&r.scroll_snap))
             .saturating_add(opt_box_bytes(&r.sticky))
             .saturating_add(opt_box_bytes(&r.growth))
-            .saturating_add(opt_box_bytes(&r.retained_layer))
             .saturating_add(r.above_boundary.as_ref().map_or(0, String::capacity))
             .saturating_add(r.wheel_scrolls.as_deref().map_or(0, str::len))
             // `RowSource` owns two boxed closures (`key` + `build`).
@@ -384,7 +384,7 @@ pub(super) fn push_seal_portal_descendants<'a>(
     child_ctx: SealCtx,
     total_flags: &mut SealFlags,
     deferred_handlers: Option<DeferredHandlers>,
-    work: &mut Vec<SealWork<'a>>,
+    work: &mut super::SealWorkStack<'a>,
 ) {
     // LIFO order runs `p.portals` -> `FinishPortal` -> deferred host `handlers` -> `el.children`,
     // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while

@@ -249,8 +249,15 @@ impl<S> ScaledPaint<S> {
     }
 }
 
+mod subtree;
+
 #[doc(hidden)]
 pub use rune_paint::SubtreeCapture;
+#[doc(hidden)]
+pub use subtree::SubtreePaint;
+
+type PrepareSurfaces<'a> =
+    Option<&'a mut dyn FnMut(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue)>;
 
 #[derive(Clone, Copy)]
 struct PaintSlices<'a> {
@@ -275,6 +282,13 @@ macro_rules! paint_slices {
     };
 }
 
+impl<'a> PaintSlices<'a> {
+    #[inline]
+    fn from_subtree<S>(capture: &'a SubtreeCapture<S>) -> Self {
+        paint_slices!(capture, true, [0; 4])
+    }
+}
+
 struct PaintDrawsMut<'a> {
     instances: &'a mut [Instance], element_shaders: &'a mut [ElementShaderDraw],
     layer_masks: &'a mut [LayerMaskDraw], layer_motion_blurs: &'a mut [LayerMotionBlurDraw],
@@ -287,6 +301,13 @@ struct ScaledDrawTarget<'a> {
     images: &'a mut ImageAtlas, view: &'a rune_gpu::TextureView, format: rune_gpu::TextureFormat,
     load: rune_gpu::LoadOp<rune_gpu::Color>,
 }
+
+#[path = "scaled_pad.rs"]
+mod pad;
+
+#[doc(hidden)]
+pub use pad::ScaledPadScratch;
+use pad::{ScaledPadBindKey, ScaledPadHealth, ScaledPadKey, scaled_pad_health, step_scaled_pad_trim, take_reusable_slot};
 
 struct SavedLayerState {
     srgb_blend: bool, fade_stops: [f32; 2], shaders: Vec<ElementShaderDraw>, masks: Vec<LayerMaskDraw>,
@@ -415,7 +436,7 @@ impl Renderer {
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces_for_format_generic(
-                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom,
+                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom, false,
             );
         }
         #[cfg(not(feature = "media"))]
@@ -482,6 +503,19 @@ impl Renderer {
         (pw > 0 && ph > 0 && pw <= max_dim && ph <= max_dim).then_some((pw, ph))
     }
 
+    #[inline]
+    fn scaled_pad_health_now(&self) -> Option<ScaledPadHealth> {
+        self.host_hooks.as_ref().and_then(|h| scaled_pad_health(h.error_gen(), h.is_lost()))
+    }
+
+    /// Drops the cached padded-scaled scratch texture and buffers if unused since the last trim.
+    #[doc(hidden)]
+    #[inline]
+    pub fn trim_scaled_pad_scratch(&mut self) {
+        let Some(scratch) = self.layers.scaled_pad.as_deref_mut() else { return };
+        if step_scaled_pad_trim(&mut scratch.used_since_trim) { self.layers.scaled_pad = None; }
+    }
+
     #[inline(never)]
     fn draw_scaled_padded_inner(
         &mut self, target: &mut ScaledDrawTarget<'_>, atlas: &mut dyn GlyphAtlas,
@@ -490,23 +524,21 @@ impl Renderer {
     ) {
         let [pl, pt, _, _] = slices.backdrop_pad;
         let (padded_w, padded_h) = padded.size;
-        let pad_tex = target.device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some("scaled backdrop pad"),
-            size: rune_gpu::Extent3d { width: padded_w, height: padded_h, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
-            format: target.format, view_formats: &[],
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
-                | rune_gpu::TextureUsages::COPY_SRC
-                | rune_gpu::TextureUsages::TEXTURE_BINDING,
-        });
-        let pad_view = pad_tex.create_view(&rune_gpu::TextureViewDescriptor::default());
+        let health = self.scaled_pad_health_now();
+        let tex_key = ScaledPadKey { padded_w, padded_h, format: target.format };
+        // Take out before rendering so re-entrant draws cannot alias `pad_tex`; drop the full
+        // scratch when host hooks are absent, the device is lost, or `error_gen` changed.
+        let (mut scratch, reused) = match take_reusable_slot(&mut self.layers.scaled_pad, |s| s.is_healthy_for(health)) {
+            Some(mut s) => { s.ensure_texture(target.device, tex_key); (s, true) }
+            None => (Box::new(ScaledPadScratch::new(target.device, tex_key, self.globals.size(), health.map_or(0, |h| h.error_gen))), false),
+        };
         let (pad_load, dst_load) = match target.load {
             rune_gpu::LoadOp::Clear(c) => (rune_gpu::LoadOp::Clear(c), rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)),
             other => (rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), other),
         };
         let mut pad_target = ScaledDrawTarget {
             device: target.device, queue: target.queue, encoder: &mut *target.encoder,
-            images: &mut *target.images, view: &pad_view, format: target.format, load: pad_load,
+            images: &mut *target.images, view: &scratch.pad_view, format: target.format, load: pad_load,
         };
         self.draw_scaled_unpadded_inner(
             &mut pad_target, atlas, padded, 0..padded.instances.len() as u32, hook, prepare_surfaces,
@@ -518,32 +550,26 @@ impl Renderer {
         // callers with non-zero `backdrop_pad`).
         crate::layers_core::fx_hooks::register_layer_isolation();
         self.add_layer_format(target.device, target.format);
-        // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
-        // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
-        // `blit_globals.size() - 16` with proper uniform-buffer offset alignment.
-        let blit_globals = target.device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scaled backdrop blit globals"), size: self.globals.size(),
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
         let globals = Globals {
             viewport: [slices.size.0 as f32, slices.size.1 as f32], pad: [0.0; 2],
             flags: [slices.srgb_blend as u8 as f32, 0.0, slices.fade_stops[0], slices.fade_stops[1]],
         };
-        target.queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
-        let fallback_offset = crate::upload::globals_fallback_offset(blit_globals.size());
-        target.queue.write_buffer(&blit_globals, fallback_offset, &crate::upload::ZERO_PROJECTION);
-        let quad_buf = target.device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scaled backdrop blit quad"), size: std::mem::size_of::<Instance>() as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
         let quad = Instance::begin_layer(
             [-(pl as f32), -(pt as f32), padded_w as f32, padded_h as f32], NO_CLIP, LayerSpec::default(),
         );
-        target.queue.write_buffer(&quad_buf, 0, bytemuck::bytes_of(&quad));
-        let bg = Self::bind_group(
-            target.device, &self.bind_layout, &blit_globals, &self.spatial_buf,
-            self.uber.outlines(), &self.atlas, &pad_tex, &self.image_sampler, None,
-        );
+        let post_health = self.scaled_pad_health_now();
+        let force_recreate = reused && !scratch.is_healthy_for(post_health);
+        scratch.sync_buffers(target.device, target.queue, self.globals.size(), bytemuck::bytes_of(&globals), bytemuck::bytes_of(&quad), force_recreate);
+        let bind_key = ScaledPadBindKey { bind_gen: self.uploads.block_images.bind_gen, layer_bindings: self.layers.bindings };
+        if scratch.bind_group.is_none() || scratch.bind_key != bind_key {
+            scratch.bind_key = bind_key;
+            scratch.bind_group = Some(Self::bind_group(
+                target.device, &self.bind_layout, &scratch.blit_globals, &self.spatial_buf,
+                self.uber.outlines(), &self.atlas, &scratch.pad_tex, &self.image_sampler, None,
+            ));
+        }
+        // Record the reader before opening the pass (Metal rejects callbacks while a pass is open).
+        self.layers.encode_tracker.record_reader(target.encoder, std::sync::Arc::clone(&scratch.buf_sync));
         let mut pass = target.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("scaled backdrop crop composite"),
             color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
@@ -553,10 +579,17 @@ impl Renderer {
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         let _ = crate::pass::apply_subrect_viewport(&mut pass, target.view, [slices.size.0, slices.size.1]);
-        pass.set_pipeline(self.layer_composite_pipeline(target.format));
-        pass.set_bind_group(0, &bg, &[]);
-        pass.set_vertex_buffer(0, quad_buf.slice(..));
-        pass.draw(0..4, 0..1);
+        if let Some(bg) = scratch.bind_group.as_ref() {
+            pass.set_pipeline(self.layer_composite_pipeline(target.format));
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, scratch.quad_buf.slice(..));
+            pass.draw(0..4, 0..1);
+        }
+        drop(pass);
+        if health.is_some() && scratch.is_healthy_for(post_health) {
+            scratch.used_since_trim = true;
+            self.layers.scaled_pad = Some(scratch);
+        }
     }
 
     #[inline(never)]
@@ -567,6 +600,8 @@ impl Renderer {
     ) {
         self.add_format(target.device, target.format);
         let prev = self.save_layer_state();
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target.format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
@@ -580,6 +615,7 @@ impl Renderer {
         if self.layer_stats().targets > 0 { self.add_format(target.device, target.format); }
         self.encode_layers_with_backdrop(target.encoder, hook);
         self.draw_target_range_with(target.encoder, target.view, target.format, target.load, range, hook);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
@@ -642,15 +678,17 @@ impl Renderer {
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         capture: &SubtreeCapture<S>, target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format)
+        let slices = PaintSlices::from_subtree(capture);
+        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn render_subtree_to_readback_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         slices: &PaintSlices<'_>, target_format: rune_gpu::TextureFormat,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> rune_staging::Readback {
         let max_dim = self.max_texture_dim().max(1);
         let (w, h) = (slices.size.0.clamp(1, max_dim), slices.size.1.clamp(1, max_dim));
@@ -672,10 +710,16 @@ impl Renderer {
         let prev = self.save_layer_state();
         let prev_sync = self.layers.sync_element_shaders;
         self.layers.sync_element_shaders = true;
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target_format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
         self.upload_images(device, queue, images);
+        #[cfg(feature = "media")]
+        let saved_surfaces = self.enter_subtree_surfaces(device, queue, prepare_surfaces);
+        #[cfg(not(feature = "media"))]
+        let _ = prepare_surfaces;
         let byte_source = is_srgb_byte_source(slices.srgb_blend, target_format);
         self.prepare_inner_impl(
             device, queue, atlas, slices.instances, (w, h),
@@ -690,7 +734,10 @@ impl Renderer {
         );
         readback.copy_from(&mut encoder, &texture);
         self.submit(queue, encoder);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
+        #[cfg(feature = "media")]
+        self.leave_subtree_surfaces(saved_surfaces);
         self.restore_layer_state(prev);
         self.layers.sync_element_shaders = prev_sync;
         self.forget_instances();
@@ -706,8 +753,8 @@ impl Renderer {
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, capture: &SubtreeCapture<S>,
     ) -> Result<Pixels, String> {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices)
+        let slices = PaintSlices::from_subtree(capture);
+        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices, None)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -715,6 +762,7 @@ impl Renderer {
     fn capture_prepared_subtree_pixels_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, slices: &PaintSlices<'_>,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> Result<Pixels, String> {
         let (w, h) = slices.size;
         if w == 0 || h == 0 { return Err("subtree capture has zero size".into()); }
@@ -725,7 +773,7 @@ impl Renderer {
         let target_format = self.subtree_target_format(slices.srgb_blend);
         let bgra = matches!(target_format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb);
         let srgb_target = target_format.is_srgb();
-        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format);
+        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format, prepare_surfaces);
         let Some(mut rgba) = readback.try_read(device) else {
             return Err("GPU readback failed or device was lost".into());
         };
@@ -735,3 +783,7 @@ impl Renderer {
         Ok(pixels)
     }
 }
+
+#[cfg(test)]
+#[path = "scaled_tests.rs"]
+mod scaled_tests;

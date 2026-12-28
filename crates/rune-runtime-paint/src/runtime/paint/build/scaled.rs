@@ -212,12 +212,14 @@ pub(super) struct ScaledGuard<'a> {
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     node_image: paint_keep::NodeImage,
+    cache_pixels: crate::runtime::paint::state::ActiveCachePixels,
     caret_blink_seen: bool,
     in_paint_build: bool,
     gpu_caret_blink: bool,
     caret_blink_wake_due: Option<f64>,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
+    sticky_frame: Option<inh::StickyFrameTable>,
     #[doc(hidden)] pub nodes: Option<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
@@ -299,6 +301,8 @@ impl<'a> ScaledGuard<'a> {
             };
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
         let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
+        let sticky_frame = (core.tree.has_sticky && core.scroll.sticky_frame.len() == core.tree.slot_cap())
+            .then(|| core.scroll.sticky_frame.clone());
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
@@ -323,6 +327,7 @@ impl<'a> ScaledGuard<'a> {
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
+        let cache_pixels = std::mem::take(&mut core.paint.cache_pixels);
         let caret_blink_seen = core.paint.caret_blink_seen;
         let in_paint_build = core.paint.in_paint_build.replace(false);
         let gpu_caret_blink = core.paint.gpu_caret_blink;
@@ -341,12 +346,14 @@ impl<'a> ScaledGuard<'a> {
             text_rows,
             pending_shape_slot,
             node_image,
+            cache_pixels,
             caret_blink_seen,
             in_paint_build,
             gpu_caret_blink,
             caret_blink_wake_due,
             input_scroll,
             stuck,
+            sticky_frame,
             nodes: None,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
             switched_smoothing: false,
@@ -363,7 +370,7 @@ impl<'a> ScaledGuard<'a> {
             // Window-scope walks visit every ancestor before its descendants, so swapping
             // `inh_scratch` with `isolated_inh_scratch` isolates inheritance in O(1) without
             // copying per-node entries.
-            let n_nodes = guard.core.tree.nodes.len();
+            let n_nodes = guard.core.tree.slot_cap();
             if guard.core.paint.isolated_inh_scratch.len() < n_nodes {
                 guard.core.paint.isolated_inh_scratch.resize(n_nodes, Inh::default());
             }
@@ -549,10 +556,20 @@ fn paint_window_region_at_scale_inner(
     ratio: f32,
     out: Option<&mut ScaledPaint>,
 ) -> Result<Option<ScaledPaint>, String> {
+    let slots: Vec<usize>;
     let order = if !core.paint.layer_paint_order.is_empty() {
         WalkOrder::Indexed(core.paint.layer_paint_order.len())
     } else {
-        WalkOrder::Sequential(core.tree.nodes.len())
+        let live_len = core.tree.live_len();
+        if !core.tree.has_exiting()
+            && core.tree.slot_cap() == live_len
+            && crate::runtime::paint::helpers::iter_all_slots(&core.tree).eq(0..live_len)
+        {
+            WalkOrder::Sequential(live_len)
+        } else {
+            slots = crate::runtime::paint::helpers::iter_all_slots(&core.tree).collect();
+            WalkOrder::Subtree(&slots)
+        }
     };
     if order.is_empty() {
         let empty = core.empty_scaled_paint_parts(size, scale);

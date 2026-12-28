@@ -81,6 +81,7 @@ impl NodeCold {
     #[doc(hidden)] pub input: Option<Box<InputSpec>>,
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub ride_bottom: Option<crate::el::RowBottom>,
     #[doc(hidden)] pub live: Vec<crate::live::Bound>,
     /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
@@ -102,6 +103,8 @@ impl NodeCold {
     #[doc(hidden)] pub transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub enter_in_instant: bool,
+    /// `El::opacity_in_unprompted`: animate `opacity_motion` in a `Commit::Unprompted` commit.
+    #[doc(hidden)] pub opacity_in_unprompted: bool,
     /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
@@ -121,8 +124,14 @@ impl NodeCold {
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
     /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
     #[doc(hidden)] pub stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// `El::maintain_visible_content_position` configuration.
+    #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
+    /// `El::scroll_physics`: per-viewport touch and phased-trackpad physics override.
+    #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
+    /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
+    #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     #[doc(hidden)] pub sticky: Option<Box<crate::el::Sticky>>,
     #[doc(hidden)] pub growth: Option<Box<GrowthSpec>>,
@@ -147,8 +156,6 @@ impl NodeCold {
     #[doc(hidden)] pub large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     #[doc(hidden)] pub data: Vec<crate::el::data::ElData>,
-    /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
-    #[doc(hidden)] pub retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// `El::window_drag` / `El::no_window_drag` / `El::window_resize` region mode.
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
@@ -159,6 +166,8 @@ impl NodeCold {
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    /// Resolved inherited `El::font_synthesis` policy (default `FontSynthesis::ALL`).
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     #[doc(hidden)] pub scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -357,6 +366,7 @@ impl crate::cold::Empty for NodeRare {
         input: None,
         trace_name: None,
         trace_namespace: None,
+        text_wrap: None,
         ride_bottom: None,
         live: Vec::new(),
         retired_size_frac: 0,
@@ -372,6 +382,7 @@ impl crate::cold::Empty for NodeRare {
         transition_motion: None,
         transition_opacity_motion: None,
         enter_in_instant: false,
+        opacity_in_unprompted: false,
         mount_whole: false,
         modal_exempt: false,
         matched: None,
@@ -397,7 +408,10 @@ impl crate::cold::Empty for NodeRare {
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
+        maintain_visible: None,
         scroll_snap: None,
+        scroll_physics: None,
+        key_scroll: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -412,12 +426,12 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         large_content: None,
         data: Vec::new(),
-        retained_layer: None,
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,
+        font_synthesis: crate::text::FontSynthesis::ALL,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -517,7 +531,6 @@ impl NodeRare {
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
             .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer))
             .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes

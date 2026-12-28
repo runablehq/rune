@@ -60,10 +60,14 @@ fn node_style_keeps_contrast_in_dark_and_light_themes() {
 fn dashes_cover_the_line_in_on_off_runs() {
     let mut c = Canvas::default();
     c.dashed(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 1.0, Color::WHITE, 3.0, 1.0);
-    let dashes: Vec<&Vec<[f32; 2]>> = c.ops.iter().map(|op| match op { Op::Stroke { points, .. } => points, Op::Fill(..) => unreachable!() }).collect();
+    assert_eq!(c.ops.len(), 1, "dashed line stays a single stroke op");
+    let Op::Stroke { points, dash: Some([on, off]), .. } = &c.ops[0] else { panic!("expected dashed stroke") };
+    let mut dashes = Vec::new();
+    let mut budget = crate::canvas::MAX_DASH_STEPS;
+    crate::canvas::expand_dashes(points, *on, *off, &mut budget, |d| dashes.push(d));
     assert_eq!(dashes.len(), 5, "20 points of line in 4-point periods");
     assert_eq!(dashes[0].first(), Some(&[0.0, 0.0]));
-    let corner = dashes[2];
+    let corner = &dashes[2];
     assert_eq!(corner.len(), 3, "a dash turns the corner: {corner:?}");
     assert!(dist(corner[0], [8.0, 0.0]) < 1e-4 && dist(corner[1], [10.0, 0.0]) < 1e-4 && dist(corner[2], [10.0, 1.0]) < 1e-4);
 }
@@ -174,7 +178,11 @@ fn dashes_stop_on_huge_and_non_finite_lengths() {
     for end in [1e9, f32::INFINITY, f32::NAN] {
         let mut c = Canvas::default();
         c.dashed(&[[0.0, 0.0], [end, 0.0]], 1.0, ink, 4.0, 3.0);
-        assert!(c.ops.len() <= 20_000);
+        assert!(c.ops.len() <= 1);
+        let mut count = 0usize;
+        let mut budget = crate::canvas::MAX_DASH_STEPS;
+        crate::canvas::expand_dashes(&[[0.0, 0.0], [end, 0.0]], 4.0, 3.0, &mut budget, |_| count += 1);
+        assert!(count <= crate::canvas::MAX_DASH_STEPS);
     }
 }
 
@@ -203,6 +211,7 @@ fn min_scale_zero_fits_any_width() {
 }
 
 /// The bare drawing is the card's drawing without the card: the same size, plus its title.
+#[cfg(feature = "ui")]
 #[test]
 fn a_drawing_is_the_card_without_its_padding() {
     let roomy = DiagramStyle { max_width: 4000.0, ..DiagramStyle::neutral(true) };
@@ -243,6 +252,7 @@ fn style_hash(style: &DiagramStyle) -> u64 {
     h.finish()
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     // 210 nodes + 209 edges = 419 items: rejected at default 400, accepted with max_items(1_000).
@@ -281,6 +291,7 @@ fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     assert!(render(&dag, &big).is_some());
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_clamps_bounds_ignores_directives_and_keys_scene_cache() {
     let def = DiagramStyle::neutral(true);
@@ -357,7 +368,7 @@ fn a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic() {
     let style = DiagramStyle::neutral(true);
     for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
         assert!(!supported(src), "{src:?} has no class to draw");
-        assert!(try_render(src, &style).is_err(), "{src:?} renders nothing, cleanly");
+        assert!(try_render_svg_bare(src, &style).is_err(), "{src:?} renders nothing, cleanly");
     }
 }
 
@@ -458,3 +469,126 @@ fn parse_color_spec_rejects_non_finite_and_malformed_rgb_components() {
     assert_eq!(rgb4, rgba);
 }
 
+
+#[test]
+fn syntax_numeric_helpers_cover_bounds_and_formatting() {
+    for (src, want) in [
+        ("0", 0.0_f64),
+        ("-0", -0.0_f64),
+        ("+0", 0.0_f64),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("-.25", -0.25),
+        ("124.729", 124.729),
+        ("0.597", 0.597),
+        ("26.862", 26.862),
+        ("2e38", 2e38),
+        ("-3e38", -3e38),
+        ("1e308", 1e308),
+        ("1.7976931348623157e308", f64::MAX),
+        ("1.79769313486231570e308", f64::MAX),
+        ("1.797693134862315807937289714053e308", f64::MAX),
+        ("1e-9", 1e-9),
+        ("2.4703282292062328e-324", f64::from_bits(1)),
+        ("2.4703282292062327e-324", 0.0),
+        ("5e-324", f64::from_bits(1)),
+        ("1e-400", 0.0),
+        ("-1e-400", -0.0),
+        ("0.00000000000000000001e20", 1.0),
+    ] {
+        assert_eq!(syntax::parse_f64(src).map(f64::to_bits), Some(want.to_bits()), "{src}");
+    }
+    assert_eq!(syntax::parse_f32("26.862").map(f32::to_bits), Some(26.862_f32.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028234e38").map(f32::to_bits), Some(3.4028234e38_f32.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028235677973366e38").map(f32::to_bits), Some(f32::MAX.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028235677973367e38"), None);
+    assert_eq!(syntax::parse_f32("1.0000000596046448").map(f32::to_bits), Some(0x3f80_0001));
+    assert_eq!(syntax::parse_f32("1.000000059604644775390625").map(f32::to_bits), Some(1.0_f32.to_bits()));
+    assert_eq!(syntax::parse_f64("1.7976931348623158079372897140531e308"), None);
+    assert_eq!(syntax::parse_f32("1e308"), None);
+    for bad in ["", ".", "+", "-", "+.", "1e", "1e+", "1e-", "1.2.3", "1e309", "NaN", "inf", "-inf", "infinity", " 1", "1 ", "1_0"] {
+        assert_eq!(syntax::parse_f64(bad), None, "{bad:?}");
+        assert_eq!(syntax::parse_f32(bad), None, "{bad:?}");
+    }
+
+    let fmt = |v: f64, d: u8| {
+        let mut s = String::new();
+        syntax::push_trimmed_fixed(&mut s, v, d);
+        s
+    };
+    assert_eq!(fmt(0.0, 2), "0");
+    assert_eq!(fmt(-0.0, 2), "0");
+    assert_eq!(fmt(-0.001, 2), "0");
+    assert_eq!(fmt(-0.006, 2), "-0.01");
+    assert_eq!(fmt(0.005, 2), "0.01");
+    assert_eq!(fmt(0.015, 2), "0.01");
+    assert_eq!(fmt(0.025, 2), "0.03");
+    assert_eq!(fmt(0.05, 2), "0.05");
+    assert_eq!(fmt(0.25, 2), "0.25");
+    assert_eq!(fmt(0.5, 2), "0.5");
+    assert_eq!(fmt(1.999, 2), "2");
+    assert_eq!(fmt(1.0 / 3.0, 2), "0.33");
+    assert_eq!(fmt(386.0, 2), "386");
+    assert_eq!(fmt(0.005, 3), "0.005");
+    assert_eq!(fmt(0.05, 3), "0.05");
+    assert_eq!(fmt(0.5, 3), "0.5");
+    assert_eq!(fmt(0.9996, 3), "1");
+    assert_eq!(fmt(2.5, 0), "2");
+    assert_eq!(fmt(3.5, 0), "4");
+    assert_eq!(fmt(4_503_599_627_370_495.5, 2), "4503599627370495.5");
+    assert_eq!(fmt(4_503_599_627_370_496.0, 2), "4503599627370496");
+    assert_eq!(fmt(f64::from(2e38_f32), 2), format!("{:.0}", f64::from(2e38_f32)));
+    assert_eq!(fmt(1e308, 2), format!("{:.0}", 1e308_f64));
+    assert_eq!(fmt(f64::MAX, 2), format!("{:.0}", f64::MAX));
+    assert_eq!(fmt(f64::NAN, 2), "NaN");
+    assert_eq!(fmt(f64::INFINITY, 2), "inf");
+    assert_eq!(fmt(f64::NEG_INFINITY, 2), "-inf");
+
+    let pad = |v: i64, w: usize, c: char| {
+        let mut s = String::new();
+        syntax::push_i64_padded(&mut s, v, w, c);
+        s
+    };
+    assert_eq!(pad(7, 2, '0'), "07");
+    assert_eq!(pad(7, 2, '_'), " 7");
+    assert_eq!(pad(7, 2, '-'), "7");
+    assert_eq!(pad(-5, 4, '0'), "-005");
+    assert_eq!(pad(-5, 4, '_'), "  -5");
+    assert_eq!(pad(10_000, 4, '0'), "10000");
+    assert_eq!(pad(i64::MIN, 0, '-'), "-9223372036854775808");
+
+    let mut hex = String::new();
+    for b in [0x00, 0x0a, 0x5f, 0xff] {
+        syntax::push_hex_byte(&mut hex, b);
+    }
+    assert_eq!(hex, "000a5fff");
+
+    assert_eq!(syntax::floor_pow10(f64::NAN).to_bits(), 1e-323_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(-5.0).to_bits(), 1e-323_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e-308).to_bits(), 1e-308_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(0.001).to_bits(), 1e-3_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(0.0009).to_bits(), 1e-4_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1.0).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(9.99).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(10.0).to_bits(), 10.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e23).to_bits(), 1e23_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1.2e38).to_bits(), 1e38_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e45).to_bits(), 1e45_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e45_f64.next_down()).to_bits(), 1e44_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(f64::INFINITY).to_bits(), 1e308_f64.to_bits());
+
+    let svg_n = |v: f32| {
+        let mut s = String::new();
+        canvas::svg::fmt_num(&mut s, v);
+        s
+    };
+    let svg_a = |a: f32| {
+        let mut s = String::new();
+        canvas::svg::fmt_alpha(&mut s, a);
+        s
+    };
+    assert_eq!(svg_n(0.125), "0.13");
+    assert_eq!(svg_n(-0.125), "-0.13");
+    assert_eq!(svg_n(-0.001), "0");
+    assert_eq!(svg_a(0.0625), "0.063");
+}

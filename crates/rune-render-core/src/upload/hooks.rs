@@ -559,14 +559,14 @@ fn upload_images_minimal(
         let texture = &renderer.images[index].as_ref().unwrap().0;
         let can_disjoint =
             shared_textures && (recreated || rune_gpu::is_shared_texture_idle(texture));
-        let mut uploaded = false;
+        let mut rects = super::images::UploadedRects::new(recreated || force_full);
         deferred_budgeted |= images.drain_page_uploads_budgeted(
             index,
             force_full,
             &mut shelf_budget,
             &mut shelf_deferred_any,
             |x, y, w, h, bytes| {
-                uploaded = true;
+                rects.record([x, y, w, h]);
                 if can_disjoint
                     && rune_gpu::write_shared_texture_disjoint(
                         texture,
@@ -593,9 +593,9 @@ fn upload_images_minimal(
         if images.page_needs_upload_retry(index) {
             next_retry.push(index);
         }
-        if recreated || uploaded {
+        if recreated || rects.any() {
             renderer.layers.sync_uploaded_image_slots(index, images);
-            renderer.layers.invalidate_caches_for_image_page(index);
+            rects.invalidate_caches(&mut renderer.layers, index);
             renderer.layers.bump_image_page_content(index);
             if let Some(blur) = &mut renderer.backdrop_blur {
                 blur.invalidate_prefix_sig();
@@ -697,34 +697,7 @@ mod tests {
         use crate::{ImageAtlas, OFFSCREEN_FORMAT, Renderer};
 
         fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-            let instance =
-                rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-            if let Ok(adapter) = rune_core::task::block_on(
-                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-            ) && let Ok(pair) = rune_core::task::block_on(
-                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
-            ) {
-                return Some(pair);
-            }
-            #[cfg(feature = "test-gpu-noop")]
-            {
-                let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-                descriptor.backends = rune_gpu::Backends::NOOP;
-                descriptor.backend_options.noop.enable = true;
-                let instance = rune_gpu::Instance::new(descriptor);
-                let adapter = rune_core::task::block_on(
-                    instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-                )
-                .ok()?;
-                rune_core::task::block_on(
-                    adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
-                )
-                .ok()
-            }
-            #[cfg(not(feature = "test-gpu-noop"))]
-            {
-                None
-            }
+            crate::test_gpu::default_device_and_queue()
         }
 
         #[test]

@@ -210,14 +210,14 @@ rune_core::tls::thread_local! {
     prev: (&[Inh], &[([f32; 4], [f32; 4])], &[InhCold]),
     prev_recs: &[PaintRec],
     prev_shift: &[ShiftRec],
-    o: usize,
+    _o: usize,
     plan: &ShiftPlan,
 ) -> bool {
     let has_clip = (plan.flags & INNER_CLIP) != 0;
     let mut layer_end = 0usize;
     for (d, (cur, was)) in now.0.iter().zip(prev.0).enumerate() {
         if (prev_shift[d].flags & SELF_LAYER) != 0 {
-            layer_end = layer_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            layer_end = layer_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let (mut exp_c, mut exp_pc) = crate::runtime::paint::inh::resolve_inh_clips(was, prev.1, prev.2);
         patch_visible_inh_clips(&mut exp_c, &mut exp_pc, plan, has_clip, d < layer_end);
@@ -260,29 +260,30 @@ rune_core::tls::thread_local! {
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn visible_rounded_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     now_inh: &[Inh],
     now_cold: &[InhCold],
     prev_inh: &[Inh],
     prev_cold: &[InhCold],
     prev_recs: &[PaintRec],
-    o: usize,
-    shift_x: f32,
-    shift_y: f32,
+    _o: usize,
+    plan: &ShiftPlan,
 ) -> bool {
     let get = |h: &Inh, table: &[InhCold]| {
         h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).and_then(|c| c.rounded)
     };
     let mut round_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
-        let nv = &nodes[r + d].vis;
+        let nv = &tree.node(r + d).vis;
         if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
-            round_end = round_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            round_end = round_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let mut expected = get(was, prev_cold);
-        if d < round_end {
-            shift_rounded_mask(&mut expected, shift_x, shift_y);
+        if plan.moving.rounded_changed {
+            super::moving_inh::move_rounded_mask(&mut expected, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+        } else if d < round_end {
+            shift_rounded_mask(&mut expected, plan.shift_x, plan.shift_y);
         }
         let differs = match (get(cur, now_cold), expected) {
             (None, None) => false,
@@ -305,12 +306,12 @@ rune_core::tls::thread_local! {
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn shifted_inh_cold_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     (now_inh, now_cold): (&[Inh], &[InhCold]),
     (prev_inh, prev_cold): (&[Inh], &[InhCold]),
     prev_recs: &[PaintRec],
-    o: usize,
+    _o: usize,
     s: f32,
     plan: &ShiftPlan,
     pow2: bool,
@@ -325,10 +326,10 @@ rune_core::tls::thread_local! {
     let mut self_contain_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
         if has_self_contain
-            && nodes[r + d].vis.cold.get().and_then(|vc| vc.paint_contain)
+            && tree.node(r + d).vis.cold.get().and_then(|vc| vc.paint_contain)
                 == Some(crate::el::PaintContain::SelfOrigin)
         {
-            self_contain_end = self_contain_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let cc = cold_of(cur, now_cold);
         let wc = cold_of(was, prev_cold);
@@ -361,7 +362,7 @@ rune_core::tls::thread_local! {
             return true;
         }
         if check_group {
-            let n = &nodes[r + d];
+            let n = tree.node(r + d);
             let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
             let exp_gr = if hover_owner {
                 shift_hit(wc.group_rect, plan)
@@ -380,8 +381,11 @@ rune_core::tls::thread_local! {
             return true;
         }
         if check_off_round {
-            let rbits = |rd: Option<([f32; 4], [f32; 4])>| rd.map(|(m, rad)| (m.map(f32::to_bits), rad.map(f32::to_bits)));
-            if rbits(cc.rounded) != rbits(wc.rounded) {
+            let mut exp_r = wc.rounded;
+            if plan.moving.rounded_changed {
+                super::moving_inh::move_rounded_mask(&mut exp_r, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+            }
+            if !super::moving_inh::rounded_bits_eq(cc.rounded, exp_r) {
                 return true;
             }
         }

@@ -6914,7 +6914,7 @@ test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with dire
             { k: 'textbox', g: 'input', p: '#0/search', r: [16, 16, 240, 32], o: 'searchbox', t: 'Search', v: 'initial', ph: 'Find...', ti: 'search-in' },
             { k: 'textbox', g: 'textarea', p: '#0/bio', r: [16, 60, 240, 80], o: 'textbox', t: 'Bio', v: 'line 1', ml: true, ph: 'About you' },
             { k: 'textbox', g: 'input', p: '#0/pw', r: [16, 150, 240, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Secret' },
-            { k: 'textbox', g: 'input', p: '#0/combo', r: [16, 190, 240, 32], o: 'combobox', t: 'Country', v: 'NZ', x: false, ac: 'list' },
+            { k: 'textbox', g: 'input', p: '#0/combo', r: [16, 190, 240, 32], o: 'combobox', t: 'Country', v: 'NZ', x: false, ac: 'list', iph: 'Pick country' },
             { k: 'textbox', g: 'input', p: '#0/ro', r: [16, 230, 240, 32], o: 'textbox', t: 'Token', v: 'fixed', ro: true },
             { k: 'textbox', g: 'input', p: '#0/dis', r: [16, 270, 240, 32], o: 'textbox', t: 'Locked', v: 'nope', dis: true },
         ]));
@@ -6945,6 +6945,9 @@ test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with dire
         assert.equal(combo.tagName, 'INPUT');
         assert.equal(combo.getAttribute('role'), 'combobox');
         assert.equal(combo.value, 'NZ');
+        assert.equal(combo.getAttribute('placeholder'), 'Pick country', 'HTML placeholder survives on automation combobox inputs');
+        assert.equal(combo.getAttribute('aria-placeholder'), null, 'combobox must not carry aria-placeholder');
+        assert.equal(combo.getAttribute('aria-multiline'), null, 'combobox must not carry aria-multiline');
 
         assert.equal(ro.readOnly, true);
         assert.equal(dis.getAttribute('aria-disabled'), 'true');
@@ -11053,6 +11056,56 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
+test('holdStaticForA11y keeps [data-rune-static] until first syncA11y flush or explicit release', () => {
+    for (const mode of ['patch', 'snapshot', 'release']) {
+        const { doc, body, canvas, h } = setup({ page: false });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('div');
+            staticRoot.setAttribute('data-rune-static', '');
+            const staticBtn = doc.createElement('button');
+            staticRoot.append(staticBtn);
+            body.append(staticStyle, staticRoot);
+            staticBtn.focus();
+
+            bridge.holdStaticForA11y(h, true);
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), true, `${mode}: static root stays until mirror flush`);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), false);
+
+            if (mode === 'patch') bridge.syncA11y(h, '{"p":1,"d":[],"u":[]}');
+            else if (mode === 'snapshot') bridge.syncA11y(h, '[]');
+            else bridge.holdStaticForA11y(h, false);
+
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false, `${mode}: static root hands off`);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, canvas);
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+});
+
 test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches safely, evicts capture-stopped entries, and preserves forwarded wheelDelta', async () => {
     const { win, canvas, h } = setup();
     const out = new Float64Array(5);
@@ -13203,7 +13256,8 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
         // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
         for (const ev of [
             { key: 'Enter', code: 'Enter', ctrlKey: true },
-            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+            { key: 'ArrowUp', code: 'ArrowUp', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, altKey: true },
             { key: 'Backspace', code: 'Backspace', ctrlKey: true },
             { key: 'Delete', code: 'Delete', ctrlKey: true },
             { key: 'F1', code: 'F1', ctrlKey: true },
@@ -13303,6 +13357,82 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
     }
 });
 
+test('macOS Ctrl+(Shift+)ArrowLeft/Right pass through to focused synced text proxies', () => {
+    const mountWith = platform => {
+        const { doc, body } = installDom({ platform });
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false);
+        return { doc, canvas, events, h };
+    };
+    const chords = [
+        { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+        { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true },
+        { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, shiftKey: true },
+        { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true, shiftKey: true },
+    ];
+    const mac = mountWith('MacIntel');
+    try {
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        for (const ev of chords) {
+            assert.equal(dispatchKeydown(mac.h.textarea, ev), false, `${JSON.stringify(ev)} must pass through`);
+        }
+        assert.deepEqual(mac.events, [], 'pass-through chords must not send key events to Rune');
+
+        // Simulated native word-left movement and Shift selection flow back via selectionchange.
+        mac.h.textarea.selectionStart = 4;
+        mac.h.textarea.selectionEnd = 4;
+        mac.h.textarea.selectionDirection = 'forward';
+        mac.h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'selection', key: 'field', base: 0, expected: 'one two', anchor: 4, focus: 4,
+        });
+        mac.h.textarea.selectionStart = 0;
+        mac.h.textarea.selectionEnd = 4;
+        mac.h.textarea.selectionDirection = 'backward';
+        mac.h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'selection', key: 'field', base: 0, expected: 'one two', anchor: 4, focus: 0,
+        });
+
+        // Single-line input shares the pass-through.
+        bridge.sync(mac.h, 'single', 'one two', 0, 0, 0, false, true, 'text', '');
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.input, chords[1]), false);
+        assert.deepEqual(mac.events, []);
+
+        // Clamped, unsynchronized, secure, and appIme proxies keep Rune navigation.
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.h.clamped = true;
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+        mac.h.clamped = false;
+        mac.h.textarea.value = 'stale';
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+        bridge.sync(mac.h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(mac.h);
+        assert.equal(dispatchKeydown(mac.h.password, chords[0]), true);
+        bridge.sync(mac.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+    } finally {
+        bridge.destroy(mac.h);
+    }
+    const lin = mountWith('Linux x86_64');
+    try {
+        bridge.sync(lin.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(lin.h);
+        for (const ev of chords) {
+            assert.equal(dispatchKeydown(lin.h.textarea, ev), true);
+        }
+    } finally {
+        bridge.destroy(lin.h);
+    }
+});
+
 test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & proxy bounds, and integrates print/tab-exit (#7477)', async () => {
     // 1. Embedded island: absolute overlay sibling alongside a11y with immediate + resize box sync.
     {
@@ -13325,7 +13455,7 @@ test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & pro
             assert.equal(container.nextElementSibling, h.a11y, 'embedded focusContainer mounts alongside a11y');
             assert.equal(container.id, `rune-focus-container-${h.instanceId}`);
             assert.ok(
-                container.style.cssText.startsWith('position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'),
+                container.style.cssText.startsWith('position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'),
                 `unexpected embedded overlay cssText: ${container.style.cssText}`,
             );
             assert.equal(container.style.left, '24px');
@@ -13397,7 +13527,7 @@ test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & pro
             assert.equal(h.focusContainer.parentElement, body);
             assert.equal(
                 h.focusContainer.style.cssText,
-                'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;',
+                'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;',
             );
             const printStyle = doc.head.children.find(n => n.tagName === 'STYLE' && String(n.textContent).includes('@media print'));
             assert.ok(printStyle, 'full-window mode installs @media print style');
@@ -18008,7 +18138,7 @@ test('syncA11y separates sibling positioned control runs with a space text node,
     try {
         // 1. Two sibling positioned labels inside a button insert a literal ' ' separator without shifting spans.
         // 2. Single-run button still emits zero extra text nodes.
-        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden inset container.
+        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden;overflow:clip inset container.
         // 4. Multi-line wrapped run with trailing space calibrates visible glyphs against tw (excluding hanging space).
         bridge.syncA11y(h, JSON.stringify([
             {
@@ -18083,7 +18213,7 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         assert.equal(field.children.length, 1);
         const clip = field.children[0];
         assert.equal(clip.tagName, 'SPAN');
-        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;/);
+        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;overflow:clip;/);
         assert.equal(clip.children.length, 1);
         assert.match(clip.children[0].style.cssText, /left:-20px;top:5px;width:150px;height:18px;/);
         assert.equal(clip.children[0].textContent, 'long-query-text');
@@ -18119,5 +18249,469 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         bridge.destroy(h);
         if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
         else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('app-mode accessibility mirror clips containers with overflow:clip while preserving page, scroll_x, and automation inputs (#11436)', () => {
+    const hasClip = css => css.includes('overflow:hidden;overflow:clip;');
+
+    // 1. Fixed app-mode [data-rune-a11y], [data-rune-focus-container], scroll groups (including ul/ol),
+    //    cb inset clip span, non-input leaf controls, and scroll_x.
+    {
+        const { h } = setup({ embedded: false, page: false });
+        try {
+            assert.ok(hasClip(h.a11y.style.cssText), `fixed a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(h.a11y.style.cssText.includes('position:fixed;inset:0;'));
+
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 24] }));
+            assert.ok(hasClip(h.focusContainer.style.cssText), `fixed focusContainer: ${h.focusContainer.style.cssText}`);
+
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'group', g: 'section', o: 'region', i: 'rows', p: '#0/rows', r: [10, 30, 300, 120], sc: [0, 0], t: 'Rows' },
+                { k: 'group', g: 'div', p: '#0/plain', r: [10, 160, 300, 40] },
+                { k: 'group', g: 'ul', i: 'ulist', p: '#0/ulist', r: [10, 210, 200, 100], sc: [0, 12] },
+                { k: 'group', g: 'ol', i: 'olist', p: '#0/olist', r: [220, 210, 200, 100], sc: [0, 8] },
+                { k: 'scroll_x', p: '#0/sx', r: [10, 320, 200, 40], sc: [0, 0] },
+                { k: 'link', p: '#0/link', r: [10, 370, 100, 20], h: 'https://example.com', t: 'Docs' },
+                { k: 'link', p: '#0/link-dis', r: [120, 370, 100, 20], h: 'https://example.com', t: 'Disabled', dis: true },
+                { k: 'textbox', p: '#0/tb', o: 'textbox', r: [10, 400, 120, 28], t: 'Query', v: 'abc', cb: [4, 2, 112, 24], u: [{ t: 'abc', r: [6, 4, 30, 18] }] },
+                { k: 'button', p: '#0/btn', r: [10, 440, 80, 28], t: 'Save' },
+                { k: 'image', p: '#0/img', r: [100, 440, 40, 40], t: 'Logo' },
+                { k: 'progressbar', p: '#0/pb', r: [150, 440, 100, 12], t: 'Loading' },
+                { k: 'text', p: '#0/txt', r: [10, 490, 140, 20], t: 'Plain' },
+            ]));
+
+            const rows = h.a11yNodes.get('section:#0/rows');
+            assert.ok(hasClip(rows.style.cssText), `scroll group: ${rows.style.cssText}`);
+            assert.ok(rows._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const plain = h.a11yNodes.get('div:#0/plain');
+            assert.ok(plain.style.cssText.includes('overflow:visible;'));
+            assert.ok(!plain.style.cssText.includes('overflow:clip'));
+
+            const ulist = h.a11yNodes.get('ul:#0/ulist');
+            assert.ok(hasClip(ulist.style.cssText), `ul scroll wrapper: ${ulist.style.cssText}`);
+            assert.equal(ulist._scrollContent.tagName, 'UL');
+            assert.ok(ulist._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const olist = h.a11yNodes.get('ol:#0/olist');
+            assert.ok(hasClip(olist.style.cssText), `ol scroll wrapper: ${olist.style.cssText}`);
+            assert.equal(olist._scrollContent.tagName, 'OL');
+            assert.ok(olist._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const sx = h.a11yNodes.get('div:#0/sx');
+            assert.ok(sx.style.cssText.includes('overflow-x:auto;overflow-y:hidden;'), `scroll_x: ${sx.style.cssText}`);
+            assert.ok(!sx.style.cssText.includes('overflow:clip'));
+
+            for (const key of ['a:#0/link', 'a:#0/link-dis', 'div:#0/tb', 'button:#0/btn', 'div:#0/img', 'div:#0/pb', 'p:#0/txt']) {
+                const el = h.a11yNodes.get(key);
+                assert.ok(el, `missing mirror node ${key}`);
+                assert.ok(hasClip(el.style.cssText), `${key}: ${el.style.cssText}`);
+            }
+            const tbClip = h.a11yNodes.get('div:#0/tb').children[0];
+            assert.equal(tbClip.tagName, 'SPAN');
+            assert.ok(hasClip(tbClip.style.cssText), `cb clip span: ${tbClip.style.cssText}`);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Embedded app-mode [data-rune-a11y] and [data-rune-focus-container].
+    {
+        const { doc, body } = installDom();
+        const host = doc.createElement('div');
+        const canvas = doc.createElement('canvas');
+        host.append(canvas);
+        body.append(host);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            assert.ok(hasClip(h.a11y.style.cssText), `embedded a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(h.a11y.style.cssText.includes('position:absolute;inset:0;'));
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Run', r: [4, 8, 60, 24] }));
+            assert.ok(hasClip(h.focusContainer.style.cssText), `embedded focusContainer: ${h.focusContainer.style.cssText}`);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Page-mode [data-rune-a11y] keeps overflow-x:clip; without vertical clip.
+    {
+        const { h } = setup({ page: true });
+        try {
+            assert.ok(h.a11y.style.cssText.includes('overflow-x:clip;'), `page a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(!h.a11y.style.cssText.includes('overflow-y:clip'));
+            assert.ok(!h.a11y.style.cssText.includes('overflow:clip'));
+            assert.ok(!h.a11y.style.cssText.includes('overflow:hidden'));
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 4. Automation mode keeps overflow:hidden; (no overflow:clip) on native <input>/<textarea>
+    //    so caret scrolling keeps working, while non-input controls still use overflow:clip.
+    {
+        const { doc, body } = installDom();
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', true);
+        try {
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'textbox', g: 'input', p: '#0/in', o: 'textbox', r: [10, 10, 200, 32], t: 'Name', v: '' },
+                { k: 'textbox', g: 'textarea', p: '#0/ta', o: 'textbox', ml: true, r: [10, 50, 200, 80], t: 'Notes', v: '' },
+                { k: 'button', p: '#0/ok', r: [10, 140, 80, 28], t: 'OK' },
+            ]));
+            const input = h.a11yNodes.get('input:#0/in');
+            const textarea = h.a11yNodes.get('textarea:#0/ta');
+            assert.ok(input.style.cssText.includes('overflow:hidden;'), `auto input: ${input.style.cssText}`);
+            assert.ok(!input.style.cssText.includes('overflow:clip'), `auto input must keep overflow:hidden: ${input.style.cssText}`);
+            assert.ok(textarea.style.cssText.includes('overflow:hidden;'), `auto textarea: ${textarea.style.cssText}`);
+            assert.ok(!textarea.style.cssText.includes('overflow:clip'), `auto textarea must keep overflow:hidden: ${textarea.style.cssText}`);
+            assert.ok(hasClip(h.a11yNodes.get('button:#0/ok').style.cssText));
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 5. linkContains clips scrolled-out inline links under both overflow:'clip' and overflow:'hidden'.
+    for (const overflow of ['clip', 'hidden']) {
+        const { canvas, h } = setup();
+        try {
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'group', g: 'div', p: '#0/sc', r: [0, 0, 320, 140], sc: [0, 0] },
+                {
+                    k: 'text', p: '#0/sc/t', a: 0, r: [12, 24, 160, 20], t: 'Open docs',
+                    u: [{ t: 'Open ' }, { t: 'docs', h: 'https://example.com/docs', p: '#0/sc/t', i: 0 }],
+                },
+            ]));
+            const sc = h.a11yNodes.get('div:#0/sc');
+            sc.style.overflow = overflow;
+            sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: 320, bottom: 140, width: 320, height: 140 });
+            const a = h.a11y.querySelectorAll('a[target="_blank"]')[0];
+            assert.ok(a);
+
+            // Pointer over the link's own client rect, but below the clipped scroller viewport.
+            a.getClientRects = () => [{ left: 60, top: 170, right: 100, bottom: 190, width: 40, height: 20 }];
+            canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 80, clientY: 180 });
+            assert.equal(h.hoverLink, null, `link outside ${overflow} scroller must not arm`);
+
+            // Pointer over the same link once inside the scroller viewport.
+            a.getClientRects = () => [{ left: 60, top: 40, right: 100, bottom: 60, width: 40, height: 20 }];
+            canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 80, clientY: 50 });
+            assert.equal(h.hoverLink, a, `link inside ${overflow} scroller must arm`);
+
+            // Disarms on subsequent syncA11y if the link is still under the pointer rect-wise
+            // but clipped by the ancestor scroller (e.g. ancestor viewport shrunk above pointer).
+            sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: 320, bottom: 30, width: 320, height: 30 });
+            bridge.syncA11y(h, JSON.stringify({ p: 1, u: [{ k: 'group', g: 'div', p: '#0/sc', r: [0, 0, 320, 30], sc: [0, 0] }] }));
+            assert.equal(h.hoverLink, null, `link clipped by ${overflow} scroller must disarm on sync`);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
+
+test('ownsFocusTarget covers owned companion DOM, isolates sibling islands, and preserves held modifiers across canvas-to-input handoffs', () => {
+    const { doc, win, canvas, events, h } = setup({ automation: true });
+    const canvasB = doc.createElement('canvas');
+    doc.body.append(canvasB);
+    const eventsB = [];
+    const hB = bridge.mount(canvasB, raw => { eventsB.push(JSON.parse(raw)); return true; }, true, false, false);
+    try {
+        // Populate a11y mirror (with automation textbox), focus proxy, popup menu, and temp clipboard.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/search', r: [0, 0, 120, 28], l: 'Search' },
+            { k: 'button', p: '#0/submit', r: [0, 32, 80, 28], t: 'Submit' },
+        ]));
+        const mirrorField = h.a11yNodes.get('input:#0/search');
+        const mirrorButton = h.a11yNodes.get('button:#0/submit');
+        assert.ok(mirrorField);
+        assert.ok(mirrorButton);
+        bridge.focusA11y(h, JSON.stringify({ p: '#0/btn', k: 'button', l: 'Go', r: [0, 0, 60, 24] }));
+        bridge.showMenu(h, JSON.stringify({ items: [{ id: 'copy', title: 'Copy' }] }), 10, 10, 120, false);
+        const menuEl = h.menu.menus[0].menu;
+        const menuRow = h.menu.menus[0].rows[0].row;
+        const clipboardField = doc.createElement('textarea');
+        clipboardField.setAttribute('data-rune-clipboard', '');
+        const hostInput = doc.createElement('input');
+        doc.body.append(hostInput);
+
+        // Owned targets return true.
+        for (const owned of [canvas, h.textarea, h.input, h.password, h.form, mirrorField, h.focusContainer, menuEl, menuRow, clipboardField]) {
+            assert.equal(bridge.ownsFocusTarget(h, owned), true);
+        }
+        // Unowned targets and sibling island targets return false.
+        for (const external of [null, undefined, hostInput, canvasB, hB.textarea, hB.input, hB.password, hB.a11y]) {
+            assert.equal(bridge.ownsFocusTarget(h, external), false);
+        }
+
+        bridge.hideMenu(h);
+        bridge.destroy(hB);
+        assert.equal(bridge.ownsFocusTarget(hB, canvasB), false, 'destroyed handle owns nothing');
+
+        // Hold Meta on canvas, then move focus from canvas -> hidden textarea and back.
+        // Neither transition may clear h.modBits or emit a mods-clear event.
+        canvas.focus();
+        events.length = 0;
+        win.dispatchEvent({ type: 'keydown', target: canvas, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === true).length, 1);
+        events.length = 0;
+
+        h.textarea.inert = false;
+        h.textarea.focus();
+        assert.equal(h.modBits, 8, 'canvas -> textarea must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Temporary clipboard focus while on textarea must also keep held Meta.
+        h.textarea.dispatchEvent({ type: 'blur', relatedTarget: clipboardField });
+        assert.equal(h.modBits, 8, 'textarea -> data-rune-clipboard must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Returning textarea -> canvas keeps held Meta.
+        canvas.focus();
+        assert.equal(h.modBits, 8, 'textarea -> canvas must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Blurring canvas to an external host input clears held Meta and notifies Rust once.
+        hostInput.focus();
+        assert.equal(h.modBits, 0, 'canvas -> host input must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Holding Meta while focused in textarea and blurring to host input also clears held Meta.
+        events.length = 0;
+        h.textarea.focus();
+        win.dispatchEvent({ type: 'keydown', target: h.textarea, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        hostInput.focus();
+        assert.equal(h.modBits, 0, 'textarea -> host input must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Real-browser window blur leaves document.activeElement on canvas with relatedTarget: null;
+        // held Meta must still clear.
+        canvas.focus();
+        win.dispatchEvent({ type: 'keydown', target: canvas, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        canvas.dispatchEvent({ type: 'blur', relatedTarget: null });
+        assert.equal(h.modBits, 0, 'window blur with activeElement === canvas must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Keyup inside a ShadowRoot (retargeted event.target, real inner node in composedPath) clears Meta.
+        events.length = 0;
+        h.textarea.focus();
+        win.dispatchEvent({ type: 'keydown', target: hostInput, composedPath: () => [h.textarea, hostInput], key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        win.dispatchEvent({ type: 'keyup', target: hostInput, composedPath: () => [h.textarea, hostInput], key: 'Meta', metaKey: false });
+        assert.equal(h.modBits, 0, 'shadow DOM keyup must clear Meta via composedPath');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Opening a popup menu while holding Meta on canvas or textarea preserves Meta across
+        // the synchronous blur, and releasing Meta while the menu has focus syncs back to 0.
+        for (const origin of [canvas, h.textarea]) {
+            origin.focus();
+            win.dispatchEvent({ type: 'keydown', target: origin, key: 'Meta', metaKey: true });
+            assert.equal(h.modBits, 8);
+            events.length = 0;
+            bridge.showMenu(h, JSON.stringify({ items: [{ id: 'paste', title: 'Paste' }] }), 10, 10, 120, false);
+            const openMenu = h.menu.menus[0].menu;
+            assert.equal(h.modBits, 8, 'opening popup menu must keep held Meta during synchronous blur');
+            assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+            win.dispatchEvent({ type: 'keyup', target: openMenu, key: 'Meta', metaKey: false });
+            assert.equal(h.modBits, 0, 'releasing Meta while popup menu is focused must clear h.modBits');
+            assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+            bridge.hideMenu(h);
+        }
+
+        // External focusout from non-field owned elements (popup menu, non-textbox a11y node,
+        // focusContainer, native view) clears held modifiers, while owned-to-owned keeps them.
+        const nvClip = doc.createElement('div');
+        nvClip.setAttribute('data-rune-native-view-id', '1');
+        const nvContainer = doc.createElement('div');
+        nvContainer.setAttribute('data-rune-native-view-container', '');
+        const nvInput = doc.createElement('input');
+        nvContainer.append(nvInput);
+        nvClip.append(nvContainer);
+        bridge.attachNativeView(h, '1', nvClip, nvContainer, false);
+        bridge.showMenu(h, JSON.stringify({ items: [{ id: 'cut', title: 'Cut' }] }), 10, 10, 120, false);
+        const blurMenu = h.menu.menus[0].menu;
+
+        for (const [label, ownedEl] of [
+            ['non-textbox a11y node', mirrorButton],
+            ['focusContainer', h.focusContainer],
+            ['native view', nvInput],
+            ['popup menu', blurMenu],
+        ]) {
+            win.dispatchEvent({ type: 'keydown', target: ownedEl, key: 'Meta', metaKey: true });
+            assert.equal(h.modBits, 8, `${label} keydown must record held Meta`);
+            events.length = 0;
+            doc.dispatchEvent({ type: 'focusout', target: ownedEl, relatedTarget: canvas });
+            assert.equal(h.modBits, 8, `${label} -> canvas must keep held Meta`);
+            assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+            doc.dispatchEvent({ type: 'focusout', target: ownedEl, relatedTarget: hostInput });
+            assert.equal(h.modBits, 0, `${label} -> host input must clear held Meta`);
+            assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+        }
+        bridge.hideMenu(h);
+    } finally {
+        bridge.destroy(h);
+        bridge.destroy(hB);
+    }
+});
+
+test('named NativeView slots expose globalThis.rune.slot and emit bubbling runeslotmount/runeslotunmount (#12823)', () => {
+    const savedCustomEvent = globalThis.CustomEvent;
+    Object.defineProperty(globalThis, 'CustomEvent', {
+        value: class CustomEvent {
+            constructor(type, init = {}) {
+                this.type = type;
+                this.detail = init.detail;
+                this.bubbles = !!init.bubbles;
+                this.composed = !!init.composed;
+            }
+        },
+        configurable: true,
+        writable: true,
+    });
+    const hadSlotBefore = typeof globalThis.rune?.slot === 'function';
+    const { doc, canvas, h } = setup({ embedded: true });
+    const seen = [];
+    canvas.addEventListener('runeslotmount', ev => {
+        seen.push({ type: ev.type, name: ev.detail?.name, bubbles: ev.bubbles, composed: ev.composed, live: globalThis.rune?.slot?.(ev.detail?.name) ?? null });
+    });
+    canvas.addEventListener('runeslotunmount', ev => {
+        seen.push({ type: ev.type, name: ev.detail?.name, bubbles: ev.bubbles, composed: ev.composed, live: globalThis.rune?.slot?.(ev.detail?.name) ?? null });
+    });
+    try {
+        assert.equal(typeof globalThis.rune?.slot, 'function');
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(globalThis.rune.slot(''), null);
+
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '42');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        containerEl.setAttribute('data-rune-slot', 'details-pane');
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '42', clipEl, containerEl, false);
+        assert.equal(globalThis.rune.slot('details-pane'), null, 'not exposed before first visible sync');
+        assert.equal(seen.length, 0);
+
+        syncNv(h, [{ id: 42, c: [10, 20, 300, 200], i: [0, 0, 300, 200] }]);
+        assert.equal(globalThis.rune.slot('details-pane'), containerEl);
+        assert.equal(seen.length, 1);
+        assert.deepEqual(seen[0], { type: 'runeslotmount', name: 'details-pane', bubbles: true, composed: true, live: containerEl });
+
+        // Moving/resizing a mounted slot does not re-emit runeslotmount.
+        syncNv(h, [{ id: 42, c: [20, 30, 320, 220], i: [0, 0, 320, 220] }]);
+        assert.equal(seen.length, 1);
+
+        // Hiding (unmounting the El) unregisters and emits runeslotunmount with rune.slot() === null.
+        syncNv(h, [{ id: 42, hide: true }]);
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(seen.length, 2);
+        assert.deepEqual(seen[1], { type: 'runeslotunmount', name: 'details-pane', bubbles: true, composed: true, live: null });
+
+        // Remounting emits runeslotmount again; synchronous island unmount fires runeslotunmount once.
+        syncNv(h, [{ id: 42, c: [10, 20, 300, 200], i: [0, 0, 300, 200] }]);
+        assert.equal(globalThis.rune.slot('details-pane'), containerEl);
+        assert.equal(seen.length, 3);
+
+        bridge.detachNativeViewsForCanvas(canvas);
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(seen.length, 4);
+        assert.equal(seen[3].type, 'runeslotunmount');
+        assert.equal(seen[3].live, null);
+
+        // Subsequent destroy() does not double-emit runeslotunmount.
+        bridge.destroy(h);
+        assert.equal(seen.length, 4);
+        assert.equal(globalThis.rune?.slot?.('details-pane') ?? null, null);
+        if (!hadSlotBefore) assert.equal(globalThis.rune?.slot, undefined);
+    } finally {
+        bridge.destroy(h);
+        Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+    }
+});
+
+test('NativeView data-rune-forwards-keys forwards unhandled non-composing keydown and calls preventDefault only when consumed (#12824)', () => {
+    const { doc, body } = installDom({ platform: 'MacIntel' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    let consumeNext = false;
+    let h;
+    h = bridge.mount(canvas, raw => {
+        const msg = JSON.parse(raw);
+        events.push(msg);
+        if (msg.kind === 'key' && msg.native_view) {
+            bridge.syncKey(h, consumeNext);
+        }
+    }, false, false, false);
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '9');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const editor = doc.createElement('div');
+        editor.setAttribute('contenteditable', 'true');
+        containerEl.append(editor);
+        clipEl.append(containerEl);
+        bridge.attachNativeView(h, '9', clipEl, containerEl, false);
+        syncNv(h, [{ id: 9, c: [0, 0, 300, 200], i: [0, 0, 300, 200] }]);
+
+        const makeKey = (overrides = {}) => ({
+            type: 'keydown',
+            target: editor,
+            key: 'k',
+            code: 'KeyK',
+            metaKey: true,
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            keyCode: 75,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            ...overrides,
+        });
+
+        // Opt-in is off by default.
+        h.nativeViews.dispatchEvent(makeKey());
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        clipEl.setAttribute('data-rune-forwards-keys', '');
+
+        // Editor-handled key (defaultPrevented) never reaches Rune.
+        h.nativeViews.dispatchEvent(makeKey({ key: 'b', code: 'KeyB', defaultPrevented: true }));
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        // IME composition keys are never forwarded.
+        h.nativeViews.dispatchEvent(makeKey({ key: 'a', code: 'KeyA', metaKey: false, isComposing: true }));
+        h.nativeViews.dispatchEvent(makeKey({ key: 'a', code: 'KeyA', metaKey: false, keyCode: 229 }));
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        // Bound chord consumed by Rune calls preventDefault() and carries editable: true.
+        consumeNext = true;
+        const boundEv = makeKey();
+        h.nativeViews.dispatchEvent(boundEv);
+        const keyEvents = events.filter(e => e.kind === 'key');
+        assert.equal(keyEvents.length, 1);
+        assert.equal(keyEvents[0].native_view, true);
+        assert.equal(keyEvents[0].editable, true);
+        assert.equal(keyEvents[0].key, 'k');
+        assert.equal(boundEv.defaultPrevented, true);
+
+        // Unconsumed key (e.g. Escape with no open popover) does not call preventDefault().
+        consumeNext = false;
+        const escEv = makeKey({ key: 'Escape', code: 'Escape', metaKey: false, keyCode: 27 });
+        h.nativeViews.dispatchEvent(escEv);
+        assert.equal(events.filter(e => e.kind === 'key').length, 2);
+        assert.equal(escEv.defaultPrevented, false);
+    } finally {
+        bridge.destroy(h);
     }
 });

@@ -150,6 +150,18 @@ impl Scene {
     /// drives, set after this frame stepped, still draws in it.
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
         let Some(slot) = self.slot_ref(id) else { return };
+        self.land_frame_slot(slot, id, frame);
+    }
+
+    /// Direct-index [`Self::land_frame`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn land_frame_by_slot(&mut self, slot: ExternalSlot, frame: Rect) {
+        let Some(slot_ref) = self.slot_ref_by_ext(slot) else { return };
+        let id = self.node_id_of_slot_ref(slot_ref);
+        self.land_frame_slot(slot_ref, id, frame);
+    }
+
+    fn land_frame_slot(&mut self, slot: SlotRef, id: NodeId, frame: Rect) {
         let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
         let i = match slot {
             SlotRef::Active(i) => i,
@@ -217,33 +229,141 @@ impl Scene {
         match slot {
             TargetSlot::Active(i) => {
                 let has_live = self.sync_node_track_raw(i, prop).is_some();
-                if has_live || !self.is_base_lanes(i, prop, value) {
+                if has_live {
+                    self.track_set_lanes(i, prop, class, value);
+                } else if !self.is_base_lanes(i, prop, value)
+                    && !self.try_set_base_lanes(i, prop, class, value)
+                {
                     self.track_set_lanes(i, prop, class, value);
                 }
             }
             TargetSlot::Resting { idx, at_base } => {
                 if !at_base {
+                    let id = self.resting.nodes[idx].id;
+                    if !self.resting.is_presented(&self.resting.nodes[idx])
+                        && !self.store.has_raw(id, prop)
+                        && self.try_set_resting_base_lanes(idx, prop, class, value)
+                    {
+                        return;
+                    }
                     let i = self.promote_resting(idx);
-                    self.track_set_lanes(i, prop, class, value);
+                    if self.sync_node_track_raw(i, prop).is_some()
+                        || !self.try_set_base_lanes(i, prop, class, value)
+                    {
+                        self.track_set_lanes(i, prop, class, value);
+                    }
                 }
             }
+        }
+    }
+
+    /// Writes `OPACITY`, `RADIUS`, or `FILL` directly to active node `i`'s base storage without
+    /// allocating an `AnimationStore` track. Snapshots any already-presented base visual so
+    /// `presented()` stays isolated until the next `frame_at` and `paint_changed` still fires.
+    fn try_set_base_lanes(&mut self, i: usize, prop: PropId, class: PropClass, value: &[f32]) -> bool {
+        if prop == prop::OPACITY.id {
+            let id = self.nodes[i].id;
+            self.nodes[i].opacity = value[0];
+            self.mark_changed(i, prop);
+            self.store.record_touch(id, prop, class);
+            return true;
+        }
+        if prop == prop::RADIUS.id || prop == prop::FILL.id {
+            let (cur_radius, cur_fill) = self.node_visual(i);
+            let (next_radius, next_fill) = if prop == prop::RADIUS.id {
+                (Corners::read_lanes(&value[..4]), cur_fill)
+            } else {
+                (cur_radius, Color::read_lanes(&value[..4]))
+            };
+            self.snapshot_visual_before_change(i, next_radius, next_fill);
+            let id = self.nodes[i].id;
+            let old_vis = self.nodes[i].visual;
+            let new_vis = self.visuals.intern(id, next_radius, next_fill);
+            if old_vis != new_vis {
+                self.visuals.release(old_vis, id);
+                self.nodes[i].visual = new_vis;
+            }
+            self.mark_changed(i, prop);
+            self.store.record_touch(id, prop, class);
+            return true;
+        }
+        false
+    }
+
+    fn try_set_resting_base_lanes(&mut self, idx: usize, prop: PropId, class: PropClass, value: &[f32]) -> bool {
+        if prop == prop::OPACITY.id {
+            let id = self.resting.nodes[idx].id;
+            self.resting.nodes[idx].opacity = value[0];
+            self.store.record_touch(id, prop, class);
+            return true;
+        }
+        if prop == prop::RADIUS.id || prop == prop::FILL.id {
+            let id = self.resting.nodes[idx].id;
+            let old_vis = self.resting.nodes[idx].visual;
+            let (cur_radius, cur_fill) = self.visuals.get(old_vis, id);
+            let (next_radius, next_fill) = if prop == prop::RADIUS.id {
+                (Corners::read_lanes(&value[..4]), cur_fill)
+            } else {
+                (cur_radius, Color::read_lanes(&value[..4]))
+            };
+            let new_vis = self.visuals.intern(id, next_radius, next_fill);
+            if old_vis != new_vis {
+                self.visuals.release(old_vis, id);
+                self.resting.nodes[idx].visual = new_vis;
+            }
+            self.store.record_touch(id, prop, class);
+            return true;
+        }
+        false
+    }
+
+    /// Allocates a scene-owned `AnimationStore` track directly, bypassing the base-write fast path
+    /// in [`Self::snap`] for tests that exercise track storage and compaction.
+    #[cfg(test)]
+    pub(crate) fn seed_track<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
+        if let Some(i) = self.active_or_promote(id) {
+            self.track_set(i, prop, value);
         }
     }
 
     /// The property's presented value (last frame), falling back to the node's base value.
     #[inline]
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
-        match self.slot_ref(id)? {
-            SlotRef::Active(i) => self.store.get(id, prop).or_else(|| self.base::<T>(i, prop.id)),
-            SlotRef::Resting(r) => self.store.get(id, prop).or_else(|| self.resting_base::<T>(r, prop.id)),
+        self.get_slot(self.slot_ref(id)?, prop)
+    }
+
+    /// Direct-index [`Self::get`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn get_by_slot<T: Animatable>(&self, slot: ExternalSlot, prop: Prop<T>) -> Option<T> {
+        self.get_slot(self.slot_ref_by_ext(slot)?, prop)
+    }
+
+    #[inline]
+    fn get_slot<T: Animatable>(&self, slot: SlotRef, prop: Prop<T>) -> Option<T> {
+        match slot {
+            SlotRef::Active(i) => self.store.get(self.nodes[i].id, prop).or_else(|| self.base::<T>(i, prop.id)),
+            SlotRef::Resting(r) => {
+                self.store.get(self.resting.nodes[r].id, prop).or_else(|| self.resting_base::<T>(r, prop.id))
+            }
         }
     }
 
     /// True when `id` is [`Phase::Present`] at `frame` with no screen-space path and no active track.
     #[inline]
     pub fn is_resting_at(&self, id: NodeId, frame: Rect) -> bool {
-        match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => {
+        self.slot_ref(id).is_some_and(|slot| self.is_resting_at_slot(slot, frame))
+    }
+
+    /// Direct-index [`Self::is_resting_at`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn is_resting_at_by_slot(&self, slot: ExternalSlot, frame: Rect) -> bool {
+        self.slot_ref_by_ext(slot).is_some_and(|s| self.is_resting_at_slot(s, frame))
+    }
+
+    #[inline]
+    fn is_resting_at_slot(&self, slot: SlotRef, frame: Rect) -> bool {
+        match slot {
+            SlotRef::Active(i) => {
                 let n = &self.nodes[i];
                 self.presence_resting(i)
                     && !n.has_path()
@@ -251,9 +371,9 @@ impl Scene {
                         .values(i, prop::FRAME.id)
                         .map_or_else(|| n.display_frame(), Rect::read_lanes)
                         == frame
-                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(n.id))
             }
-            Some(SlotRef::Resting(r)) => {
+            SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
                 let cur = if rn.has_pending_frame() {
                     Rect::read_lanes(&self.resting.target_frame(r).edges())
@@ -261,9 +381,8 @@ impl Scene {
                     rn.display_frame()
                 };
                 cur == frame
-                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(rn.id))
             }
-            None => false,
         }
     }
 
@@ -297,10 +416,20 @@ impl Scene {
     /// [`Self::frame_at`] so ancestor mutations have cascaded.
     #[inline]
     pub fn is_pose_settled(&self, id: NodeId) -> bool {
-        match self.slot_ref(id) {
-            Some(SlotRef::Resting(_)) => true,
-            Some(SlotRef::Active(i)) => self.is_active_pose_settled(i, id),
-            None => false,
+        self.slot_ref(id).is_some_and(|slot| self.is_pose_settled_slot(slot))
+    }
+
+    /// Direct-index [`Self::is_pose_settled`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn is_pose_settled_by_slot(&self, slot: ExternalSlot) -> bool {
+        self.slot_ref_by_ext(slot).is_some_and(|s| self.is_pose_settled_slot(s))
+    }
+
+    #[inline]
+    fn is_pose_settled_slot(&self, slot: SlotRef) -> bool {
+        match slot {
+            SlotRef::Resting(_) => true,
+            SlotRef::Active(i) => self.is_active_pose_settled(i, self.nodes[i].id),
         }
     }
 
@@ -495,6 +624,50 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_visual_props_updates_base_without_allocating_tracks() {
+        let mut s = Scene::new();
+        let id = NodeId(10);
+        let rest_id = NodeId(11);
+        let r = Rect::new(0.0, 0.0, 40.0, 20.0);
+        s.insert(id, NodeSpec::new(r), Mount::Initial);
+        s.insert_lazy_resting(rest_id, None, None, r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+
+        // Unpresented resting node updates in place without promoting or creating a track.
+        s.snap(rest_id, prop::OPACITY, 0.6);
+        s.snap(rest_id, prop::RADIUS, Corners::all(6.0));
+        s.snap(rest_id, prop::FILL, Color::rgba(0.2, 0.4, 0.8, 1.0));
+        assert!(s.is_resting(rest_id));
+        assert_eq!(s.store().track_len(), 0);
+
+        s.frame_at(0.0);
+        let before = s.presented(id).unwrap();
+        let red = Color::rgba(0.9, 0.1, 0.2, 1.0);
+        s.snap(id, prop::OPACITY, 0.5);
+        s.snap(id, prop::RADIUS, Corners::all(8.0));
+        s.snap(id, prop::FILL, red);
+        assert_eq!(s.store().track_len(), 0);
+        // Pre-frame `presented()` remains isolated at the prior snapshot.
+        assert_eq!(s.presented(id).unwrap().fill, before.fill);
+        assert_eq!(s.presented(id).unwrap().radius, before.radius);
+        assert_eq!(s.presented(id).unwrap().opacity, before.opacity);
+
+        let out = s.frame_at(1.0 / 60.0);
+        assert!(out.changed.iter().any(|p| p.node == id));
+        let after = s.presented(id).unwrap();
+        assert!((after.opacity - 0.5).abs() < 1e-6);
+        assert_eq!(after.radius, Corners::all(8.0));
+        assert_eq!(after.fill, Color::read_lanes(&lanes(&red)[..4]));
+        assert_eq!(s.store().track_len(), 0);
+
+        // Subsequent animation starts from the updated base value and allocates a track.
+        s.animate(id, prop::OPACITY, 0.1, Spring::SMOOTH);
+        assert_eq!(s.store().track_len(), 1);
+        s.frame_at(2.0 / 60.0);
+        let mid = s.presented(id).unwrap().opacity;
+        assert!(mid < 0.5 && mid > 0.1, "expected fade from 0.5 toward 0.1, got {mid}");
+    }
 
     #[test]
     fn is_resting_at_tracks_presence_frame_and_active_animations() {

@@ -208,6 +208,8 @@ extern "C" {
     #[wasm_bindgen(method, js_name = beginRenderPass)]
     pub fn begin_render_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuRenderPassEncoder;
     #[wasm_bindgen(method, js_name = beginComputePass)]
+    pub fn begin_compute_pass_empty(this: &GpuCommandEncoder) -> GpuComputePassEncoder;
+    #[wasm_bindgen(method, js_name = beginComputePass)]
     pub fn begin_compute_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuComputePassEncoder;
     #[wasm_bindgen(method, js_name = copyBufferToBuffer)]
     pub fn copy_buffer_to_buffer(
@@ -365,10 +367,6 @@ pub(crate) mod hot {
             label: &JsValue,
         ) -> GpuCommandEncoder;
 
-        /// Whether `queue.writeTexture` can lose writes in this browser (WebKit).
-        #[wasm_bindgen(js_name = dropsTextureWrites)]
-        pub fn drops_texture_writes() -> bool;
-
         #[wasm_bindgen(js_name = queueWriteTexture)]
         pub fn queue_write_texture(
             queue: &GpuQueue,
@@ -387,7 +385,6 @@ pub(crate) mod hot {
             width: u32,
             height: u32,
             depth: u32,
-            copy_device: Option<&GpuDevice>,
         );
 
         #[wasm_bindgen(js_name = copyBufferToTexture)]

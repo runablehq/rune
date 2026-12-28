@@ -32,6 +32,16 @@ import android.window.OnBackInvokedDispatcher
  * resizing the layout viewport, forwards dark mode, system font scale, and lifecycle events, and delegates Back
  * presses to Rune (as `Key::Escape`). When Back is unconsumed, task-root activities move to the
  * back (preserving app state across launcher re-entry) while non-root activities finish.
+ *
+ * Declare `android:hardwareAccelerated="false"` on the `<activity>` element in
+ * `AndroidManifest.xml` (not on `<application>`). Because [RuneView] renders into its own
+ * GPU-backed `SurfaceView` `ANativeWindow`, `ViewRootImpl` does not need `ThreadedRenderer`
+ * (`hwui`), and disabling it on the activity avoids triple-buffering `ViewRootImpl`'s full-screen
+ * `BLASTBufferQueue` during IME insets animations (Android allows enabling hardware acceleration
+ * per [Window] at runtime, not disabling it). Omit this attribute when embedding hardware-only
+ * Android views (`WebView`, `TextureView`, or map views) in the same activity window, or set
+ * [WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED] on a `Dialog`'s `window` before calling
+ * `show()`.
  */
 open class RuneActivity : Activity() {
 
@@ -65,6 +75,18 @@ open class RuneActivity : Activity() {
     private val shareRequestSlots = ShareRequestSlots(REQUEST_CODE_SHARE, REQUEST_CODE_SHARE_COUNT)
     private lateinit var userPresence: RuneUserPresence
     private lateinit var displayFeatures: RuneDisplayFeatures
+    private var activityMetaDataLoaded: Boolean = false
+    private var cachedActivityMetaData: Bundle? = null
+
+    private fun activityMetaData(): Bundle? {
+        if (!activityMetaDataLoaded) {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
+            cachedActivityMetaData = info.metaData
+            activityMetaDataLoaded = true
+        }
+        return cachedActivityMetaData
+    }
 
     @Suppress("DEPRECATION")
     private fun takeRetainedInstance(): RetainedInstance? {
@@ -73,9 +95,7 @@ open class RuneActivity : Activity() {
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
-        @Suppress("DEPRECATION")
-        val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
-        return info.metaData?.getString(META_LIB_NAME) ?: DEFAULT_LIB_NAME
+        return activityMetaData()?.getString(META_LIB_NAME) ?: DEFAULT_LIB_NAME
     }
 
     /**
@@ -86,9 +106,7 @@ open class RuneActivity : Activity() {
      */
     protected open fun createSplashView(): View? {
         return try {
-            @Suppress("DEPRECATION")
-            val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
-            RuneSplash.createFromMetaData(this, info.metaData)
+            RuneSplash.createFromMetaData(this, activityMetaData())
         } catch (_: PackageManager.NameNotFoundException) {
             null
         }

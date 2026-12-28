@@ -2,7 +2,7 @@
 //! (`Properties`, `Introspectable`, `Peer`), and [`dbus_properties!`] helper macro.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::connection::Connection;
@@ -10,11 +10,15 @@ use crate::decode::{DbusDecode, Decoder};
 use crate::encode::EncodedBody;
 use crate::error::MethodError;
 use crate::message::{Header, Message, MessageFlags};
+use crate::names::{validate_interface_name, validate_object_path};
 use crate::value::{Value, VarDict};
 
 const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 const INTROSPECTABLE_IFACE: &str = "org.freedesktop.DBus.Introspectable";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+/// Stack buffer for appending a trailing `'/'` when querying `BTreeMap::range` on non-root paths.
+const CHILD_PREFIX_STACK_LEN: usize = 256;
 
 /// Context passed to [`Interface::call`] handlers.
 pub struct CallContext<'a> {
@@ -166,9 +170,13 @@ impl ObjectServer {
     }
 
     /// Registers `iface` at `path`. Returns `true` if newly inserted, `false` if replacing an
-    /// existing registration for the same `(path, iface.name())`.
+    /// existing registration for the same `(path, iface.name())` or if `path` / `iface.name()` is
+    /// not a valid D-Bus object path or interface name.
     pub fn serve_at<I: Interface>(&mut self, path: &str, iface: I) -> bool {
         let name = iface.name();
+        if validate_object_path(path).is_err() || validate_interface_name(name).is_err() {
+            return false;
+        }
         let entry = self.objects.entry(path.to_owned()).or_default();
         entry.insert(name, Arc::new(iface)).is_none()
     }
@@ -201,22 +209,7 @@ impl ObjectServer {
     }
 
     fn child_nodes(&self, path: &str) -> BTreeSet<String> {
-        let mut children = BTreeSet::new();
-        let prefix = if path == "/" { "/" } else { path };
-        for key in self.objects.keys() {
-            let rest = if prefix == "/" {
-                key.strip_prefix('/')
-            } else {
-                key.strip_prefix(prefix).and_then(|s| s.strip_prefix('/'))
-            };
-            if let Some(rest) = rest && !rest.is_empty() {
-                let first = rest.split('/').next().unwrap_or("");
-                if !first.is_empty() {
-                    children.insert(first.to_owned());
-                }
-            }
-        }
-        children
+        collect_child_nodes(&self.objects, path)
     }
 
     fn introspect(&self, path: &str) -> core::result::Result<String, MethodError> {
@@ -246,17 +239,72 @@ impl ObjectServer {
         );
         if let Some(map) = ifaces {
             for (name, iface) in map {
-                writeln!(xml, "  <interface name=\"{name}\">").ok();
+                xml.push_str("  <interface name=\"");
+                push_xml_escaped(&mut xml, name);
+                xml.push_str("\">\n");
                 iface.introspect_xml(&mut xml);
                 xml.push_str("  </interface>\n");
             }
         }
         for child in children {
-            writeln!(xml, "  <node name=\"{child}\"/>").ok();
+            xml.push_str("  <node name=\"");
+            push_xml_escaped(&mut xml, &child);
+            xml.push_str("\"/>\n");
         }
         xml.push_str("</node>\n");
         Ok(xml)
     }
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Collects immediate child path segments strictly below `path` using a bounded `BTreeMap::range`
+/// seek instead of scanning the full object registry.
+pub(crate) fn collect_child_nodes<V>(
+    objects: &BTreeMap<String, V>,
+    path: &str,
+) -> BTreeSet<String> {
+    if path == "/" {
+        return collect_child_nodes_under(objects, "/");
+    }
+    let len = path.len();
+    if len < CHILD_PREFIX_STACK_LEN {
+        let mut buf = [0u8; CHILD_PREFIX_STACK_LEN];
+        buf[..len].copy_from_slice(path.as_bytes());
+        buf[len] = b'/';
+        if let Ok(prefix) = core::str::from_utf8(&buf[..=len]) {
+            return collect_child_nodes_under(objects, prefix);
+        }
+    }
+    let mut owned = String::with_capacity(len + 1);
+    owned.push_str(path);
+    owned.push('/');
+    collect_child_nodes_under(objects, &owned)
+}
+
+fn collect_child_nodes_under<V>(objects: &BTreeMap<String, V>, prefix: &str) -> BTreeSet<String> {
+    let mut children = BTreeSet::new();
+    for (key, _) in objects.range::<str, _>((Bound::Excluded(prefix), Bound::Unbounded)) {
+        let Some(rest) = key.strip_prefix(prefix) else {
+            break;
+        };
+        let first = rest.split_once('/').map_or(rest, |(head, _)| head);
+        if !first.is_empty() && !children.contains(first) {
+            children.insert(first.to_owned());
+        }
+    }
+    children
 }
 
 /// Dispatches an incoming `METHOD_CALL` against `server`, sending its `METHOD_RETURN` or `ERROR`
@@ -492,4 +540,36 @@ fn machine_id() -> &'static str {
         }
         "00000000000000000000000000000000".to_owned()
     })
+}
+
+#[cfg(test)]
+mod introspect_security_tests {
+    use super::*;
+
+    struct DummyIface(&'static str);
+    impl Interface for DummyIface {
+        fn name(&self) -> &'static str { self.0 }
+        fn call(
+            &self,
+            _ctx: &CallContext<'_>,
+            member: &str,
+            _args: &mut Decoder<'_>,
+        ) -> core::result::Result<EncodedBody, MethodError> {
+            Err(MethodError::unknown_method(member))
+        }
+    }
+
+    #[test]
+    fn serve_at_rejects_invalid_names_and_escapes_xml() {
+        let mut srv = ObjectServer::new();
+        assert!(!srv.serve_at("/bad\"/><node name=\"x", DummyIface("dev.rune.Ok")));
+        assert!(!srv.serve_at("/ok", DummyIface("dev.rune.Bad\"><x")));
+        assert!(srv.serve_at("/ok", DummyIface("dev.rune.Ok")));
+        let xml = srv.introspect("/ok").unwrap();
+        assert!(xml.contains("<interface name=\"dev.rune.Ok\">"));
+
+        let mut esc = String::new();
+        push_xml_escaped(&mut esc, "a&b<c>d\"e'f");
+        assert_eq!(esc, "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    }
 }

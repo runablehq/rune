@@ -26,6 +26,8 @@ use super::PaintKeep;
 // `#[path]` keeps resolution beside `keep/` from both `keep.rs` and `keep/stub.rs`.
 #[path = "chunks/bg_safe.rs"]
 mod bg_safe;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+use bg_safe::build_root_scroll_owners;
 use bg_safe::{ChunkIdSet, PrevChunkIndex, compute_scroll_bg_safe_mask, find_prev_by_start};
 
 #[allow(unused_imports)]
@@ -282,12 +284,18 @@ fn rebuild_spatial_draw_chunks_inner(
     sp.has_layer_effects_in_chunks = false;
 }
 
+/// Browser `wasm32` renders via `set_spatial_nodes` without calling `Renderer::prepare_chunks` or
+/// reading `damage_hints`, so skip chunk partitioning and damage-hint emission outside tests.
+pub(crate) const CHUNKS_ENABLED: bool =
+    !cfg!(all(target_arch = "wasm32", target_os = "unknown", not(test), not(feature = "test-helpers")));
+
 /// Rebuilds `rt.paint.spatial`'s ordered [`DrawChunk`] table from `rt.instances` and the active
 /// `SpatialTree` entries, or clears it (failing closed to flat `prepare_ui`) when the frame is
 /// ineligible (layers, effects, backdrop blurs, native surfaces, snapshots, or out-of-range
 /// `spatial_id`s).
 #[doc(hidden)]
 pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
+    if !CHUNKS_ENABLED { return; }
     let stamp = rt.instances_digest_key();
     let eligible_frame = rt.paint.spatial.is_active() && !rt.instances.is_empty() && !rt.paint.is_snapshot()
         && !rt.paint.is_masked_snapshot_pass() && rt.surfaces.is_empty() && rt.paint.element_shaders.is_empty()
@@ -413,6 +421,9 @@ impl LoopSpatialPatch {
         pre_stamp: (u64, u64, u64, usize),
         vp: [f32; 4],
     ) -> Self {
+        if !CHUNKS_ENABLED {
+            return Self { active: false, size: None, pre_rects: HintRects::default(), pre_fail: None };
+        }
         let sp = &rt.paint.spatial;
         let eligible = !sp.has_layer_effects_in_chunks
             && sp.is_chunks_valid_for(pre_stamp)
@@ -453,7 +464,7 @@ impl LoopSpatialPatch {
     /// partial-damage hints (false when inactive or already latched to fail-closed full hints).
     #[inline(always)]
     #[doc(hidden)] pub const fn wants_pre_bounds(&self) -> bool {
-        self.active && self.pre_fail.is_none()
+        CHUNKS_ENABLED && self.active && self.pre_fail.is_none()
     }
 
     /// Records the pre-mutation screen-space bounds of `range` (merged per touched chunk) before
@@ -531,7 +542,7 @@ impl LoopSpatialPatch {
     /// `draw_chunks_stamp`, and emits [`FrameDamageHints`] for sorted, deduplicated `patched`
     /// slots (failing closed on ineligible kinds, chunk mismatches, or bounds overflow).
     #[doc(hidden)] pub fn finish(self, rt: &mut RuntimeCore, patched: &[u32]) {
-        if !self.active {
+        if !CHUNKS_ENABLED || !self.active {
             return;
         }
         let post_stamp = rt.instances_digest_key();
@@ -613,22 +624,21 @@ impl LoopSpatialPatch {
         }
         if let Some(min_ci) = min_touched_ci && sp.scroll_bg_safe_mask != [0; 4] {
             let len = sp.entries.len().min(MAX_SPATIAL_NODES);
-            for sid in 1..len {
-                if !sp.entries[sid].is_scroll() || sp.entries[sid].parent != 0 {
-                    continue;
+            let owners = build_root_scroll_owners(&sp.entries[..len]);
+            let mut pending = sp.scroll_bg_safe_mask;
+            for (ci, ch) in sp.draw_chunks.iter().enumerate() {
+                let csid = usize::from(ch.spatial_id);
+                if csid >= len { continue; }
+                let owner = usize::from(owners[csid]);
+                if owner == 0 { continue; }
+                let word_idx = owner / 64;
+                let bit = 1u64 << (owner % 64);
+                if (pending[word_idx] & bit) == 0 { continue; }
+                pending[word_idx] &= !bit;
+                if ci > min_ci {
+                    sp.scroll_bg_safe_mask[word_idx] &= !bit;
                 }
-                let sid_u16 = sid as u16;
-                let first_own = sp.draw_chunks.iter().position(|ch| {
-                    ch.spatial_id == sid_u16
-                        || (ch.spatial_id != 0
-                            && sp
-                                .entries
-                                .get(usize::from(ch.spatial_id))
-                                .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16))
-                });
-                if first_own.is_some_and(|pos| pos > min_ci) {
-                    sp.scroll_bg_safe_mask[sid / 64] &= !(1u64 << (sid % 64));
-                }
+                if pending == [0; 4] { break; }
             }
         }
         sp.draw_chunks_stamp = post_stamp;
@@ -679,3 +689,7 @@ impl LoopSpatialPatch {
 #[cfg(test)]
 #[path = "chunks_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "retained-paint"))]
+#[path = "chunks_fast_tests.rs"]
+mod fast_tests;

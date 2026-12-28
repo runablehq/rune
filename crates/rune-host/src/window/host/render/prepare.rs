@@ -84,7 +84,6 @@ fn arm_window_part_damage(
     drawable: rune_gpu::SurfaceTexture,
     corners: f32,
     looped: Option<&Vec<u32>>,
-    pose_plan: Option<crate::present::PosePlan>,
     profile: &mut FrameProfile,
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
@@ -94,10 +93,6 @@ fn arm_window_part_damage(
         Some(l) => ((l.config.width, l.config.height), l.has_offscreen_pass()),
         None => unreachable!("window lives across frame"),
     };
-    let mut pose_plan = pose_plan;
-    host.flush_disjoint_images_for_pose(&mut pose_plan);
-    let (encoded_present_frame_id, pose_only) =
-        host.prepare_retained_pose_for_render(pose_plan, size, has_alpha);
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
@@ -127,27 +122,6 @@ fn arm_window_part_damage(
             corners,
         );
     }
-    if pose_only {
-        l.damage.reset();
-        profile.mark_uploaded();
-        let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
-        profile.set_whole_why("retained pose");
-        return RenderPrep::Ready(PreparedWindowFrame {
-            frame: drawable,
-            view,
-            encoder,
-            target_format,
-            size,
-            part: None,
-            whole_why: Some("retained pose"),
-            present_rect: None,
-            capture: None,
-            encoded_present_frame_id,
-            pose_only: true,
-            ui_prepared: false,
-            unchanged_present_blit: false,
-        });
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if super::can_prepare_unchanged_present_blit(
         host.app.as_ref(), !host.after_presented.is_empty(), l, gpu, renderer, &drawable.texture, corners, has_alpha, looped, target_format, size,
@@ -165,8 +139,6 @@ fn arm_window_part_damage(
             whole_why: None,
             present_rect: None,
             capture: None,
-            encoded_present_frame_id,
-            pose_only: false,
             ui_prepared: false,
             unchanged_present_blit: true,
         });
@@ -216,18 +188,6 @@ fn arm_window_part_damage(
         upload_paint
     };
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
-    // Check retained pose arming BEFORE damage planning so an arming frame neither wastes
-    // partial-damage work nor leaves stale armed damage rects behind on the renderer.
-    // Re-check post-upload image state so freshly uploaded or disjoint offscreen shelf tiles do
-    // not block arming while bound-page or visible-slot retries still fail closed.
-    let blocking_dirty_images = !host.app.rt().dirty_images_safe_for_pose_only();
-    let pose_arming = host.app.rt().spatial_nodes().is_empty()
-        && host.maybe_stage_arm_retained_pose(
-        size,
-        has_alpha,
-        blocking_dirty_images,
-        looped.is_some(),
-    );
     let compositor_active = is_compositor_active(host.app.as_ref());
     #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
     let mut pending_spatial_arm: Option<PendingSpatialArm> = None;
@@ -238,33 +198,7 @@ fn arm_window_part_damage(
             .gpu
             .as_ref()
             .is_some_and(|(_, r)| r.core.retained_damage_policy().is_disabled());
-        if pose_arming {
-            if let Some(l) = host.win.as_mut() {
-                if damage_disabled {
-                    l.damage.reset();
-                    l.damage.seen = None;
-                } else {
-                    let rt = host.app.rt();
-                    let (clear, atlas, swap) = (
-                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                        damage::GlyphAtlas::of(&rt.text.atlas),
-                        l.swap_generation(),
-                    );
-                    let _ = l.damage.plan(
-                        None,
-                        &rt.instances,
-                        size,
-                        clear,
-                        swap,
-                        atlas,
-                        rt.fade_stops(),
-                        false,
-                    );
-                }
-            }
-            profile.set_whole_why("retained pose arm");
-            (None, Some("retained pose arm"))
-        } else if damage_disabled {
+        if damage_disabled {
             let (Some(l), Some((_, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
                 unreachable!("window and gpu live across frame");
             };
@@ -340,14 +274,18 @@ fn arm_window_part_damage(
             let swap = l.swap_generation();
             let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
             let fade_stops = rt.fade_stops();
+            let scrolling = rt.scrolling();
+            let scroll_motion = scrolling
+                || rt.web_scroll_damage_active()
+                || spatial_hints.is_some_and(|h| h.scroll_blit.is_some());
             let allow_scroll = crate::render::damage_supports_scroll_blit(
                 l.config.usage,
                 gpu.backend(),
                 renderer.supports_first_instance(),
                 renderer.format(),
             ) && !compositor_active
-                && crate::render::scroll_blit_fits(size, l.config.format);
-            let scrolling = rt.scrolling();
+                && crate::render::scroll_blit_fits(size, l.config.format)
+                && scroll_motion;
             let suppressed_unfocused = renderer.core.is_damage_suppressed_unfocused();
             #[cfg(not(target_arch = "wasm32"))]
             let allow_unfocused_quiet_blit = UnfocusedQuietBlitProbe {
@@ -492,6 +430,7 @@ fn arm_window_part_damage(
                     });
                 if let Some((present, synthetic_present)) = armed {
                     l.damage.synthetic_present = synthetic_present;
+                    l.damage.note_partial_present(gpu, present.as_slice(), size, l.config.format);
                     (Some(present), None)
                 } else {
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
@@ -545,6 +484,7 @@ fn arm_window_part_damage(
                     };
                     match planned.plan {
                         damage::InlinePlan::All(why) => {
+                            l.damage.note_whole_damage();
                             let r = whole.unwrap_or(why);
                             profile.set_whole_why(r);
                             (None, Some(r))
@@ -554,6 +494,7 @@ fn arm_window_part_damage(
                                 && !(allow_unfocused_quiet_blit && l.damage.synthetic_present)
                                 && !(allow_unfocused_partial && !l.damage.synthetic_present) =>
                         {
+                            l.damage.note_whole_damage();
                             profile.set_whole_why("unfocused");
                             (None, Some("unfocused"))
                         }
@@ -561,6 +502,13 @@ fn arm_window_part_damage(
                         plan @ (damage::InlinePlan::Part { .. } | damage::InlinePlan::ScrollBlit { .. })
                             if spatial_hints_usable =>
                         {
+                            match &plan {
+                                damage::InlinePlan::Part { draw, .. } => {
+                                    l.damage.note_partial_draw(draw.as_slice(), size, l.config.format);
+                                }
+                                damage::InlinePlan::ScrollBlit { .. } => l.damage.note_scroll_damage(),
+                                damage::InlinePlan::All(_) => {}
+                            }
                             // Defer arming until after `prepare_chunks` / `set_spatial_nodes` finish.
                             pending_spatial_arm = Some(PendingSpatialArm {
                                 plan, copy_target, clear, copy_dst, suppressed_unfocused,
@@ -569,6 +517,7 @@ fn arm_window_part_damage(
                             (None, None)
                         }
                         damage::InlinePlan::Part { draw, present } => {
+                            l.damage.note_partial_draw(draw.as_slice(), size, l.config.format);
                             let (p, w) = arm_window_part_damage(
                                 l, gpu, renderer, &rt.instances, &draw, present,
                                 planned.first_dirty_image, clear, size, copy_dst,
@@ -578,6 +527,7 @@ fn arm_window_part_damage(
                             (p, w)
                         }
                         damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                            l.damage.note_scroll_damage();
                             if !compositor_active && renderer.arm_damage_scroll_culled(
                                 &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
                                 clear, size, l.config.format, copy_dst,
@@ -597,7 +547,6 @@ fn arm_window_part_damage(
     // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
     // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
     let (ui_prepared, need_recovery_redraw) = if !compositor_active
-        && !pose_arming
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
@@ -663,8 +612,6 @@ fn arm_window_part_damage(
         whole_why,
         present_rect: None,
         capture: None,
-        encoded_present_frame_id,
-        pose_only: false,
         ui_prepared,
         unchanged_present_blit: false,
     })
@@ -729,6 +676,7 @@ fn prepare_default_ui_for_upload_inner(
     sync_effects: bool,
 ) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_dither(rt.dither());
     if sync_effects {
         crate::frame::host_step::sync_effect_slices(renderer, rt);
     }

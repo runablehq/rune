@@ -7,7 +7,7 @@
 use super::*;
 use crate::text::LinkPaint;
 use deco_index::{BgIndex, UnderlineIndex, apply_bg_single};
-use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baseline, scan_line_metrics};
+use line_metrics::{LineMetricsCache, collect_underline_runs, dominant_underline_run, scan_line_metrics};
 
 /// Line boxes of bytes `start..end` in layout device px, with each box's line index.
 #[doc(hidden)] pub fn boxes(layout: &BrokenParagraph, len: usize, start: u32, end: u32) -> Vec<(crate::text::BoundingBox, usize)> {
@@ -27,17 +27,18 @@ const PILL_LOOKUP_LINEAR_MAX: usize = 8;
 type LinkFxItem = (u32, u32, LinkPaint, f32, bool);
 type LinkBoxRow = (u32, u32, LinkPaint, f32, bool, Vec<(crate::text::BoundingBox, usize)>);
 
+type UnderlineLineData = (crate::text::UnderlineBounds, f32, Vec<(f32, f32, f32, f32)>);
+
 struct UnderlineLineEntry {
     line: usize,
-    end: f32,
-    shifted: Vec<(f32, f32, f32)>,
+    data: UnderlineLineData,
 }
 
-/// Per-line underline cache combining `line_end` and shifted-baseline runs: stores up to
-/// `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a single `HashMap`.
+/// Per-line underline cache combining `underline_bounds`, default font size, and variant runs: stores
+/// up to `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a `HashMap`.
 enum UnderlineLineCache {
     Inline { buf: [Option<UnderlineLineEntry>; INLINE_UL_LINES], len: usize },
-    Heap(HashMap<usize, (f32, Vec<(f32, f32, f32)>)>),
+    Heap(HashMap<usize, UnderlineLineData>),
 }
 
 impl UnderlineLineCache {
@@ -51,51 +52,55 @@ impl UnderlineLineCache {
         l: &crate::text::LineView<'_>,
         line_base: f32,
         bx: (f32, f32),
-    ) -> (f32, f32) {
+    ) -> (f32, f32, crate::text::UnderlineBounds) {
         match self {
             Self::Inline { buf, len } => {
                 for entry in buf[..*len].iter().flatten() {
                     if entry.line == line {
-                        return (dominant_baseline(&entry.shifted, line_base, bx.0, bx.1), entry.end);
+                        let (bounds, def_sz, ref runs) = entry.data;
+                        let (base, sz) = dominant_underline_run(runs, line_base, def_sz, bx.0, bx.1);
+                        return (base, sz, bounds);
                     }
                 }
-                let (end, shifted) = compute_underline_line(l, line_base);
-                let run_base = dominant_baseline(&shifted, line_base, bx.0, bx.1);
+                let data = compute_underline_line(l, line_base);
+                let (base, sz) = dominant_underline_run(&data.2, line_base, data.1, bx.0, bx.1);
+                let bounds = data.0;
                 if *len < INLINE_UL_LINES {
-                    buf[*len] = Some(UnderlineLineEntry { line, end, shifted });
+                    buf[*len] = Some(UnderlineLineEntry { line, data });
                     *len += 1;
                 } else {
-                    self.spill_insert(line, end, shifted);
+                    self.spill_insert(line, data);
                 }
-                (run_base, end)
+                (base, sz, bounds)
             }
             Self::Heap(map) => {
-                let (end, shifted) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
-                (dominant_baseline(shifted, line_base, bx.0, bx.1), *end)
+                let (bounds, def_sz, runs) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
+                let (base, sz) = dominant_underline_run(runs, line_base, *def_sz, bx.0, bx.1);
+                (base, sz, *bounds)
             }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn spill_insert(&mut self, line: usize, end: f32, shifted: Vec<(f32, f32, f32)>) {
+    fn spill_insert(&mut self, line: usize, data: UnderlineLineData) {
         let mut map = HashMap::default();
         if let Self::Inline { buf, len } = self {
             map.reserve(INLINE_UL_LINES * 2);
             for entry in buf[..*len].iter_mut().filter_map(Option::take) {
-                map.insert(entry.line, (entry.end, entry.shifted));
+                map.insert(entry.line, entry.data);
             }
         }
-        map.insert(line, (end, shifted));
+        map.insert(line, data);
         *self = Self::Heap(map);
     }
 }
 
-fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> (f32, Vec<(f32, f32, f32)>) {
-    let shifted = collect_shifted_baselines(l, line_base);
+fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> UnderlineLineData {
+    let (def_sz, runs) = collect_underline_runs(l, line_base);
     #[cfg(any(test, feature = "test-helpers"))]
     count_link_line_end_visits(l);
-    (crate::text::line_end(l), shifted)
+    (crate::text::underline_bounds(l), def_sz, runs)
 }
 
 /// The link paints to draw this frame, by byte range, with the resting span's `bg_pad`.
@@ -110,7 +115,38 @@ impl LinkFx {
 
     #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn has_underline(&self, byte: u32) -> bool {
-        self.0.iter().any(|(a, b, p, _, _)| byte >= *a && byte < *b && p.underline.is_some_and(|c| c.a > 0.0))
+        self.0.iter().any(|(a, b, p, _, _)| {
+            byte >= *a
+                && byte < *b
+                && (p.underline.is_some_and(|c| c.a > 0.0)
+                    || p.replacement_decoration().is_some_and(|d| {
+                        d.decoration_line() == crate::text::DecorationLine::Underline
+                            && d.decoration_color().is_none_or(|c| c.a > 0.0)
+                    }))
+        })
+    }
+
+    /// Whether any active paint in this frame replaces or clears resting line decorations.
+    #[inline]
+    #[doc(hidden)] pub fn has_decoration_override(&self) -> bool {
+        self.0.iter().any(|(_, _, p, _, _)| p.replaces_decorations())
+    }
+
+    /// Appends `(start, end, replacement)` in drawn-byte coordinates for every active paint that
+    /// replaces (`Some`) or clears (`None`) resting line decorations.
+    #[doc(hidden)] pub fn collect_decoration_overrides(
+        &self,
+        out: &mut Vec<(u32, u32, Option<crate::text::TextDecoration>)>,
+    ) {
+        for &(a, b, p, _, _) in &self.0 {
+            if a >= b || !p.replaces_decorations() {
+                continue;
+            }
+            let rep = p.replacement_decoration().map(|d| {
+                if d.decoration_color().is_none() { p.color.map_or(d, |c| d.color(c)) } else { d }
+            });
+            out.push((a, b, rep));
+        }
     }
 
     #[doc(hidden)] pub fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
@@ -235,31 +271,40 @@ impl LinkFx {
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let (run_base, end) = ul_lines
+                    let (run_base, font_size, bounds) = ul_lines
                         .get_or_insert_with(UnderlineLineCache::new)
                         .line_underline_geom(line, l, line_base, (bx0, bx1));
-                    let y = (origin[1] + run_base + 2.0 * s).round();
-                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
-                    let w = x1 - x0;
-                    let found = match ul_index.as_ref() {
-                        Some(index) => index.find(out, x0, y, w),
-                        None => out.iter().position(|d| {
-                            #[cfg(any(test, feature = "test-helpers"))]
-                            count_link_ul_out_visit();
-                            d.is_line()
-                                && (d.rect[0] - x0).abs() < 1.5
-                                && (d.rect[2] - w).abs() < 1.5
-                                && (d.rect[1] - y).abs() < 1.5
-                        }),
-                    };
-                    if let Some(idx) = found {
-                        out[idx].color = c;
-                    } else {
-                        let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
-                        if let Some(index) = ul_index.as_mut() {
-                            index.insert(idx, &out[idx]);
+                    let Some((x0, x1)) = bounds.edges(origin[0], bb.x0, bb.x1) else { continue };
+                    let (off, h) = crate::text::underline_metrics(font_size, s, p.underline_thickness, p.underline_offset);
+                    let y = (origin[1] + run_base + off).round();
+                    let mut apply_seg = |sx0: f32, sx1: f32| {
+                        let sw = sx1 - sx0;
+                        let found = match ul_index.as_ref() {
+                            Some(index) => index.find(out, sx0, y, sw),
+                            None => out.iter().position(|d| {
+                                #[cfg(any(test, feature = "test-helpers"))]
+                                count_link_ul_out_visit();
+                                d.is_line()
+                                    && (d.rect[0] - sx0).abs() < 1.5
+                                    && (d.rect[2] - sw).abs() < 1.5
+                                    && (d.rect[1] - y).abs() < 1.5
+                            }),
+                        };
+                        if let Some(idx) = found {
+                            out[idx].color = c;
+                            out[idx].rect[3] = h;
+                        } else {
+                            let idx = out.len();
+                            out.push(PaintedDeco { deco: Deco { rect: [sx0, y, sw, h], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
+                            if let Some(index) = ul_index.as_mut() {
+                                index.insert(idx, &out[idx]);
+                            }
                         }
+                    };
+                    if p.underline_skip_ink.unwrap_or(true) {
+                        crate::text::for_each_skip_ink_segment(l, origin, x0, x1, y, h, h, s, apply_seg);
+                    } else {
+                        apply_seg(x0, x1);
                     }
                 }
             }
@@ -295,6 +340,54 @@ fn piece_pill_range(pills: &[crate::text::PillChip], sorted: bool, start: usize,
     let lo = pills.partition_point(|p| (p.start as usize) < start);
     let hi = pills[lo..].partition_point(|p| (p.start as usize) < end);
     lo..lo + hi
+}
+
+/// Candidate subslice of `spec_pills` covering `piece`, paired with its base index in `spec_pills`.
+#[inline]
+fn piece_pill_candidates<'a>(
+    spec_pills: &'a [crate::text::PillChip],
+    pills_sorted: bool,
+    piece: &crate::text::Piece<'_>,
+) -> (usize, &'a [crate::text::PillChip]) {
+    if piece.is_whole() {
+        return (0, spec_pills);
+    }
+    let range = piece_pill_range(spec_pills, pills_sorted, piece.start, piece.end);
+    (range.start, &spec_pills[range])
+}
+
+/// Fills `orig_pill_indices` mapping piece-local (or elided) pill indices back to `spec_pills`,
+/// returning `true` when indirection is needed (`elided` is `Some` or `!piece.is_whole()`).
+fn fill_orig_pill_indices(
+    spec_pills: &[crate::text::PillChip],
+    (piece_offset, candidates): (usize, &[crate::text::PillChip]),
+    piece: &crate::text::Piece<'_>,
+    elided: Option<crate::runtime::Elision>,
+    elided_orig_ready: &mut bool,
+    orig_pill_indices: &mut rune_core::SmallVec<usize, INLINE_ORIG_PILLS>,
+) -> bool {
+    if let Some(e) = elided {
+        if !*elided_orig_ready {
+            orig_pill_indices.clear();
+            for (idx, p) in spec_pills.iter().enumerate() {
+                if e.pill_range(p.start as usize, p.end as usize).is_some() {
+                    orig_pill_indices.push(idx);
+                }
+            }
+            *elided_orig_ready = true;
+        }
+        return true;
+    }
+    if piece.is_whole() {
+        return false;
+    }
+    orig_pill_indices.clear();
+    for (offset, p) in candidates.iter().enumerate() {
+        if piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end {
+            orig_pill_indices.push(piece_offset + offset);
+        }
+    }
+    true
 }
 
 /// Remaps `pills_here` through `e` onto the drawn string using an inline `SmallBuf` (zero heap
@@ -439,13 +532,7 @@ impl RuntimeCore {
             let mut pill_lookup: Option<PillSpanLookup> = None;
             for piece in flow.pieces() {
                 let whole = piece.is_whole();
-                let (piece_offset, candidates) = if whole {
-                    (0, spec_pills)
-                } else {
-                    let range = piece_pill_range(spec_pills, pills_sorted, piece.start, piece.end);
-                    let start = range.start;
-                    (start, &spec_pills[range])
-                };
+                let (piece_offset, candidates) = piece_pill_candidates(spec_pills, pills_sorted, &piece);
                 if candidates.iter().all(|p| p.bare.is_some()) {
                     continue;
                 }
@@ -459,28 +546,14 @@ impl RuntimeCore {
                     if found.is_empty() {
                         return;
                     }
-                    let use_orig_map = if let Some(e) = n.elided {
-                        if !elided_orig_ready {
-                            orig_pill_indices.clear();
-                            for (idx, p) in spec_pills.iter().enumerate() {
-                                if e.pill_range(p.start as usize, p.end as usize).is_some() {
-                                    orig_pill_indices.push(idx);
-                                }
-                            }
-                            elided_orig_ready = true;
-                        }
-                        true
-                    } else if whole {
-                        false
-                    } else {
-                        orig_pill_indices.clear();
-                        for (offset, p) in candidates.iter().enumerate() {
-                            if piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end {
-                                orig_pill_indices.push(piece_offset + offset);
-                            }
-                        }
-                        true
-                    };
+                    let use_orig_map = fill_orig_pill_indices(
+                        spec_pills,
+                        (piece_offset, candidates),
+                        &piece,
+                        n.elided,
+                        &mut elided_orig_ready,
+                        &mut orig_pill_indices,
+                    );
                     let lookup = pill_lookup.get_or_insert_with(|| PillSpanLookup::new(&pill_spans));
                     for &(local_pi, r) in &found {
                         let orig_pi = if use_orig_map {
@@ -522,7 +595,10 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else { return Vec::new() };
         let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.help.is_some() || (b.replace.is_none() && b.label.is_some()));
-        if !spec.cold.pills.iter().any(said) { return Vec::new(); }
+        let spec_pills = spec.cold.pills.as_slice();
+        if !spec_pills.iter().any(said) { return Vec::new(); }
+        let pills_sorted = spec_pills.len() > PILL_LOOKUP_LINEAR_MAX
+            && spec_pills.is_sorted_by_key(|p| p.start);
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -540,45 +616,59 @@ impl RuntimeCore {
         });
         let px = s / z.max(1e-4);
         let (mut out, mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut orig_pill_indices: rune_core::SmallVec<usize, INLINE_ORIG_PILLS> = rune_core::SmallVec::new();
+        let mut elided_orig_ready = false;
         for piece in flow.pieces() {
-            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
-            if !pills_here.iter().any(said) { continue; }
-            let pills = if let Some(e) = n.elided {
-                e.pills_into(pills_here, &mut drawn_pills);
-                if !drawn_pills.iter().any(said) { continue; }
-                drawn_pills.as_slice()
-            } else {
-                pills_here
-            };
-            found.clear();
-            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
-            for &(k, at, size) in &found {
-                if !said(&pills[k]) { continue; }
-                // Elided and per-paragraph layouts index their own pill slice; map back to spec.
-                let k = if let Some(e) = n.elided {
-                    let Some((orig, _)) = spec.cold.pills.iter().enumerate()
-                        .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                        .nth(k)
-                    else { continue };
-                    orig
-                } else if piece.is_whole() {
-                    k
-                } else {
-                    let start = piece.content(pills[k].start as usize) as u32;
-                    let Some(k) = spec.cold.pills.iter().position(|p| p.start == start && said(p)) else { continue };
-                    k
-                };
-                let mut r = [
-                    ox + at[0] / px - scroll_x,
-                    oy + at[1] / px,
-                    ox + (at[0] + size[0]) / px - scroll_x,
-                    oy + (at[1] + size[1]) / px,
-                ];
-                if let Some((cx0, cx1)) = field_x {
-                    r = [r[0].max(cx0), r[1].max(rect[1]), r[2].min(cx1), r[3].min(rect[3])];
-                    if !(r[2] > r[0] && r[3] > r[1]) { continue; }
+            let whole = piece.is_whole();
+            let (piece_offset, candidates) = piece_pill_candidates(spec_pills, pills_sorted, &piece);
+            if !candidates.iter().any(said) { continue; }
+            let pills_here = piece.pills_into(candidates, &mut piece_pills);
+            if !whole && !pills_here.iter().any(said) { continue; }
+            let mut emit = |pills: &[crate::text::PillChip]| {
+                found.clear();
+                crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
+                if found.is_empty() { return; }
+                let use_orig_map = fill_orig_pill_indices(
+                    spec_pills,
+                    (piece_offset, candidates),
+                    &piece,
+                    n.elided,
+                    &mut elided_orig_ready,
+                    &mut orig_pill_indices,
+                );
+                for &(k, at, size) in &found {
+                    if !said(&pills[k]) { continue; }
+                    let k = if use_orig_map {
+                        let Some(&orig) = orig_pill_indices.get(k) else { continue };
+                        orig
+                    } else {
+                        k
+                    };
+                    let mut r = [
+                        ox + at[0] / px - scroll_x,
+                        oy + at[1] / px,
+                        ox + (at[0] + size[0]) / px - scroll_x,
+                        oy + (at[1] + size[1]) / px,
+                    ];
+                    if let Some((cx0, cx1)) = field_x {
+                        r = [r[0].max(cx0), r[1].max(rect[1]), r[2].min(cx1), r[3].min(rect[3])];
+                        if !(r[2] > r[0] && r[3] > r[1]) { continue; }
+                    }
+                    out.push((k, r));
                 }
-                out.push((k, r));
+            };
+            if let Some(e) = n.elided {
+                if !pills_here.iter().any(|p| said(p) && e.pill_range(p.start as usize, p.end as usize).is_some()) {
+                    continue;
+                }
+                if pills_here.len() <= INLINE_DRAWN_PILLS {
+                    with_elided_pills_inline(e, pills_here, emit);
+                } else {
+                    e.pills_into(pills_here, &mut drawn_pills);
+                    emit(drawn_pills.as_slice());
+                }
+            } else {
+                emit(pills_here);
             }
         }
         out
@@ -590,7 +680,10 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let spec = n.text_spec()?;
         let is_replaced = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_some());
-        if !spec.cold.pills.iter().any(is_replaced) { return None; }
+        let spec_pills = spec.cold.pills.as_slice();
+        if !spec_pills.iter().any(is_replaced) { return None; }
+        let pills_sorted = spec_pills.len() > PILL_LOOKUP_LINEAR_MAX
+            && spec_pills.is_sorted_by_key(|p| p.start);
         let laid = n.text_layout()?;
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
         if !ux.is_finite() || !uy.is_finite() { return None; }
@@ -603,32 +696,53 @@ impl RuntimeCore {
         let py = (uy - oy) * px;
         let margin = (spec.style.line_px() * s * 4.0).max(128.0);
         let (mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new());
+        let mut orig_pill_indices: rune_core::SmallVec<usize, INLINE_ORIG_PILLS> = rune_core::SmallVec::new();
+        let mut elided_orig_ready = false;
         for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
-            if !pills_here.iter().any(is_replaced) { continue; }
-            let pills = if let Some(e) = n.elided {
-                e.pills_into(pills_here, &mut drawn_pills);
-                if !drawn_pills.iter().any(is_replaced) { continue; }
-                drawn_pills.as_slice()
-            } else {
-                pills_here
-            };
-            found.clear();
-            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
-            for &(k, at, size) in &found {
-                if !is_replaced(&pills[k]) { continue; }
-                let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
-                if contains(r, ux, uy) {
-                    if let Some(e) = n.elided {
-                        return spec.cold.pills.iter().enumerate()
-                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                            .nth(k)
-                            .map(|(orig, _)| orig);
+            let whole = piece.is_whole();
+            let (piece_offset, candidates) = piece_pill_candidates(spec_pills, pills_sorted, &piece);
+            if !candidates.iter().any(is_replaced) { continue; }
+            let pills_here = piece.pills_into(candidates, &mut piece_pills);
+            if !whole && !pills_here.iter().any(is_replaced) { continue; }
+            let mut hit: Option<Option<usize>> = None;
+            let mut probe = |pills: &[crate::text::PillChip]| {
+                found.clear();
+                crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
+                for &(k, at, size) in &found {
+                    if !is_replaced(&pills[k]) { continue; }
+                    let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
+                    if contains(r, ux, uy) {
+                        hit = Some(if fill_orig_pill_indices(
+                            spec_pills,
+                            (piece_offset, candidates),
+                            &piece,
+                            n.elided,
+                            &mut elided_orig_ready,
+                            &mut orig_pill_indices,
+                        ) {
+                            orig_pill_indices.get(k).copied()
+                        } else {
+                            Some(k)
+                        });
+                        break;
                     }
-                    if piece.is_whole() { return Some(k); }
-                    let start = piece.content(pills[k].start as usize) as u32;
-                    return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));
                 }
+            };
+            if let Some(e) = n.elided {
+                if !pills_here.iter().any(|p| is_replaced(p) && e.pill_range(p.start as usize, p.end as usize).is_some()) {
+                    continue;
+                }
+                if pills_here.len() <= INLINE_DRAWN_PILLS {
+                    with_elided_pills_inline(e, pills_here, probe);
+                } else {
+                    e.pills_into(pills_here, &mut drawn_pills);
+                    probe(drawn_pills.as_slice());
+                }
+            } else {
+                probe(pills_here);
+            }
+            if let Some(res) = hit {
+                return res;
             }
         }
         None

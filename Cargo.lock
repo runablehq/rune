@@ -1936,6 +1936,7 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-core",
+ "rune-shape",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -1999,11 +2000,8 @@ dependencies = [
 name = "rune-present"
 version = "0.0.1"
 dependencies = [
- "bytemuck",
- "procwatch",
  "rune-core",
  "rune-motion",
- "rune-paint",
 ]
 
 [[package]]
@@ -2186,6 +2184,7 @@ dependencies = [
  "rune-json",
  "rune-motion",
  "rune-objc",
+ "rune-rand",
  "rune-staging",
  "rune-transfer",
  "rune-wayland",
@@ -2381,6 +2380,7 @@ dependencies = [
  "rune-patch",
  "rune-rand",
  "rune-sha",
+ "rune-unicode",
  "rune-win32",
  "rune-zstd",
  "zstd",
@@ -2389,6 +2389,9 @@ dependencies = [
 [[package]]
 name = "rune-url"
 version = "0.1.0"
+dependencies = [
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-vector"

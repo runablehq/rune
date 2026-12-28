@@ -11,7 +11,7 @@ use crate::ast::{BinOp, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr, UnOp
 use crate::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
 use crate::spv::f16::OP_F_CONVERT;
 use crate::spv::fn_emit::FnCtx;
-use crate::spv::{matrix, ptr_wg};
+use crate::spv::{layout, matrix, ptr_wg};
 use crate::spv::{
     HalfSymbols, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
@@ -23,7 +23,7 @@ use crate::spv::{
     OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_U_DIV,
     OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, OP_U_MOD,
     OP_VECTOR_SHUFFLE, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvBuilder,
-    SpvType, StructLayoutMode, Val, push_inst, resolve_ast_type,
+    SpvType, StructLayoutMode, Val, push_inst, push_inst_parts, resolve_ast_type,
 };
 
 pub(super) const OP_LOGICAL_EQUAL: u16 = 164;
@@ -419,37 +419,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(super) fn emit_ext(&mut self, res_tid: u32, inst: u32, args: &[u32]) -> u32 {
         let id = self.b.alloc_id();
-        let head = [res_tid, id, self.b.glsl_ext_id, inst];
-        if args.len() <= 4 {
-            let mut w = [0u32; 8];
-            w[..4].copy_from_slice(&head);
-            w[4..4 + args.len()].copy_from_slice(args);
-            push_inst(&mut self.body, OP_EXT_INST, &w[..4 + args.len()]);
-        } else {
-            let mut w = Vec::with_capacity(4 + args.len());
-            w.extend_from_slice(&head);
-            w.extend_from_slice(args);
-            push_inst(&mut self.body, OP_EXT_INST, &w);
-        }
+        push_inst_parts(&mut self.body, OP_EXT_INST, &[res_tid, id, self.b.glsl_ext_id, inst], args);
         id
     }
 
-    pub(in crate::spv) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> u32 {
+    pub(in crate::spv) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> Result<u32, WgslError> {
         let id = self.b.alloc_id();
-        if elems.len() <= 16 {
-            let mut w = [0u32; 18];
-            w[0] = tid;
-            w[1] = id;
-            w[2..2 + elems.len()].copy_from_slice(elems);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + elems.len()]);
-        } else {
-            let mut w = Vec::with_capacity(2 + elems.len());
-            w.push(tid);
-            w.push(id);
-            w.extend_from_slice(elems);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-        }
-        id
+        layout::try_push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[tid, id], elems)?;
+        Ok(id)
     }
 
     fn emit_raw_bitcast(&mut self, id: u32, dst_spv: SpvType) -> Result<u32, WgslError> {
@@ -514,7 +491,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lo_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[lo_f]);
                     let hi_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[hi_f]);
                     let v2u_tid = self.b.intern_type(SpvType::Vec(2, Scalar::U32))?;
-                    let packed = self.emit_composite(v2u_tid, &[lo_u, hi_u]);
+                    let packed = self.emit_composite(v2u_tid, &[lo_u, hi_u])?;
                     self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, SpvType::Vec(2, *dst_s))?
                 };
                 return Ok(Val { id, ty: target });
@@ -671,7 +648,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             let sv = self.convert_value(v, &Type::Scalar(spv_ts))?;
             let tid = self.b.intern_type(SpvType::Vec(n, spv_ts))?;
             let elems = [sv.id; 4];
-            return Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(n)]), ty: Type::Vec(n, ts) });
+            return Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(n)])?, ty: Type::Vec(n, ts) });
         }
         self.coerce(v, target)
     }
@@ -715,7 +692,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_F_CONVERT, &[dst_col, cvt, ext]);
                 cols[i] = cvt;
             }
-            return Ok(Val { id: self.emit_composite(mat_tid, &cols[..usize::from(*c)]), ty: target.clone() });
+            return Ok(Val { id: self.emit_composite(mat_tid, &cols[..usize::from(*c)])?, ty: target.clone() });
         }
         let norm_target = self.b.normalize_val_ty(target);
         let tid = self.b.intern_type(self.b.spv_type_for(&norm_target, false)?)?;
@@ -736,14 +713,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let z = self.zero_value(&Type::Scalar(spv_s))?;
                 let tid = self.b.intern_type(SpvType::Vec(*n, spv_s))?;
                 let elems = [z.id; 4];
-                Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*n)]), ty: Type::Vec(*n, *s) })
+                Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*n)])?, ty: Type::Vec(*n, *s) })
             }
             Type::Mat(c, r, s) => {
                 let spv_s = self.b.spv_scalar(*s);
                 let col = self.zero_value(&Type::Vec(*r, spv_s))?;
                 let tid = self.b.intern_type(SpvType::Mat(*c, *r, spv_s))?;
                 let elems = [col.id; 4];
-                Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*c)]), ty: Type::Mat(*c, *r, *s) })
+                Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*c)])?, ty: Type::Mat(*c, *r, *s) })
             }
             Type::Struct(_) | Type::Array { len: Some(_), .. } => self.zero_composite_null(ty),
             _ => Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}"))),
@@ -762,6 +739,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return self.load_split_uniform_mat(ptr_id, 0, c, r, s);
         }
         let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
+        if is_block { self.charge_composite_expand()?; }
         if is_block && let Type::Array { elem, len, .. } = ty {
             let n = len.ok_or_else(|| WgslError::msg("SPIR-V: cannot load runtime-sized array by value"))?;
             return self.load_block_array(ptr_id, elem, n, sc);
@@ -769,6 +747,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if is_block && let Type::Struct(sn) = ty {
             let sl = self.b.module.struct_layout_for(sn, sc == SC_UNIFORM).cloned()
                 .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
+            if sl.fields.len() > layout::MAX_COMPOSITE_CONSTITUENTS as usize {
+                return Err(WgslError::msg(format!("SPIR-V: struct '{sn}' exceeds OpCompositeConstruct operand limit")));
+            }
             let mut field_vals = Vec::with_capacity(sl.fields.len());
             let mut spv_idx = 0u32;
             for fl in &sl.fields {
@@ -786,7 +767,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             let plain_st = self.b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
-            let id = self.emit_composite(plain_st, &field_vals);
+            let id = self.emit_composite(plain_st, &field_vals)?;
             return Ok(Val { id, ty: ty.clone() });
         }
         let spv_ty = self.b.intern_type(self.b.spv_type_for(ty, false)?)?;

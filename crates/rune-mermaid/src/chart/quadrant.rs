@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Align, Color};
+use crate::compat::{Align, Color};
 
 use super::{bold, chart_room, sanitize_fit_paint, small, soft, strong};
 use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, over_color};
@@ -114,10 +114,7 @@ fn point(l: &str) -> Option<(String, [f32; 2], Look, Option<String>)> {
         None => (head, None),
     };
     let (x, y) = l[open + 1..close].split_once(',')?;
-    let (x, y) = (x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?);
-    if !(x.is_finite() && y.is_finite()) {
-        return None;
-    }
+    let (x, y) = (crate::syntax::parse_f32(x.trim())?, crate::syntax::parse_f32(y.trim())?);
     Some((clean(name.trim().trim_matches('"')), [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)], look(&l[close + 1..]), class))
 }
 

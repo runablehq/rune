@@ -5,8 +5,32 @@ use winit::event_loop::ActiveEventLoop;
 use super::Host;
 use crate::app::{Activation, WindowRequest};
 use crate::window::DriverBridge;
-use crate::window::state::{MinimizeEvent, WakeFacts, WakeWork};
-use crate::window::surface::Win;
+use crate::window::state::{MinimizeEvent, Rest, WakeFacts, WakeWork};
+use crate::window::surface::{Redraw, Win};
+
+/// Whether a `WakeWork::Paint` drain reached a shown, uncovered, non-launcher Wayland host that
+/// already paused live visibility and rested unseen after a stalled frame callback, with both its
+/// redraw request and `TimerFrame` ask still latched.
+///
+/// Checks `timer_frame_asked` rather than `TimerFrame::stalled` because `Host::new_events_in_turn`
+/// calls `stalled_again(now)` when entering unseen rest, advancing `asked` to `now` for the next
+/// 250 ms while the window is already stalled and `!live_visible`. A visible window waiting on a
+/// normal `< 250 ms` frame callback has `live_visible == true` and stays on the paint path.
+#[doc(hidden)] pub const fn is_wayland_stalled_wake(
+    wayland: bool,
+    launcher: bool,
+    live_visible: bool,
+    rest: Rest,
+    redraw_asked: bool,
+    timer_frame_asked: bool,
+) -> bool {
+    wayland
+        && !launcher
+        && !live_visible
+        && matches!(rest, Rest::Rested)
+        && redraw_asked
+        && timer_frame_asked
+}
 
 impl Host {
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
@@ -16,8 +40,6 @@ impl Host {
         crate::overlay::runtime_hooks::shell_presenters::drag_out_pump_x11();
         if self.poll_gpu_loss() { self.drain_terminal(event_loop, wake); return; }
         if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {
-            #[cfg(target_os = "macos")]
-            self.revoke_metal_pose_lease();
             self.run_immediate_dispatch(event_loop);
             if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() { return; }
         }
@@ -43,7 +65,27 @@ impl Host {
         // `AppHandle::update_if` callbacks (including UI-thread stalls) do not interrupt worker
         // presentation; revoke immediately below if the drain actually mutated state or requested
         // host/window/shell work.
+        let (commits_before, repaint_before, was_animating) = (
+            self.app.rt().commit_generation(),
+            self.app.rt().paint.repaint_pending,
+            self.app.rt().animating || self.app.compositor_animating(),
+        );
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        if self.app.rt().commit_generation() != commits_before
+            || (!repaint_before && self.app.rt().paint.repaint_pending)
+        {
+            // An `AppHandle::inspect` call stepped a zero-dt frame during drain: clear
+            // resting-frame caches so the next paced draw presents it instead of skipping.
+            if !was_animating && self.app.rt().animating {
+                self.clock.hold(crate::time::now());
+            }
+            self.idle = false;
+            if let Some(w) = self.win.as_mut() {
+                crate::window::Presented::invalidate(&mut w.presented);
+                w.timer_frame.no_longer_quiet();
+                w.loop_frame.touched();
+            }
+        }
         let poll_only = requests.poll_only();
         let changed = clipboard
             || captured
@@ -60,21 +102,6 @@ impl Host {
             && !self.app.rt().patch_pending()
             && (stale_before || !self.app.rt().needs_commit())
             && !self.app.compositor_animating();
-        // A pure worker-drain wake (e.g. from `ThreadedPresenter`'s observer while a Metal pose
-        // lease is active) carries no updates, no `AppHandle::wake()` (`only_updates()`), and no
-        // window requests; treat it as quiet so draining does not revoke the lease.
-        #[cfg(target_os = "macos")]
-        if self.has_active_metal_pose_lease()
-            && !changed
-            && !had_updates
-            && requests.only_updates()
-            && poll_only
-            && !self.app.rt().patch_pending()
-            && (stale_before || !self.app.rt().needs_commit())
-            && !self.app.compositor_animating()
-        {
-            quiet = true;
-        }
         self.clipboard.flush_core(self.app.rt_mut());
         // The next frame polls for the wake.
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
@@ -87,17 +114,6 @@ impl Host {
         {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
-        }
-        #[cfg(target_os = "macos")]
-        if !quiet
-            || changed
-            || !requests.only_updates()
-            || !poll_only
-            || self.app.rt().shell_request.is_some()
-            || self.app.rt().host.window_frame.is_some()
-            || self.app.rt().host.window_opacity.is_some()
-        {
-            self.revoke_metal_pose_lease();
         }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
@@ -140,10 +156,11 @@ impl Host {
         if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
         let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame() || self.app.rt().patch_pending();
         let asked_hold = self.app.rt_mut().take_hold_frame();
+        let launcher = self.launcher();
         let work = WakeWork::of(
             WakeFacts {
                 window: self.win.is_some(),
-                launcher: self.launcher(),
+                launcher,
                 visible: self.life.shown(),
                 was_shown: shown,
                 changed,
@@ -152,10 +169,6 @@ impl Host {
             },
             || self.win.as_ref().is_some_and(Win::minimized),
         );
-        #[cfg(target_os = "macos")]
-        if !matches!(work, WakeWork::Nothing) {
-            self.revoke_metal_pose_lease();
-        }
         let framed = match work {
             WakeWork::Nothing => false,
             WakeWork::HiddenFrame => {
@@ -168,6 +181,39 @@ impl Host {
                 self.covered_frame();
                 self.shell_with_native_dialogs(event_loop, offscreen.is_none());
                 if offscreen.is_some() { self.clipboard.flush_core(self.app.rt_mut()); }
+                true
+            }
+            WakeWork::Paint
+                if is_wayland_stalled_wake(
+                    self.wayland,
+                    launcher,
+                    self.app.rt().live_visible(),
+                    self.rest,
+                    self.win.as_ref().is_some_and(|w| matches!(w.redraw.get(), Redraw::Asked { .. })),
+                    self.win.as_ref().is_some_and(|w| w.timer_frame.asked().is_some()),
+                ) =>
+            {
+                // Run `covered_wake()` directly instead of `covered_frame()` so `TimerFrame`
+                // keeps its `asked` latch (and `Redraw::Asked` + `WaylandState.redraw_flags`
+                // stay armed) for uncover and subsequent `WakeEvent::App` turns.
+                let now = crate::time::now();
+                self.reset_frame_hold();
+                if let Some(w) = &mut self.win {
+                    w.timer_frame.no_longer_quiet();
+                    if w.timer_frame.stalled(now) {
+                        w.timer_frame.stalled_again(now);
+                    }
+                    w.window.request_redraw();
+                }
+                let _guard = offscreen.is_some().then(crate::compose::suppress_offscreen_dialogs);
+                self.app.covered_wake();
+                let _ = self.app.rt_mut().take_hold_frame();
+                self.clipboard.flush_core(self.app.rt_mut());
+                self.shell_with_native_dialogs(event_loop, offscreen.is_none());
+                if offscreen.is_some() { self.clipboard.flush_core(self.app.rt_mut()); }
+                if !self.life.finished() && !event_loop.exiting() {
+                    self.app.rt_mut().schedule_pending_wakes();
+                }
                 true
             }
             WakeWork::Paint => {
@@ -202,9 +248,5 @@ impl Host {
         if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
         if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() && !self.life.finished() && self.win.is_some() {
-            self.drain_frame_presented();
-        }
     }
 }
