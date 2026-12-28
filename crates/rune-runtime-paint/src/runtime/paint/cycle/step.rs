@@ -144,7 +144,7 @@ impl CyclePaint {
     #[inline]
     fn map_slot_kind(kind: &mut SlotKind, map: impl Fn(&mut usize) -> bool) -> bool {
         match kind {
-            SlotKind::Rect { at, .. } => map(at),
+            SlotKind::Rect { at, .. } | SlotKind::Lane { at, .. } => map(at),
             SlotKind::Layer { at, end, .. } => map(at) && map(end),
             SlotKind::Instances(items) => items.iter_mut().all(|it| map(&mut it.at)),
         }
@@ -681,17 +681,19 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let reduced_motion = self.reduced_motion;
         let slot_count = self.paint.keep.or_init().cycles.slots.len();
         for idx in 0..slot_count {
-            let (node, op_sc, paint_sc, hit_sc, v, changed, desc_len) = {
+            let (node, op_sc, paint_sc, hit_sc, v, changed, desc_len, fades) = {
                 let s = &self.paint.keep.or_init().cycles.slots[idx];
                 let v = s.curve.sample(clock);
                 let changed = s.apply_changed(v, &mut self.instances);
-                (s.node, s.opacity_scale, s.paint_scale, s.hit_scale, v, changed, s.descendants.len())
+                (s.node, s.opacity_scale, s.paint_scale, s.hit_scale, v, changed, s.descendants.len(), !matches!(s.kind, SlotKind::Lane { .. }))
             };
-            self.paint.inh_scratch[node].opacity = v * op_sc;
-            self.paint.update_inh_mod_at_anim(node, |m| {
-                if let Some(ps) = paint_sc { m.paint_opacity = v * ps; }
-                m.hit_opacity = v * hit_sc;
-            });
+            if fades {
+                self.paint.inh_scratch[node].opacity = v * op_sc;
+                self.paint.update_inh_mod_at_anim(node, |m| {
+                    if let Some(ps) = paint_sc { m.paint_opacity = v * ps; }
+                    m.hit_opacity = v * hit_sc;
+                });
+            }
             for di in 0..desc_len {
                 let (child, op_scale, hit_scale) = self.paint.keep.or_init().cycles.slots[idx].descendants[di];
                 self.paint.inh_scratch[child].opacity = v * op_scale;

@@ -1,0 +1,1 @@
+- A window whose compositor opts in to partial frames (`Compositor::partial_frames`) keeps them while a scrolled view on screen is still. Its effect slots kept such a frame from carrying damage hints, so every frame drew the whole window; the instances that changed now say which pixels to redraw.

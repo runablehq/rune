@@ -29,6 +29,42 @@ pub use rects::{
 pub use runs::{cull_runs, cull_runs_into, rect_reaches};
 pub(crate) use spatial::SpatialCullMode;
 
+/// Pixel bounds, under `nodes`, of every unit of `instances` that holds a slot of `changed`
+/// (ascending), or `None` for an unbalanced stream. Only the outermost layers that hold one, and
+/// the changed instances outside any layer, are measured.
+pub(super) fn changed_unit_bounds(
+    instances: &[Instance],
+    changed: &[u32],
+    size: (u32, u32),
+    nodes: &[SpatialNode],
+    clip_ancestors: bool,
+) -> Option<Vec<[i32; 4]>> {
+    let holds = |start: usize, end: usize| {
+        let from = changed.partition_point(|&slot| (slot as usize) < start);
+        changed.get(from).is_some_and(|&slot| (slot as usize) < end)
+    };
+    let (mut out, mut units) = (Vec::new(), Units::new());
+    let (mut start, mut depth) = (0usize, 0usize);
+    for (at, instance) in instances.iter().enumerate() {
+        if depth == 0 {
+            start = at;
+        }
+        match instance.kind() {
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth > 0 || !holds(start, at + 1) {
+            continue;
+        }
+        bounds::units_into_with_spatial(&instances[start..=at], size, nodes, clip_ancestors, &mut units).ok()?;
+        out.extend(units.iter().filter_map(|(range, b)| {
+            holds(start + range.start as usize, start + range.end as usize).then_some(*b)
+        }));
+    }
+    (depth == 0).then_some(out)
+}
+
 /// Per-rectangle instance draw runs for a partial frame.
 pub type Runs = Vec<Vec<std::ops::Range<u32>>>;
 

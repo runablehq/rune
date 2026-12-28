@@ -857,3 +857,86 @@ fn visible_non_patchable_loop_still_refuses_beside_offscreen_loop() {
         .unwrap_or_else(|why| panic!("offscreen shimmer must not refuse visible cycle loop_step: {why}"));
     assert_eq!(sh_patched.len(), 1);
 }
+
+const RAMP: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 1.0)];
+
+#[test]
+fn effect_data_loop_steps_its_lane_and_matches_ordinary_frames() {
+    const ID: f32 = f32::from_bits(0x7FC0_1234);
+    fn view(&(fps, faded): &(f32, f32), _: &mut Cx<(f32, f32)>) -> El {
+        let ramp = Cycle { period: 1.0, phase: 0.0, stops: RAMP, still: 0.75, fps };
+        el().size(160.0, 60.0).child(el().size(10.0, 10.0).fill(RED)).child(
+            el().size(40.0, 20.0).opacity(faded).child(
+                crate::effect(7).key("slot").size(24.0, 12.0).effect_data([ID, -2.0, 3.0, -0.0])
+                    .looping(rune_motion::LoopSpec::effect_data(1, ramp)),
+            ),
+        )
+    }
+    let lanes = |rt: &Runtime<(f32, f32)>| {
+        let slot = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Effect)).expect("effect slot");
+        slot.uv.map(f32::to_bits)
+    };
+    for state in [(Cycle::DISPLAY_RATE, 1.0), (20.0, 1.0), (Cycle::DISPLAY_RATE, 0.5)] {
+        let mut stepped = Runtime::new(state, view, (160.0, 60.0), Env::new(true, 1.5));
+        let mut ordinary = Runtime::new(state, view, (160.0, 60.0), Env::new(true, 1.5));
+        set_wall_clock(&mut stepped, 0.0);
+        ordinary.wall_start = stepped.wall_start;
+        stepped.frame(0.0);
+        ordinary.core_mut().set_loop_check_clock(stepped.clock);
+        ordinary.frame(0.0);
+        let paint0 = stepped.core().paint_count();
+        for step in 1..=24 {
+            let label = format!("{state:?} step {step}");
+            let wall = if state.0 > 0.0 { stepped.wake_deadline().expect("wake armed") + 0.001 } else { f64::from(step) * 0.05 };
+            set_wall_clock(&mut stepped, wall);
+            let patched = stepped.core_mut().loop_step(0.05).unwrap_or_else(|why| panic!("{label}: refused: {why}"));
+            assert_eq!(patched.len(), 1, "{label}: only the slot changes");
+            assert_eq!(stepped.core().paint_count(), paint0, "{label}: no paint");
+            let at = stepped.clock.rem_euclid(1.0) as f32;
+            assert_eq!(lanes(&stepped), [ID, at, 3.0, -0.0].map(f32::to_bits), "{label}: one lane moves, the rest keep their bits");
+            ordinary.core_mut().set_loop_check_clock(stepped.clock);
+            ordinary.frame(0.05);
+            assert_eq!(lanes(&stepped), lanes(&ordinary), "{label}: an ordinary frame draws the same");
+        }
+    }
+
+    let mut held = Runtime::new((Cycle::DISPLAY_RATE, 1.0), view, (160.0, 60.0), Env::new(true, 1.0));
+    held.set_system_reduced_motion(true);
+    assert!(!held.frame(0.0), "a held lane asks for no frames");
+    assert_eq!(lanes(&held), [ID, 0.75, 3.0, -0.0].map(f32::to_bits));
+}
+
+#[test]
+fn constant_cycle_around_a_shimmer_leaves_it_to_loop_steps_and_still_hides_it_under_reduced_motion() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let slide = |a, b| rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR);
+        let lit = el().absolute(0.0, 0.0).size(80.0, 16.0).looping(slide(1.0, -1.0)).child(text("Working").color(Color::WHITE));
+        let sheen = el().absolute(0.0, 0.0).size(80.0, 16.0).looping(slide(-1.0, 1.0)).clip_fade_linear(40.0, 0.0, 40.0, 0.0).child(lit);
+        let shown = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 1.0), (1.0, 1.0)], still: 0.0, fps: Cycle::DISPLAY_RATE };
+        el().size(160.0, 60.0).child(el().absolute(0.0, 0.0).size(80.0, 16.0).cycle(shown).child(sheen))
+    }
+    let mut rt = Runtime::new((), view, (160.0, 60.0), Env::new(true, 2.0));
+    set_wall_clock(&mut rt, 0.0);
+    rt.frame(0.0);
+    set_wall_clock(&mut rt, 0.3);
+    rt.frame(0.3);
+    let paint0 = rt.core().paint_count();
+    for step in 1..=10 {
+        set_wall_clock(&mut rt, 0.3 + f64::from(step) / 60.0);
+        let patched = rt.core_mut().loop_step(1.0 / 60.0).unwrap_or_else(|why| panic!("step {step}: refused: {why}"));
+        assert!(!patched.is_empty());
+    }
+    assert_eq!(rt.core().paint_count(), paint0);
+
+    let mut held = Runtime::new((), view, (160.0, 60.0), Env::new(true, 2.0));
+    held.set_system_reduced_motion(true);
+    held.frame(0.0);
+    assert!(!held.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)), "the sheen is hidden");
+
+    fn alone(_: &(), _: &mut Cx<()>) -> El {
+        let shown = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 1.0), (1.0, 1.0)], still: 0.0, fps: Cycle::DISPLAY_RATE };
+        el().size(40.0, 40.0).child(el().size(8.0, 8.0).fill(RED).a11y_hidden().cycle(shown))
+    }
+    let mut rt = Runtime::new((), alone, (40.0, 40.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0), "a cycle that never changes asks for no frames");
+}

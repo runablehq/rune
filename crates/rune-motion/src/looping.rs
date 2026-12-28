@@ -7,6 +7,8 @@ pub enum LoopKind {
     Opacity { low: f32, high: f32 },
     /// Piecewise-linear, wall-clock opacity sampled at display rate or a fixed cadence.
     OpacityCycle(Cycle),
+    /// A [`Cycle`] on one lane (`0..4`) of an effect slot's payload ([`LoopSpec::effect_data`]).
+    EffectData { lane: u8, curve: Cycle },
     /// Smooth pulsing scale between `low` and `high` (eased triangle wave).
     Scale { low: f32, high: f32 },
     /// A `Scale` loop sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
@@ -60,6 +62,15 @@ impl LoopSpec {
     }
     pub fn cycle(cycle: Cycle) -> Self {
         Self { period: f64::from(cycle.period), delay: 0.0, kind: LoopKind::OpacityCycle(cycle), essential: false, follow_clock: false }
+    }
+    /// Runs one lane (`0..4`) of an effect slot's payload (`El::effect_data`) along `curve`, on the
+    /// wall clock like [`Self::cycle`], so a compositor's effect moves with no view run, layout or
+    /// paint: a loop-only step writes the lane into the slot's record and nothing else runs. The
+    /// other lanes keep the payload the view set, bit for bit. Stops may hold any finite value, and
+    /// reduced motion holds the lane at `curve.still` unless [`Self::essential`]. A lane past `3`,
+    /// and an element that is no effect slot, change nothing.
+    pub fn effect_data(lane: u8, curve: Cycle) -> Self {
+        Self { period: f64::from(curve.period), delay: 0.0, kind: LoopKind::EffectData { lane, curve }, essential: false, follow_clock: false }
     }
     pub const fn opacity(period: f64, delay: f64, low: f32, high: f32) -> Self {
         Self { period, delay, kind: LoopKind::Opacity { low, high }, essential: false, follow_clock: false }
@@ -192,6 +203,10 @@ impl LoopSpec {
             LoopKind::OpacityCycle(mut cycle) => {
                 cycle.fps = hz;
                 self.kind = LoopKind::OpacityCycle(cycle);
+            }
+            LoopKind::EffectData { lane, mut curve } => {
+                curve.fps = hz;
+                self.kind = LoopKind::EffectData { lane, curve };
             }
             LoopKind::Scale { low, high } | LoopKind::ScalePaced { low, high, .. } => {
                 self.kind = if hz == Cycle::DISPLAY_RATE {
@@ -355,6 +370,7 @@ impl LoopTrack {
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
         let ignores_envelope = match self.spec.kind {
             LoopKind::OpacityCycle(_)
+            | LoopKind::EffectData { .. }
             | LoopKind::Rotation
             | LoopKind::RotationPaced { .. }
             | LoopKind::ConicAngle
@@ -524,8 +540,13 @@ impl LoopTrack {
     pub fn finish(&mut self) {
         if self.is_finite() { self.phase = Phase::Done; }
     }
+    /// Whether this is a cycle that draws the same picture at every instant
+    /// ([`Cycle::is_constant`]), which needs no frames.
+    pub fn is_constant(&self) -> bool {
+        matches!(self.spec.kind, LoopKind::OpacityCycle(c) | LoopKind::EffectData { curve: c, .. } if c.is_constant())
+    }
     pub fn active(&self, now: f64) -> bool {
-        if !now.is_finite() {
+        if !now.is_finite() || self.is_constant() {
             return false;
         }
         match self.phase {
@@ -604,7 +625,7 @@ impl LoopTrack {
     /// A paced loop's timer interval. Continuous tracks use the host's frame request.
     pub fn frame_interval(&self) -> Option<f64> {
         match self.spec.kind {
-            LoopKind::OpacityCycle(c) => c.frame_interval(),
+            LoopKind::OpacityCycle(c) | LoopKind::EffectData { curve: c, .. } => c.frame_interval(),
             LoopKind::RotationPaced { fps }
             | LoopKind::ConicAnglePaced { fps }
             | LoopKind::DashPhasePaced { fps }
@@ -635,7 +656,7 @@ impl LoopTrack {
         let phase = if reduced { 0.0 } else { self.phase(now) as f32 };
         match self.spec.kind {
             LoopKind::Sequence(_) => self.pose(now, reduced).unwrap().opacity,
-            LoopKind::OpacityCycle(c) => if reduced { c.still } else { c.sample(wall) },
+            LoopKind::OpacityCycle(c) | LoopKind::EffectData { curve: c, .. } => if reduced { c.still } else { c.sample(wall) },
             LoopKind::Rotation
             | LoopKind::RotationPaced { .. }
             | LoopKind::ConicAngle

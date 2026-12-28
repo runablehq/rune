@@ -798,6 +798,37 @@ impl Renderer {
         Ok((rects, synthetic_present))
     }
 
+    /// The pixels a frame changes while content-local nodes place some of its instances (a
+    /// scrolled view), for a compositor whose frame carries no `FrameDamageHints`: the bounds,
+    /// before and now, of what differs from the last frame drawn. `None` when a node moved too,
+    /// instances came or went, or something that changed draws outside its own bounds.
+    pub fn still_node_rects(
+        &self,
+        instances: &[Instance],
+        size: (u32, u32),
+    ) -> Option<RectList<[i32; 4]>> {
+        if self.uploads.spatial.as_deref().is_none_or(|nodes| nodes.has_dirty()) {
+            return None;
+        }
+        let held = self.last_instances().filter(|held| held.len() == instances.len())?;
+        let changed: Vec<u32> = (0u32..)
+            .zip(held.iter().zip(instances))
+            .filter(|(_, (old, new))| bytemuck::bytes_of(*old) != bytemuck::bytes_of(*new))
+            .map(|(slot, _)| slot)
+            .collect();
+        hazards::check_patched_slots(&changed, instances, Some(held), &self.layers.hazards).ok()?;
+        let nodes = self.uploads.active_spatial_nodes();
+        let clip_ancestors = !matches!(self.uber, crate::variant::Uber::FlatCore);
+        let before = cull::changed_unit_bounds(held, &changed, size, nodes, clip_ancestors)?;
+        let now = cull::changed_unit_bounds(instances, &changed, size, nodes, clip_ancestors)?;
+        let mut rects = gather_bounds_inline(|| before.iter().chain(&now).copied(), size)?;
+        // Nothing on screen changed: one pixel keeps the present.
+        if rects.is_empty() && !rects.try_push([0, 0, 1, 1]) {
+            return None;
+        }
+        Some(rects)
+    }
+
     /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
     /// (ascending) changed since the frame the kept texture and the instance buffer hold, both
     /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances

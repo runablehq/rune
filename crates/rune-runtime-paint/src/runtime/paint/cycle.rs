@@ -3,7 +3,7 @@
 //! either a hidden plain-fill leaf, a hidden un-isolated leaf with text/icon/border/pixels, or a
 //! hidden subtree isolated into its own `KIND_LAYER` — including when `end_layer` folds a single
 //! primitive), a turning icon leaf (`LoopKind::Rotation`, outside any cached, turned or
-//! self-isolated layer), and a shimmer's sliding window (`slide.rs`). A step samples the loops
+//! self-isolated layer), an effect slot's payload lane (`LoopSpec::effect_data`), and a shimmer's sliding window (`slide.rs`). A step samples the loops
 //! into those instances, and nothing else runs. Every paint starts the record again. The host
 //! draws only what changed (`Renderer::arm_cycle` on the web, `Renderer::arm_loop` in a window).
 
@@ -138,12 +138,13 @@ impl SlotLookup {
     }
 }
 
-/// Minimum and maximum opacity stops of `curve` when its period and phase are finite, period is
+/// Minimum and maximum opacity stops of `curve` when it changes over its period
+/// (`Cycle::is_constant` draws nothing a step has to), its period and phase are finite, period is
 /// positive, stop positions are finite and non-decreasing, and every stop opacity lies in
 /// `(0.001, 1.0]`.
 #[inline]
 #[doc(hidden)] pub fn valid_stops(curve: crate::Cycle) -> Option<(f32, f32)> {
-    if curve.stops.is_empty() || !curve.period.is_finite() || curve.period <= 0.0 || !curve.phase.is_finite() {
+    if curve.is_constant() || curve.stops.is_empty() || !curve.period.is_finite() || curve.period <= 0.0 || !curve.phase.is_finite() {
         return None;
     }
     let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
@@ -263,6 +264,9 @@ enum SlotKind {
     /// Non-layer instances scaled directly (un-isolated leaf with text/icon/border/pixels, a
     /// cycle layer that `end_layer` folded into its lone primitive, or an empty 0-instance cycle).
     Instances(Vec<SavedInst>),
+    /// One payload lane of an effect slot (`LoopSpec::effect_data`): the cycle's own value, which
+    /// fades nothing.
+    Lane { at: usize, lane: usize, rect: [f32; 4] },
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +370,12 @@ impl Slot {
                 if changed { *dst = next; }
                 changed
             }
+            SlotKind::Lane { at, lane, .. } => {
+                let dst = &mut instances[*at].uv[*lane];
+                let changed = dst.to_bits() != v.to_bits();
+                if changed { *dst = v; }
+                changed
+            }
             SlotKind::Instances(items) => items.iter().fold(false, |c, it| c | it.apply_changed(&mut instances[it.at], a)),
         }
     }
@@ -373,7 +383,7 @@ impl Slot {
     #[inline]
     fn push_indices(&self, out: &mut Vec<u32>) {
         match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => out.push(*at as u32),
+            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } | SlotKind::Lane { at, .. } => out.push(*at as u32),
             SlotKind::Instances(items) => out.extend(items.iter().map(|it| it.at as u32)),
         }
     }
@@ -387,6 +397,9 @@ impl Slot {
             SlotKind::Layer { at, end, rect } => {
                 instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(crate::render::Kind::Layer))
                     && instances.get(*end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
+            }
+            SlotKind::Lane { at, rect, .. } => {
+                instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(crate::render::Kind::Effect))
             }
             SlotKind::Instances(items) => items.iter().all(|it| {
                 instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.kind() == crate::render::Kind::from_f32(it.kind))
@@ -648,6 +661,7 @@ impl CyclePaint {
                     *at -= 1;
                     slot.scale *= opacity;
                 }
+                SlotKind::Lane { at, .. } if *at > start => *at -= 1,
                 SlotKind::Instances(items) if !items.is_empty() && items.iter().all(|it| it.at > start) => {
                     for it in items.iter_mut() {
                         it.at -= 1;

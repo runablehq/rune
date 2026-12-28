@@ -216,6 +216,24 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
 }
 
 impl PaintCycleLayersCoreExt for RuntimeCore {
+    /// Records effect slot `node`, drawn as instance `at`, for `loop_step` when a
+    /// `LoopSpec::effect_data` loop runs one of its payload lanes.
+    fn record_effect_lane(&mut self, node: usize, at: usize) {
+        let n = self.tree.node(node);
+        let Some(rune_motion::LoopKind::EffectData { lane, curve }) = n.looping.as_ref().map(|l| l.kind) else { return };
+        let lane = usize::from(lane);
+        if lane >= 4 || curve.is_constant() || !self.motion.has_loop(n.id) || self.motion.loop_held(n.id, self.reduced_motion)
+            || self.paint.keep.or_init().cycles.open.is_some()
+        {
+            return;
+        }
+        let rect = self.instances[at].rect;
+        self.paint.keep.or_insert().cycles.slots.push(Slot {
+            node, curve, scale: 1.0, opacity_scale: 1.0, hit_scale: 1.0, paint_scale: None,
+            kind: SlotKind::Lane { at, lane, rect }, descendants: Vec::new(), has_rewind_target: false, rewind_exact: true,
+        });
+    }
+
     /// Records an open `KIND_LAYER` for an isolated `OpacityCycle` node so `end_paint_layer` can
     /// turn it into a cycle slot (either open layer or folded single primitive) once its subtree
     /// completes.
@@ -330,6 +348,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintCycleLayersCoreExt {
+    fn record_effect_lane(&mut self, node: usize, at: usize);
     fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen);
     fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo);
 }

@@ -149,6 +149,8 @@ impl OpacityTrackSlot {
                 instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(Kind::Layer))
                     && instances.get(*end).is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
             }
+            // Only a cycle's own `Slot` runs an effect lane: no opacity track holds one.
+            SlotKind::Lane { .. } => false,
             SlotKind::Instances(items) => items.iter().all(|it| instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.kind() == Kind::from_f32(it.kind))),
         }
     }
@@ -215,6 +217,7 @@ impl OpacityTrackSlot {
                 q.fill = fill;
                 q.params[3] = pw;
             }
+            SlotKind::Lane { .. } => {}
             SlotKind::Instances(items) => {
                 let a = if self.from_folded_layer {
                     ((v * self.layer_opacity) * self.pinh_paint_opacity).clamp(0.0, 1.0) * self.fold_scale
@@ -229,7 +232,7 @@ impl OpacityTrackSlot {
     #[inline]
     #[doc(hidden)] pub fn push_indices(&self, out: &mut Vec<u32>) {
         match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => out.push(*at as u32),
+            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } | SlotKind::Lane { at, .. } => out.push(*at as u32),
             SlotKind::Instances(items) => out.extend(items.iter().map(|it| it.at as u32)),
         }
     }

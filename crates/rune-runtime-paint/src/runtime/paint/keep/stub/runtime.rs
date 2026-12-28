@@ -629,6 +629,8 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         false
     }
     #[inline(always)]
+    fn record_effect_lane(&mut self, _node: usize, _at: usize) {}
+    #[inline(always)]
     fn maybe_open_cycle_layer(
         &mut self,
         _info: cycle::CycleLayerOpen,
@@ -844,6 +846,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
     fn resolve_ca_carets(&mut self);
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
+    fn record_effect_lane(&mut self, _node: usize, _at: usize);
     fn maybe_open_cycle_layer(&mut self, _info: cycle::CycleLayerOpen);
     fn maybe_record_leaf_cycle(&mut self, _info: cycle::LeafCycleInfo);
     fn quiet_scene_and_moved_clean(&self) -> bool;
