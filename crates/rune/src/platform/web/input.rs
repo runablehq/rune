@@ -228,6 +228,23 @@ impl Running {
             },
             crate::time::Instant::now,
         );
+        self.event_starts.extend_from_slice(self.app.rt().scene.store().started());
+    }
+
+    /// Before the display frame at `now` steps: tracks an in-event frame started hold their
+    /// first pose for the catch-up that frame is about to charge running motion. Holding the
+    /// clock covers only motion that starts from rest; this covers a start while other motion
+    /// is running, which keeps real time.
+    pub(super) fn settle_event_starts(&mut self, now: crate::time::Instant) {
+        if self.event_starts.is_empty() {
+            return;
+        }
+        let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
+        let late = crate::frame::clock::split(gap, true).catch_up;
+        let rt = self.app.rt_mut();
+        let scale = f64::from(rt.time_scale);
+        rt.scene.store_mut().delay(&mut self.event_starts, late * scale);
+        self.event_starts.clear();
     }
 
     /// Routes a DOM `paste` event to the focused in-canvas window.
