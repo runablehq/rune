@@ -367,6 +367,7 @@ impl Port for Av<'_> {
         let mut clear_recreates = false;
         let (item_secs, landed) = {
             let p = self.native.player.as_mut().unwrap();
+            let target = p.refreshes.land(target, now);
             let o = p.objects.as_ref().unwrap();
             let output = o.output.as_ref().unwrap();
             let (raw_cm, cur_cm) = (

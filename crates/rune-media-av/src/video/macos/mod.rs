@@ -162,6 +162,8 @@ pub(super) struct Player {
     pub(super) shown_since_seek: Option<f64>,
     /// Signed numeric `itemTimeForHostTime:` read in the latest `frame()` pull.
     pub(super) last_raw_item_time: Option<f64>,
+    /// The refreshes this clip's pictures are chosen for.
+    pub(super) refreshes: playback::Refreshes,
     /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
     pub(super) stalls: playback::StallTracker,
 }
@@ -196,6 +198,7 @@ impl Player {
             playback_floor: None,
             shown_since_seek: None,
             last_raw_item_time: None,
+            refreshes: playback::Refreshes::default(),
             stalls: playback::StallTracker::default(),
         }
     }
@@ -504,9 +507,22 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     finish(shared, native, c, turn, asked, now)
 }
 
-/// The display link draws a playing clip every refresh.
-pub(super) fn due(_: &Shared) -> Option<Instant> {
-    None
+/// When a playing clip's next picture is due, so the window sleeps between pictures. `None` (a
+/// seek settling, a clock still catching up, a picture due by the next refresh) draws every refresh.
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let (frame, rate) = {
+        let c = lock(&shared.ctl);
+        if !c.playing() || c.failed() {
+            return None;
+        }
+        (c.meta.and_then(|m| m.frame)?, f64::from(c.rate))
+    };
+    let native = shared.native.try_lock().ok()?;
+    let p = native.player.as_ref()?;
+    if p.pending_seek.is_some() || p.playback_floor.is_some() || native.pip.is_active() {
+        return None;
+    }
+    p.refreshes.wake_for((p.shown_since_seek? + frame - p.last_raw_item_time?) / rate)
 }
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the
