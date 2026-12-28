@@ -5609,7 +5609,7 @@ test('keydown handles macOS DevTools, PWA window shortcuts, and canvas synchrono
     }
 });
 test('openFilePicker handles open, multi-select, cancel, read, and save-download/FSA handles', async () => {
-    const { doc, body, events, h } = setup();
+    const { doc, win, body, events, h } = setup();
     try {
         // 1. Single/multi open via <input type="file">.
         let clickedInput = null;
@@ -5662,6 +5662,23 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
         assert.equal(clickedInput.multiple, false);
         clickedInput.dispatchEvent({ type: 'cancel' });
         assert.deepEqual(events.at(-1), { kind: 'file_dialog', id: 8, cancel: true });
+
+        // A file that arrives long after the window regains focus is still delivered: macOS fades
+        // the dialog out between the two, and the fade has no upper bound.
+        const origSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = fn => { fn(); return 1; };
+        try {
+            clickedInput = null;
+            bridge.openFilePicker(h, 81, 'open', true, '[]', '');
+            win.dispatchEvent({ type: 'focus' });
+            clickedInput.files = [{ name: 'late.mp4' }];
+            clickedInput.dispatchEvent({ type: 'change' });
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+        }
+        const lateEvents = events.filter(e => e.kind === 'file_dialog' && e.id === 81);
+        assert.equal(lateEvents.length, 1);
+        assert.deepEqual(lateEvents[0].files?.map(f => f.name), ['late.mp4']);
 
         // 3. Save picker with showSaveFilePicker (FSA) supports writing + AbortError cancellation.
         const written = [];
