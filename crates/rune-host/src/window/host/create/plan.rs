@@ -29,9 +29,11 @@ use super::*;
 /// Whether macOS defers ordering a newly created ordinary window front (and its initial
 /// maximized/full-screen transition) until after `MacWindowOptions::restorable_state`, explicit
 /// native tabbing properties, `collection_behavior`, window level (`level` / `always_on_top`),
-/// and `click_through` hit-testing are applied. Non-activating panels already create winit's
-/// backing window hidden and order their `NSPanel` front separately.
+/// `click_through` hit-testing, and `transient_for` child-window attachment are applied.
+/// Non-activating panels already create winit's backing window hidden and order their `NSPanel`
+/// front separately.
 #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub const fn macos_defers_initial_show(
     nonactivating_panel: bool,
     has_restorable_state: bool,
@@ -40,6 +42,7 @@ use super::*;
     has_level: bool,
     always_on_top: bool,
     click_through: bool,
+    has_transient_parent: bool,
 ) -> bool {
     !nonactivating_panel
         && (has_restorable_state
@@ -47,7 +50,28 @@ use super::*;
             || has_collection_behavior
             || has_level
             || always_on_top
-            || click_through)
+            || click_through
+            || has_transient_parent)
+}
+
+/// Validates and records a configured [`TransientParent`](crate::TransientParent) on targets
+/// outside Linux/BSD (macOS supports [`TransientParent::Window`]; other targets report
+/// [`TransientOutcome::Unsupported`]).
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[doc(hidden)] pub fn resolve_non_unix_transient(
+    window: &Window,
+    handle: &crate::WindowHandle,
+    parent: Option<&crate::TransientParent>,
+) -> Option<crate::TransientOutcome> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::transient::configure(window, handle, parent)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, handle);
+        parent.map(|_| crate::TransientOutcome::Unsupported)
+    }
 }
 
 /// Whether X11 defers mapping a newly created window until pre-map hints (`WM_TRANSIENT_FOR`,
@@ -90,6 +114,7 @@ impl Host {
             self.macos_window.level.is_some(),
             self.options.always_on_top,
             self.native_handle.resolve_click_through(self.options.click_through),
+            self.transient.has_parent(),
         );
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
@@ -197,6 +222,13 @@ impl Host {
         // Windows opens it hidden, then shows it cloaked until its first frame lands
         // (`Cloak`), so it never comes on screen empty. The show doesn't activate it: the cloak
         // does as it lifts, so the text services' start-up follows the frame.
+        #[cfg(target_os = "windows")]
+        if self.options.transparent && self.transparent_cpu_fallback.is_active() {
+            // `WS_EX_NOREDIRECTIONBITMAP` is fixed at `CreateWindowExW` time and blocks GDI
+            // `BitBlt`. Clearing it while keeping `transparent = true` lets `rune-window` enable
+            // DWM per-pixel alpha via `DwmEnableBlurBehindWindow` for `CpuPainter`'s BGRA DIB.
+            attrs = winit::platform::windows::WindowAttributesExtWindows::with_no_redirection_bitmap(attrs, false);
+        }
         #[cfg(target_os = "windows")]
         let focus = focus && !self.no_activate();
         #[cfg(target_os = "windows")]

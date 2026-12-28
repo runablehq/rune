@@ -77,6 +77,7 @@ impl RuntimeCore {
             self.fire_touch_hold(app);
         }
         self.fire_mouse_long_press();
+        self.fire_key_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
         self.fire_web_wheel_phase_timeout();
@@ -315,6 +316,7 @@ impl RuntimeCore {
             opaque,
             title,
         );
+        self.check_scroll_spill_warnings_cold();
     }
 
     #[cold]

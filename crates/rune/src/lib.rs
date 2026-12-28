@@ -281,13 +281,17 @@ pub use a11y::AccessibilityLink;
 #[cfg(feature = "full-runtime")]
 pub use app::{
     App, AppHandle, AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, CloseResponse,
-    FnFrameSink, FocusExit, FrameSink, GpuFallback, GpuFallbackStage, GpuFrameRequest,
-    GpuFrameSink, IslandHandle, IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES,
+    CrashFrame, CrashKind, CrashReport, FnFrameSink, FocusExit, FrameSink, GpuFallback,
+    GpuFallbackStage, GpuFrameRequest, GpuFrameSink, IoAction, IoControl, IoInterest, IoReadiness,
+    IoSourceError, IoSourceHandle, IslandHandle, IslandMemory,
+    IslandMemorySharing, MAX_CRASH_REPORTS, MAX_SAVED_STATE_BYTES, NativeIoSource,
     QuitKeyEvent, QuitKeyResponse, QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
-    SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
+    SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn,
+    io_sources_supported, is_headless,
     run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
-    run_with, set_app_id, try_run_windows_with, try_run_windows_with_args,
+    run_with, set_app_id, take_crash_reports, take_crash_reports_in, try_run_windows_with,
+    try_run_windows_with_args,
     try_run_windows_with_args_report, try_run_windows_with_cpu_first, try_run_windows_with_report,
     without_relaunch_drops,
 };
@@ -318,7 +322,10 @@ pub use desktop_pointer::{
     desktop_pointer_supported, observe_desktop_pointer,
 };
 #[cfg(feature = "full-runtime")]
-pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
+pub use drag_out::{
+    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, LazyDragData,
+    PromisedFile,
+};
 #[cfg(feature = "full-runtime")]
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, HtmlImage,
@@ -346,7 +353,7 @@ pub use el::{
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
-    FocusGroupMove, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow, GridSection, GridSectionItem,
+    FocusGroupMove, FocusReveal, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow, GridSection, GridSectionItem,
     GridTrack, GrowthSpec, HasPopup, HelpKey, HostMomentum, HostTrackpadScrollPhysics, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
@@ -510,6 +517,8 @@ pub use image::ImageFilter;
 pub use image::ImageId;
 #[cfg(feature = "full-runtime")]
 pub use image::ImageLimits;
+#[cfg(feature = "full-runtime")]
+pub use image::ImageSlot;
 #[cfg(feature = "full-runtime")]
 pub use image::Lottie;
 #[cfg(feature = "full-runtime")]
@@ -810,7 +819,7 @@ pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[cfg(feature = "full-runtime")]
 pub use render::{
-    BlurPolicy, ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
+    BackdropBlurBatching, BlurPolicy, ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
     GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
     RendererKind, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
     prewarm_gpu_with, set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
@@ -898,7 +907,7 @@ pub use rune_media_av::{
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,
     FrameRingCache, GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession,
     GopIndex, GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaAction, MediaArtwork,
-    MediaCommand, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRequest,
+    MediaCommand, MediaCustomAction, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaRequest,
     MediaSession, MediaSessionConfig, MediaSessionError, MediaSource, MediaStream, MicPermission,
     MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer, NeighborWindow,
     NowPlaying, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,

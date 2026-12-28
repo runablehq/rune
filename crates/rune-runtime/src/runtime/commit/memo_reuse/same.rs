@@ -391,6 +391,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         instant_entrances,
         mount_whole,
         modal_exempt,
+        contents,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -443,6 +444,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         scroll_snap,
         scroll_physics,
         key_scroll,
+        focus_reveal,
         on_path,
         data,
         expanded_memo: _,
@@ -482,6 +484,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole
         && a.modal_exempt == *modal_exempt
+        && a.contents == *contents
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold
@@ -551,6 +554,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.scroll_snap == *scroll_snap
         && a.scroll_physics == *scroll_physics
         && a.key_scroll == *key_scroll
+        && a.focus_reveal == *focus_reveal
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)
 }
