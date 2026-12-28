@@ -467,7 +467,11 @@ pub(super) fn try_open_spatial_rigid_translate(
             };
             if !(delta_pt[0].is_finite() && delta_pt[1].is_finite() && delta_px[0].is_finite() && delta_px[1].is_finite()) { return false; }
             // `offset_owned` scopes snap their own offset (`check_offset_centred`), so only layout moves are checked.
-            if !self_origin && !is_offset_scope && !slides_exactly(delta_pt, s, scope_nodes(&rt.tree, &ps)) { return false; }
+            if !self_origin && !is_offset_scope && !slides_exactly(delta_pt, s, scope_nodes(&rt.tree, &ps)) {
+                // Still promoted, it would reopen next frame under a parent that copies this frame's paint.
+                rt.paint.spatial.rigid.evict(id);
+                return false;
+            }
             if rt.paint.spatial.rigid.motion || off_anim || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
             if !self_origin && pcold.snap_parent != ps.base_parent_snap { restore_snap = Some(ps.base_parent_snap); }
             let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
