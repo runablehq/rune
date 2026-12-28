@@ -8981,10 +8981,7 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
     input.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
     document.body?.append?.(input);
     let settled = false;
-    let focusTimer = 0;
     const cleanup = () => {
-        if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
-        globalThis.window?.removeEventListener?.("focus", onFocus);
         input.remove?.();
         if (h.cancelFilePicker === abort) h.cancelFilePicker = null;
     };
@@ -8997,14 +8994,6 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         settled = true;
         cleanup();
         if (!h.disposed) h.send({ kind: "file_dialog", id, cancel: true });
-    };
-    const onFocus = () => {
-        if (settled) return;
-        if (focusTimer) clearTimeout(focusTimer);
-        focusTimer = setTimeout(() => {
-            focusTimer = 0;
-            if (!settled && !(input.files?.length)) finishCancel();
-        }, 300);
     };
     input.addEventListener("change", () => {
         if (settled) return;
@@ -9020,7 +9009,6 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         else settlePickedFiles(offered);
     });
     input.addEventListener("cancel", finishCancel);
-    globalThis.window?.addEventListener?.("focus", onFocus);
     h.cancelFilePicker = abort;
     try {
         input.click();
