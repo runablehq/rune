@@ -41,7 +41,7 @@ pub struct TextRange<'a> {
 
 impl<'a> TextRange<'a> {
     pub(super) fn new(node: NodeRef<'a>, mut start: InnerPosition<'a>, mut end: InnerPosition<'a>) -> Self {
-        match start.comparable(&node).cmp(&end.comparable(&node)) {
+        match start.cmp_in(&end, &node) {
             Ordering::Greater => core::mem::swap(&mut start, &mut end),
             Ordering::Equal => end = start,
             Ordering::Less => {}
@@ -72,7 +72,7 @@ impl<'a> TextRange<'a> {
 
     #[inline]
     pub fn is_degenerate(&self) -> bool {
-        self.start.comparable(&self.node) == self.end.comparable(&self.node)
+        self.start.cmp_in(&self.end, &self.node) == Ordering::Equal
     }
 
     fn walk<F, T>(&self, mut f: F) -> Option<T>
@@ -293,7 +293,7 @@ impl<'a> TextRange<'a> {
             return;
         }
         self.start = pos.inner;
-        if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
+        if self.start.cmp_in(&self.end, &self.node) != Ordering::Less {
             self.end = self.start;
         }
         self.fix_start_bias();
@@ -304,7 +304,7 @@ impl<'a> TextRange<'a> {
             return;
         }
         self.end = pos.inner;
-        if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
+        if self.start.cmp_in(&self.end, &self.node) != Ordering::Less {
             self.start = self.end;
         }
         self.fix_start_bias();
@@ -373,6 +373,54 @@ impl WeakRange {
         let start = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.start)?;
         let end = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.end)?;
         Some(TextRange::new(node, start, end))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reanchor_document<'a>(&self, tree: &'a A11yTree) -> Option<TextRange<'a>> {
+        let root = self.upgrade_node(tree)?;
+        if !matches!(root.role(), Role::Document | Role::RootWebArea) {
+            return None;
+        }
+        let view = TreeView::Live(tree);
+        let start = reanchor_position(view, root, self.start, &self.start_comparable);
+        let mut end = reanchor_position(view, root, self.end, &self.end_comparable);
+        if start.cmp_in(&end, &root) == Ordering::Greater {
+            end = start;
+        }
+        Some(TextRange::new(root, start, end))
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows"))]
+fn reanchor_position<'a>(
+    view: TreeView<'a>,
+    root: NodeRef<'a>,
+    weak: WeakPosition,
+    comparable: &(Vec<usize>, usize),
+) -> InnerPosition<'a> {
+    let root_id = root.id();
+    if let Some(pos) = InnerPosition::clamped_upgrade(view, root_id, weak) {
+        return pos;
+    }
+    let mut last_run: Option<NodeRef<'a>> = None;
+    for run in root.text_runs() {
+        match run.relative_index_path(root_id).cmp(&comparable.0) {
+            Ordering::Equal => {
+                let len = run.data().character_lengths().len();
+                return InnerPosition { node: run, character_index: comparable.1.min(len) };
+            }
+            Ordering::Greater => return InnerPosition { node: run, character_index: 0 },
+            Ordering::Less => last_run = Some(run),
+        }
+    }
+    match last_run {
+        Some(run) => InnerPosition {
+            node: run,
+            character_index: run.data().character_lengths().len(),
+        },
+        None => root.document_range().start,
     }
 }
 

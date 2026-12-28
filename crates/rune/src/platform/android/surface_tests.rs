@@ -507,9 +507,11 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 
 #[test]
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
-    use super::{can_offload_present, can_offload_surface_present};
+    use super::{can_offload_present, can_offload_present_with, can_offload_surface_present};
 
     assert!(can_offload_present(rune_gpu::Backend::Vulkan, true, false));
+    assert!(can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, false));
+    assert!(!can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, true), "RUNE_SYNC_PRESENT forces inline submit/present on Android");
     assert!(!can_offload_present(rune_gpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
@@ -522,6 +524,44 @@ fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
     assert!(!can_offload_surface_present(rune_gpu::Backend::Gl, true, false, true));
     assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, false, false, true));
     assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, true, true, true));
+}
+
+#[test]
+fn android_present_offload_keeps_non_plain_submit_inline_and_offloads_present() {
+    use super::present::{PresentOffload, select_present_offload, select_present_offload_with};
+
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, true, false, true, false),
+        PresentOffload::SubmitAndPresent,
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, false),
+        PresentOffload::PresentOnly,
+        "imported-video frames keep submit_tracked inline and still offload vkQueuePresentKHR",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, false, false),
+        PresentOffload::Inline,
+        "first frame on a newly attached surface stays inline",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, true),
+        PresentOffload::Inline,
+        "RUNE_SYNC_PRESENT forces inline present",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, true, true, false),
+        PresentOffload::Inline,
+        "lost GPU stays inline",
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Gl, false, false, true),
+        PresentOffload::Inline,
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Noop, false, false, true),
+        PresentOffload::Inline,
+    );
 }
 
 #[test]
@@ -684,8 +724,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
     use crate::PrewarmEffects;
     use rune_gpu::{Backend, DeviceType};
 
-    // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
-    let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
+    // Unconfigured app defaults to primary ALL (without SECONDARY) on Android hardware Vulkan.
+    let expected_android = PrewarmEffects::ALL;
     for dt in [
         DeviceType::IntegratedGpu,
         DeviceType::DiscreteGpu,
@@ -695,7 +735,7 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
         assert_eq!(
             resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
             expected_android,
-            "unconfigured Android Vulkan ({dt:?}) must default to ALL | SECONDARY",
+            "unconfigured Android Vulkan ({dt:?}) must default to ALL",
         );
     }
 

@@ -338,6 +338,8 @@ pub mod events {
         use super::super::*;
         #[allow(unused_imports)]
         use super::*;
+        #[path = "host/events/window/app_drag_blur_tests.rs"]
+        mod app_drag_blur_tests;
         #[path = "host/events/window/geometry_tests.rs"]
         mod geometry_tests;
         #[path = "host/events/window/ime_tests.rs"]
@@ -483,28 +485,6 @@ pub mod opacity {
     use crate::window::opacity::{OpacityRequest, should_land_opacity_on_occlude};
     #[path = "host/opacity_tests.rs"]
     mod tests;
-}
-#[doc(hidden)]
-#[path = "../../src/window"]
-pub mod present {
-    #[allow(unused_imports, ambiguous_glob_reexports)]
-    pub use rune_host::window::host::present::*;
-    #[allow(unused_imports)]
-    use super::Host;
-    #[allow(unused_imports)]
-    use crate::window::driver_bridge::DriverBridge;
-    #[allow(unused_imports)]
-    use crate::PresentedOutcome;
-    #[allow(unused_imports)]
-    use crate::compose::precheck_pose_arm_stream;
-    #[allow(unused_imports)]
-    use crate::present::{FrameId, PosePlan, PoseRejectReason};
-    #[allow(unused_imports)]
-    use crate::render::pose::StagedPoseOp;
-    #[allow(unused_imports)]
-    use crate::time::Instant;
-    #[path = "host/present/lease_tests.rs"]
-    mod lease_tests;
 }
 #[doc(hidden)]
 #[path = "../../src/window"]

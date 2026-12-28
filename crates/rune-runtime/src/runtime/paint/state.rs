@@ -12,7 +12,7 @@ use super::*;
 
 #[doc(hidden)] pub use bitvec::BitVec;
 #[doc(hidden)] pub use pods::{
-    AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
+    ActiveCachePixels, AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
     NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
     TextLeaf, own_paints,
 };
@@ -50,6 +50,7 @@ use super::*;
     #[doc(hidden)] pub drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
     #[doc(hidden)] pub srgb_blend: bool,
+    #[doc(hidden)] pub dither: bool,
     #[doc(hidden)] pub wide_color_depth: crate::WideColorDepth,
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
@@ -80,13 +81,29 @@ use super::*;
     /// A paint-only setting (such as resolved `BlurPolicy`) flipped without dirtying the view;
     /// keeps `stale()` true and blocks `PoseOnly` until the next paint pass begins.
     #[doc(hidden)] pub repaint_pending: bool,
+    /// True while every same-topology commit since the last paint kept all non-dirty slots'
+    /// epochs/flags untouched (enabling `PaintKeep` `fast_clean_own` via `dirty_slots`).
+    #[doc(hidden)] pub dirty_epochs_clean: bool,
+    #[doc(hidden)] pub dirty_epochs_clean_gen: Option<u64>,
+    /// Nodes whose root-space origin changed since the last paint (cascades `SCAN_MOVED` into
+    /// implicit-static descendants in `keep_begin` without poisoning width/height/opacity-only
+    /// updates; `0 B` cap when empty).
+    #[doc(hidden)] pub origin_moved: Vec<NodeId>,
+    /// Implicit-static deferred-offscreen row roots skipped by `is_deferred_offscreen_width_only_row`
+    /// whose width changed since the last paint; `keep_begin` patches their cached `k.drawn[o][2]`
+    /// (and `cull[2]`/`bounds[2]`) in place while preserving `SCAN_CLEAN` (`0 B` cap when unused).
+    #[doc(hidden)] pub deferred_width_rows: Vec<u32>,
+    /// Run-length-encoded `(parent, x_bits, w_bits, end_in_deferred_width_rows)` metadata captured
+    /// while each skipped `Node` is hot in L1 so `keep_begin` avoids touching `TreeState::slots`
+    /// on the `same_topo` fast path. `parent == u32::MAX` marks a fallback span needing `SCAN_MOVED`.
+    #[doc(hidden)] pub deferred_width_spans: Vec<(u32, u32, u32, u32)>,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// Linear-gradient alpha masks emitted for this frame's `instances`.
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>, #[doc(hidden)] pub presence_blur_cohort: Vec<crate::render::BlurCohortSlot>, #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
+    #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>, #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>, #[doc(hidden)] pub presence_blur_cohort: Vec<crate::render::BlurCohortSlot>, #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     #[doc(hidden)] pub open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -200,6 +217,7 @@ use super::*;
     #[doc(hidden)] pub cache_check_scratch: BitVec,
     #[doc(hidden)] pub cache_paint_scratch: Vec<u64>,
     #[doc(hidden)] pub cache_inside_scratch: BitVec,
+    #[doc(hidden)] pub cache_pixels: ActiveCachePixels,
     #[doc(hidden)] pub node_caches: NodeCachesSlot,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     #[doc(hidden)] pub text_rows: HashMap<NodeId, (f32, f32)>,
@@ -295,12 +313,6 @@ use super::*;
     #[doc(hidden)] pub interaction_gauge: procwatch::Lease,
     /// Per-frame CPU spatial tree and flattened `SpatialNode` table (`0 B` heap when disabled).
     #[doc(hidden)] pub spatial: super::spatial::SpatialTree,
-    /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
-    #[doc(hidden)] pub present: Option<Box<crate::present::PresentBridge>>,
-    /// Armed viewport and latest presenter frame recorded when a deferred web touch-scroll lift
-    /// starts coasting while a final pan delta is still staged in [`Self::present`].
-    #[doc(hidden)] pub deferred_touch_coast_pan:
-        Option<(rune_motion::NodeId, Option<crate::present::FrameId>)>,
     /// Still texts that copied their quads, for tests.
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub quads_copied: u64,
@@ -325,6 +337,7 @@ impl PaintState {
         sp.layer_motion_blurs.clear();
         sp.layer_scroll_fade_blurs.clear();
         sp.layer_drop_shadows.clear();
+        sp.layer_render_effects.clear();
         sp.backdrop_filters.clear();
         sp.effect_backdrops.clear();
         if self
@@ -350,7 +363,7 @@ impl PaintState {
             inh_mods: Vec::new(),
             inh_mods_anim_base: None,
             drawn: Vec::new(),
-            srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
+            srgb_blend: true, dither: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
             native_carets: false,
@@ -362,10 +375,15 @@ impl PaintState {
             video_decode_ms: 0.0,
             shader_clocks_active: false,
             repaint_pending: false,
+            dirty_epochs_clean: false,
+            dirty_epochs_clean_gen: None,
+            origin_moved: Vec::new(),
+            deferred_width_rows: Vec::new(),
+            deferred_width_spans: Vec::new(),
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(), effect_backdrops: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), layer_render_effects: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(), effect_backdrops: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -429,6 +447,7 @@ impl PaintState {
             cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
             cache_inside_scratch: BitVec::new(),
+            cache_pixels: ActiveCachePixels::default(),
             node_caches: NodeCachesSlot::new(),
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
@@ -471,8 +490,6 @@ impl PaintState {
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             spatial: super::spatial::SpatialTree::default(),
-            present: None,
-            deferred_touch_coast_pan: None,
             #[cfg(any(test, feature = "test-helpers"))]
             quads_copied: 0,
         }
@@ -656,6 +673,8 @@ impl PaintState {
     #[doc(hidden)] pub fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
     #[inline]
     #[doc(hidden)] pub fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
+    #[inline]
+    #[doc(hidden)] pub fn layer_render_effects(&self) -> &[crate::render::LayerRenderEffectDraw] { &self.layer_render_effects }
     #[doc(hidden)] pub fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
     #[doc(hidden)] pub fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] { &self.effect_backdrops }
     #[inline]
@@ -670,6 +689,7 @@ impl PaintState {
             || !self.layer_motion_blurs.is_empty()
             || !self.layer_scroll_fade_blurs.is_empty()
             || !self.layer_drop_shadows.is_empty()
+            || !self.layer_render_effects.is_empty()
             || !self.backdrop_filters.is_empty()
             || !self.effect_backdrops.is_empty()
     }

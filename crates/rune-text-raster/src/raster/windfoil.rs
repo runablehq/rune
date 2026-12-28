@@ -120,6 +120,25 @@ impl RasterState {
         if self.draws_outlines(atlas, smoothing) { outline::Emit::Outline } else { outline::Emit::Atlas }
     }
 
+    /// Resolves `outline::Hinting` for `(face_key, smoothing, ppem)`, parsing `FontRef` lazily into
+    /// `font_ref` only on metadata cache misses (`face_kinds` or non-macOS `gasp`). Returns `None`
+    /// for invalid fonts or [`FaceKind::Color`] / [`FaceKind::Platform`] faces.
+    fn resolve_outline_hint<'a>(&mut self, font_ref: &mut Option<FontRef<'a>>, smoothing: FontSmoothing, data: &'a [u8], face_key: (u64, u32), ppem: f32) -> Option<outline::Hinting> {
+        let kind = match self.face_kinds.entry(face_key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => *vac.insert(face_kind(&resolve_font_ref(font_ref, data, face_key.1)?)),
+        };
+        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
+            return None;
+        }
+        outline_hinting_with(smoothing, kind, ppem, || {
+            #[cfg(not(target_os = "macos"))]
+            { gasp_cache::grid_fits(face_key, ppem, || resolve_font_ref(font_ref, data, face_key.1)) }
+            #[cfg(target_os = "macos")]
+            { Some(false) }
+        })
+    }
+
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
     /// takes its TrueType-hinted outline (`SmoothLcd` in subpixel modes or above
     /// `CJK_MONO_HINT_MAX`, `Mono` at smaller grayscale sizes): dense ideographs blur without it.
@@ -127,14 +146,11 @@ impl RasterState {
     fn find_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+        let data = font.data.as_ref();
+        let mut font_ref = None;
+        let Some(hint) = self.resolve_outline_hint(&mut font_ref, smoothing, data, face_key, ppem) else {
             return (Found::Elsewhere, outline::Hinting::None);
         };
-        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
-        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
-            return (Found::Elsewhere, outline::Hinting::None);
-        }
-        let hint = outline_hinting(smoothing, kind, &font_ref, ppem);
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -142,10 +158,19 @@ impl RasterState {
                 .or_insert_with(|| coords.into());
         }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
-        let found = match outline::extract_into_store(
-            &mut atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
-            || rune_core::marks::Timed::start("text.outline_ns", true),
-        ) {
+        let raw = match atlas.outlines.cached_glyph(&key) {
+            Some(found) => found,
+            None => {
+                let Some(fr) = resolve_font_ref(&mut font_ref, data, face_key.1) else {
+                    return (Found::Elsewhere, outline::Hinting::None);
+                };
+                outline::extract_into_store(
+                    &mut atlas.outlines, key, &fr, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
+                    || rune_core::marks::Timed::start("text.outline_ns", true),
+                )
+            }
+        };
+        let found = match raw {
             outline::Found::Outline(g) => Found::Draws(g, is_tt_hinted(hint)),
             outline::Found::Empty => Found::Blank,
             outline::Found::Full => Found::Elsewhere,
@@ -166,7 +191,13 @@ impl RasterState {
         if self.direct_write(smoothing) {
             return (0.0, None);
         }
-        let weight = if smoothing != FontSmoothing::Windfoil { 1.0 } else if tt_hinted { CJK_WEIGHT } else { outline::TEXT_WEIGHT };
+        let weight = if smoothing != FontSmoothing::Windfoil {
+            self.dilation_weight(false)
+        } else if tt_hinted {
+            self.tuning.dilation_weight.map_or(CJK_WEIGHT, |w| f64::from(w) * (CJK_WEIGHT / outline::TEXT_WEIGHT))
+        } else {
+            self.dilation_weight(true)
+        };
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
@@ -204,31 +235,12 @@ impl RasterState {
     /// fonts or [`FaceKind::Color`] / [`FaceKind::Platform`] faces, keeping the atlas fallback unchanged.
     #[doc(hidden)]
     pub fn prepare_outline_run(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], k: f32, ink: u32) -> Option<ResolvedOutlineRun> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let (data, index) = (font.data.as_ref(), font.index);
-        let mut font_ref = None;
-        let kind = match self.face_kinds.entry(face_key) {
-            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let fr = resolve_font_ref(&mut font_ref, data, index)?;
-                *vac.insert(face_kind(&fr))
-            }
-        };
-        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
-            return None;
-        }
         let ppem = face.size * k;
-        let hinting = outline_hinting_with(smoothing, kind, ppem, || {
-            #[cfg(not(target_os = "macos"))]
-            {
-                gasp_cache::grid_fits(face_key, ppem, || resolve_font_ref(&mut font_ref, data, index))
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Some(false)
-            }
-        })?;
+        let mut font_ref = None;
+        let hinting = self.resolve_outline_hint(&mut font_ref, smoothing, font.data.as_ref(), face_key, ppem)?;
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -265,6 +277,7 @@ impl RasterState {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn push_outline_run(&mut self, atlas: &mut Atlas, run: &mut ResolvedOutlineRun, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let key = outline::Key { font: run.font_id, index: run.index, glyph, coords: run.coords_key, skew: run.skew, hinted: run.hinted_key };
         let found = match atlas.outlines.cached_glyph(&key) {
             Some(found) => found,
@@ -329,6 +342,7 @@ impl RasterState {
     /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
     pub fn push_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let ppem = face.size * k;
         let (g, tt_hinted) = match self.find_outline(atlas, smoothing, face, coords, glyph, ppem).0 {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
@@ -347,6 +361,7 @@ impl RasterState {
     /// coverage. Its box doesn't move with the y phase, which moves the ink down inside it. None
     /// for a glyph outlines can't draw.
     pub fn windfoil_mask(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let (found, hinting) = self.find_outline(atlas, smoothing, face, coords, key.glyph(), ppem);
         let (g, tt_hinted) = match found {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
@@ -374,11 +389,17 @@ impl RasterState {
         } else {
             (1, fill)
         };
+        if !left.is_finite() || !top.is_finite() {
+            return Some(Rasterized::Unplaced);
+        }
+        let Some((raw_w, raw_h)) = checked_mask_dims(w, h, texels, ATLAS_SIZE.saturating_sub(2)) else {
+            return Some(Rasterized::Unplaced);
+        };
         let support = atlas.outlines.support();
         if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
             // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
-            let reserved = atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill);
+            let reserved = atlas.reserve(key, raw_w, raw_h, (left + nudge) as i32, -top as i32, fill);
             if reserved.is_some() && gpu_mask_needs_cg_hint(key.apple()) {
                 atlas.note_cg_hint_pipeline(self.apple.pipeline());
             }
@@ -390,18 +411,23 @@ impl RasterState {
         // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. Under
         // GPU `Support::Drawn`, BGR subpixel masks fill here (`COVERAGE_LCD_BGR` swaps R/B inside
         // `outline::fill_mask`) so the shared GPU/CPU `lcd_mask` shader stays unchanged.
-        let raw_w = w as u32 * texels;
-        let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
+        let Some(len) = (raw_w as usize).checked_mul(raw_h as usize) else {
+            return Some(Rasterized::Unplaced);
+        };
+        let mut coverage = Vec::new();
+        if coverage.try_reserve_exact(len).is_err() {
+            return Some(Rasterized::Unplaced);
+        }
         if atlas.outlines.has_cpu_record(fill.record, fill.hint) {
-            outline::fill_mask(&atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
+            outline::fill_mask(&atlas.outlines, &fill, [0, 0], raw_w, raw_h, &mut coverage);
         } else if let Some((local_store, local_fill)) =
             cold::rebuild_outline_for_face(face, coords, key.glyph(), hinting, hint_values, &fill)
         {
-            outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
+            outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, raw_h, &mut coverage);
         } else {
             return None;
         }
-        Some(match atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
+        Some(match atlas.put(raw_w, raw_h, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
                 let mask = AtlasGlyph { lcd, ..mask };
                 atlas.map.insert(key, Residency::Uploaded(mask));
@@ -414,6 +440,7 @@ impl RasterState {
     /// Re-extracts a single outline record (plus optional hint transform) into a temporary
     /// [`outline::OutlineStore`] when [`outline::OutlineBacking::Gpu`] has dropped CPU texels.
     pub fn rebuild_outline_fill(&self, atlas: &Atlas, fonts: &Collection, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::rebuild_outline_fill(self, atlas, fonts, fill)
     }
 
@@ -425,6 +452,7 @@ impl RasterState {
     }
 
     pub fn reconstruct_gpu_mask_at(&self, atlas: &Atlas, fonts: &Collection, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::reconstruct_gpu_mask_at(self, atlas, fonts, key, g, at)
     }
 
@@ -437,6 +465,7 @@ impl RasterState {
         if let Some(dims) = atlas.copy_glyph_mask(quad, out) {
             return Some(dims);
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::copy_glyph_mask_slow(self, atlas, fonts, quad, out)
     }
 }
@@ -495,8 +524,20 @@ fn mask_box(o: &Outline, bbox: [f32; 4]) -> [f32; 4] {
     [left, top, (r[0] + r[2]).ceil() - left, (r[1] + r[3]).ceil() + 1.0 - top]
 }
 
+fn checked_mask_dims(w: f32, h: f32, texels: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
+        return None;
+    }
+    if w > max_dim as f32 || h > max_dim as f32 {
+        return None;
+    }
+    let raw_w = (w as u32).checked_mul(texels)?;
+    let raw_h = h as u32;
+    (raw_w > 0 && raw_h > 0 && raw_w <= max_dim && raw_h <= max_dim).then_some((raw_w, raw_h))
+}
+
 /// Whether `font` draws colour glyphs or claims CJK scripts.
-fn face_kind(font: &FontRef<'_>) -> FaceKind {
+pub(crate) fn face_kind(font: &FontRef<'_>) -> FaceKind {
     if [tags::COLR, tags::CBDT, tags::SBIX, tags::SVG].iter().any(|&tag| font.table_data(tag).is_some()) {
         return FaceKind::Color;
     }
@@ -518,7 +559,7 @@ fn gasp_grid_fits(font: &FontRef<'_>, ppem: f32) -> bool {
 }
 
 #[inline]
-fn resolve_font_ref<'a>(slot: &mut Option<FontRef<'a>>, data: &'a [u8], index: u32) -> Option<FontRef<'a>> {
+pub(crate) fn resolve_font_ref<'a>(slot: &mut Option<FontRef<'a>>, data: &'a [u8], index: u32) -> Option<FontRef<'a>> {
     match *slot {
         Some(fr) => Some(fr),
         None => {
@@ -670,6 +711,20 @@ mod outline_run_tests {
     use rune_core::color::Color;
 
     const EMPTY_SFNT: [u8; 12] = [0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn checked_mask_dims_rejects_oversized_and_non_finite_boxes() {
+        let max_dim = ATLAS_SIZE - 2;
+        assert_eq!(checked_mask_dims(16.0, 20.0, 1, max_dim), Some((16, 20)));
+        assert_eq!(checked_mask_dims(100.0, 20.0, 3, max_dim), Some((300, 20)));
+        assert_eq!(checked_mask_dims(max_dim as f32, max_dim as f32, 1, max_dim), Some((max_dim, max_dim)));
+        assert_eq!(checked_mask_dims((max_dim + 1) as f32, 10.0, 1, max_dim), None);
+        assert_eq!(checked_mask_dims(1000.0, 10.0, 3, max_dim), None);
+        assert_eq!(checked_mask_dims(32770.0, 32771.0, 1, max_dim), None);
+        assert_eq!(checked_mask_dims(0.0, 10.0, 1, max_dim), None);
+        assert_eq!(checked_mask_dims(f32::NAN, 10.0, 1, max_dim), None);
+        assert_eq!(checked_mask_dims(f32::INFINITY, 10.0, 3, max_dim), None);
+    }
 
     fn sfnt_with_tables(tables: &[([u8; 4], &[u8])]) -> Vec<u8> {
         let mut sorted: Vec<([u8; 4], &[u8])> = tables.to_vec();

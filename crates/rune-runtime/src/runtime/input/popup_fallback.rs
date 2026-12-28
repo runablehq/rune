@@ -288,10 +288,19 @@ impl RuntimeCore {
             return;
         };
         let field_missing = field_path.as_deref().is_some_and(|p| self.live(p).is_none());
+        let can_copy_snapshot = field_missing
+            && self.active_modal().is_none()
+            && self.host.popups.front().is_some_and(|req| {
+                req.field.as_deref().is_some_and(|f| {
+                    Some(f.path()) == field_path.as_deref()
+                        && f.copy_text.as_deref().is_some_and(|t| !t.is_empty())
+                })
+            });
         let effects = self.step_popup_fallback(PopupFallbackEvent::PostCommit);
         for effect in effects {
             if let PopupFallbackEffect::Resolve(picked) = effect {
-                let effective = if field_missing { None } else { picked };
+                let keep_pick = !field_missing || (can_copy_snapshot && picked.as_deref() == Some("copy"));
+                let effective = if keep_pick { picked } else { None };
                 let mut post_tx = self.transaction(app);
                 // If the item changed or closed while closing the modal, fall back to None.
                 if self.resolve_popup_into(app, effective.as_deref(), &mut post_tx).is_err() {
@@ -483,7 +492,8 @@ impl RuntimeCore {
         let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
         self.latch_requests(app, &mut post_tx);
         if wanted_paste && self.edit.clipboard().is_some() {
-            for queued in std::mem::take(&mut self.frame.queue) {
+            let mut taken = self.take_action_queue().into_vec();
+            for queued in taken.drain(..) {
                 if !matches!(queued.action, Action::Paste(..)) {
                     self.frame.queue.push_queued(queued);
                     continue;
@@ -496,6 +506,7 @@ impl RuntimeCore {
                     app.notify_state_changed();
                 }
             }
+            self.recycle_action_vec(taken);
             deferred.extend_from(&mut post_tx);
             self.latch_requests(app, &mut post_tx);
         }

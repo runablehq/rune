@@ -196,6 +196,7 @@ impl TextEdit {
         self.key_inner_on(ev, layout, true, platform)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(super) fn key_inner(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner_on(ev, layout, read_only, KeyPlatform::current())
     }
@@ -459,7 +460,7 @@ impl TextEdit {
                 .min(n);
                 self.finish_vertical_move(i, down, m.shift, kept);
             }
-            Key::Command(_) | Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Modifier { .. } => {}
+            Key::Command(_) | Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Dead(_) | Key::Modifier { .. } => {}
             _ => {}
         }
         out
@@ -493,10 +494,10 @@ impl TextEdit {
             return;
         }
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.ranged(n, n, EditKind::Other);
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
-        self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
+        self.record_ranged_with_shifts(before, "\n", EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
     }
 
     pub fn ime(&mut self, ev: &Ime) -> EditOutcome {

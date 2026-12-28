@@ -271,14 +271,6 @@ pub struct CMTimeRange {
     pub duration: CMTime,
 }
 
-/// How a segment's media time maps onto its track's time (`CMTimeMapping`).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CMTimeMapping {
-    pub source: CMTimeRange,
-    pub target: CMTimeRange,
-}
-
 impl CMTimeRange {
     /// Returns `true` if `start` and `duration` form a valid time range (`CMTIMERANGE_IS_VALID`).
     #[inline]
@@ -301,6 +293,14 @@ impl CMTimeRange {
     pub const fn is_indefinite(self) -> bool {
         self.is_valid() && (self.start.is_indefinite() || self.duration.is_indefinite())
     }
+}
+
+/// Mapping from a source [`CMTimeRange`] to a target [`CMTimeRange`] (`CMTimeMapping`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CMTimeMapping {
+    pub source: CMTimeRange,
+    pub target: CMTimeRange,
 }
 
 /// Encoded video frame dimensions in pixels (`CMVideoDimensions`).

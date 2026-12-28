@@ -143,10 +143,6 @@ fn same_element_shader(
         && !rt.has_pending_subtree_captures()
         && !rt.has_pending_after_presented()
         && !rt.has_dirty_versioned_shape()
-        && !rt.has_active_retained_layers()
-        && !rt.has_busy_retained_layers()
-        && !rt.has_uncomposited_retained_frame()
-        && !rt.paint.has_presenter()
         && !rt.has_pull_video_surface()
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
@@ -160,6 +156,7 @@ fn same_element_shader(
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
+        && rt.layer_render_effects().is_empty()
         && rt.backdrop_filters().is_empty()
         && rt.effect_backdrops().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
@@ -252,6 +249,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     #[doc(hidden)] pub meta: PresentedMeta,
@@ -371,6 +369,7 @@ impl Presented {
         self.layer_masks.clear();
         self.layer_motion_blurs.clear();
         self.layer_drop_shadows.clear();
+        self.layer_render_effects.clear();
         self.backdrop_filters.clear();
         self.effect_backdrops.clear();
     }
@@ -627,6 +626,7 @@ impl Presented {
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
+            layer_render_effects: Vec::new(),
             backdrop_filters: Vec::new(),
             effect_backdrops: Vec::new(),
             meta,
@@ -660,6 +660,8 @@ impl Presented {
                 .extend_from_slice(rt.layer_motion_blurs());
             p.layer_drop_shadows
                 .extend_from_slice(rt.layer_drop_shadows());
+            p.layer_render_effects
+                .extend_from_slice(rt.layer_render_effects());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
             p.effect_backdrops.extend_from_slice(rt.effect_backdrops());
         }
@@ -718,7 +720,6 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
             && self.same_surface(rt, config, surface)
     }
@@ -762,7 +763,6 @@ impl Presented {
         allow_sole_virtual_fill: bool,
     ) -> bool {
         self.shown
-            && !rt.wants_pending_pose_arm()
             && !rt.has_pending_input()
             && !rt.keys_queued()
             && !rt.drag_ends_pending()
@@ -838,6 +838,7 @@ impl Presented {
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
+            && self.layer_render_effects.as_slice() == rt.layer_render_effects()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && self.effect_backdrops.as_slice() == rt.effect_backdrops()
             && glyph_uploads_clean

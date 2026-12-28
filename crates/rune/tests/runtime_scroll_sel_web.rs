@@ -37,6 +37,12 @@ pub mod runtime {
         mod end_padding_tests;
         #[path = "scroll/overscroll_tests.rs"]
         mod overscroll_tests;
+        #[path = "scroll/glide_keys_pos_tests.rs"]
+        mod glide_keys_pos_tests;
+        #[path = "scroll/physics_tests.rs"]
+        mod physics_tests;
+        #[path = "scroll/web_phase_tests.rs"]
+        mod web_phase_tests;
         #[path = "scroll/mouse_drag_tests.rs"]
         mod mouse_drag_tests;
         #[path = "scroll/touch_bounce_tests.rs"]
@@ -215,6 +221,8 @@ pub mod runtime {
             mod tests;
             #[path = "scroll/sticky_virtual_tests.rs"]
             mod virtual_tests;
+            #[path = "scroll/keep_on_screen_tests.rs"]
+            mod keep_on_screen_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod index {
@@ -502,6 +510,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::selection::links::*;
             #[path = "selection/link_focus_tests.rs"]
             mod link_focus_tests;
+            #[path = "selection/link_hover_repaint_tests.rs"]
+            mod link_hover_repaint_tests;
             #[path = "selection/link_hover_tests.rs"]
             mod link_hover_tests;
             #[path = "selection/link_rect_tests.rs"]
@@ -718,6 +728,8 @@ pub mod runtime {
             mod field_labels_tests;
             #[path = "web/a11y/focus_tests.rs"]
             mod focus_tests;
+            #[path = "web/a11y/labelled_button_tests.rs"]
+            mod labelled_button_tests;
             #[path = "web/a11y/lang_tests.rs"]
             mod lang_tests;
             #[path = "web/a11y/link_tests.rs"]
@@ -809,7 +821,7 @@ pub mod runtime {
                     use self::scroll::try_sync_scroll_only;
                     #[allow(unused_imports)]
                     use self::skip::{
-                        SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end,
+                        SkipCtx, SkipVerdict, find_preorder_end,
                         match_old_index, try_skip_sibling_run, try_skip_subtree,
                     };
                     #[allow(unused_imports)]
@@ -819,10 +831,6 @@ pub mod runtime {
                     };
                     #[allow(unused_imports)]
                     use super::super::sync::is_spatial_prop;
-                    #[allow(unused_imports)]
-                    use crate::present::PresentBridge;
-                    #[allow(unused_imports)]
-                    use crate::runtime::memo_reuse::A11yReusedSpan;
                     #[allow(unused_imports)]
                     use crate::runtime::{AnimSource, RuntimeCore};
                     #[allow(unused_imports)]

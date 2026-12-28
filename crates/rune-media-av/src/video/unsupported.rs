@@ -39,7 +39,7 @@ pub(super) fn is_seeking(_: &Shared) -> bool {
     false
 }
 
-pub(super) fn is_waiting(_: &Shared) -> bool {
+pub(super) fn is_buffering(_: &Shared) -> bool {
     false
 }
 

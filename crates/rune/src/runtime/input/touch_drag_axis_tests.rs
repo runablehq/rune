@@ -29,7 +29,7 @@ fn vertical_list_rig() -> Runtime<ListState> {
 }
 
 fn list_scroll_y(rt: &Runtime<ListState>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -76,11 +76,23 @@ fn horizontal_touch_drag_axis_drags_horizontally_and_yields_vertically_to_scroll
     assert_eq!(ups.len(), 1, "yielded drag must hear exactly one Up: {:?}", rt.state.drags);
     assert!(ups[0].3, "yielded drag Up must be cancelled: {:?}", rt.state.drags);
 
-    // 3. Tap within slop still fires on_press and non-cancelled Up.
+    // 3. Once the fling settles (tapping mid-fling catches it), a tap within slop still fires on_press and non-cancelled Up.
+    let (mut prev_y, mut still) = (list_scroll_y(&rt), 0);
+    for _ in 0..600 {
+        rt.frame(1.0 / 60.0);
+        let cur_y = list_scroll_y(&rt);
+        if (cur_y - prev_y).abs() < 1e-6 {
+            still += 1;
+            if still >= 4 { break; }
+        } else {
+            still = 0;
+            prev_y = cur_y;
+        }
+    }
     rt.state.drags.clear();
-    rt.touch(3, TouchPhase::Started, 100.0, 60.0, 1.0);
-    rt.touch(3, TouchPhase::Moved, 102.0, 61.0, 1.01);
-    rt.touch(3, TouchPhase::Ended, 102.0, 61.0, 1.02);
+    rt.touch(3, TouchPhase::Started, 100.0, 60.0, 12.0);
+    rt.touch(3, TouchPhase::Moved, 102.0, 61.0, 12.01);
+    rt.touch(3, TouchPhase::Ended, 102.0, 61.0, 12.02);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.taps, 1, "tap within slop must click");
     assert_eq!(rt.state.drags.last().map(|&(p, _, _, c)| (p, c)), Some((Phase::Up, false)));
@@ -104,7 +116,7 @@ fn vertical_touch_drag_axis_drags_vertically_and_yields_horizontally_to_scroll_x
     }
     let mut rt = Runtime::new(StripState::default(), strip_view, (200.0, 120.0), Env::default());
     rt.frame(0.0);
-    let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let strip = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
 
     // Vertical swipe drags the card; horizontal strip stays at 0.
     rt.touch(1, TouchPhase::Started, 60.0, 60.0, 0.0);
@@ -271,7 +283,7 @@ fn memo_reuse_updates_when_touch_drag_axis_changes() {
     }
     let mut rt = Runtime::new(MemoAxis::default(), memo_view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Initially axis = None: vertical drag drags the element (does not pan list).
     rt.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
@@ -557,8 +569,8 @@ fn same_axis_and_scroll_arbitration_with_touch_drag_axis_and_claims_drag_axis() 
     }
     let mut rt = Runtime::new(Arb::default(), view, (200.0, 400.0), Env::default());
     rt.frame(0.0);
-    let inner_v = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inner-vscroll")).unwrap().id;
-    let outer_v = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-vscroll")).unwrap().id;
+    let inner_v = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("inner-vscroll")).unwrap().id;
+    let outer_v = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-vscroll")).unwrap().id;
 
     // 1a. Same-axis horizontal swipe stays with child.
     rt.touch(1, TouchPhase::Started, 60.0, 50.0, 0.0);
@@ -639,7 +651,7 @@ fn direct_hit_claims_drag_axis_yields_off_axis_to_inner_scroll_and_cancels_on_pa
     }
     let mut rt = Runtime::new(DrawerState::default(), view, (240.0, 240.0), Env::default());
     rt.frame(0.0);
-    let vlist = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
+    let vlist = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
 
     // 1. Vertical swipe starting in a gap between rows inside vlist pans vlist and cancels root.
     rt.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);
@@ -710,7 +722,7 @@ fn direct_hit_same_axis_claims_drag_axis_yields_to_inner_scroll_but_drags_from_h
     }
     let mut rt = Runtime::new(SheetState::default(), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // 1. Vertical swipe on non-pressable row inside inner vertical scroll pans the list first.
     rt.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);

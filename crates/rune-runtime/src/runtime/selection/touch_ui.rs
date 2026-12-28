@@ -21,6 +21,29 @@ pub use rune_el::runtime::touch_ui::{TouchHandleAnchor, TouchSelectionHandle, To
 #[doc(hidden)] pub use rune_el::runtime::touch_ui::{Handle, HandleAnchor};
 
 
+/// Effective `(start, end)` range for touch-selection UI on a focused field.
+///
+/// While an IME composition is open (such as Android's `setComposingRegion` over a tapped word),
+/// `TextEdit::range()` holds the underlying span being replaced rather than the visible caret.
+/// When the composition's cursor is collapsed (or omitted, meaning at the end of the preedit),
+/// returns a collapsed range so callers report `FieldCaret` at `caret_index`. Returns `None` when
+/// the input method selects a non-empty subrange of the composition.
+fn field_touch_range(edit: &crate::edit::TextEdit) -> Option<(usize, usize)> {
+    if !edit.focused {
+        return None;
+    }
+    match edit.preedit() {
+        Some((_, Some((ca, cb)))) if ca != cb => None,
+        Some(_) => Some((0, 0)),
+        None => Some(edit.range()),
+    }
+}
+
+#[inline]
+fn field_can_select_all(edit: &crate::edit::TextEdit) -> bool {
+    !edit.text.is_empty() || edit.preedit().is_some_and(|(p, _)| !p.is_empty())
+}
+
 fn union_rect(acc: Option<[f32; 4]>, r: [f32; 4]) -> Option<[f32; 4]> {
     if r[2] <= r[0] || r[3] <= r[1] {
         return acc;
@@ -100,10 +123,7 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let inp = n.input.as_deref()?;
         n.text_spec()?;
-        if !inp.edit.focused || inp.edit.preedit().is_some() {
-            return None;
-        }
-        let (a, b) = inp.edit.range();
+        let (a, b) = field_touch_range(&inp.edit)?;
         if a == b && self.is_node_read_only(i) {
             return None;
         }
@@ -126,16 +146,13 @@ impl RuntimeCore {
         }
         let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
-        if !inp.edit.focused || inp.edit.preedit().is_some() {
-            return None;
-        }
+        let (a, b) = field_touch_range(&inp.edit)?;
         let read_only = self.is_node_read_only(i);
         let secure = inp.edit.is_secure() || n.is_secure() || self.tree.node_is_secure(i);
-        let (a, b) = inp.edit.range();
         if a == b && read_only {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, Some(rect));
@@ -173,7 +190,7 @@ impl RuntimeCore {
             let visible = Self::anchor_visible(x, top, bottom, clip);
             HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible }
         };
-        let can_select_all = !inp.edit.text.is_empty();
+        let can_select_all = field_can_select_all(&inp.edit);
         if a == b {
             let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
             let start = anchor_at(byte, inp.edit.affinity);
@@ -263,7 +280,7 @@ impl RuntimeCore {
             let visible = Self::anchor_visible(x, top, bottom, clip);
             HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible }
         };
-        let can_select_all = !inp.edit.text.is_empty();
+        let can_select_all = field_can_select_all(&inp.edit);
         if a == b {
             let byte = caret_index(&inp.edit, content).min(len);
             let c = TextGeometryLine::caret_with_affinity(g, content, byte, inp.edit.affinity)
@@ -422,7 +439,7 @@ impl RuntimeCore {
         let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         if valid && self.paint.drawn.get(i).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
             return HandleAnchor::hidden();
         }
@@ -464,7 +481,7 @@ impl RuntimeCore {
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
         let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         if let Some(pt) = spec.positioned() {
@@ -498,7 +515,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
         let viewport = [0.0, 0.0, self.viewport.0, self.viewport.1];
-        let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.nodes.len() {
+        let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.slot_cap() {
             intersect(self.presented_clip_for(i, self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), true), viewport)
         } else {
             viewport
@@ -575,20 +592,56 @@ impl RuntimeCore {
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
             && !self.node_disabled(i)
-            && self.tree.node(i).input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
+            && let Some(access) = self.tree.node(i).input.as_deref().and_then(|inp| inp.access.clone())
         {
-            let path = self.tree.node(i).path.clone();
-            let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), anchor, None) else {
-                return false;
+            let preedit_state = match access(app.states()) {
+                Some(e) => match e.preedit() {
+                    None => Some(None),
+                    Some((_, Some((ca, cb)))) if ca != cb => None,
+                    Some((p, cur)) => {
+                        let start = e.range().0;
+                        let p_len = p.len();
+                        let ca = cur.map_or(p_len, |(c, _)| p.floor_char_boundary(c.min(p_len)));
+                        Some(Some((start, p_len, ca)))
+                    }
+                },
+                None => None,
             };
-            self.host.popups.push_back(crate::popup_menu::Request {
-                menu,
-                anchor: crate::PopupAnchor::Point(anchor.0, anchor.1),
-                on_pick: Box::new(|_, _, _| {}),
-                field: Some(Box::new(field)),
-                text_menu: true,
-            });
-            return true;
+            if let Some(preedit_caret) = preedit_state {
+                if self.tree.node(i).input.as_deref().is_some_and(|inp| inp.field_menu_disabled) {
+                    return false;
+                }
+                if let Some((start, p_len, ca)) = preedit_caret {
+                    let mut one = self.transaction(app);
+                    one.commit = one.commit.instant();
+                    self.finish_ime_before_edit(app, &mut one);
+                    self.latch_requests(app, &mut one);
+                    crate::runtime::merge(&mut self.frame.pending, one);
+                    let Some(e) = access(app.states()) else {
+                        return false;
+                    };
+                    if e.preedit().is_some() {
+                        return false;
+                    }
+                    if ca < p_len && e.anchor == e.focus && e.focus == start + p_len {
+                        let at = e.text.floor_char_boundary(start + ca);
+                        e.set_caret(at);
+                    }
+                    self.commit.dirty = true;
+                }
+                let path = self.tree.node(i).path.clone();
+                let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), anchor, None) else {
+                    return false;
+                };
+                self.host.popups.push_back(crate::popup_menu::Request {
+                    menu,
+                    anchor: crate::PopupAnchor::Point(anchor.0, anchor.1),
+                    on_pick: Box::new(|_, _, _| {}),
+                    field: Some(Box::new(field)),
+                    text_menu: true,
+                });
+                return true;
+            }
         }
         if self.copy_content(app).is_none() {
             return false;

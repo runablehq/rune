@@ -14,6 +14,8 @@ mod encode;
 mod guard;
 #[cfg(not(target_arch = "wasm32"))]
 mod lru;
+#[cfg(not(target_arch = "wasm32"))]
+mod staging_pool;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
@@ -197,6 +199,9 @@ struct WorkerState {
     queue: UploadJobQueue<GpuUploadPayload>,
     gpu: Option<(rune_gpu::Device, rune_gpu::Queue)>,
     lru: VecDeque<ResidentRecord>,
+    touched_scratch: Vec<ResidentRecord>,
+    lru_sorted: bool,
+    lru_front_gen: u64,
     resident_bytes: u64,
     max_entries: usize,
     max_bytes: u64,
@@ -249,6 +254,35 @@ pub(crate) fn for_device(device: &rune_gpu::Device, fallback_key: u64) -> Option
         dead.evict_without_join();
     }
     found
+}
+
+/// Publishes a synchronously re-uploaded standalone RGBA8 texture back into its
+/// [`GpuResidentSlot`] and records it in the device worker's LRU so `Image::is_resident` stays
+/// accurate, sibling windows share the texture, and the next frame skips a duplicate upload.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_sync_standalone(
+    device_key: u64,
+    images: &rune_image::pixels::ImageAtlas,
+    index: usize,
+    uploaded: UploadedImageTexture,
+    logical_bytes: u64,
+) {
+    let worker = {
+        let reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.iter()
+            .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key && u.is_live()))
+    };
+    let Some(worker) = worker else { return };
+    let generation = uploaded.generation;
+    if let Some(slot) = images.publish_standalone_page_handle(
+        index,
+        device_key,
+        generation,
+        worker.alive_weak(),
+        Arc::new(uploaded),
+    ) {
+        worker.record_resident(slot, logical_bytes);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -312,6 +346,9 @@ pub fn evict_all_resident(device_key: u64) {
     let evicted: Vec<Arc<GpuResidentSlot>> = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         st.resident_bytes = 0;
+        st.lru_sorted = true;
+        st.lru_front_gen = st.lru_front_gen.wrapping_add(1);
+        st.touched_scratch.shrink_to(0);
         st.lru.drain(..).filter_map(|r| r.slot.upgrade()).collect()
     };
     lru::evict_slots_unconditional(device_key, evicted);
@@ -332,6 +369,15 @@ impl ImageUploadWorker {
     #[inline]
     pub(super) fn alive_weak(&self) -> Weak<AtomicBool> {
         Arc::downgrade(&self.alive)
+    }
+
+    #[inline]
+    fn staging_pool_key(&self) -> staging_pool::PoolKey {
+        (self.device_key, Arc::as_ptr(&self.tail_pool) as usize)
+    }
+
+    fn drain_staging_pool(&self) {
+        staging_pool::remove_and_drain(self.staging_pool_key());
     }
 
     pub(super) fn ensure_tail(
@@ -365,11 +411,15 @@ impl ImageUploadWorker {
         self.alive.store(false, Ordering::Release);
         rune_image::unregister_gpu_uploader(self.device_key);
         self.tail_pool.clear();
+        self.drain_staging_pool();
         rune_image::evict_budget_device(self.device_key);
         let (pending, slots) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             st.resident_bytes = 0;
+            st.lru_sorted = true;
+            st.lru_front_gen = st.lru_front_gen.wrapping_add(1);
+            st.touched_scratch.shrink_to(0);
             (
                 st.queue.take_all(),
                 st.lru.drain(..).map(|r| r.slot).collect::<Vec<_>>(),
@@ -419,6 +469,22 @@ impl ImageUploadWorker {
             }
             st.gpu.take()
         };
+        if staging_pool::finish_shutdown(self.staging_pool_key())
+            && let Some((device, _)) = &dropped_gpu
+            && rune_gpu::health::poll(
+                device,
+                rune_gpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(5)),
+                },
+            )
+            .is_err()
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(rune_gpu::PollType::Poll).ok();
+            }))
+            .ok();
+        }
         drop(dropped_gpu);
     }
 }
@@ -427,6 +493,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        staging_pool::finish_shutdown(self.staging_pool_key());
         #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
@@ -633,6 +700,9 @@ pub(super) fn create_worker_locked(
             queue: UploadJobQueue::default(),
             gpu: Some((device.clone(), queue.clone())),
             lru: VecDeque::new(),
+            touched_scratch: Vec::new(),
+            lru_sorted: true,
+            lru_front_gen: 0,
             resident_bytes: 0,
             max_entries: DEFAULT_MAX_RESIDENT_ENTRIES,
             max_bytes: DEFAULT_MAX_RESIDENT_BYTES,

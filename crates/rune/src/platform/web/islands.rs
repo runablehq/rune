@@ -573,12 +573,20 @@ impl IslandManager {
         for slot in &self.slots {
             let mut needs_redraw = false;
             {
-                let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
+                let Ok(mut running) = slot.running.try_borrow_mut() else {
+                    let retry = Instant::now() + frame::raf_stall::BUSY_BORROW_RETRY;
+                    if earliest.is_none_or(|best| retry < best) {
+                        earliest = Some(retry);
+                    }
+                    continue;
+                };
                 let Some(r) = &mut *running else { continue };
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                if r.poll_first_ready_fallback(&slot.window, now) {
+                if r.poll_first_ready_fallback(&slot.window, now)
+                    || r.check_and_catch_up_raf_stall(hidden, &slot.window, now)
+                {
                     to_unmount.push(slot.id);
                     continue;
                 }
@@ -646,7 +654,7 @@ impl IslandManager {
         let now = Instant::now();
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
-            let mut running = slot.running.borrow_mut();
+            let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
             let Some(r) = &mut *running else { continue };
             let _island = r.panic_target.enter();
             let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
@@ -654,15 +662,15 @@ impl IslandManager {
                 to_unmount.push(slot.id);
                 continue;
             }
-            let covered = web_math::raf_wake::web_timer_wake_covered(
-                r.raf_wake,
-                !slot.shared.is_visible(),
-                r.suspended,
-            );
-            if covered {
-                if r.handle_covered_timer_wake(&slot.window, now) {
-                    to_unmount.push(slot.id);
-                }
+            let hidden = !slot.shared.is_visible();
+            let entered_stall = r.promote_raf_stall_if_due(hidden, now);
+            if web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                let end = if entered_stall {
+                    r.run_stalled_catch_up_wake(&slot.window, now)
+                } else {
+                    r.handle_covered_timer_wake(&slot.window, now)
+                };
+                if end { to_unmount.push(slot.id); }
             } else if r.handle_visible_timer_wake(&slot.window, now) {
                 to_unmount.push(slot.id);
             }

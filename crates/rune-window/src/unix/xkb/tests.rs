@@ -440,3 +440,299 @@ fn apply_x11_keymap_pair_replaces_atomically_and_preserves_previous_on_failure()
     assert_eq!(press(&mut ctx, 254).text.as_deref(), Some("c"));
     assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::empty());
 }
+
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[test]
+fn set_keymap_from_fd_preserves_modifiers_and_clamps_layout_group() {
+    use std::io::Write;
+    use super::xkb_state_component;
+    use crate::keyboard::ModifiersState;
+
+    const TWO_GROUP: &str = r#"xkb_keymap {
+        xkb_keycodes "g2" {
+            minimum = 8; maximum = 255;
+            <LCTL> = 37; <CAPS> = 66; <K255> = 255;
+        };
+        xkb_types "g2" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "g2" {};
+        xkb_symbols "g2" {
+            name[group1] = "G1";
+            name[group2] = "G2";
+            key <LCTL> { [ Control_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "ONE_LEVEL", [ a ], [ b ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+    const ONE_GROUP: &str = r#"xkb_keymap {
+        xkb_keycodes "g1" {
+            minimum = 8; maximum = 255;
+            <LCTL> = 37; <CAPS> = 66; <K255> = 255;
+        };
+        xkb_types "g1" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "g1" {};
+        xkb_symbols "g1" {
+            name[group1] = "G1";
+            key <LCTL> { [ Control_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "ONE_LEVEL", [ c ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+
+    if XkbContext::new().is_none() {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    }
+    let load_str = |ctx: &mut KeyboardContext, src: &str, tag: &str| {
+        let path = std::env::temp_dir().join(format!("rune-xkb-{}-{tag}.xkb", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp keymap");
+            f.write_all(src.as_bytes()).expect("write temp keymap");
+        }
+        let f = std::fs::File::open(&path).expect("open temp keymap");
+        std::fs::remove_file(&path).ok();
+        assert!(ctx.set_keymap_from_fd(f.into(), src.len()), "load {tag} keymap");
+    };
+
+    let mut ctx = KeyboardContext::new().expect("xkb context");
+    load_str(&mut ctx, TWO_GROUP, "g2-a");
+    let st = ctx.state_mut().expect("xkb state");
+    assert_eq!(st.keymap().num_layouts(), 2);
+    let ctrl_bit = 1u32 << st.keymap().mod_get_index("Control");
+    let lock_bit = 1u32 << st.keymap().mod_get_index("Lock");
+    st.update_mask(ctrl_bit, 0, lock_bit, 0, 0, 1);
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 1);
+
+    // Reloading a 2-group keymap preserves both modifiers and locked layout group 1.
+    load_str(&mut ctx, TWO_GROUP, "g2-b");
+    let st = ctx.state_mut().expect("xkb state after g2 reload");
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 1);
+
+    // Shrinking to a 1-group keymap preserves modifiers and clamps layout group to 0.
+    load_str(&mut ctx, ONE_GROUP, "g1");
+    let st = ctx.state_mut().expect("xkb state after g1 reload");
+    assert_eq!(st.keymap().num_layouts(), 1);
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 0);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn read_keysym_utf8_with_grows_on_too_small_caps_retries_and_rejects_out_of_bounds() {
+    use std::ffi::{c_char, c_int};
+    use super::{KEYSYM_UTF8_INITIAL_BUF, KEYSYM_UTF8_MAX_BUF, make_string_with, read_keysym_utf8_with};
+
+    assert_eq!(KEYSYM_UTF8_INITIAL_BUF, 16);
+    assert_eq!(KEYSYM_UTF8_MAX_BUF, 4096);
+
+    let sim_keysym = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> c_int {
+            let needed = src.len() + 1;
+            if cap < needed {
+                return -1;
+            }
+            // SAFETY: `dst` has `cap >= src.len() + 1` writable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), src.len());
+                *dst.cast::<u8>().add(src.len()) = 0;
+            }
+            needed as c_int
+        }
+    };
+
+    let mut scratch = Vec::with_capacity(KEYSYM_UTF8_INITIAL_BUF);
+
+    // Unmapped, unexpected negative, and normal short outputs.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| 0), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| -2), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, sim_keysym("á".as_bytes())).as_deref(), Some("á"));
+
+    // Exact 16-byte fit (15 UTF-8 bytes + NUL).
+    assert_eq!(
+        read_keysym_utf8_with(&mut scratch, sim_keysym(b"123456789012345")).as_deref(),
+        Some("123456789012345"),
+    );
+
+    // Output requiring buffer growth after `-1` (20 bytes + NUL -> 16 then 32).
+    let mut seen_caps = Vec::new();
+    let long = b"0123456789abcdefghij";
+    let grown = read_keysym_utf8_with(&mut scratch, |dst, cap| {
+        assert!(
+            seen_caps.last().is_none_or(|&prev| cap > prev),
+            "buffer size must strictly grow after -1 (saw {cap} after {:?})",
+            seen_caps.last(),
+        );
+        seen_caps.push(cap);
+        sim_keysym(long)(dst, cap)
+    });
+    assert_eq!(grown.as_deref(), Some("0123456789abcdefghij"));
+    assert_eq!(seen_caps, vec![16, 32]);
+
+    // Perpetual `-1` stops cleanly at `KEYSYM_UTF8_MAX_BUF` instead of looping forever.
+    let mut cap_trace = Vec::new();
+    let capped = read_keysym_utf8_with(&mut scratch, |_, cap| {
+        assert!(
+            cap_trace.last().is_none_or(|&prev| cap > prev),
+            "buffer size must strictly grow after -1 (saw {cap} after {:?})",
+            cap_trace.last(),
+        );
+        cap_trace.push(cap);
+        -1
+    });
+    assert_eq!(capped, None);
+    assert_eq!(cap_trace, vec![16, 32, 64, 128, 256, 512, 1024, 2048, 4096]);
+
+    // Out-of-bounds positive return lengths are rejected cleanly without UB.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, cap| (cap + 1) as c_int), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| c_int::MAX), None);
+
+    // Invalid UTF-8 returns None.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, sim_keysym(&[0xff, 0xfe])), None);
+
+    // Sibling `make_string_with` handles normal, mismatched, error, and invalid UTF-8 cases.
+    let sim_snprintf = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> i32 {
+            if !dst.is_null() && cap > 0 {
+                let copy = src.len().min(cap - 1);
+                // SAFETY: `dst` has `cap` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), copy);
+                    *dst.cast::<u8>().add(copy) = 0;
+                }
+            }
+            src.len() as i32
+        }
+    };
+    assert_eq!(make_string_with(&mut scratch, |_, _| 0), None);
+    assert_eq!(make_string_with(&mut scratch, |_, _| -1), None);
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf("ç".as_bytes())).as_deref(), Some("ç"));
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf(long)).as_deref(), Some("0123456789abcdefghij"));
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf(&[0xff, 0xfe])), None);
+    let mut call = 0;
+    assert_eq!(
+        make_string_with(&mut scratch, |_, _| {
+            call += 1;
+            if call == 1 { 4 } else { 3 }
+        }),
+        None,
+    );
+}
+
+#[test]
+fn active_key_label_tracks_keymap_groups_dead_keys_and_generation() {
+    use super::{
+        active_key_label, active_layout_generation, clear_active_layout, publish_keymap_layout,
+    };
+    use crate::keyboard::KeyCode;
+
+    const US_FR_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "us_fr" {
+            minimum = 8; maximum = 255;
+            <ESC> = 9;
+            <AE01> = 10;
+            <AE02> = 11;
+            <AD01> = 24;
+            <AD11> = 34;
+            <LCTL> = 37;
+            <AC01> = 38;
+            <LFSH> = 50;
+            <SPCE> = 65;
+        };
+        xkb_types "us_fr" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "us_fr" {};
+        xkb_symbols "us_fr" {
+            name[group1] = "US";
+            name[group2] = "FR";
+            key <ESC>  { type = "ONE_LEVEL", [ Escape ] };
+            key <LCTL> { type = "ONE_LEVEL", [ Control_L ] };
+            key <LFSH> { type = "ONE_LEVEL", [ Shift_L ] };
+            key <SPCE> { type = "ONE_LEVEL", [ space ] };
+            key <AE01> { type = "TWO_LEVEL", [ 1, exclam ], [ ampersand, 1 ] };
+            key <AE02> { type = "TWO_LEVEL", [ 2, at ], [ eacute, 2 ] };
+            key <AD01> { type = "TWO_LEVEL", [ q, Q ], [ a, A ] };
+            key <AD11> { type = "TWO_LEVEL", [ bracketleft, braceleft ], [ dead_circumflex, dead_diaeresis ] };
+            key <AC01> { type = "TWO_LEVEL", [ a, A ], [ q, Q ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Shift { <LFSH> };
+        };
+    };"#;
+
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            clear_active_layout();
+        }
+    }
+
+    if XkbContext::new().is_none() {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    }
+
+    clear_active_layout();
+    let _clear = ClearGuard;
+    let gen0 = active_layout_generation();
+    assert_eq!(active_key_label(KeyCode::Digit1), None);
+
+    let mut ctx = KeyboardContext::from_in_memory(US_FR_KEYMAP, ABNT2_COMPOSE, "en_US.UTF-8")
+        .expect("compile US/FR keymap");
+    assert!(ctx.sync_active_layout());
+    let gen1 = active_layout_generation();
+    assert_eq!(gen1, gen0 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("1"));
+    assert_eq!(active_key_label(KeyCode::KeyQ).as_deref(), Some("q"));
+    assert_eq!(active_key_label(KeyCode::BracketLeft).as_deref(), Some("["));
+    // Non-printable and whitespace keys are excluded so callers keep named labels.
+    assert_eq!(active_key_label(KeyCode::Escape), None);
+    assert_eq!(active_key_label(KeyCode::Space), None);
+    assert_eq!(active_key_label(KeyCode::ControlLeft), None);
+    // Unmapped keys return None so callers fall back to US labels.
+    assert_eq!(active_key_label(KeyCode::KeyK), None);
+
+    // Modifier-only updates keep the same effective layout and must not bump generation.
+    let shift_bit = 1u32 << ctx.state_mut().expect("xkb state").keymap().mod_get_index("Shift");
+    ctx.state_mut().expect("xkb state").update_mask(shift_bit, 0, 0, 0, 0, 0);
+    assert!(!ctx.sync_active_layout());
+    assert_eq!(active_layout_generation(), gen1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("1"));
+
+    // Switching to group 1 (FR AZERTY) updates labels (including dead keys) and bumps generation.
+    ctx.state_mut().expect("xkb state").update_mask(shift_bit, 0, 0, 0, 0, 1);
+    assert!(ctx.sync_active_layout());
+    let gen2 = active_layout_generation();
+    assert_eq!(gen2, gen1 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("&"));
+    assert_eq!(active_key_label(KeyCode::Digit2).as_deref(), Some("é"));
+    assert_eq!(active_key_label(KeyCode::KeyQ).as_deref(), Some("a"));
+    assert_eq!(active_key_label(KeyCode::KeyA).as_deref(), Some("q"));
+    assert_eq!(active_key_label(KeyCode::BracketLeft).as_deref(), Some("^"));
+
+    // Republishing an identical label table under a new keymap id does not bump generation.
+    let st = ctx.state_mut().expect("xkb state");
+    assert!(!publish_keymap_layout(st.keymap(), st));
+    assert_eq!(active_layout_generation(), gen2);
+
+    // Clearing removes labels and bumps generation once.
+    clear_active_layout();
+    assert_eq!(active_layout_generation(), gen2 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1), None);
+    clear_active_layout();
+    assert_eq!(active_layout_generation(), gen2 + 1);
+}

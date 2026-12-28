@@ -39,8 +39,7 @@ pub(in crate::video) enum Stage {
     Loading { created: Instant, muted: bool, volume: f32, output: u64 },
     /// A player that can. `rate` was last applied to it (0 = paused); `has_shown` + `shown_at`
     /// pack the presented frame's item time without `Option<f64>`'s extra 8-byte alignment tag;
-    /// `cursor` tracks whether the native item's current time stands on that frame's exact start;
-    /// `starved` is whether the player, told to run, holds for more of the stream.
+    /// `cursor` tracks whether the native item's current time stands on that frame's exact start.
     Ready {
         created: Instant,
         output: u64,
@@ -50,7 +49,6 @@ pub(in crate::video) enum Stage {
         rate: f32,
         muted: bool,
         has_shown: bool,
-        starved: bool,
         cursor: FrameCursor,
     },
 }
@@ -145,6 +143,15 @@ impl Settle {
         }
     }
 
+    /// Keeps an in-flight seek alive while a non-local source is still waiting for the target's
+    /// bytes, resetting its [`SEEK_PATIENCE`] window so the decoder still has time to emit the
+    /// frame once the bytes arrive.
+    pub(in crate::video) fn hold(&mut self, now: Instant) {
+        if let Settle::Seeking { since, .. } = self {
+            *since = now;
+        }
+    }
+
     /// A seek that hasn't landed by `now` stops being waited for.
     pub(in crate::video) fn expire(&mut self, now: Instant) {
         match *self {
@@ -213,16 +220,17 @@ pub(in crate::video) enum Event {
     Stepped,
     /// A new frame reached the surface, at this item time.
     Framed { shown: f64 },
-    /// The clip has no picture at this item time, so no frame will land.
-    NoPicture { at: f64 },
-    /// Whether the player, told to run, holds until more of the stream arrives.
-    Starved(bool),
+    /// A ready video player reported `at`, which lies in a span with no picture in its track.
+    PictureGap { at: f64 },
     /// The player reports its position, and that it stopped though told to run; `frame_time`
     /// is the frame's item time, for video.
     Follow { current: f64, stopped: bool, frame_time: Option<f64>, now: Instant },
     /// A browser media element reports its position after any in-flight DOM seek.
     #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
     WebFollow { current: f64, ended: bool, now: Instant },
+    /// A non-local seek is still waiting for target bytes; refresh its settle timer without
+    /// clearing it.
+    HoldSeek { now: Instant },
     /// The turn is over.
     Finish { now: Instant },
     /// The player goes because the clip failed.

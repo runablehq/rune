@@ -20,9 +20,9 @@ use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
 use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
 use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12ComputePipelineDescriptor, Dx12ComputePipelineRef, Dx12PipelineCache, Dx12PipelineLayout,
     Dx12PipelineLayoutDescriptor, Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
-    PipelineCacheIdentity,
+    Dx12RenderPipelineRef, PipelineCacheIdentity, RootSignatureCache,
 };
 use crate::dx12::shader::{Dx12ShaderModule, ShaderError};
 use crate::dx12::sync::Dx12SyncState;
@@ -43,16 +43,19 @@ pub struct Dx12Device {
     pub(crate) sub_sys_id: u32,
     pub(crate) revision: u32,
     pub(crate) is_software: bool,
+    pub(crate) allow_parallel_dxil_pso: bool,
     pub(crate) supports_pipeline_library: bool,
     pub(crate) is_uma: bool,
     pub(crate) info: types::AdapterInfo,
     pub(crate) features: types::Features,
     pub(crate) limits: types::Limits,
     pub(crate) lib: Arc<D3d12Lib>,
+    pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) heaps: Arc<DescriptorHeaps>,
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
     pub(crate) cmd_sigs: Arc<OnceLock<CommandSignatures>>,
+    pub(crate) root_signatures: Arc<RootSignatureCache>,
     pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) counters: Arc<Dx12Counters>,
 }
@@ -99,13 +102,15 @@ impl Dx12Device {
 
     pub fn destroy(&self) {
         self.sync.trim_unused();
+        self.root_signatures.trim_unused();
         self.error_hub.destroy();
     }
 
-    /// Drops idle pooled command allocators, closed command lists, and excess recycled upload slabs
-    /// without touching in-flight GPU submissions.
+    /// Drops idle pooled command allocators, closed command lists, excess recycled upload slabs,
+    /// and expired cached root-signature entries without touching in-flight GPU submissions.
     pub fn trim_unused(&self) {
         self.sync.trim_unused();
+        self.root_signatures.trim_unused();
     }
 
     pub fn record_error(&self, err: types::Error) {
@@ -208,6 +213,7 @@ impl Dx12Device {
         Dx12Texture::from_existing_plane(
             self.raw.clone(),
             Arc::clone(&self.heaps),
+            &self.sync,
             resource,
             desc,
             initial_state,
@@ -232,7 +238,7 @@ impl Dx12Device {
         &self,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Dx12Texture, Dx12Error> {
-        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, desc)
+        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, desc)
     }
 
     pub fn create_sampler(
@@ -291,7 +297,7 @@ impl Dx12Device {
         &self,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Dx12PipelineLayout, Dx12Error> {
-        Dx12PipelineLayout::new(&self.raw, &self.lib, desc)
+        Dx12PipelineLayout::new(&self.raw, &self.lib, &self.root_signatures, desc)
     }
 
     /// Stable adapter and driver identity encoded inside `RUNEDXC1` pipeline cache headers.
@@ -348,7 +354,30 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12RenderPipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
+    }
+
+    pub(crate) fn create_render_pipeline_cached_ref(
+        &self,
+        desc: &Dx12RenderPipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12RenderPipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub fn create_compute_pipeline(
@@ -364,7 +393,30 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12ComputePipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
+    }
+
+    pub(crate) fn create_compute_pipeline_cached_ref(
+        &self,
+        desc: &Dx12ComputePipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12ComputePipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub fn create_command_encoder(

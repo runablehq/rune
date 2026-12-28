@@ -13,6 +13,7 @@ use super::*;
 mod blend;
 mod cull;
 pub(super) mod mip_guard;
+pub(super) mod opaque;
 use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
@@ -108,6 +109,14 @@ impl Layers {
     }
 }
 
+/// Returns the index of the innermost `plan` entry strictly enclosing `at` (`begin < at < end`),
+/// exploiting `plan`'s ascending `begin` order to skip every layer starting at or after `at`.
+#[inline]
+pub(crate) fn innermost_enclosing_layer(plan: &[Layer], at: u32) -> Option<usize> {
+    let hi = plan.partition_point(|l| l.begin < at);
+    plan[..hi].iter().rposition(|l| at < l.end)
+}
+
 impl LayersEncodeFxExt for crate::Renderer {
     /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
@@ -143,7 +152,7 @@ impl LayersEncodeFxExt for crate::Renderer {
     /// device pixels.
     fn effect_target(&self, at: u32) -> Option<(Option<usize>, Option<[f32; 4]>)> {
         let Some(fx) = self.layers.fx.layers_ref() else { return Some((None, None)) };
-        let mut layer = fx.plan.iter().rposition(|l| at > l.begin && at < l.end);
+        let mut layer = innermost_enclosing_layer(&fx.plan, at);
         let mut clip: Option<[f32; 4]> = None;
         while let Some(index) = layer {
             let l = fx.plan[index];
@@ -364,6 +373,15 @@ impl LayersEncodeFxExt for crate::Renderer {
                 }
                 fx.blur.as_ref().unwrap().encode(encoder, blur, &fx.blur_pool, &target.view);
             }
+            if l.render_effect.is_some()
+                && let Some(re) = fx.render_effect.as_ref()
+            {
+                let passes = re.encode_layer(encoder, index, &fx.blur_pool, &target.view);
+                for _ in 0..passes {
+                    self.frame_draw_counters.add_pass();
+                    self.frame_draw_counters.add_draws(1);
+                }
+            }
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }
@@ -444,7 +462,41 @@ impl LayersEncodeFxExt for crate::Renderer {
                 } else {
                     BlendMode::from(self.layer_blend(target))
                 };
-                if l.drop_shadow.is_some() {
+                let need_bd = !l.blend_mode.is_normal()
+                    && super::difference::needs_backdrop_blend(self, fx, index, &l, target.is_some());
+                if need_bd
+                    && super::difference::is_specialized_layer(&l)
+                    && super::difference::try_draw_specialized(
+                        self, fx, pass, format, blend_mode, target, &l, disposition.rect(), t,
+                        |sp| {
+                            if l.drop_shadow.is_some() {
+                                self.draw_drop_shadow_pass(sp, format, BlendMode::Normal, t, index);
+                            } else if let Some(mb_idx) = l.motion_blur {
+                                self.draw_motion_blur_pass(sp, format, BlendMode::Normal, t, mb_idx);
+                            } else if let Some(mask_idx) = l.mask {
+                                self.draw_masked_pass(sp, format, BlendMode::Normal, t, mask_idx);
+                            } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                                if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, BlendMode::Normal, l.uses_filtered_composite())
+                                    && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
+                                {
+                                    sp.set_pipeline(pipeline);
+                                    sp.set_bind_group(0, super::filter::composite_bg(t), &[]);
+                                    sp.set_vertex_buffer(0, quad);
+                                    self.frame_draw_counters.add_draws(1);
+                                    sp.draw(0..4, 0..1);
+                                }
+                            } else if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
+                                sp.set_pipeline(self.layer_composite_pipeline(format));
+                                sp.set_bind_group(0, &t.composite, &[]);
+                                sp.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
+                                sp.draw(0..4, 0..1);
+                            }
+                        },
+                    )
+                {
+                    // Composited via scratch pass + exact W3C/Skia programmable backdrop blend.
+                } else if l.drop_shadow.is_some() {
                     self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
                 } else if let Some(mb_idx) = l.motion_blur {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
@@ -463,7 +515,12 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
+                    if need_bd
+                        && l.turn.is_none()
+                        && super::difference::try_draw(self, fx, pass, format, blend_mode, target, disposition.rect(), t)
+                    {
+                        // Composited with exact W3C/Skia programmable blend via backdrop copy.
+                    } else if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
@@ -475,16 +532,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared blend mode layer composite pipeline");
                     }
                 } else {
-                    let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                        &self.layers.additive.as_ref().expect("prepared dissolve").1
-                    } else { self.layer_composite_pipeline(format) };
-                    if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &t.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                    }
+                    opaque::draw_plain_composite(self, fx, pass, format, target, &l, disposition.rect(), t);
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
                 if let Some((page_idx, start_slot)) = fx.blur_atlas.lookup(index)
@@ -536,23 +584,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, fx.tiled.get(index))
                 && !al.tiles.is_empty()
             {
-                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                    &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else { self.layer_composite_pipeline(format) };
-                pass.set_pipeline(pipeline);
-                let mut drew_tile = false;
-                for tile in &al.tiles {
-                    if let Some(quad) = fx.slabs.quad_slice(tile.target.slab_slot.index()) {
-                        pass.set_bind_group(0, &tile.target.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                        drew_tile = true;
-                    }
-                }
-                if drew_tile {
-                    pass.mark_read_tiled();
-                }
+                opaque::draw_tiled_composite(self, fx, pass, format, target, &l, al);
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
             } else if disposition == Disposition::Inline {

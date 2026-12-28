@@ -437,7 +437,7 @@ fn pressing_selectable_text_in_modal_that_closes_modal_and_focuses_outside_field
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let base_len = rt.core().tree.nodes.len();
+    let base_len = rt.core().tree.live_len();
 
     let (ox, oy) = rt.find("open").expect("open button should be mounted");
     rt.pointer_move(ox, oy);
@@ -503,9 +503,7 @@ fn stale_oob_modal_scope_indices_do_not_panic_in_modal_or_selection_queries() {
 
     // Shrink `tree.nodes` without refreshing `modal_scope` to exercise stale out-of-bounds
     // layer indices across every modal, hit, and selection query.
-    rt.core_mut().tree.nodes.truncate(2);
-    rt.core_mut().tree.root_origins.truncate(2);
-    rt.core_mut().tree.nodes_replaced();
+    rt.core_mut().tree.truncate_slots_for_test(2);
 
     assert!(!rt.core().is_menu_modal(stale_modal));
     assert!(!rt.core().is_menu_modal(usize::MAX));
@@ -538,12 +536,12 @@ fn cyclic_and_oob_parent_links_terminate_cleanly_in_input_ancestor_walks() {
 
     let mut rt = Runtime::new(S, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let len = rt.core().tree.nodes.len();
-    let leaf = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).expect("leaf node");
-    let branch = rt.core().tree.nodes[leaf].parent().expect("leaf should have parent");
+    let len = rt.core().tree.live_len();
+    let leaf = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("leaf")).expect("leaf node");
+    let branch = rt.core().tree.node(leaf).parent().expect("leaf should have parent");
 
     // 1. Out-of-bounds parent link terminates without panicking.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(len + 10));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(len + 10));
     assert!(rt.core().node_holds(leaf, leaf));
     assert!(!rt.core().node_holds(branch, leaf));
     assert!(!rt.core().node_disabled(leaf));
@@ -552,8 +550,8 @@ fn cyclic_and_oob_parent_links_terminate_cleanly_in_input_ancestor_walks() {
     assert!(!rt.core().focus_ring_owner_focused(leaf));
 
     // 2. Cyclic parent links terminate without looping.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(branch));
-    rt.core_mut().tree.nodes[branch].set_parent(Some(leaf));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(branch));
+    rt.core_mut().tree.node_mut(branch).set_parent(Some(leaf));
     assert!(rt.core().node_holds(branch, leaf));
     assert!(!rt.core().node_holds(0, leaf));
     assert!(!rt.core().node_disabled(leaf));
@@ -602,9 +600,7 @@ fn menu_in_front_stacked_dialog_allows_front_dialog_selection_and_blocks_rear_an
     let find_idx = |key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"))
     };
     let rear_dialog = find_idx("rear-dialog");
@@ -655,9 +651,73 @@ fn alertdialog_modal_with_direct_menu_child_is_not_classified_as_menu_modal() {
     let alert = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("alert"))
+        .find_slot(|n| n.key.as_deref() == Some("alert"))
         .expect("missing alert node");
     assert!(!rt.core().is_menu_modal(alert));
+}
+
+#[test]
+fn modal_primary_repost_same_and_cross_frame_and_refuse_guard() {
+    struct S {
+        open: bool,
+        repost: bool,
+        refuse: bool,
+        closes: usize,
+        hits: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(400.0, 200.0).child(
+            el().key("btn")
+                .size(100.0, 60.0)
+                .on_press(|s: &mut S| s.hits += 1),
+        );
+        if s.open {
+            root = root.child(
+                el().key("pop")
+                    .absolute(200.0, 20.0)
+                    .size(120.0, 80.0)
+                    .modal(true, |s: &mut S| {
+                        s.closes += 1;
+                        if !s.refuse {
+                            s.open = false;
+                        }
+                    })
+                    .modal_primary_repost(s.repost),
+            );
+        }
+        root
+    }
+
+    // Default (false): outside press only dismisses.
+    let mut rt = Runtime::new(S { open: true, repost: false, refuse: false, closes: 0, hits: 0 }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 1 && rt.state.hits == 0);
+
+    // Same-frame click with repost(true): dismisses and presses button once.
+    rt.update(|s, _| { s.open = true; s.repost = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 2 && rt.state.hits == 1);
+
+    // Cross-frame click with repost(true): dismisses on down frame, presses on up frame.
+    rt.update(|s, _| { s.open = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(0.016);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 3 && rt.state.hits == 2);
+
+    // Refused dismiss leaves modal open and drops the reposted press.
+    rt.update(|s, _| { s.open = true; s.refuse = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.closes == 4 && rt.state.hits == 2);
 }

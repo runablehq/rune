@@ -8,16 +8,8 @@ mod ime;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use ime::DeferredIme;
 
-/// Pure pre-check for dropping an acquired Windows DX12 drawable when the frame step is unchanged.
-#[cfg(any(test, target_os = "windows"))]
-#[inline]
-const fn post_step_unchanged_allowed(
-    dx12_ready: bool, frame_blocked: bool, ran_loop_step: bool, has_pose: bool,
-    pending_callbacks: bool, host_or_surface_busy: bool, pending_dcomp_commit: bool, rebinding: bool,
-) -> bool {
-    dx12_ready && !frame_blocked && !ran_loop_step && !has_pose
-        && !pending_callbacks && !host_or_surface_busy && !pending_dcomp_commit && !rebinding
-}
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod unchanged;
 
 impl WindowFrame<'_> {
     #[doc(hidden)] pub fn post_step_check_inner(&mut self, info: &mut StepInfo) -> PostStepCheck {
@@ -72,7 +64,7 @@ impl WindowFrame<'_> {
                 rt.paint.set_native_carets(false);
                 if !rt.paint.host_carets().is_empty() {
                     self.state.ran_loop_step = false;
-                    self.state.looped = None;
+                    self.state.clear_looped();
                     let more = self.host.app.frame(0.0);
                     info.runtime_animating |= more;
                     info.animating |= more;
@@ -202,36 +194,16 @@ impl WindowFrame<'_> {
         if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
-        // Windows DX12 only: `acquire()` already drained `PresentWorker`, and dropping an
-        // unpresented `Dx12SurfaceTexture` calls `on_drop_unpresented` without rotating the
-        // swapchain or calling `Present1` (preserving the displayed front buffer under
-        // `FLIP_DISCARD` and backbuffer state under `FLIP_SEQUENTIAL`, and keeping `SlotState::Claimed`).
-        #[cfg(target_os = "windows")]
+        // Windows DX12 and macOS Metal: dropping an unpresented drawable preserves the displayed
+        // front buffer without presenting (`Dx12SurfaceTexture` calls `on_drop_unpresented` without
+        // rotating the swapchain; `MetalOutput::drop` releases the `CAMetalDrawable` back to its
+        // `CAMetalLayer` pool and decrements `acquired_drawables`).
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.can_drop_unchanged_post_step() {
             if let Some(l) = self.host.win.as_mut() { l.unclaim_pacing(); }
             return PostStepCheck::Unchanged;
         }
         PostStepCheck::Keep
-    }
-
-    #[cfg(target_os = "windows")]
-    fn can_drop_unchanged_post_step(&self) -> bool {
-        let (Some(l), Some((gpu, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
-        if !Presented::has_shown(&l.presented) { return false; }
-        let (h, s, rt) = (&self.host, &self.state, self.host.app.rt());
-        let dx12_ready = gpu.backend() == rune_gpu::Backend::Dx12 && !gpu.is_lost() && !renderer.async_pipelines_pending();
-        let frame_blocked = s.hidden || s.quiet_step.is_some() || s.urgent_admitted;
-        let has_pose = s.pose_plan.is_some() || s.encoded_present_frame_id.is_some();
-        let pending_cb = !h.after_presented.is_empty() || rt.has_pending_after_presented() || !h.subtree_readbacks.is_empty();
-        let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
-            || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
-            || rt.stale() || !self.quiet_surface_matches_window(l);
-        let now = s.now.unwrap_or_else(crate::time::now);
-        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some() || l.native.under_alpha.opaque_due(now);
-        let rebinding = matches!(l.native.mode, crate::window::win32::handover::SurfaceMode::Rebinding { .. });
-        post_step_unchanged_allowed(
-            dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy, pending_dcomp, rebinding,
-        ) && self.check_shown_unchanged(l, renderer, false)
     }
 
     #[doc(hidden)] pub fn prepare_reacquire_inner(
@@ -317,7 +289,7 @@ impl WindowFrame<'_> {
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
                 self.state.ran_loop_step = false;
-                self.state.looped = None;
+                self.state.clear_looped();
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;
@@ -341,14 +313,6 @@ impl WindowFrame<'_> {
     }
 
     #[doc(hidden)] pub fn on_missed_inner(&mut self, missed: Missed, stepped: bool) {
-        if let Some(fid) = self.state.encoded_present_frame_id.take() {
-            let was_pose = self.state.pose_plan.take().is_some();
-            self.host.retire_failed_retained_frame(
-                fid,
-                was_pose,
-                crate::present::PoseRejectReason::SubmitFailed,
-            );
-        }
         self.state.frame_scope.end();
         gpu_telemetry::drain_display_link_gate_skips(self.host);
         let pacing_code = self.current_pacing_code();
@@ -535,8 +499,7 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if !self.state.hidden
             && self.state.drawable.is_some()
-            && (self.host.app.rt().has_pending_after_presented()
-                || self.host.app.rt().wants_present_feedback())
+            && self.host.app.rt().has_pending_after_presented()
             && l.native.present.is_some()
             && let Some(log) = l.native.present_log.as_ref()
         {
@@ -601,30 +564,14 @@ impl WindowFrame<'_> {
             self.host.app.rt(),
             &mut self.state.pre_prepare_surface_revs,
         );
-        let prep = prepare_window_render(
+        prepare_window_render(
             self.host,
             drawable,
             self.state.corners,
             self.state.looped.as_ref(),
-            self.state.pose_plan,
             &mut self.state.profile,
             info,
-        );
-        let keep_pose_plan = match prep {
-            RenderPrep::Ready(ref p) => {
-                self.state.encoded_present_frame_id = p.encoded_present_frame_id;
-                p.pose_only
-            }
-            #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
-            RenderPrep::Abort => false,
-        };
-        if !keep_pose_plan {
-            self.state.pose_plan = None;
-            if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
-                self.state.frame_decision = crate::window::surface::FrameDecision::Full;
-            }
-        }
-        prep
+        )
     }
 
     #[doc(hidden)] pub fn render_inner(
@@ -639,16 +586,6 @@ impl WindowFrame<'_> {
             &mut self.state.profile,
             info,
         );
-        if out.gpu_failed
-            && let Some(fid) = prepared.encoded_present_frame_id.take()
-        {
-            self.state.encoded_present_frame_id = None;
-            self.host.retire_failed_retained_frame(
-                fid,
-                prepared.pose_only,
-                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-            );
-        }
         out.comp_animating
     }
 
@@ -665,7 +602,6 @@ impl WindowFrame<'_> {
             &mut self.state.encoded,
             &mut self.state.drawable,
             &mut self.state.present_returned,
-            &mut self.state.encoded_present_frame_id,
             #[cfg(target_os = "macos")]
             self.state.transactional,
             info,
@@ -815,31 +751,5 @@ impl WindowFrame<'_> {
             .as_ref()
             .is_some_and(|l| l.native.metal_alpha.tracks_presented())
             && self.frame_needs_metal_alpha();
-    }
-}
-
-#[cfg(test)]
-mod post_step_unchanged_gate_tests {
-    use super::post_step_unchanged_allowed;
-
-    #[test]
-    fn allows_only_when_dx12_ready_and_all_blockers_clear() {
-        assert!(post_step_unchanged_allowed(true, false, false, false, false, false, false, false));
-        // Non-DX12, lost GPU, or pending async pipeline.
-        assert!(!post_step_unchanged_allowed(false, false, false, false, false, false, false, false));
-        // Hidden launcher, already quiet-stepped, or urgent-admitted frame.
-        assert!(!post_step_unchanged_allowed(true, true, false, false, false, false, false, false));
-        // `ran_loop_step` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, true, false, false, false, false, false));
-        // `pose_plan` / `encoded_present_frame_id` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, false, true, false, false, false, false));
-        // `after_presented` or `subtree_readbacks` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, true, false, false, false));
-        // Unsolicited OS paint, tracing, virtual clock, window motion, stale rt, or size/scale mismatch.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, false, true, false, false));
-        // Pending DirectComposition `native_view_under` commit must not be skipped.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, false, false, true, false));
-        // `SurfaceMode::Rebinding` must still submit so handover commit can complete or retry.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, false, false, false, true));
     }
 }

@@ -161,6 +161,66 @@ impl ImageAtlas {
         self.layout_gen
     }
 
+    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame,
+    /// refreshing `last_frame` on resident slots and keeping matching standalone GPU slots touched
+    /// and pinned across elided frames and idle rest.
+    #[doc(hidden)]
+    #[inline]
+    pub fn note_cached_pixels(&mut self, pixels: &[(Pixels, u64)]) {
+        if pixels.is_empty() || !rune_core::render_used::image_used() {
+            return;
+        }
+        self.note_cached_pixels_impl(pixels);
+    }
+
+    #[inline(never)]
+    fn note_cached_pixels_impl(&mut self, pixels: &[(Pixels, u64)]) {
+        let frame = self.frame;
+        for (px, generation) in pixels {
+            for level in 0..16 {
+                let current_page = self.slots.get_mut(&(px.id, level)).and_then(|slot| {
+                    slot.last_frame = frame;
+                    (slot.generation == *generation).then_some(slot.page)
+                });
+                if let Some(page) = current_page
+                    && self.pages.get(page).is_some_and(|p| p.is_standalone_image())
+                    && let Some(touched_page) = self.touch_slot_key((px.id, level))
+                {
+                    self.pin_page_gpu_slot(touched_page);
+                }
+            }
+            if self.touched_cached_index.is_empty() && self.touched_cached.len() < 16 {
+                if let Some(entry) = self.touched_cached.iter_mut().find(|e| e.0 == px.id) {
+                    entry.1 = entry.1.min(*generation);
+                } else {
+                    self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+                }
+            } else {
+                if self.touched_cached_index.is_empty() {
+                    self.touched_cached_index.reserve(self.touched_cached.len().saturating_add(16));
+                    for (i, e) in self.touched_cached.iter().enumerate() {
+                        self.touched_cached_index.insert(e.0, i);
+                    }
+                }
+                if let Some(&pos) = self.touched_cached_index.get(&px.id) {
+                    self.touched_cached[pos].1 = self.touched_cached[pos].1.min(*generation);
+                } else {
+                    self.touched_cached_index.insert(px.id, self.touched_cached.len());
+                    self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn cached_pixels_current(&self) -> bool {
+        self.shown_cached.iter().all(|&(_, generation, ref live)| {
+            live.upgrade().is_none_or(|i| {
+                !i.animated.load(Ordering::Acquire) && i.generation.load(Ordering::Acquire) == generation
+            })
+        })
+    }
+
     /// Whether every image slot drawn in the last frame still matches its live backing storage's
     /// generation AND budgeted GPU allocation identity, remains on frame 0 (static), and needs no
     /// overflow relocation.
@@ -186,7 +246,7 @@ impl ImageAtlas {
                         i.generation.load(Ordering::Acquire) == s.generation
                             && !self.replacement_ready_for_inner(id, &i, s.generation)
                     }))
-        })
+        }) && self.cached_pixels_current()
     }
 
     /// Drops every page, slot and animation start, freeing all CPU image buffers. Returns whether
@@ -198,16 +258,31 @@ impl ImageAtlas {
             self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
             return false;
         }
-        self.clear_impl()
+        self.clear_impl(true)
+    }
+
+    /// Like [`Self::clear`], deferring GPU-only reload requests until each dropped image is next
+    /// placed so unseen or covered windows do not trigger a reload loop at rest.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_defer_reloads(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+            self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
+            return false;
+        }
+        self.clear_impl(false)
     }
 
     #[cold]
     #[inline(never)]
-    fn clear_impl(&mut self) -> bool {
+    fn clear_impl(&mut self, notify_reloads: bool) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
         let mut reloads = Vec::new();
-        for slot in self.slots.values() {
-            Self::collect_gpu_only_reload(slot, &mut reloads);
+        if notify_reloads {
+            for slot in self.slots.values() {
+                Self::collect_gpu_only_reload(slot, &mut reloads);
+            }
         }
         for (_, track) in self.starts.drain() {
             track.trim();
@@ -229,6 +304,9 @@ impl ImageAtlas {
         self.shown_slots = Vec::new();
         self.touched_pages = Vec::new();
         self.shown_pages = Vec::new();
+        self.touched_cached = Vec::new();
+        self.touched_cached_index = rune_core::FxHashMap::default();
+        self.shown_cached = Vec::new();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();
@@ -462,6 +540,7 @@ impl ImageAtlas {
         }
         let had_local = !self.touched_slots.is_empty()
             || !self.touched_pages.is_empty()
+            || !self.touched_cached.is_empty()
             || self.gpu_pins.has_drawn()
             || !self.deferred_this_frame.is_empty();
         if had_local {
@@ -513,6 +592,27 @@ impl ImageAtlas {
                     self.deferred_prev_frame.push(rect);
                 }
             }
+            if !self.touched_cached.is_empty() {
+                self.touched_cached_index.clear();
+                let Self { touched_cached, shown_cached, .. } = self;
+                let mut index = (touched_cached.len() > 16).then(|| {
+                    shown_cached.iter().enumerate().map(|(i, e)| (e.0, i)).collect::<rune_core::FxHashMap<_, _>>()
+                });
+                for (id, generation, live) in touched_cached.drain(..) {
+                    if let Some(map) = index.as_mut() {
+                        if let Some(&pos) = map.get(&id) {
+                            shown_cached[pos] = (id, generation, live);
+                        } else {
+                            map.insert(id, shown_cached.len());
+                            shown_cached.push((id, generation, live));
+                        }
+                    } else if let Some(entry) = shown_cached.iter_mut().find(|e| e.0 == id) {
+                        *entry = (id, generation, live);
+                    } else {
+                        shown_cached.push((id, generation, live));
+                    }
+                }
+            }
             self.gpu_pins.merge_drawn_into_shown();
             self.sync_gauge();
             #[cfg(test)]
@@ -529,6 +629,7 @@ impl ImageAtlas {
     }
 
     pub(super) fn finish_gpu_pins(&mut self) {
+        self.gpu_pins.reset_sync_reupload();
         if self.gpu_pins.is_empty() {
             return;
         }

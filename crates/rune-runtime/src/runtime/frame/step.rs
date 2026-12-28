@@ -75,6 +75,7 @@ impl RuntimeCore {
             .paint
             .take_cycle_check_clock()
             .unwrap_or_else(|| self.wall_clock().unwrap_or(self.clock + elapsed));
+        tx.clock = self.clock;
         if let Some(target_t) = check_t
             && self.time_scale > 0.0
         {
@@ -134,6 +135,7 @@ impl RuntimeCore {
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
         let due_paste = self.edit.paste_queue.pending_due(self.clock);
+        let due_web_wheel = self.scroll.web_wheel_phase.due(self.clock);
         self.frame.idle_frame_begins(
             self.animating,
             polled
@@ -143,7 +145,8 @@ impl RuntimeCore {
                 || due_help
                 || due_repeat
                 || due_keymap
-                || due_paste,
+                || due_paste
+                || due_web_wheel,
             live_woke,
         );
         if self.frame.drain_due_wakes(due) {
@@ -154,6 +157,7 @@ impl RuntimeCore {
             || due_touch
             || due_keymap
             || due_paste
+            || due_web_wheel
             || self.pointer.hover_delays.waiting()
             || self.edit.selectable.edge.running()
             || self.scroll.drag_edge.active()
@@ -198,7 +202,7 @@ impl RuntimeCore {
             !self.frame.queue.is_empty()
                 || !self.pointer.drag_ends.borrow().is_empty()
                 || deferred_touch_hold
-                || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
+                || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some() || c.start_drag_out.is_some())
                 || (hooks::selection_registered()
                     && self.edit.selection_basis_changed(self.commit.commits)),
             FrameStage::Input,
@@ -276,7 +280,7 @@ impl RuntimeCore {
             );
         }
         input_stage.end();
-        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
+        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || !c.scoped_pointers.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
         if app.has_poll() || cold_follow(&tx) {
             self.poll_follow_ups_staged(
                 app,
@@ -586,11 +590,9 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        self.frame.frame_direct_fill_candidate = frame_no_commit
+        let direct_live_base = frame_no_commit
             && !frame_had_input
             && live_mutated
-            && self.frame.last_latch_only_direct_fills
-            && !self.frame.last_latch_direct_fills.is_empty()
             && !self.live_pending()
             && !self.needs_commit()
             && !self.commit.relayout
@@ -598,6 +600,10 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
+        self.frame.frame_direct_fill_candidate = direct_live_base
+            && self.frame.last_latch_only_direct_fills && !self.frame.last_latch_direct_fills.is_empty();
+        self.frame.live.text_latch.candidate = direct_live_base
+            && self.frame.live.text_latch.only && !self.frame.live.text_latch.nodes.is_empty();
         self.frame.frame_quiet_track_live_candidate = base_no_commit
             && (live_animating || live_mutated)
             && self.frame.last_latch_only_quiet_tracks
@@ -615,16 +621,13 @@ impl RuntimeCore {
         );
         self.motion.set_live_latched(live_animating);
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
-        let mut extra_anim =
+        let extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
-        if hooks::paint::has_presenter(&self.paint) {
-            let _motion = StageGuard::enter(FrameStage::Motion);
-            extra_anim |= hooks::paint::step_retained_present_after_motion(self);
-        }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.frame.frame_direct_fill_candidate = false;
         self.frame.last_latch_direct_fills.clear();
+        self.frame.live.text_latch.clear();
         self.frame.frame_quiet_track_live_candidate = false;
         self.frame.last_latch_only_quiet_tracks = false;
         self.frame.last_latch_quiet_tracks.clear();
@@ -737,7 +740,7 @@ impl RuntimeCore {
         }
     }
 
-    fn recycle_action_vec(&mut self, mut buf: Vec<Queued>) {
+    pub(crate) fn recycle_action_vec(&mut self, mut buf: Vec<Queued>) {
         buf.clear();
         if buf.capacity() == 0 {
             return;

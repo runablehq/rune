@@ -391,6 +391,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         }
         let in_secure = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
             .any(|j| self.tree.node(j).is_secure());
+        if !in_secure && !n.path.is_empty() { o["p"] = json!(n.path.as_str()); }
         if let Some(s) = selected { o["s"] = json!(s); }
         if !in_secure && let Some(open) = n.a11y.expanded { o["x"] = json!(open); }
         if let Some(c) = container {
@@ -442,7 +443,11 @@ impl WebA11yFocusHelpers for RuntimeCore {
         if aria.modal() { o["mo"] = json!(true); }
         if let Some(so) = aria.sorted_aria() { o["so"] = json!(so); }
         if let Some(rd) = aria.role_description.as_deref() { o["rd"] = json!(rd); }
-        if let Some(ph) = aria.placeholder.as_deref() { o["ph"] = json!(ph); }
+        if let Some(ph) = aria.placeholder.as_deref()
+            && !aria.placeholder_html_only()
+        {
+            o["ph"] = json!(ph);
+        }
         if let Some(ks) = aria.shortcut.as_deref() { o["ks"] = json!(ks); }
         if n.input.is_some() && in_secure { o["sec"] = json!(true); }
         if n.input.is_some() && n.role() != "combobox" && focus_role == "textbox"
@@ -528,8 +533,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
             || self.subtree_exiting(j)
             || n.vis.opacity <= 0.01
             || n.a11y.hidden
-            || n.is_moved_stub()
-            || !self.scene.contains(n.id)
+            || !self.scene_contains_at(j, n.id)
             || (n.is_secure() && n.input.is_none())
     }
 
@@ -636,12 +640,13 @@ impl WebA11yFocusHelpers for RuntimeCore {
                 }
             }
         } else {
-            let end = self.subtree_end(scope_root);
+            let end = super::helpers::core_skip_subtree_unsynced(self, scope_root, self.tree.slot_cap());
             let mut j = scope_root + 1;
             while j < end {
+                if !self.tree.is_alive(j) { j += 1; continue; }
                 match visit(j) {
                     std::ops::ControlFlow::Continue(true) => j += 1,
-                    std::ops::ControlFlow::Continue(false) => j = self.subtree_end(j).min(end),
+                    std::ops::ControlFlow::Continue(false) => j = super::helpers::core_skip_subtree_unsynced(self, j, end),
                     std::ops::ControlFlow::Break(()) => break,
                 }
             }

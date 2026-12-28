@@ -101,12 +101,15 @@ pub struct LayersCore {
     pub pending_motion_blurs: Vec<rune_paint::LayerMotionBlurDraw>,
     pub pending_scroll_fade_blurs: Vec<rune_paint::LayerScrollFadeBlurDraw>,
     pub pending_drop_shadows: Vec<rune_paint::LayerDropShadowDraw>,
+    pub pending_render_effects: Vec<rune_paint::LayerRenderEffectDraw>,
     pub pending_backdrop_filters: Vec<rune_paint::BackdropFilterDraw>,
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
     pub descriptor_commit: DescriptorCommit,
     #[doc(hidden)]
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -140,11 +143,13 @@ impl Default for LayersCore {
             pending_motion_blurs: Vec::new(),
             pending_scroll_fade_blurs: Vec::new(),
             pending_drop_shadows: Vec::new(),
+            pending_render_effects: Vec::new(),
             pending_backdrop_filters: Vec::new(),
             effect_backdrops: rune_paint::EffectBackdropState::default(),
             blur_cohort: Vec::new(),
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
+            scaled_pad: None,
             fx: None,
         }
     }
@@ -209,6 +214,7 @@ impl LayersCore {
             masks: &self.pending_masks,
             motion_blurs: &self.pending_motion_blurs,
             drop_shadows: &self.pending_drop_shadows,
+            render_effects: &self.pending_render_effects,
             scroll_fade_blurs: &self.pending_scroll_fade_blurs,
         }
     }
@@ -339,6 +345,7 @@ impl LayersCore {
         self.hazards.clear();
         self.top_scopes = Vec::new();
         self.core_composites.clear();
+        self.scaled_pad = None;
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -348,6 +355,13 @@ impl LayersCore {
     pub fn invalidate_caches_for_image_page(&mut self, page: usize) {
         if let Some(fx) = &mut self.fx {
             fx.invalidate_caches_for_image_page(page);
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_caches_for_image_rect(page, rect);
         }
     }
 
@@ -366,28 +380,6 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
-    }
-
-    #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(
-        &self,
-        plan: &rune_present::PosePlan,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
-    }
-
-    #[inline]
     pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool {
         self.explicit_formats.contains(&f)
     }
@@ -396,18 +388,6 @@ impl LayersCore {
         if !self.explicit_formats.contains(&f) {
             self.explicit_formats.push(f);
         }
-    }
-
-    pub fn plan_disjoint_from_pose_range(&self, start: usize, end: usize) -> bool {
-        start <= end
-            && self.pending_backdrop_filters.is_empty()
-            && self.effect_backdrops.pending.is_empty()
-            && self.pending_scroll_fade_blurs.is_empty()
-            && self.pending_shaders.is_empty()
-            && self
-                .fx
-                .as_deref()
-                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]
@@ -553,6 +533,7 @@ impl LayersCore {
             .saturating_add(vec_cap(&self.pending_motion_blurs))
             .saturating_add(vec_cap(&self.pending_scroll_fade_blurs))
             .saturating_add(vec_cap(&self.pending_drop_shadows))
+            .saturating_add(vec_cap(&self.pending_render_effects))
             .saturating_add(vec_cap(&self.pending_backdrop_filters))
             .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap(&self.explicit_formats))

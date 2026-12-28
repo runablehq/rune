@@ -6,6 +6,10 @@ use super::*;
 
 /// How long a frame shapes waiting paragraphs.
 const BUDGET: std::time::Duration = std::time::Duration::from_micros(1_500);
+/// Non-expiring budget for headless background eviction: distinct from `Duration::MAX`, which
+/// `evict_offscreen_paragraphs_in_place` reserves for `trim_unused`/`rest` (clearing
+/// `recent_narrow_width` and evicting spared rows).
+const HEADLESS_EVICT_BUDGET: std::time::Duration = std::time::Duration::from_secs(u64::MAX / 2);
 #[doc(hidden)] pub use types::tree_state::{
     AUTO_VIEWPORT_FILL_MIN_BYTES, effective_reach, has_waiting_in_reach, has_waiting_in_rows,
 };
@@ -16,6 +20,20 @@ use types::tree_state::{
 
 #[doc(hidden)] pub use crate::runtime::paint::state::{REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope};
 
+
+#[inline]
+fn mark_dirty_to_root(layout: &mut rune_layout::LayoutEngine, tree: &types::TreeState, leaf: usize) {
+    let mut cur = tree.parent_of(leaf);
+    let root = tree.root_slot();
+    layout.mark_dirty_and_ancestors(
+        tree.node(leaf).taffy,
+        std::iter::from_fn(|| {
+            let p = cur?;
+            cur = (Some(p) != root).then(|| tree.parent_of(p)).flatten();
+            tree.is_present(p).then(|| tree.node(p).taffy)
+        }),
+    );
+}
 
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
 #[doc(hidden)] pub fn visible_text_rows(
@@ -45,7 +63,12 @@ impl PaintTextFillCoreExt for RuntimeCore {
     /// focused fields and rotating across waiting candidates so no field starves. True while some
     /// still wait, so another frame comes.
     fn fill_text(&mut self) -> bool {
-        self.fill_text_within(BUDGET, None, TextFillScope::All)
+        let budget = if self.uses_wall_clock_budgets() {
+            BUDGET
+        } else {
+            std::time::Duration::MAX
+        };
+        self.fill_text_with_evict(budget, None, TextFillScope::All, true)
     }
 
     /// Before an untargeted text-offset query: shapes every waiting paragraph within a window's
@@ -141,6 +164,10 @@ impl PaintTextFillCoreExt for RuntimeCore {
         }
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
+        if !self.uses_wall_clock_budgets() {
+            self.text.flush_retired_paragraphs();
+            return false;
+        }
         let budget = if quiet_skip {
             std::time::Duration::from_micros(1_000)
         } else {
@@ -204,49 +231,8 @@ impl PaintTextFillCoreExt for RuntimeCore {
             return;
         }
         let s = self.env.scale;
-        let mut sh = shown;
-        let open_cap = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(|pr| pr.open_capture.as_ref())
-            .filter(|c| c.children_active);
-        // Clamp read-only `by_line` blocks during a stationary scrollable retained capture
-        // (`fixed_viewport_box`) to the visible viewport so `±8 vp` overscan stays deferred for
-        // incremental `fill_text` instead of shaping synchronously with `Duration::MAX`.
-        // `fixed_viewport_box` guarantees `early_fallback.is_none() && spec.scroll.is_some()` and
-        // an identity box pose (including `IDENTITY_FALLBACK_POSE` on late close-time fallback), so
-        // `record_captured_text_coverage_impl` narrows `proven_interval` around every unshaped
-        // row and non-scroll, translated, `early_fallback`, cached, turned, and non-capture
-        // subtrees stay unclamped.
-        let clamp_to_capture = open_cap.is_some_and(|cap| {
-            is_input
-                || (cap.fixed_viewport_box
-                    && !(n.vis_flags.cache()
-                        || n.vis.has_layer_affine()
-                        || n.vis.slant != 0.0
-                        || has_presented_3d(&self.scene, n)
-                        || presented_press_scale_xy(&self.scene, n, self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)).is_some()
-                        || self.scene.presented(node_id).is_some_and(|pr| {
-                            pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
-                        })
-                        || n.parent()
-                            .and_then(|pi| self.paint.inh_scratch.get(pi))
-                            .is_some_and(|h| h.in_cache() || self.paint.inh_mod_of(h).turn != 0)))
-        });
-        if let Some(cap) = open_cap.filter(|_| clamp_to_capture) {
-            sh = [
-                sh[0].max(cap.outer_clip_px[1]),
-                sh[1].min(cap.outer_clip_px[3]),
-            ];
-            if cap.spec.scroll.is_some() {
-                sh = [
-                    sh[0].max((cap.base_bounds.y * s).floor()),
-                    sh[1].min((cap.base_bounds.bottom() * s).ceil()),
-                ];
-            }
-        }
-        if (is_input || clamp_to_capture)
+        let sh = shown;
+        if is_input
             && !(sh[0].is_finite()
                 && sh[1].is_finite()
                 && sh[1] > sh[0]
@@ -338,6 +324,16 @@ impl PaintTextFillCoreExt for RuntimeCore {
         reach: Option<f32>,
         scope: TextFillScope,
     ) -> bool {
+        self.fill_text_with_evict(budget, reach, scope, budget != std::time::Duration::MAX)
+    }
+
+    fn fill_text_with_evict(
+        &mut self,
+        budget: std::time::Duration,
+        reach: Option<f32>,
+        scope: TextFillScope,
+        allow_evict: bool,
+    ) -> bool {
         // Candidate entry: `(node_idx, rows, eff_reach, priority_tier)`.
         // Tier 0: visible painted nodes (`paint.text_rows`) and the focused node.
         // Tier 1: unpainted off-screen waiting `input` nodes.
@@ -352,7 +348,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         };
         let pre_paint_rows = (0.0, self.viewport.1.max(0.0) * scale);
         let bounded = budget != std::time::Duration::MAX;
-        let run_evict = bounded && !pre_first_paint && reach.is_none();
+        let run_evict = allow_evict && !pre_first_paint && reach.is_none();
         let focused = self.kbd.focused_index(&self.tree);
         let mut candidates: Vec<(usize, (f32, f32), f32, u8)> = Vec::new();
         let mut evict_candidates: Vec<(usize, (f32, f32))> = Vec::new();
@@ -412,7 +408,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 }
             }
         } else {
-            for (i, n) in self.tree.nodes.iter().enumerate() {
+            for (i, n) in self.tree.walk_nodes() {
                 if n.input.is_none()
                     || self.paint.text_rows.contains_key(&n.id)
                     || !scope.contains(&self.tree, i)
@@ -498,9 +494,8 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 let stale = p.waiting() && self.tree.node(i).text_epoch() != self.text.text_epoch();
                 self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 if stale {
-                    let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-                    if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                        commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                    if self.tree.is_present(i) && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                        mark_dirty_to_root(&mut self.commit.layout, &self.tree, i);
                     }
                     self.commit.relayout = true;
                 }
@@ -521,9 +516,8 @@ impl PaintTextFillCoreExt for RuntimeCore {
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // Waiting heights are certified exact; if one still shifts on fill, invalidate and relayout.
             if moved {
-                let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-                if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                    commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                if self.tree.is_present(i) && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                    mark_dirty_to_root(&mut self.commit.layout, &self.tree, i);
                 }
                 self.commit.relayout = true;
                 self.commit.dirty = true;
@@ -548,7 +542,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                     }
                     budget.saturating_sub(elapsed)
                 } else {
-                    std::time::Duration::MAX
+                    HEADLESS_EVICT_BUDGET
                 };
                 evicted_any |= self.evict_node_offscreen(i, rows, EVICT_VIEWPORTS, rem_budget);
                 evict_worked = true;
@@ -653,6 +647,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
     fn fill_visible_by_line(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_visible_by_line_cold(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope) -> bool;
+    fn fill_text_with_evict(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope, allow_evict: bool) -> bool;
     fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool;
     fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool;
     fn prune_text_rows(&mut self);

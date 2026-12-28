@@ -19,8 +19,8 @@ fn vertical_view(s: &VState, _: &mut Cx<VState>) -> El {
 }
 
 fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-    let id = rt.tree.nodes[i].id;
+    let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let id = rt.tree.node(i).id;
     rt.scroll.scrolls.get(&id).unwrap_or_else(|| panic!("no scroll state for {key}"))
 }
 
@@ -706,9 +706,9 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
     });
     rt.frame(0.0);
 
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-    let scroll_idx = rt.tree.node_index[&scroll_id];
-    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    let scroll_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("scroll")).unwrap().id;
+    let scroll_idx = rt.tree.slot_of_id(scroll_id).unwrap();
+    let rows_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("rows")).unwrap().id;
     assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
     assert!(rt.motion.stacks[&rows_id].moving, "width hold must keep stack moving");
     assert!(
@@ -856,4 +856,54 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
         "unrelated sibling must stay budgeted instead of dumping full overscan (before={b_end_before}, after={:?})",
         v_b.range,
     );
+}
+
+#[test]
+fn scroll_pos_target_and_shift_scroll_ends_preserve_glide_and_live_only_range() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut rt = Runtime::new(VState { rows: 40, stick_bottom: false }, vertical_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let read_pos = |rt: &mut Runtime<VState>| -> Option<crate::ScrollPos> {
+        let out = Rc::new(Cell::new(None));
+        let slot = out.clone();
+        rt.update_if(move |_, tx| {
+            tx.live_only();
+            tx.read_scroll_offset("scroll", move |_: &mut VState, pos, _| slot.set(pos));
+            false
+        });
+        rt.frame(0.0);
+        out.get()
+    };
+
+    // At rest: no active target.
+    assert_eq!(read_pos(&mut rt).and_then(|p| p.target), None);
+
+    // Mid-glide: target reports [0.0, 1000.0].
+    rt.update(|_, tx| tx.scroll_to_with("scroll", 0.0, 1000.0, Spring::new(0.4, 0.0)));
+    assert!(rt.frame(DT));
+    let before = scroll_state(&rt, "scroll").offset;
+    assert_eq!(read_pos(&mut rt).and_then(|p| p.target), Some([0.0, 1000.0]));
+
+    // Shift offset and target past stale max (1800.0) under live_only: clamp is deferred.
+    rt.update_if(|_, tx| {
+        tx.shift_scroll_ends("scroll", [0.0, 2000.0], [0.0, 1500.0]);
+        tx.live_only();
+        false
+    });
+    rt.frame(0.0);
+    let st = scroll_state(&rt, "scroll");
+    assert!((st.offset - (before + 2000.0)).abs() < 1.0, "offset={} before={before}", st.offset);
+    assert_eq!(st.active_target(), Some([0.0, 2500.0]));
+    assert!(st.defer_upper_clamp[1]);
+
+    // Next layout commit grows content to 80 rows (max 3800.0) and clears deferred clamp.
+    rt.update(|s, _| s.rows = 80);
+    rt.frame(0.0);
+    let st = scroll_state(&rt, "scroll");
+    assert!(!st.defer_upper_clamp[1]);
+    assert!((st.offset - (before + 2000.0)).abs() < 1.0);
+    assert_eq!(st.active_target(), Some([0.0, 2500.0]));
 }

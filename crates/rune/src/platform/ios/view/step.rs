@@ -370,6 +370,7 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
     if !cell.slot.is_alive() {
+        uiview::clear_empty_input_view(cell);
         return PendingModal::default();
     }
     pending
@@ -457,7 +458,7 @@ unsafe fn run_event(
                         )
                     } {
                         let msg = format!("iOS CAMetalLayer attach failed: {err}");
-                        eprintln!("rune: {msg}");
+                        rune_core::eprintln_lossy!("rune: {msg}");
                         rune_core::diagnostic::emit(
                             rune_core::diagnostic::DiagnosticSubsystem::Surface,
                             rune_core::diagnostic::DiagnosticSeverity::Error,

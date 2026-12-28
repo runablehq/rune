@@ -20,7 +20,8 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuBuffer, GpuDevice, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
+    GpuBuffer, GpuDevice, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture,
+    GpuTextureView,
     build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
     set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
@@ -29,6 +30,9 @@ use super::cache::{Atom, texture_aspect_atom, with_atom, with_cached_str};
 use super::command::WebGpuCommandBuffer;
 use super::device::WebGpuDevice;
 use super::pipeline::{BindingResource, BufferBinding};
+use super::staged_write::{
+    STAGED_WRITE_CHUNK_BYTES, for_each_packed_chunk, staged_texture_write_layout,
+};
 use super::{
     RetainableBuffer, address_mode_to_webgpu, clear_retained_scratch, compare_function_to_webgpu,
     filter_mode_to_webgpu, merge_retained_scratch, mipmap_filter_mode_to_webgpu,
@@ -299,8 +303,9 @@ impl WebGpuExternalTexture {
 
 pub(crate) struct QueueInner {
     pub(crate) raw: GpuQueue,
-    /// Set where `queue.writeTexture` can lose writes, so texture writes are buffer copies.
-    texture_copy_device: Option<GpuDevice>,
+    /// Set only on WebKit, where `GPUQueue.writeTexture` can silently drop entire uploads.
+    staging_device: Option<GpuDevice>,
+    max_buffer_size: u64,
     next_submission: Cell<u64>,
     in_flight: Cell<u32>,
     pub(super) retained_scratch_pool: RefCell<Vec<Vec<WebGpuBuffer>>>,
@@ -309,9 +314,8 @@ pub(crate) struct QueueInner {
 }
 
 impl QueueInner {
-    pub(crate) fn new(raw: GpuQueue, device: &GpuDevice) -> Self {
-        let texture_copy_device = hot::drops_texture_writes().then(|| device.clone());
-        Self { raw, texture_copy_device, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
+    pub(crate) fn new(raw: GpuQueue, staging_device: Option<GpuDevice>, max_buffer_size: u64) -> Self {
+        Self { raw, staging_device, max_buffer_size, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
     }
     #[inline] pub(super) fn pop_retained_scratch(&self) -> Vec<WebGpuBuffer> { pop_retained_scratch(&self.retained_scratch_pool) }
     #[inline] pub(super) fn recycle_retained_scratch(&self, buffers: Vec<WebGpuBuffer>) { recycle_retained_scratch(&self.retained_scratch_pool, &self.retained_pool_closed, buffers); }
@@ -361,8 +365,17 @@ impl WebGpuQueue {
 
     /// Writes texels into `texture` using a strictly bounded `Uint8Array::view(data)` preserving
     /// `data_layout.offset`, so a short slice can never read unrelated adjacent WASM memory.
+    ///
+    /// On WebKit, routes valid non-empty uploads through a `mappedAtCreation` staging buffer and
+    /// `copyBufferToTexture` to work around intermittent silently dropped `queue.writeTexture`
+    /// calls.
     #[allow(unsafe_code)]
     pub fn write_texture(&self, texture: TexelCopyTextureInfo<&WebGpuTexture>, data: &[u8], data_layout: TexelCopyBufferLayout, size: Extent3d) {
+        if let Some(device) = &self.inner.staging_device
+            && self.try_write_texture_staged(device, &texture, data, data_layout, size)
+        {
+            return;
+        }
         with_atom(texture_aspect_atom(texture.aspect), |aspect| {
             // SAFETY: `Uint8Array::view(data)` borrows `data` in WASM linear memory strictly
             // bounded to `data.len()` bytes; `aspect` is already initialized and no Rust
@@ -376,9 +389,101 @@ impl WebGpuQueue {
                 data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
                 data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
                 size.width, size.height, size.depth_or_array_layers,
-                self.inner.texture_copy_device.as_ref(),
             );
         });
+    }
+
+    /// Stages a `write_texture` upload through a 256-byte-row-aligned `mappedAtCreation` buffer
+    /// and `copyBufferToTexture`, returning `false` when the caller should fall back to
+    /// `queue.writeTexture` (empty/invalid/oversized upload or synchronous allocation failure).
+    #[inline(never)]
+    fn try_write_texture_staged(
+        &self,
+        device: &GpuDevice,
+        texture: &TexelCopyTextureInfo<&WebGpuTexture>,
+        data: &[u8],
+        data_layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> bool {
+        let Some(layout) = staged_texture_write_layout(
+            texture.texture.format(),
+            texture.aspect,
+            data.len(),
+            data_layout,
+            size,
+            self.inner.max_buffer_size,
+        ) else {
+            return false;
+        };
+
+        let desc = js_obj();
+        set_f64(&desc, Atom::Size, layout.buffer_size as f64);
+        set_u32(&desc, Atom::Usage, BufferUsages::COPY_SRC.bits());
+        set_bool(&desc, Atom::MappedAtCreation, true);
+        let Ok(staging) = device.try_create_buffer(&desc) else {
+            return false;
+        };
+        let Ok(range) = staging.get_mapped_range_with_offset_and_size(0.0, layout.buffer_size as f64) else {
+            staging.destroy();
+            return false;
+        };
+
+        {
+            let mapped = Uint8Array::new(&range);
+            let use_scratch = layout.needs_scratch(STAGED_WRITE_CHUNK_BYTES);
+            let mut scratch = if use_scratch {
+                take_write_scratch(&self.inner.write_scratch, 0)
+            } else {
+                Vec::new()
+            };
+            for_each_packed_chunk(data, &layout, &mut scratch, STAGED_WRITE_CHUNK_BYTES, |dst_off, chunk| {
+                if dst_off == 0 && chunk.len() as u64 == layout.buffer_size {
+                    mapped.copy_from(chunk);
+                } else {
+                    mapped.subarray(dst_off, dst_off + chunk.len() as u32).copy_from(chunk);
+                }
+            });
+            if use_scratch {
+                recycle_write_scratch(&self.inner.write_scratch, &self.inner.retained_pool_closed, scratch);
+            }
+        }
+        drop(range);
+        staging.unmap();
+
+        let encoder = device.create_command_encoder_empty();
+        with_atom(texture_aspect_atom(texture.aspect), |aspect| {
+            hot::copy_buffer_to_texture(
+                &encoder,
+                &staging,
+                0.0,
+                true,
+                layout.dst_bytes_per_row,
+                size.depth_or_array_layers > 1,
+                layout.dst_rows_per_image,
+                texture.texture.raw(),
+                texture.mip_level,
+                texture.origin.x,
+                texture.origin.y,
+                texture.origin.z,
+                aspect,
+                size.width,
+                size.height,
+                size.depth_or_array_layers,
+            );
+        });
+        let cmd = encoder.finish();
+        self.inner.raw.submit(&Array::of1(cmd.as_ref()));
+
+        // Defer `.destroy()` until the GPU finishes the copy, matching `submit_batch`.
+        self.inner.in_flight.set(self.inner.in_flight.get().saturating_add(1));
+        let inner = Rc::clone(&self.inner);
+        let promise = self.inner.raw.on_submitted_work_done();
+        spawn_local(async move {
+            let _settled = JsFuture::from(promise).await;
+            inner.in_flight.set(inner.in_flight.get().saturating_sub(1));
+            staging.destroy();
+        });
+        true
     }
 
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
@@ -411,21 +516,27 @@ impl WebGpuQueue {
     /// and texture-only submits), triggers deferred `map_buffer_on_submit` mappings, and retires
     /// deferred buffer `.destroy()` requests + `on_submitted_work_done` callbacks on completion.
     #[inline] pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_batch(command_buffers.into_iter().collect()) }
-    #[inline(never)] fn submit_batch(&self, batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
-        let js_arr = Array::new();
-        let mut pending_maps = Vec::new();
-        let mut work_done = Vec::new();
+    #[inline(never)] fn submit_batch(&self, mut batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
         let mut retained_buffers = Vec::new();
-        let mut cmd_count = 0u32;
-
-        for mut cmd in batch {
+        let (js_arr, pending_maps, work_done, cmd_count) = if batch.len() == 1 && let Some(mut cmd) = batch.pop() {
             let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
-            js_arr.push(raw.as_ref());
-            pending_maps.extend(maps);
-            work_done.extend(callbacks);
             merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
-            cmd_count += 1;
-        }
+            (Array::of1(raw.as_ref()), maps, callbacks, 1u32)
+        } else {
+            let js_arr = Array::new();
+            let mut pending_maps = Vec::new();
+            let mut work_done = Vec::new();
+            let mut cmd_count = 0u32;
+            for mut cmd in batch {
+                let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
+                js_arr.push(raw.as_ref());
+                pending_maps.extend(maps);
+                work_done.extend(callbacks);
+                merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
+                cmd_count += 1;
+            }
+            (js_arr, pending_maps, work_done, cmd_count)
+        };
 
         self.inner.raw.submit(&js_arr);
 

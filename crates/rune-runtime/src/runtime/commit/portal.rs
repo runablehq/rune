@@ -91,8 +91,8 @@ struct AuthorCtx {
     group: Option<Rc<str>>,
     #[doc(hidden)] pub flow: Flow,
     directed: bool,
-    lang: Option<crate::text::Language>,
-    lang_set: bool,
+    lang: Option<crate::text::Language>, lang_set: bool,
+    font_synthesis: Option<crate::text::FontSynthesis>,
     #[doc(hidden)] pub instant_changes: bool,
     instant_entrances: bool,
     trace_namespace: Option<(&'static str, &'static str)>,
@@ -111,8 +111,7 @@ impl Default for AuthorCtx {
             group: None,
             flow: Flow::Ltr,
             directed: false,
-            lang: None,
-            lang_set: false,
+            lang: None, lang_set: false, font_synthesis: None,
             instant_changes: false,
             instant_entrances: false,
             trace_namespace: None,
@@ -135,13 +134,21 @@ struct TargetHost {
 }
 
 fn collect_portals(
-    el: &mut El,
+    root: &mut El,
     path_buf: &mut String,
     index: usize,
     ctx: &AuthorCtx,
     warnings: &mut Option<&mut PortalWarnings>,
     out: &mut Vec<ExtractedPortal>,
 ) {
+    enum Step<'a> { Enter(&'a mut El, usize, AuthorCtx), Exit(usize, Option<String>) }
+    let mut stack = vec![Step::Enter(root, index, ctx.clone())];
+    while let Some(step) = stack.pop() {
+    let (el, index, ctx) = match step {
+        Step::Enter(el, index, ctx) => (el, index, ctx),
+        Step::Exit(_, Some(saved)) => { *path_buf = saved; continue; }
+        Step::Exit(prev_len, None) => { path_buf.truncate(prev_len); continue; }
+    };
     let prev_len = path_buf.len();
     let (saved_path, base_ctx) = if let Some(meta) = el
         .cold
@@ -162,14 +169,10 @@ fn collect_portals(
                 && (meta.owner_freeze_while_selected() || ctx.freeze_while_selected),
             in_secure: base_in_secure,
             group: ctx.group.clone(),
-            flow: if meta.owner_directed() {
-                meta.owner_flow
-            } else {
-                ctx.flow
-            },
+            flow: if meta.owner_directed() { meta.owner_flow } else { ctx.flow },
             directed: meta.owner_directed() || ctx.directed,
             lang: if meta.owner_lang_set() { meta.owner_lang } else { ctx.lang },
-            lang_set: meta.owner_lang_set() || ctx.lang_set,
+            lang_set: meta.owner_lang_set() || ctx.lang_set, font_synthesis: meta.owner_font_synthesis().or(ctx.font_synthesis),
             instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
             trace_namespace: meta.owner_trace_namespace.as_deref().copied().or(ctx.trace_namespace),
@@ -178,7 +181,7 @@ fn collect_portals(
         (Some(saved), b)
     } else {
         push_segment(path_buf, el.key.as_deref(), index);
-        (None, ctx.clone())
+        (None, ctx)
     };
 
     let flags = el.flags;
@@ -240,8 +243,7 @@ fn collect_portals(
         group,
         flow,
         directed,
-        lang,
-        lang_set,
+        lang, lang_set, font_synthesis: el.cold.rare_get().and_then(|r| r.font_synthesis).or(base_ctx.font_synthesis),
         instant_changes,
         instant_entrances,
         trace_namespace,
@@ -309,24 +311,34 @@ fn collect_portals(
         el.expand_memo();
     }
     let shared_len = el.memo_children().map_or(0, |m| m.children.len());
-    for (j, child) in el.children.iter_mut().enumerate() {
-        collect_portals(child, path_buf, shared_len + j, &next_ctx, warnings, out);
-    }
-
-    if let Some(saved) = saved_path {
-        *path_buf = saved;
+    if el.children.is_empty() {
+        if let Some(saved) = saved_path { *path_buf = saved; } else { path_buf.truncate(prev_len); }
     } else {
-        path_buf.truncate(prev_len);
+        stack.push(Step::Exit(prev_len, saved_path));
+        stack.extend(el.children.iter_mut().enumerate().rev().map(|(j, child)| {
+            Step::Enter(child, shared_len + j, next_ctx.clone())
+        }));
+    }
     }
 }
 
 fn collect_targets(
-    el: &mut El,
+    root: &mut El,
     inherited_band: Option<EscapeBand>,
     cursor: &mut Vec<usize>,
     targets: &mut HashMap<String, TargetHost>,
     warnings: &mut Option<&mut PortalWarnings>,
 ) {
+    enum Step<'a> { Enter(&'a mut El, Option<EscapeBand>, Option<usize>), Exit }
+    let mut stack = vec![Step::Enter(root, inherited_band, None)];
+    while let Some(step) = stack.pop() {
+    let (el, inherited_band) = match step {
+        Step::Enter(el, band, push_idx) => {
+            if let Some(j) = push_idx { cursor.push(j); stack.push(Step::Exit); }
+            (el, band)
+        }
+        Step::Exit => { cursor.pop(); continue; }
+    };
     let band = el
         .cold
         .get()
@@ -361,10 +373,9 @@ fn collect_targets(
     if el.memo_children().is_some_and(|m| m.has_overlay_target) {
         el.expand_memo();
     }
-    for (j, child) in el.children.iter_mut().enumerate() {
-        cursor.push(j);
-        collect_targets(child, band, cursor, targets, warnings);
-        cursor.pop();
+    stack.extend(el.children.iter_mut().enumerate().rev().map(|(j, child)| {
+        Step::Enter(child, band, Some(j))
+    }));
     }
 }
 
@@ -449,8 +460,11 @@ fn finalize_portal_content(
     if ctx.instant_entrances {
         meta_flags |= PortalFlags::OWNER_INSTANT_ENTRANCES;
     }
-    if ctx.lang_set {
-        meta_flags |= PortalFlags::OWNER_LANG_SET;
+    if ctx.lang_set { meta_flags |= PortalFlags::OWNER_LANG_SET; }
+    if let Some(fs) = ctx.font_synthesis {
+        meta_flags |= PortalFlags::OWNER_FONT_SYNTH_SET
+            | if fs.weight { 0 } else { PortalFlags::OWNER_NO_SYNTH_WEIGHT }
+            | if fs.style { 0 } else { PortalFlags::OWNER_NO_SYNTH_STYLE };
     }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
@@ -720,11 +734,10 @@ fn take_portal_scratch() -> ScratchGuard<PortalScratch> {
     tree: &types::TreeState,
     mut i: usize,
 ) -> Option<EscapeBand> {
-    let nodes = &tree.nodes;
-    let mut limit = nodes.len();
+    let mut limit = tree.slot_cap();
     while limit > 0 {
         limit -= 1;
-        let n = nodes.get(i)?;
+        let n = tree.get_node(i)?;
         if let Some(p) = n.cold.get().and_then(|c| c.portal.as_deref()) {
             if let Some(band) = p.escape_band {
                 return Some(band);
@@ -751,7 +764,7 @@ fn take_portal_scratch() -> ScratchGuard<PortalScratch> {
 /// owner is still mounted in `tree`.
 #[inline]
 #[doc(hidden)] pub fn portal_owner_index(tree: &types::TreeState, i: usize) -> Option<usize> {
-    let owner = tree.nodes.get(i)?.portal_owner_path()?;
+    let owner = tree.get_node(i)?.portal_owner_path()?;
     tree.index_of_path(owner).filter(|&oi| oi != i)
 }
 
@@ -760,7 +773,7 @@ impl RuntimeCore {
     /// owner for node `i` (including `i` itself), if mounted outside `i`'s subtree.
     #[doc(hidden)] pub fn enclosing_portal_owner_index(&self, i: usize) -> Option<usize> {
         let mut cur = Some(i);
-        let mut limit = self.tree.nodes.len();
+        let mut limit = self.tree.slot_cap();
         while let Some(a) = cur
             && limit > 0
         {
@@ -770,7 +783,7 @@ impl RuntimeCore {
             {
                 return Some(oi);
             }
-            cur = self.tree.nodes[a].parent();
+            cur = self.tree.node(a).parent();
         }
         None
     }

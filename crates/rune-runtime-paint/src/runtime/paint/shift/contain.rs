@@ -91,7 +91,7 @@ fn match_eff_opacity_shift_base(
         && old_mod.mark == pmod.mark && old_mod.turn == pmod.turn
         && old_a > EFF_OPACITY_MIN && old_a <= 1.0 && new_a > EFF_OPACITY_MIN && new_a <= 1.0
         && old_ho > 0.001 && old_ho <= 1.0 && new_ho > 0.001 && new_ho <= 1.0
-        && !k.has_prev_dot_cycle_in(o, r_end)
+        && !(if k.prev.is_empty() { k.has_prev_dot_cycle_in(o, r_end) } else { k.has_prev_dot_cycle_in_subtree(o) })
 }
 
 /// Chooses the replay mode for a stationary opacity fade with zero geometric or clip changes.
@@ -292,7 +292,7 @@ impl ContainPlan {
 
 /// Classifies node `i`'s own `paint_contain` configuration during `note_painted`.
 #[doc(hidden)] pub fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &InhCold) -> u8 {
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain) else {
         return 0;
     };
@@ -618,6 +618,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
 #[doc(hidden)] pub fn visible_safe_bounds(
     sr: ShiftRec,
     pcold: &InhCold,
+    old_rounded: Option<([f32; 4], [f32; 4])>,
     (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
@@ -650,9 +651,9 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     };
     old_safe = inset_fade_safe(old_safe, pcold.paint_fade, old_pfo);
     old_safe = inset_fade_safe(old_safe, pcold.fade, old_fo);
-    if let Some((mask, radii)) = pcold.rounded {
-        let e = radii.map(crate::render::corner_extent);
-        for safe in [&mut old_safe, &mut new_safe] {
+    for (safe, rd) in [(&mut old_safe, old_rounded), (&mut new_safe, pcold.rounded)] {
+        if let Some((mask, radii)) = rd {
+            let e = radii.map(crate::render::corner_extent);
             if ddx != 0.0 || (check_edges & 0b0101) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
@@ -744,8 +745,8 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         return false;
     }
     let k = rt.paint.keep.or_init();
-    let len = (k.end[i] as usize).saturating_sub(i);
-    if len == 0 || o + len > k.drawn.len() || o + len > k.seen.len() {
+    let len = k.subtree_len[i] as usize;
+    if len == 0 || !k.subtrees_dense_preorder(i, o, len) || o + len > k.drawn.len() || o + len > k.seen.len() {
         return false;
     }
     let s = rt.env.scale;
@@ -760,7 +761,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         if !k.seen.get(old_idx).copied().unwrap_or(false) {
             return false;
         }
-        let n = &rt.tree.nodes[idx];
+        let n = rt.tree.node(idx);
         // Outer shadow bands (`bands::push_shadow_rel`) clamp their skipped hole against
         // `inst.clip`, so shadow-bearing subtrees must repaint when straddling a clip edge.
         if n.text().is_some()

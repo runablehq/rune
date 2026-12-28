@@ -55,6 +55,7 @@ pub struct Uploads {
     pub(super) bulk_dirty: block_hash::BulkDirtyState,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
+    #[doc(hidden)] pub unchanged_prefix: (u64, usize),
     /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
     /// `invalidate_ui_baseline` call so pre-encode UI latches fail closed on any intervening upload.
     pub prepare_seq: u64,
@@ -73,6 +74,10 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// Whether element-local TPDF dithering is enabled on 8-bit render targets (on by default).
+    pub dither: bool,
+    /// Packed `Globals::pad.y` dither bitmask last written to globals.
+    pub dither_mask: Option<u8>,
     /// Lifecycle state of the trailing `PROJ_BYTES` (16 B) fallback projection slot in
     /// `Renderer::globals` (see `upload/write/globals.rs`): uninitialized, pending in `Staging`, or
     /// confirmed submitted/written immediately.
@@ -200,6 +205,7 @@ impl Default for Uploads {
             block_flags: Vec::new(),
             bulk_dirty: block_hash::BulkDirtyState::default(),
             buffer_gen: 1,
+            unchanged_prefix: (0, 0),
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
             outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
@@ -208,6 +214,8 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
+            dither: true,
+            dither_mask: None,
             globals_fallback_state: AtomicU8::new(write::FALLBACK_UNINITIALIZED),
             globals_fallback_sync: std::sync::Arc::new(crate::layers_core::encode_tracker::TargetEncodeSync::default()),
             lost: (0, 0),

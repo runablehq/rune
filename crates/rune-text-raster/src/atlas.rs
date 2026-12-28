@@ -2,6 +2,7 @@
 //! use, and the quads that sample them.
 
 #[doc(hidden)] pub mod cache_gauge;
+#[doc(hidden)] pub mod external;
 #[doc(hidden)] pub mod fill;
 #[doc(hidden)]
 pub mod fill_bench;
@@ -13,6 +14,8 @@ pub mod shelf;
 pub mod sparse;
 #[cfg(test)]
 mod evict_gen_tests;
+#[cfg(test)]
+mod fill_index_fast_tests;
 #[cfg(test)]
 mod steady_pages_tests;
 #[doc(hidden)]
@@ -294,6 +297,10 @@ pub struct Atlas {
     /// Per-page count of GPU-only entries (`Residency::Pending`, `Filled`, or `GpuMask`) in
     /// `map`, maintained in O(1) so `rows_uploaded` and `has_gpu_masks_on_page` skip clean pages.
     #[doc(hidden)] pub gpu_only_counts: [u32; MAX_OVERFLOW_PAGES],
+    /// Per-page count of settled GPU-only masks (`Residency::GpuMask`) in `map`.
+    pub(crate) gpu_mask_counts: [u32; MAX_OVERFLOW_PAGES],
+    /// Total count of `Residency::Pending` entries currently in `map`.
+    pub(crate) pending_fill_total: u32,
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -304,6 +311,11 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     #[doc(hidden)] pub fills: Vec<Vec<GlyphKey>>,
+    /// Per page, dense exact keys whose current `Residency` is GPU-only (`Pending`, `Filled`, or
+    /// `GpuMask`), with zero stale or duplicate entries.
+    pub(crate) gpu_keys: Vec<Vec<GlyphKey>>,
+    /// Index of each live GPU-only `GlyphKey` inside `gpu_keys[page]` for O(1) swap-removal.
+    pub(crate) gpu_key_index: GlyphMap<u32>,
     #[doc(hidden)] pub icons: FxHashMap<IconKey, Option<AtlasGlyph>>,
     /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
     #[doc(hidden)] pub outline_epoch: fill::OutlineEpochState,
@@ -563,9 +575,13 @@ impl Atlas {
             outline_fills: false,
             cg_hint_pipeline: fill::CgHintPipeline::None,
             gpu_only_counts: [0; MAX_OVERFLOW_PAGES],
+            gpu_mask_counts: [0; MAX_OVERFLOW_PAGES],
+            pending_fill_total: 0,
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
+            gpu_keys: Vec::new(),
+            gpu_key_index: GlyphMap::default(),
             icons: FxHashMap::default(),
             outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
@@ -574,6 +590,10 @@ impl Atlas {
     }
 
     #[doc(hidden)] pub fn put(&mut self, w: u32, h: u32, src: &[u8], left: i32, top: i32) -> Option<AtlasGlyph> {
+        let need = (w as usize).checked_mul(h as usize)?;
+        if src.len() < need {
+            return None;
+        }
         let (page, ax, ay) = self.alloc(w, h)?;
         let gpu = self.backing == AtlasBacking::Gpu;
         let (data, dirty, dirty_rect, sparse) = if page == 0 {
@@ -620,7 +640,11 @@ impl Atlas {
     /// Allocates a `(px + 2) × (px + 2)` icon slot with a 1-texel transparent apron around `cov`
     /// (`px × px`), returning its placement and page eviction generation for later in-place reuse.
     #[doc(hidden)] pub fn put_bordered(&mut self, px: u32, cov: &[u8]) -> Option<(AtlasGlyph, u64)> {
-        let side = px + 2;
+        let side = px.checked_add(2)?;
+        let need = (px as usize).checked_mul(px as usize)?;
+        if cov.len() < need {
+            return None;
+        }
         let (page, ax, ay) = self.alloc(side, side)?;
         let epoch = self.page_gen(page as u16);
         let slot = AtlasGlyph::new(page, ax, ay, side, side, 0, 0, false);
@@ -643,7 +667,13 @@ impl Atlas {
     /// Rewrites an existing `(px + 2) × (px + 2)` bordered icon slot in place if its page has not
     /// been evicted since allocation. Marks only the slot's row band dirty on the glyph atlas.
     #[doc(hidden)] pub fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen
+        let (Some(side), Some(need)) = (px.checked_add(2), (px as usize).checked_mul(px as usize)) else {
+            return false;
+        };
+        if cov.len() < need
+            || u32::from(slot.w) != side
+            || u32::from(slot.h) != side
+            || self.page_gen(u16::from(slot.page)) != page_gen
         {
             return false;
         }
@@ -670,6 +700,7 @@ impl crate::raster::RasterState {
             atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
+            self.tuning.key_bits(),
         )
             .hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
@@ -688,6 +719,7 @@ impl crate::raster::RasterState {
             atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
+            self.tuning.key_bits(),
         )
             .hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
@@ -709,8 +741,12 @@ impl InPlaceAtlas<'_> {
         self.0.upload_gen
     }
     #[doc(hidden)] pub fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2
-            || u32::from(slot.h) != px + 2
+        let (Some(side), Some(need)) = (px.checked_add(2), (px as usize).checked_mul(px as usize)) else {
+            return false;
+        };
+        if cov.len() < need
+            || u32::from(slot.w) != side
+            || u32::from(slot.h) != side
             || self.0.page_gen(u16::from(slot.page)) != page_gen
         {
             return false;

@@ -182,26 +182,34 @@ impl El {
         self.effect_slot_mut().data = data;
         self
     }
-    /// Bind one lane (`0..4`) of this slot's [`Self::effect_data`] to a latest-wins
-    /// [`Live`](crate::Live) value, a smoothed [`Live::smooth`](crate::Live::smooth) binding, or a
-    /// [`Tween`](crate::Tween), so a compositor's effect moves without rebuilding or laying out
-    /// the view.
+    /// Bind one lane (`0..4`) of [`Self::effect_data`] directly to a latest-wins
+    /// [`Live`](crate::Live) value, smoothed [`Live::smooth`](crate::Live::smooth) binding, or
+    /// [`Tween`](crate::Tween) without rebuilding or laying out the view.
     ///
-    /// The other lanes keep the payload the view set, bit for bit, so a packed id beside an
-    /// animated number stays exact. A lane past `3` is ignored.
-    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
-    ///
-    /// ```
-    /// # use rune::{Live, effect};
-    /// let drawn = Live::new(0.0_f32);
-    /// let stroke = effect(7).effect_data([42.0, 0.0, 0.0, 0.0]).live_effect_data(1, &drawn);
-    /// drawn.set(0.5);
-    /// # let _ = stroke;
-    /// ```
-    pub fn live_effect_data(mut self, lane: usize, value: impl Into<crate::live::Binding<f32>>) -> Self {
+    /// Overrides `data[lane]` while bound; the other lanes keep what [`Self::effect_data`] set,
+    /// regardless of call order. Binding the same lane again replaces the earlier binding.
+    /// Changes repaint the slot without running the view or layout, and `EffectSite::data`
+    /// carries the presented value, including in drag previews and while the slot exits.
+    /// Non-finite values normalize to `0.0`. Lanes `>= 4` trigger a `debug_assert!` in debug
+    /// builds and are ignored in release builds. Makes the element an effect slot if it isn't one
+    /// yet (tag 0 unless `El::effect` sets one).
+    #[track_caller]
+    pub fn live_effect_data(
+        self,
+        lane: usize,
+        value: impl Into<crate::live::Binding<f32>>,
+    ) -> Self {
+        self.live_effect_data_inner(lane, value.into())
+    }
+    #[track_caller]
+    fn live_effect_data_inner(mut self, lane: usize, value: crate::live::Binding<f32>) -> Self {
         self.effect_slot_mut();
+        debug_assert!(lane < 4, "El::live_effect_data lane {lane} out of range (expected 0..4)");
         if lane < 4 {
-            self.bind_live(crate::live::Bound::new(value, crate::live::Property::EffectData(lane as u8)));
+            self.bind_live(crate::live::Bound::new(
+                value,
+                crate::live::Property::EffectData(lane as u8),
+            ));
         }
         self
     }

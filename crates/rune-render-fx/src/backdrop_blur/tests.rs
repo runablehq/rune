@@ -190,6 +190,9 @@ fn ref_gap_touches(
                 Some(LayerStep::Skip { end: le }) if le >= idx => idx = le.saturating_add(1),
                 Some(LayerStep::Inline) => idx += 1,
                 Some(LayerStep::Composite { end: le, bounds: lb }) if le >= idx => {
+                    if !lb.iter().all(|v| v.is_finite()) {
+                        return true;
+                    }
                     if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
                         return true;
                     }
@@ -573,6 +576,41 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
             * std::mem::size_of::<(rune_gpu::TextureFormat, super::super::filter::FilterPipelines)>(),
     );
     drop((enc1, enc2, enc3, b1, f1, b2, f2, b3, f3, b4, f4, b5, f5));
+    // Forced rotation with `shrink_pending` settles in one allocation; consecutive stable frame reuses it.
+    assert!(renderer.backdrop_blur_fx().is_some());
+    if let Some(blur) = renderer.backdrop_blur_fx_mut() {
+        assert_eq!(blur.ensure_capacity(&device, 512, &[]), 512);
+        blur.drop_pyramid();
+        assert!(blur.shrink_pending);
+        assert_eq!(super::super::draw::recreate_uniforms_cold(blur, &device, 64, &[]), 64);
+        assert!(!blur.shrink_pending);
+        let settled = blur.uniforms.clone_handle();
+        assert_eq!(blur.ensure_capacity(&device, 64, &[]), 64);
+        assert!(blur.uniforms.clone_handle() == settled);
+
+        // Active pyramid rebuild invalidates filter result without bypassing 4× hysteresis; idle `drop_pyramid` latches it.
+        assert!(blur.filter.is_some());
+        if let Some(f) = blur.filter.as_mut() {
+            assert_eq!(f.ensure_capacity(&device, 16), 16);
+            assert!(!f.shrink_pending);
+        }
+        blur.ensure_pyramid(&device, [STEP * 2, STEP * 2], [STEP * 4, STEP * 4]);
+        if let Some(f) = blur.filter.as_mut() {
+            assert!(!f.shrink_pending);
+            assert_eq!(f.ensure_capacity(&device, 8), 16);
+            assert_eq!(f.ensure_capacity(&device, 9), 16);
+            assert_eq!(f.ensure_capacity(&device, 4), 8);
+        }
+        blur.drop_pyramid();
+        assert!(blur.filter.as_ref().is_some_and(|f| f.shrink_pending));
+
+        // `give_back` drops `filter` (pipelines stay in `DevicePipelineCache`) and latches `shrink_pending`.
+        blur.give_back();
+        assert!(blur.filter.is_none() && blur.shrink_pending && blur.is_idle());
+        blur.shrink_to_initial(&device);
+        assert_eq!(blur.capacity, super::super::MAX_BACKDROP_BLURS);
+        assert!(!blur.shrink_pending);
+    }
 }
 
 #[test]
@@ -852,12 +890,12 @@ fn precomputed_tile_packing_and_running_gap_union_match_reference() {
         empty_inst(),                         // 7: in[4]
         nan_clip,                             // 8: NaN clip -> barrier
         empty_inst(),                         // 9: in[5]
-        layer_inst(),                         // 10: -inf composite [-inf, 0, 80, 80]
-        empty_inst(),                         // 11: in[6] (disjoint -> merges with in[5])
-        empty_inst(),                         // 12: in[7] (hits -inf -> splits)
-        empty_inst(),                         // 13: in[8] (post-split empty -> merges with in[7])
-        layer_inst(),                         // 14: NaN composite bounds (ignored)
-        empty_inst(),                         // 15: in[9] (NaN origin -> merges)
+        layer_inst(),                         // 10: -inf composite [-inf, 0, 80, 80] -> barrier
+        empty_inst(),                         // 11: in[6] (post-barrier split)
+        empty_inst(),                         // 12: in[7] (empty gap -> merges with in[6])
+        empty_inst(),                         // 13: in[8] (empty gap -> merges with in[6..=7])
+        layer_inst(),                         // 14: NaN composite bounds -> barrier
+        empty_inst(),                         // 15: in[9] (NaN origin; post-barrier split)
         empty_inst(),                         // 16: in[10] (NaN region over empty gap -> merges)
         rect_inst([0.0, 0.0, 10.0, 10.0]),    // 17: finite write
         empty_inst(),                         // 18: in[11] (all-NaN over non-empty -> splits)
@@ -896,7 +934,7 @@ fn precomputed_tile_packing_and_running_gap_union_match_reference() {
     assert_groups_bit_eq(&s_got, &s_want);
     let groups: Vec<&[usize]> = s_got.iter().map(|g| g.members.as_slice()).collect();
     let expected: &[&[usize]] =
-        &[&[0], &[1], &[2], &[3], &[4], &[5, 6], &[7, 8, 9, 10], &[11, 12]];
+        &[&[0], &[1], &[2], &[3], &[4], &[5], &[6, 7, 8], &[9, 10], &[11, 12]];
     assert_eq!(groups.as_slice(), expected);
 }
 

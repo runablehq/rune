@@ -394,22 +394,18 @@ impl Player {
     pub fn is_seeking(&self) -> bool {
         backend::is_seeking(&self.shared)
     }
-    /// Whether `play` is in effect but playback can't move yet: the clip is still opening, its
-    /// first picture or a seek's hasn't landed, or the stream ran dry. Show a loading mark, not
-    /// Pause, while this is `true`; [`is_playing`](Self::is_playing) stays `true` throughout, so
-    /// a press still pauses. The waker and the windows drawing the clip hear when it changes.
+    /// Whether active playback is stalled waiting for more source bytes with no buffered output
+    /// left to play (including while the item is still loading or right after a seek into bytes
+    /// that have not arrived yet).
     ///
-    /// Running dry partway is reported on macOS, iOS, Windows and web; Linux and Android report
-    /// opening and seeks only. Returns `false` while paused, ended or failed, and in headless
-    /// runs.
-    ///
-    /// ```no_run
-    /// let clip = rune_media_av::Player::url("https://example.com/clip.mp4");
-    /// clip.play();
-    /// let loading = clip.is_waiting();
-    /// ```
-    pub fn is_waiting(&self) -> bool {
-        self.shared.is_waiting()
+    /// [`state`](Self::state) stays [`PlayerState::Playing`] while buffering so play/pause
+    /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker) and
+    /// views drawing the clip. Reported on macOS and iOS (`AVPlayer`), Windows (Media Foundation),
+    /// Linux (GStreamer), web (`HTMLMediaElement`), and Android (for [`MediaSource::Stream`]
+    /// playback); returns `false` while paused, ended, failed, in headless runs, and on
+    /// unsupported backends.
+    pub fn is_buffering(&self) -> bool {
+        backend::is_buffering(&self.shared)
     }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.
@@ -653,6 +649,33 @@ impl Player {
         {
             false
         }
+    }
+
+    /// Allows an audio player ([`Player::audio`], [`Player::audio_stream`]) to keep playing when
+    /// the app moves to the background on Android (`Activity.onStop`).
+    ///
+    /// Defaults to `false`, so Android pauses active players and releases audio focus when the
+    /// activity stops. When `true` on an audio player, `onStop` leaves its playback state, rate,
+    /// and audio focus untouched; the app must still run its own `mediaPlayback` foreground
+    /// service and notification so Android does not stop the process. Permanent activity
+    /// destruction still releases the player.
+    ///
+    /// No-op for video players, which always pause on `onStop` on Android so they do not keep
+    /// decoding frames off-screen. Desktop, web, and iOS do not auto-pause players on
+    /// backgrounding, though audio players still record the setting.
+    pub fn set_background_playback(&self, allow: bool) {
+        if self.shared.kind != Kind::Audio {
+            return;
+        }
+        lock(&self.shared.ctl).background_playback = allow;
+    }
+
+    /// Whether this audio player is allowed to keep playing when the app moves to the background
+    /// on Android.
+    ///
+    /// Defaults to `false`, and is always `false` for video players.
+    pub fn background_playback(&self) -> bool {
+        self.shared.kind == Kind::Audio && lock(&self.shared.ctl).background_playback
     }
 
     fn read(&self) -> MutexGuard<'_, Control> {

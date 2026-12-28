@@ -29,6 +29,7 @@ impl FxRenderer {
         let mut stats = FxStats::default();
         self.scratch.clear();
         self.scratch_xf.clear();
+        self.lightning.begin_frame();
         self.prepared.clear();
         self.binds.begin();
         self.blur_binds.begin();
@@ -43,6 +44,7 @@ impl FxRenderer {
         let mut blue_noise = None;
         let mut max_blur_px = 0.0f32;
         let mut deferred_binds = false;
+        let mut had_electric = false;
         for (index, layer) in frame.layers.iter().enumerate() {
             let slot = slots.get(index).copied().unwrap_or_default();
             let Some((kind, mut inst, b)) = layer.pack() else {
@@ -68,7 +70,8 @@ impl FxRenderer {
                 self.prepared.push(None);
                 continue;
             }
-            layer.fill(&mut inst, &mut self.scratch_xf, &mut blue_noise);
+            had_electric |= matches!(layer.fx, Fx::Electric(_));
+            layer.fill_with_scratch(&mut inst, &mut self.scratch_xf, &mut blue_noise, &mut self.lightning);
             let grid = match (&layer.fx, self.sims.as_mut()) {
                 (Fx::Fire(p), Some(sims)) if matches!(p.style, FireStyle::Top | FireStyle::Heat) => {
                     let pl = sims.plan(device, layer, p, b, layer.reduced_motion);
@@ -112,7 +115,7 @@ impl FxRenderer {
                     _ => layer.source.and_then(|s| frame.sources.get(s.slot as usize).copied()).unwrap_or(&self.dummy),
                 };
                 let enc = (usize::from(reads_bd) << 1) | usize::from(slot.backdrop_srgb.unwrap_or(false));
-                fx1(&mut self.binds, device, &self.bgl1, &self.sampler, &self.backdrop_encoding, [bd, src, &self.dummy], enc)
+                fx1(&mut self.binds, device, &self.bgl1, &self.sampler, (&self.uniforms, self.u_stride), [bd, src, &self.dummy], enc)
             };
             stats.drawn += 1;
             stats.pixels += ((x1 - x0) * (y1 - y0)) as u64;
@@ -124,7 +127,7 @@ impl FxRenderer {
             self.blur_passes.get();
             let req_mips = required_blur_mips(frame.viewport, max_blur_px);
             if self.blur.as_ref().is_none_or(|b| b.size != frame.viewport || b.mips() < req_mips) {
-                let blur_uniforms = self.blur_uniforms.ensure_static(device);
+                let blur_uniforms = self.blur_uniforms.ensure_static(&self.uniforms, self.u_stride);
                 self.blur = Some(BlurPyramid::new(device, frame.viewport, req_mips, &self.blur_bgl, &self.dummy, &self.sampler, blur_uniforms));
             }
         } else {
@@ -142,10 +145,20 @@ impl FxRenderer {
                 let bd = if p.needs_backdrop { frame_bd } else { &self.dummy };
                 let src = frame.layers[index].source.and_then(|s| frame.sources.get(s.slot as usize).copied()).unwrap_or(&self.dummy);
                 let enc = (usize::from(p.needs_backdrop) << 1) | usize::from(p.backdrop_srgb);
-                p.bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, &self.backdrop_encoding, [bd, src, blurred], enc);
+                p.bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, (&self.uniforms, self.u_stride), [bd, src, blurred], enc);
             }
         }
         let mut regrow = self.bg0.is_none();
+        regrow |= self.insts.shrink_if_oversized(
+            device,
+            (self.scratch.len() as u64).saturating_mul(INST_SIZE as u64),
+            (INITIAL_INSTS * INST_SIZE) as u64,
+        );
+        regrow |= self.xforms.shrink_if_oversized(
+            device,
+            (self.scratch_xf.len() as u64).saturating_mul(XFORM_SIZE as u64),
+            (INITIAL_XFORMS * XFORM_SIZE) as u64,
+        );
         regrow |= self.insts.ensure(device, self.scratch.len());
         regrow |= self.xforms.ensure(device, self.scratch_xf.len());
         if regrow {
@@ -153,7 +166,14 @@ impl FxRenderer {
                 label: Some("fx0"),
                 layout: &self.bgl0,
                 entries: &[
-                    rune_gpu::BindGroupEntry { binding: 0, resource: self.globals.as_entire_binding() },
+                    rune_gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                            buffer: &self.uniforms,
+                            offset: 0,
+                            size: rune_gpu::BufferSize::new(std::mem::size_of::<Globals>() as u64),
+                        }),
+                    },
                     rune_gpu::BindGroupEntry { binding: 1, resource: self.insts.as_entire_binding() },
                     rune_gpu::BindGroupEntry { binding: 2, resource: self.xforms.as_entire_binding() },
                 ],
@@ -162,6 +182,13 @@ impl FxRenderer {
         let staging = self.staging(device, queue);
         staging.write_buffer(self.insts.buffer(), 0, bytemuck::cast_slice(&self.scratch));
         staging.write_buffer(self.xforms.buffer(), 0, bytemuck::cast_slice(&self.scratch_xf));
+        shrink_vec_4x(&mut self.scratch, INITIAL_INSTS);
+        shrink_vec_4x(&mut self.scratch_xf, INITIAL_XFORMS);
+        if had_electric {
+            self.lightning.finish_frame();
+        } else {
+            self.lightning.clear();
+        }
         let g = Globals {
             viewport: [vw, vh],
             dither: if self.opts.dither { 1.0 } else { 0.0 },
@@ -170,12 +197,13 @@ impl FxRenderer {
         let written = &mut self.staging.as_mut().unwrap().1;
         if *written != g {
             *written = g;
-            staging.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g.to_floats()));
+            staging.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&g.to_floats()));
         }
         if self.uploaded_fade_stops != self.fade_stops {
             let stops = self.fade_stops;
-            for (buf, (encoded, present)) in self.backdrop_encoding.iter().zip([(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]) {
-                staging.write_buffer(buf, 0, bytemuck::cast_slice(&[encoded, present, stops[0], stops[1]]));
+            for (idx, (encoded, present)) in BACKDROP_ENCODINGS.into_iter().enumerate() {
+                let offset = (FX_BACKDROP_ENCODING_SLOT + idx as u64) * self.u_stride;
+                staging.write_buffer(&self.uniforms, offset, bytemuck::cast_slice(&[encoded, present, stops[0], stops[1]]));
             }
             self.uploaded_fade_stops = stops;
         }
@@ -193,6 +221,14 @@ impl FxRenderer {
     pub(super) fn staging(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> rune_staging::Staging {
         let nan = Globals { viewport: [f32::NAN; 2], dither: f32::NAN, srgb: f32::NAN };
         self.staging.get_or_insert_with(|| (rune_staging::Staging::new(device, queue), nan)).0.clone()
+    }
+}
+
+#[inline]
+fn shrink_vec_4x<T>(vec: &mut Vec<T>, min_cap: usize) {
+    let target = vec.len().max(min_cap);
+    if target.checked_mul(4).is_some_and(|t| vec.capacity() >= t) {
+        vec.shrink_to(target);
     }
 }
 

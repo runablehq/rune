@@ -121,13 +121,35 @@ use super::*;
 #[doc(hidden)] pub const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
 /// A linked shape's keyed pose, in fractions of the route to its goal.
 #[doc(hidden)] pub const P_SHAPE_MIX: Prop<f32> = Prop::custom(113, PropClass::Scale);
-/// `El::live_effect_data`'s presented payload lanes.
+/// `El::live_effect_data`'s presented payload lanes (`0..4`). Uses `PropClass::Scale` (like
+/// `p_shader_f32`) for tight `1e-5` settling and instant landing under Reduce Motion.
 #[doc(hidden)] pub const P_EFFECT_DATA: [Prop<f32>; 4] = [
-    Prop::custom(115, PropClass::Other),
-    Prop::custom(116, PropClass::Other),
-    Prop::custom(117, PropClass::Other),
-    Prop::custom(118, PropClass::Other),
+    Prop::custom(115, PropClass::Scale),
+    Prop::custom(116, PropClass::Scale),
+    Prop::custom(117, PropClass::Scale),
+    Prop::custom(118, PropClass::Scale),
 ];
+/// Smoothed `ElementShader` `live_f32` uniform slot (`offset` in `0..64`). Uses `PropClass::Scale`
+/// (like `P_SHAPE_MIX`) for tight `1e-5` settling and instant landing under Reduce Motion.
+#[inline]
+#[doc(hidden)] pub const fn p_shader_f32(offset: u8) -> Prop<f32> {
+    Prop::custom(128 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_vec2` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_vec2(offset: u8) -> Prop<rune_motion::Vec2> {
+    Prop::custom(192 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_vec4` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_vec4(offset: u8) -> Prop<rune_motion::Corners> {
+    Prop::custom(256 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_color` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_color(offset: u8) -> Prop<Color> {
+    Prop::custom(320 + (offset & 63) as u16, PropClass::Color)
+}
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 #[doc(hidden)] pub const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -200,12 +222,12 @@ use super::*;
         return false;
     }
     if quiet {
-        scene.set(id, P_GROUP_REST, to);
+        scene_access::set_mounted(scene, id, P_GROUP_REST, to);
     } else if !had {
-        scene.set(id, P_GROUP_REST, 1.0);
-        scene.animate(id, P_GROUP_REST, to, motion);
+        scene_access::set_mounted(scene, id, P_GROUP_REST, 1.0);
+        scene_access::animate_mounted(scene, id, P_GROUP_REST, to, motion);
     } else if store.target(id, P_GROUP_REST) != Some(to) {
-        scene.animate(id, P_GROUP_REST, to, motion);
+        scene_access::animate_mounted(scene, id, P_GROUP_REST, to, motion);
     }
     group.is_none()
 }
@@ -219,12 +241,21 @@ use super::*;
     land_group_fades_cold(scene, nodes, node_index);
 }
 
+/// [`land_group_fades`] backed by `TreeState` slot helpers.
+#[inline]
+#[doc(hidden)] pub fn land_group_fades_tree(scene: &mut Scene, tree: &mut types::TreeState) {
+    if scene.store().events().is_empty() {
+        return;
+    }
+    land_group_fades_tree_cold(scene, tree);
+}
+
 #[cold]
 #[inline(never)]
 fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
     let landed: Vec<usize> = scene.store().events().iter()
         .filter_map(|e| match *e {
-            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
+            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node),
             _ => None,
         })
         .filter(|&i| nodes[i].group_fade() && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
@@ -232,6 +263,27 @@ fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &Nod
     for i in landed {
         nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn land_group_fades_tree_cold(scene: &mut Scene, tree: &mut types::TreeState) {
+    let landed: Vec<usize> = scene.store().events().iter()
+        .filter_map(|e| match *e {
+            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => tree.slot_of_id(node),
+            _ => None,
+        })
+        .filter(|&i| {
+            let n = tree.node(i);
+            n.group_fade() && !scene.store().is_animating(n.id, P_GROUP_REST)
+        })
+        .collect();
+    for i in landed {
+        let n = tree.node_mut(i);
+        n.set_group_fade(false);
+        let id = n.id;
+        scene.store_mut().remove(id, P_GROUP_REST);
     }
 }
 
@@ -301,7 +353,7 @@ fn land_shadow_fades_cold(
         None if n.group_fade() => [1.0, 1.0],
         None => return 1.0,
     };
-    let rest = scene.get(n.id, P_GROUP_REST).unwrap_or(rest);
+    let rest = scene_access::get_custom(scene, n.id, P_GROUP_REST).unwrap_or(rest);
     // A control the keyboard reached shows as if hovered, as CSS reveals a hover-only button
     // on `:focus-visible` (or `:focus-within` around it): focus is never on something unseen.
     // An element with curves of its own has the focus in its track already (`group_lit`).
@@ -314,7 +366,7 @@ fn land_shadow_fades_cold(
 /// (`El::group_motion`), else its hover group's `group`.
 #[inline]
 #[doc(hidden)] pub fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 {
-    if n.vis.group_motion.is_some() { scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
+    if n.vis.group_motion.is_some() { scene_access::get_custom(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
 }
 
 /// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
@@ -330,7 +382,7 @@ fn land_shadow_fades_cold(
     group: f32,
 ) -> f32 {
     if n.vis.group_motion.is_some() {
-        scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+        scene_access::get_custom(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
     } else if group_focused(focus_keyboard, focus_path, n) {
         1.0
     } else {

@@ -1,5 +1,5 @@
 use super::*;
-use super::quiet::{loop_step_into, recycle_loop_patched_scratch, take_loop_patched_scratch};
+use super::quiet::{LoopPatchedGuard, loop_step_with_timer_poll_into, recycle_loop_patched_scratch};
 
 /// Whether `WindowFrame::before_acquire` should hold `PresentFlag::live` on macOS.
 ///
@@ -40,6 +40,21 @@ impl Drop for DrawGuard<'_> {
 impl FrameHost for WindowFrame<'_> {
     type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
+
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.state.hidden {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = self
+            .host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.pacing.as_ref())
+            .map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.state.target, now))
+    }
 
     fn gate(&mut self) -> Gate {
         if self.host.poll_gpu_loss() {
@@ -215,6 +230,7 @@ impl FrameHost for WindowFrame<'_> {
             if !l.natively_occluded() {
                 l.native.prime.stop();
             } else if !l.native.prime.presumes_at(gate_now) {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -236,6 +252,7 @@ impl FrameHost for WindowFrame<'_> {
             && !hidden
             && !self.resizing
             && !l.native.prime.presumes_at(gate_now)
+            && !l.native.momentum_pace.has_pending()
             && l.native
                 .pacing
                 .as_ref()
@@ -259,6 +276,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 (None, false)
             } else {
+                let momentum_active = l.native.momentum_pace.is_active();
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
                     crate::platform::display_link::DisplayLink::next_frame_slot_with_retry(
@@ -266,6 +284,7 @@ impl FrameHost for WindowFrame<'_> {
                         &l.window,
                         slot_retry.map(|r| (r.target, r.urgent)),
                         |p| {
+                            p.set_momentum_glide(momentum_active);
                             if let Some(log) = l.native.present_log.as_ref() {
                                 log.poll_pacing(|seq, at| p.note_presented(seq, at));
                             }
@@ -314,6 +333,7 @@ impl FrameHost for WindowFrame<'_> {
             {
                 Some(shown)
             } else {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -357,6 +377,8 @@ impl FrameHost for WindowFrame<'_> {
         if self.host.gpu.is_none() {
             return Gate::Skip;
         }
+        #[cfg(target_os = "macos")]
+        self.host.flush_momentum_pace(target, gate_now, hidden || live_resize);
         self.state.profile.mark_entry();
         let tracing = self.host.is_tracing();
         let (Some(l), Some(_)) = (self.host.win.as_mut(), self.host.gpu.as_ref())
@@ -413,34 +435,17 @@ impl FrameHost for WindowFrame<'_> {
         if self.try_skip_idle_armed_pose_tick(loop_gate, urgent_admitted, compositor_draws_own, srgb_matches, virtual_clock) {
             return Gate::Skip;
         }
-        let resolved = super::quiet::resolve_pose_frame_decision(
-            self.host.app.as_mut(),
-            &self.host.app_woken,
+        self.state.frame_decision = crate::window::surface::decide_frame_path(
             loop_gate,
-            touch,
-            compositor_draws_own,
-            srgb_matches,
-            virtual_clock,
+            crate::window::surface::PoseGate {
+                touch,
+                has_active_retained: false,
+                has_busy_retained: false,
+                runtime_allows_pose: false,
+                compositor_draws_own,
+                srgb_matches,
+            },
         );
-        if resolved.pre_polled {
-            self.host.clipboard.flush_core(self.host.app.rt_mut());
-        }
-        let (window_frame_pending, frame_moving) = (self.host.frame_move_pending(), self.host.frame_move_moving());
-        let app_wake_pending = resolved.app_wake_pending;
-        self.state.frame_decision = resolved.decision;
-        if resolved.has_active_retained
-            && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly
-        {
-            let wheel_only = resolved.pose_touch == crate::window::surface::TouchKind::WheelOnly;
-            let other_input = resolved.pose_touch == crate::window::surface::TouchKind::Other;
-            self.host.app.rt_mut().record_pose_gate_rejection(
-                wheel_only,
-                other_input,
-                resolved.runtime_pose,
-                loop_gate.live_resize || frame_moving,
-                compositor_draws_own || !srgb_matches,
-            );
-        }
         let external_wake = !untouched
             || app_wake_pending
             || self.resizing
@@ -634,14 +639,14 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled();
-        let mut loop_patched = take_loop_patched_scratch();
+        let mut loop_patched = LoopPatchedGuard::take();
         let stepped = if self.state.frame_decision
             == crate::window::surface::FrameDecision::LoopOnly
             && !virtual_clock
         {
-            loop_step_into(
+            loop_step_with_timer_poll_into(
                 &mut self.host.clock,
-                self.host.app.rt_mut(),
+                &mut *self.host.app,
                 frame_time,
                 &mut loop_patched,
             )
@@ -653,51 +658,29 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.state.profile.set_loop_why(why);
         }
-        let pose_stepped = if self.state.frame_decision
-            == crate::window::surface::FrameDecision::PoseOnly
-            && !self.state.hidden
-            && !virtual_clock
-        {
-            let _motion = StageGuard::enter(FrameStage::Motion);
-            match self.host.try_step_retained_pose_only() {
-                Ok(plan) => Some(plan),
-                Err(_) => {
-                    self.state.frame_decision = crate::window::surface::FrameDecision::Full;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let (animating, dt) = if self.state.hidden {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
         } else if let Some(vdt) = self.host.take_virtual_dt() {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             self.host.clock.hold(frame_time);
             (
                 self.host.app.frame(vdt) && self.host.has_pending_virtual_dt(),
                 vdt,
             )
-        } else if let Some(plan) = pose_stepped {
-            recycle_loop_patched_scratch(loop_patched);
-            self.host.clock.hold(frame_time);
-            self.state.pose_plan = Some(plan);
-            self.state.encoded_present_frame_id = Some(plan.encoded_frame_id);
-            (self.host.app.rt().retained_present_animating(), 0.0)
         } else if let Ok(dt) = stepped {
             self.state.ran_loop_step = true;
             if !loop_patched.is_empty() {
-                if let Some(prev) = self.state.looped.replace(loop_patched) {
+                if let Some(prev) = self.state.looped.replace(loop_patched.into_vec()) {
                     recycle_loop_patched_scratch(prev);
                 }
             } else {
-                recycle_loop_patched_scratch(loop_patched);
+                drop(loop_patched);
             }
             (self.host.app.rt().animating, dt)
         } else {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             let compositing = self.host.app.compositor_animating();
             self.host
                 .app

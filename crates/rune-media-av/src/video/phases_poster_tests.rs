@@ -184,51 +184,6 @@ fn a_superseded_poster_keeps_the_clips_frame_timing() {
     assert!(settle.waiting(), "20 ms is the next frame at 60 fps, so the pull waits for it");
 }
 
-/// A player that starts where the clip has no picture asks for one still to stand in.
-#[test]
-fn a_still_stands_in_until_the_players_first_frame() {
-    let meta = Meta { duration: 3.0, size: Some((64, 36)), frame: Some(0.25), sound: true };
-    let now = rune_core::time::now();
-    let playing = || {
-        let mut c = Control::default();
-        step(&mut c, Event::Seek { to: 2.0, exact: true });
-        step(&mut c, Event::Play);
-        step(&mut c, Event::PlayerMade { created: now });
-        c.open(Ok(meta));
-        step(&mut c, Event::Item { item: Item::Ready, now });
-        step(&mut c, Event::Reconcile { now });
-        let AskPoster(2.0, attempt) = only(step(&mut c, Event::NoPicture { at: 2.0 })) else { panic!("asks for a still") };
-        assert!(!c.is_waiting(), "sound plays on without it");
-        (c, attempt)
-    };
-    let shows = |c: &mut Control, attempt| step(c, Event::PosterDone { attempt, result: Ok(meta) }) == Effects::one(Effect::ShowPoster);
-
-    let (mut c, attempt) = playing();
-    assert!(shows(&mut c, attempt));
-    step(&mut c, Event::PosterShown { shown: 1.25 });
-    step(&mut c, Event::Seek { to: 2.5, exact: true });
-    step(&mut c, Event::Reconcile { now });
-    assert!(step(&mut c, Event::NoPicture { at: 2.5 }).is_empty(), "the still is already there");
-
-    let (mut c, attempt) = playing();
-    step(&mut c, Event::Framed { shown: 0.5 });
-    assert!(!shows(&mut c, attempt), "a late still never covers a frame");
-
-    let (mut c, attempt) = playing();
-    step(&mut c, Event::Seek { to: 0.5, exact: true });
-    step(&mut c, Event::Reconcile { now });
-    assert!(!shows(&mut c, attempt), "a still for a time the clip has left");
-
-    let (mut c, attempt) = playing();
-    step(&mut c, Event::PosterDone { attempt, result: Err("no still".into()) });
-    assert_eq!(c.state(), PlayerState::Playing, "a missing still doesn't stop the sound");
-
-    let (mut c, _) = playing();
-    step(&mut c, Event::Pause);
-    step(&mut c, Event::Parked);
-    assert!(matches!(only(step(&mut c, Event::Pull)), AskPoster(..)), "a player let go before its still asks again");
-}
-
 fn only(effects: Effects<Effect>) -> Effect {
     let mut effects = effects.into_iter();
     let effect = effects.next().unwrap();
@@ -295,5 +250,108 @@ fn late_poster_answers_in_any_order_match_the_fenced_flags() {
         &[],
         &[Play, Pause, Seek(0.3), Preload, Land(Done::Err), Land(Done::Frame), Land(Done::FrameFails), Fail, Park, Pull(Script::LOADING), Pull(Script::FRAME)],
         6,
+    );
+}
+
+#[test]
+fn placeholder_playlist_open_reads_facts_once_item_is_ready() {
+    for kind in [Kind::Audio, Kind::Video] {
+        let mut c = Control { kind, ..Control::default() };
+        let placeholder = Meta { duration: f64::NAN, size: None, frame: None, sound: kind == Kind::Audio };
+        c.open(Ok(placeholder));
+        assert!(c.opened());
+        assert_eq!(c.duration, None);
+        assert_eq!(c.size, None);
+
+        let now = rune_core::time::now();
+        step(&mut c, Event::Play);
+        step(&mut c, Event::PlayerMade { created: now });
+        let effects = step(&mut c, Event::Item { item: Item::Ready, now });
+        assert!(effects.into_iter().any(|e| e == Effect::ReadFacts), "{kind:?} must read facts on ready");
+
+        let size = (kind == Kind::Video).then_some((1280, 720));
+        c.open(Ok(Meta { duration: 12.0, size, frame: None, sound: true }));
+        assert_eq!(c.duration, Some(12.0));
+        assert_eq!(c.size, size);
+    }
+}
+
+fn ready_video_without_frame() -> (Control, Meta) {
+    let mut c = Control::default();
+    let meta = Meta { duration: 3.0, size: Some((32, 32)), frame: Some(0.1), sound: true };
+    let now = rune_core::time::now();
+    c.open(Ok(meta));
+    step(&mut c, Event::Play);
+    step(&mut c, Event::PlayerMade { created: now });
+    step(&mut c, Event::Item { item: Item::Ready, now });
+    (c, meta)
+}
+
+#[test]
+fn a_ready_player_in_a_picture_gap_asks_once_and_shows_the_still() {
+    let (mut c, meta) = ready_video_without_frame();
+    let AskPoster(at, attempt) = only(step(&mut c, Event::PictureGap { at: 1.8 })) else {
+        panic!("ready player with empty surface asks for a gap-fill poster");
+    };
+    assert_eq!(at, 1.8);
+    assert!(c.stage.ready(), "gap-fill request keeps the native player stage");
+    // Repeated pulls in the same gap must not queue duplicate poster decodes.
+    assert!(step(&mut c, Event::PictureGap { at: 1.9 }).is_empty());
+
+    assert_eq!(
+        step(&mut c, Event::PosterDone { attempt, result: Ok(meta) }),
+        Effects::one(Effect::ShowPoster),
+    );
+    step(&mut c, Event::PosterShown { shown: 1.45 });
+    assert_eq!(c.presented, Some(1.45));
+    assert!(step(&mut c, Event::PictureGap { at: 2.2 }).is_empty());
+}
+
+#[test]
+fn a_real_player_frame_makes_an_in_flight_gap_still_stale() {
+    let (mut c, meta) = ready_video_without_frame();
+    let AskPoster(_, attempt) = only(step(&mut c, Event::PictureGap { at: 0.1 })) else {
+        panic!("asks for gap-fill poster");
+    };
+    step(&mut c, Event::Framed { shown: 0.5 });
+    assert_eq!(c.presented, Some(0.5));
+    assert!(step(&mut c, Event::PosterDone { attempt, result: Ok(meta) }).is_empty());
+    assert!(step(&mut c, Event::PictureGap { at: 2.0 }).is_empty());
+}
+
+#[test]
+fn a_failed_gap_still_does_not_fail_a_ready_player() {
+    let (mut c, _) = ready_video_without_frame();
+    let AskPoster(_, attempt) = only(step(&mut c, Event::PictureGap { at: 2.0 })) else {
+        panic!("asks for gap-fill poster");
+    };
+    let generation = c.generation;
+    assert!(step(&mut c, Event::PosterDone { attempt, result: Err("decode failed".into()) }).is_empty());
+    assert!(!c.failed(), "live playback continues when a gap-fill still fails");
+    assert!(c.playing());
+    assert_eq!(c.generation, generation);
+    // Does not spin-retry after a failed gap-fill request.
+    assert!(step(&mut c, Event::PictureGap { at: 2.1 }).is_empty());
+}
+
+#[test]
+fn a_seek_while_ready_invalidates_an_in_flight_gap_still() {
+    let (mut c, meta) = ready_video_without_frame();
+    let AskPoster(_, stale) = only(step(&mut c, Event::PictureGap { at: 0.1 })) else {
+        panic!("asks for leading gap-fill poster");
+    };
+    step(&mut c, Event::Seek { to: 2.2, exact: true });
+    assert!(step(&mut c, Event::PosterDone { attempt: stale, result: Ok(meta) }).is_empty());
+
+    let now = rune_core::time::now();
+    step(&mut c, Event::Reconcile { now });
+    let AskPoster(at, fresh) = only(step(&mut c, Event::PictureGap { at: 2.2 })) else {
+        panic!("asks for trailing gap-fill poster after seek");
+    };
+    assert_eq!(at, 2.2);
+    assert_ne!(fresh, stale);
+    assert_eq!(
+        step(&mut c, Event::PosterDone { attempt: fresh, result: Ok(meta) }),
+        Effects::one(Effect::ShowPoster),
     );
 }

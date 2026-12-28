@@ -263,12 +263,33 @@ impl Place {
     }
 }
 
-/// What a flatten writes: the path scratch, the layout engine, the node list and the memo
-/// bookkeeping, with the scale it measures at.
+/// Result returned when flattening or reusing a single element subtree finishes.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct DoneNode {
+    #[doc(hidden)] pub slot: SlotId,
+    #[doc(hidden)] pub dirty: bool,
+    #[doc(hidden)] pub count: usize,
+    #[doc(hidden)] pub reused: bool,
+}
+
+/// Active retained-sibling miss range tracked while flattening its direct children.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct ActiveSiblingMiss {
+    #[doc(hidden)] pub key: memo_reuse::SiblingSpanKey,
+    #[doc(hidden)] pub end_idx: usize,
+    #[doc(hidden)] pub child_slots_start: usize,
+    #[doc(hidden)] pub node_count_start: usize,
+    #[doc(hidden)] pub frozen_before: usize,
+}
+
+/// What a flatten writes: the path scratch, the layout engine, the retained node tree, commit
+/// delta and undo journal, and the memo bookkeeping, with the scale it measures at.
 #[doc(hidden)] pub struct FlattenTarget<'a, 'm> {
     #[doc(hidden)] pub path_buf: &'a mut String,
     #[doc(hidden)] pub taffy: &'a mut LayoutEngine,
-    #[doc(hidden)] pub nodes: &'a mut Vec<Node>,
+    #[doc(hidden)] pub tree: &'a mut types::TreeState,
+    #[doc(hidden)] pub delta: &'a mut types::CommitDelta,
+    #[doc(hidden)] pub undo: &'a mut types::CommitUndo,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
 }
@@ -282,12 +303,14 @@ impl Place {
 #[doc(hidden)] pub struct ColdMeta {
     #[doc(hidden)] pub custom_role: Option<&'static str>,
     #[doc(hidden)] pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub memo: Option<(Rc<str>, u64)>,
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
     #[doc(hidden)] pub mirror: bool,
     #[doc(hidden)] pub mirror_shadows: bool,
     #[doc(hidden)] pub pixel_aspect: Option<f32>,
@@ -350,7 +373,7 @@ impl Place {
     #[doc(hidden)] pub child_hover_within: Option<(Anim, Anim)>,
     #[doc(hidden)] pub can_reuse_live: bool,
     #[doc(hidden)] pub can_reuse_parked: bool,
-    #[doc(hidden)] pub active_miss: Option<(memo_reuse::SiblingSpanKey, usize, usize, usize)>,
+    #[doc(hidden)] pub active_miss: Option<ActiveSiblingMiss>,
 }
 
 #[doc(hidden)] pub fn try_begin_retained_siblings(
@@ -373,8 +396,8 @@ impl Place {
     }
     let (child_inherited, child_hover_within) = memo_reuse::inherited_for(
         Some(env.me),
-        t.nodes,
-        t.memo_ctx.tables,
+        t.tree.slots_slice(),
+        &t.tree.tables,
         env.motion,
         env.in_row,
         t.scale,

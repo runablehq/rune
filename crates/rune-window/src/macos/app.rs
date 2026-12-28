@@ -37,6 +37,7 @@ use super::objc::{
     read_ivars, take_ivars, write_ivars,
 };
 pub(crate) use super::send_event::override_send_event;
+use super::send_event::store_device_events_mode;
 use super::view::RuneView;
 use super::window_delegate::RuneWindowDelegate;
 use super::{DEVICE_ID, MainThreadMarker};
@@ -190,6 +191,7 @@ unsafe extern "C-unwind" fn imp_dealloc(this: *mut AnyObject, _cmd: Sel) {
     unsafe {
         let raw = take_ivars::<AppState>(this, offset);
         if !raw.is_null() {
+            store_device_events_mode(DeviceEvents::default());
             drop_ivars_on_main(raw);
         }
         let (): () = msg_send_super![this, class!(NSObject), dealloc];
@@ -315,6 +317,7 @@ impl RuneApplicationDelegate {
         panic_info: Rc<PanicInfo>,
     ) -> Retained<Self> {
         let (cls, offset) = Self::class_and_offset();
+        store_device_events_mode(DeviceEvents::default());
         let state = AppState {
             activation_policy,
             default_menu,
@@ -379,6 +382,7 @@ impl RuneApplicationDelegate {
         self.ivars().is_launched.set(true);
         // SAFETY: AppKit invokes `applicationDidFinishLaunching:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
+        if self.ivars().panic_info.is_panicking() { stop_app_immediately(&app); return; }
 
         if let Some(policy) = self.ivars().activation_policy {
             let _ = app.set_activation_policy(policy);
@@ -392,7 +396,7 @@ impl RuneApplicationDelegate {
 
         if self.ivars().activate_ignoring_other_apps {
             window_activation_hack(&app);
-            app.activate_ignoring_other_apps(true);
+            app.activate();
         }
 
         if !self.ivars().init_dispatched.get() {
@@ -406,6 +410,9 @@ impl RuneApplicationDelegate {
     }
 
     fn will_terminate(&self) {
+        if super::hooks::should_defer_will_terminate() {
+            return;
+        }
         self.internal_exit();
         if let Some(payload) = self.ivars().panic_info.take() {
             if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -432,6 +439,7 @@ impl RuneApplicationDelegate {
             self.handle_event(Event::LoopExiting);
         }
         super::quit_key::teardown();
+        store_device_events_mode(DeviceEvents::default());
         self.set_is_running(false);
     }
 
@@ -465,6 +473,7 @@ impl RuneApplicationDelegate {
 
     pub(crate) fn set_device_events(&self, allowed: DeviceEvents) {
         self.ivars().device_events.set(allowed);
+        store_device_events_mode(allowed);
     }
 
     pub(crate) fn allows_device_events(&self) -> bool {
@@ -592,9 +601,13 @@ impl RuneApplicationDelegate {
         let Some(panic_info) = panic_info.upgrade() else {
             return;
         };
-        if panic_info.is_panicking() || !self.ivars().event_handler.ready() || !self.is_running() {
+        if panic_info.is_panicking() {
+            // SAFETY: `wakeup` runs on the main thread from the main `CFRunLoop` observer.
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
+        if !self.ivars().event_handler.ready() || !self.is_running() { return; }
         let Some(start) = self.ivars().start_time.get() else {
             return;
         };
@@ -617,12 +630,10 @@ impl RuneApplicationDelegate {
             return;
         };
         if panic_info.is_panicking() {
-            if self.is_running() {
-                // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
-                // Retry stopping here so a panic inside a nested run-loop mode wakes the outer loop.
-                let app = unsafe { NSApplication::shared_application() };
-                stop_app_immediately(&app);
-            }
+            // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
+            // Retry stopping once `NSApplication.isRunning` is true or a nested mode exits.
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
         if !self.ivars().event_handler.ready() || !self.is_running() {
@@ -631,13 +642,12 @@ impl RuneApplicationDelegate {
 
         self.handle_event(Event::UserEvent(()));
 
-        let redraws = mem::take(&mut *self.ivars().pending_redraw.borrow_mut());
-        for window_id in redraws {
+        drain_pending_redraw(&self.ivars().pending_redraw, |window_id| {
             self.handle_event(Event::WindowEvent {
                 window_id,
                 event: WindowEvent::RedrawRequested,
             });
-        }
+        });
 
         self.handle_event(Event::AboutToWait);
 
@@ -684,6 +694,34 @@ pub(crate) fn take_fn_key_transitions(window_id: WindowId) -> Vec<bool> {
 pub(crate) fn clear_media_key_tracking(window_id: WindowId) {
     if let Some(view) = find_view(window_id) {
         view.set_media_key_tracking(None);
+    }
+}
+
+/// Drains queued redraws without holding a borrow across `f`, recycling the cleared buffer.
+pub(super) fn drain_pending_redraw(slot: &RefCell<Vec<WindowId>>, mut f: impl FnMut(WindowId)) {
+    struct RestoreGuard<'a>(&'a RefCell<Vec<WindowId>>, Vec<WindowId>);
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) { restore_pending_redraw(self.0, mem::take(&mut self.1)); }
+    }
+    if slot.borrow().is_empty() {
+        return;
+    }
+    let taken = mem::take(&mut *slot.borrow_mut());
+    let guard = RestoreGuard(slot, taken);
+    for &window_id in &guard.1 { f(window_id); }
+}
+
+/// Returns a drained redraw buffer to `slot` when empty, trimming oversized allocations.
+pub(super) fn restore_pending_redraw(slot: &RefCell<Vec<WindowId>>, mut buf: Vec<WindowId>) {
+    const PENDING_REDRAW_MAX_CAP: usize = 64;
+    const PENDING_REDRAW_SHRINK_CAP: usize = 16;
+    buf.clear();
+    if buf.capacity() > PENDING_REDRAW_MAX_CAP { buf.shrink_to(PENDING_REDRAW_SHRINK_CAP); }
+    if let Ok(mut pending) = slot.try_borrow_mut()
+        && pending.is_empty()
+        && buf.capacity() > pending.capacity()
+    {
+        *pending = buf;
     }
 }
 

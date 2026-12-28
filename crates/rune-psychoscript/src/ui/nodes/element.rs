@@ -58,14 +58,14 @@ pub(crate) fn build(
             Base::Box(_, kind) => kind,
             Base::Text(_) | Base::Rich(_) => u8::MAX,
         };
-        let Frame { arena, attach, env } = frame;
+        let Frame { arena, attach, env, staged_scrolls, .. } = frame;
         // Decode `ui.rich` segments before any template colour recording begins.
         let (box_fn, text_content, rich) = match base {
             Base::Box(f, _) => (Some(f), None, None),
             Base::Text(s) => (None, Some(s), None),
             Base::Rich(items) => {
                 let (s, r) = rich::read_segments(ctx, items, env)?;
-                (None, Some(TextStr::from(s)), Some(r))
+                (None, Some(s), Some(r))
             }
         };
         let layered = layers.props.is_some() || is_rich;
@@ -183,6 +183,7 @@ pub(crate) fn build(
             let (slots, el) = arena.split(slot);
             let mut failed = None;
             el.extend_children(Children::new(ctx, children, slots, env, &mut failed));
+            crate::ui::reparent_taken_scrolls(arena, staged_scrolls, slot);
             if let Some(message) = failed {
                 return Err(message);
             }

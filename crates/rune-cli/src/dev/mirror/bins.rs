@@ -1,6 +1,6 @@
 //! Resolves and touches the mirrored binary entry files so each hot-patch launch relinks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,12 +13,24 @@ use crate::args::error_fmt;
 use crate::glob;
 use crate::watch::Snapshot;
 
-use super::{atomic_write, is_missing_or_dir, join_posix};
+use super::fs_safe::{
+    is_symlink_open_error, is_symlink_or_reparse, open_read_no_follow,
+    resolve_mirror_existing_file_no_symlink,
+};
+use super::{atomic_write, is_missing_or_dir};
 
 /// Finds the mirrored crate key owning `package`, falling back to `default_crate_key`.
 pub fn resolve_package_crate_key(
     default_crate_key: &str,
     snapshot: &Snapshot,
+    package: Option<&str>,
+) -> String {
+    resolve_package_crate_key_map(default_crate_key, snapshot, package)
+}
+
+pub(crate) fn resolve_package_crate_key_map<V: AsRef<[u8]>>(
+    default_crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
     package: Option<&str>,
 ) -> String {
     let default_key = default_crate_key.trim_end_matches('/');
@@ -51,11 +63,19 @@ pub fn resolve_bin_entry_keys(
     snapshot: &Snapshot,
     bin: Option<&str>,
 ) -> Vec<String> {
+    resolve_bin_entry_keys_map(crate_key, snapshot, bin)
+}
+
+fn resolve_bin_entry_keys_map<V: AsRef<[u8]>>(
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+    bin: Option<&str>,
+) -> Vec<String> {
     let prefix = crate_key.trim_end_matches('/');
     let manifest_key = [prefix, "/Cargo.toml"].concat();
     let doc = snapshot
         .get(&manifest_key)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
         .and_then(|text| rune_toml::parse(text).ok());
 
     let pkg_table = doc
@@ -157,11 +177,23 @@ pub fn touch_bin_entries(
     package: Option<&str>,
     bin: Option<&str>,
 ) -> Result<Vec<PathBuf>, CliError> {
-    let target_crate = resolve_package_crate_key(crate_key, snapshot, package);
-    let keys = resolve_bin_entry_keys(&target_crate, snapshot, bin);
+    touch_bin_entries_map(mirror_dir, crate_key, snapshot, package, bin)
+}
+
+pub(crate) fn touch_bin_entries_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+    package: Option<&str>,
+    bin: Option<&str>,
+) -> Result<Vec<PathBuf>, CliError> {
+    let target_crate = resolve_package_crate_key_map(crate_key, snapshot, package);
+    let keys = resolve_bin_entry_keys_map(&target_crate, snapshot, bin);
     let mut touched = Vec::with_capacity(keys.len());
     for key in keys {
-        let dest = join_posix(mirror_dir, &key);
+        let Some(dest) = resolve_mirror_existing_file_no_symlink(mirror_dir, &key)? else {
+            continue;
+        };
         if touch_mirror_file(&dest)? {
             touched.push(dest);
         }
@@ -170,8 +202,14 @@ pub fn touch_bin_entries(
 }
 
 fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
-    let mut file = match fs::File::open(path) {
+    let mut file = match open_read_no_follow(path) {
         Ok(file) => file,
+        Err(err) if is_symlink_open_error(&err) => {
+            return Err(error_fmt(format_args!(
+                "refusing to touch symlink {}",
+                path.display()
+            )));
+        }
         Err(err) if is_missing_or_dir(&err, path) => return Ok(false),
         Err(err) => {
             return Err(error_fmt(format_args!(
@@ -181,6 +219,12 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
         }
     };
     let meta = file.metadata().ok();
+    if meta.as_ref().is_some_and(is_symlink_or_reparse) {
+        return Err(error_fmt(format_args!(
+            "refusing to touch symlink {}",
+            path.display()
+        )));
+    }
     if meta.as_ref().is_some_and(|m| !m.is_file()) {
         return Ok(false);
     }
@@ -195,39 +239,62 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
     // Close the read handle before replacing the file via rename on Windows.
     drop(file);
     atomic_write(path, &bytes)?;
-    let new_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let new_mtime = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !is_symlink_or_reparse(m))
+        .and_then(|m| m.modified().ok());
     if let (Some(old), Some(new)) = (old_mtime, new_mtime)
         && new <= old
     {
         for bump in [Duration::from_millis(10), Duration::from_secs(1)] {
-            if let Some(target) = old.checked_add(bump)
-                && let Ok(file) = fs::OpenOptions::new().write(true).open(path)
-                && file.set_modified(target).is_ok()
-                && file
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .is_some_and(|m| m > old)
-            {
-                break;
+            if let Some(target) = old.checked_add(bump) {
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    opts.custom_flags(super::fs_safe::FILE_FLAG_OPEN_REPARSE_POINT);
+                }
+                if let Ok(file) = opts.open(path)
+                    && file
+                        .metadata()
+                        .ok()
+                        .is_some_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+                    && file.set_modified(target).is_ok()
+                    && file
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .is_some_and(|m| m > old)
+                {
+                    break;
+                }
             }
         }
     }
     Ok(true)
 }
 
-fn manifest_package_name(snapshot: &Snapshot, manifest_key: &str) -> Option<String> {
+fn manifest_package_name<V: AsRef<[u8]>>(
+    snapshot: &BTreeMap<String, V>,
+    manifest_key: &str,
+) -> Option<String> {
     let bytes = snapshot.get(manifest_key)?;
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = std::str::from_utf8(bytes.as_ref()).ok()?;
     let doc = rune_toml::parse(text).ok()?;
     doc.get_path(&["package", "name"])
         .and_then(Value::as_str)
         .map(ToString::to_string)
 }
 
-fn infer_named_bin_key(
+fn infer_named_bin_key<V>(
     prefix: &str,
-    snapshot: &Snapshot,
+    snapshot: &BTreeMap<String, V>,
     pkg_name: Option<&str>,
     bin_name: &str,
 ) -> Option<String> {

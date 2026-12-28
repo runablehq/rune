@@ -3,16 +3,35 @@ use super::*;
 
 #[doc(hidden)]
 pub mod a11y;
-#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
+#[cfg(any(
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "static-html-snapshot",
+    ),
+    test,
+    feature = "test-helpers",
+))]
 #[doc(hidden)]
 pub mod export;
-#[cfg(not(any(feature = "static-html-snapshot", any(test, feature = "test-helpers"))))]
-#[path = "web/export"]
+#[cfg(not(any(
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "static-html-snapshot",
+    ),
+    test,
+    feature = "test-helpers",
+)))]
 #[doc(hidden)]
 pub mod export {
-    #[path = "snapshot.rs"]
+    // Inline the type/dispatch-only snapshot stub instead of loading `web/export/snapshot.rs` so
+    // browser `wasm32-unknown-unknown` builds compiled with `static-html-snapshot` do not pull in
+    // `super::{css, page_with_limit}` from the omitted exporter module.
     #[doc(hidden)]
-    pub mod snapshot;
+    pub mod snapshot {
+        pub use rune_el::runtime::web_export::*;
+        #[doc(hidden)]
+        pub use crate::runtime::web::hooks::dispatch_static_html_snapshot;
+    }
     pub use super::hooks::{
         DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
     };
@@ -20,6 +39,35 @@ pub mod export {
     pub use super::hooks::ExportNode;
     #[doc(hidden)]
     pub use snapshot::{StaticHtmlReadFn, dispatch_static_html_snapshot};
+
+    #[cfg(feature = "devtools")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn page(_widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
+        (String::new(), String::new())
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+    ))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn page_with_count(_widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
+        (String::new(), String::new(), 0)
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+    ))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn fill_template(_template: &str, _css: &str, _body: &str) -> String {
+        String::new()
+    }
 
     #[allow(dead_code)]
     #[doc(hidden)]
@@ -199,7 +247,14 @@ pub mod ext {
     pub use super::a11y::tree::pose::WebA11yTreePoseCoreExt;
     #[doc(hidden)]
     pub use super::export::WebExportCoreExt;
-    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "static-html-snapshot",
+        ),
+        test,
+        feature = "test-helpers",
+    ))]
     #[doc(hidden)]
     pub use super::export::snapshot::WebExportSnapshotCoreExt;
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -216,25 +271,63 @@ pub(crate) fn install_web_hooks() {
         hooks::StaticHtmlOptions,
     ) -> Result<hooks::StaticHtmlSnapshot, hooks::StaticHtmlError>;
 
-    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "static-html-snapshot",
+        ),
+        test,
+        feature = "test-helpers",
+    ))]
     hooks::register_static_html_snapshot_bootstrap(
         export::snapshot::register_static_html_snapshot_hook,
     );
 
-    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "static-html-snapshot",
+        ),
+        test,
+        feature = "test-helpers",
+    ))]
     let snapshot_static_html: SnapshotStaticHtmlFn =
         <crate::runtime::RuntimeCore as export::snapshot::WebExportSnapshotCoreExt>::snapshot_static_html;
-    #[cfg(not(any(feature = "static-html-snapshot", any(test, feature = "test-helpers"))))]
+    #[cfg(not(any(
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "static-html-snapshot",
+        ),
+        test,
+        feature = "test-helpers",
+    )))]
     let snapshot_static_html: SnapshotStaticHtmlFn =
         <crate::runtime::RuntimeCore as export::WebExportCoreExt>::snapshot_static_html;
 
     #[allow(clippy::needless_update)]
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
     let mut hooks = hooks::WebHooks {
-        #[cfg(any(
-            feature = "json",
+        #[cfg(all(
             target_arch = "wasm32",
-            any(test, feature = "test-helpers")
+            target_os = "unknown",
+            rune_wasm_split,
+            feature = "web-a11y-split",
+            not(any(test, feature = "test-helpers")),
+        ))]
+        a11y_json: a11y::hook::dispatch_a11y_json,
+        #[cfg(all(
+            any(
+                feature = "json",
+                target_arch = "wasm32",
+                any(test, feature = "test-helpers")
+            ),
+            not(all(
+                target_arch = "wasm32",
+                target_os = "unknown",
+                rune_wasm_split,
+                feature = "web-a11y-split",
+                not(any(test, feature = "test-helpers")),
+            )),
         ))]
         a11y_json: <crate::runtime::RuntimeCore as a11y::WebA11yCoreExt>::a11y_json,
         page_text_selects:
@@ -257,14 +350,23 @@ pub(crate) fn install_web_hooks() {
             <crate::runtime::RuntimeCore as a11y::actions::WebA11yActionsCoreExt>::web_a11y_action,
         export_nodes: <crate::runtime::RuntimeCore as export::WebExportCoreExt>::export_nodes,
         #[cfg(any(
-            feature = "headless",
-            feature = "devtools",
-            feature = "tooling",
-            any(test, feature = "test-helpers")
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "headless", feature = "devtools", feature = "tooling"),
+            ),
+            test,
+            feature = "test-helpers",
         ))]
         export_stage_nodes:
             <crate::runtime::RuntimeCore as export::WebExportCoreExt>::export_stage_nodes,
-        #[cfg(any(feature = "devtools", any(test, feature = "test-helpers")))]
+        #[cfg(any(
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                feature = "devtools",
+            ),
+            test,
+            feature = "test-helpers",
+        ))]
         export_omitted_counts:
             <crate::runtime::RuntimeCore as export::WebExportCoreExt>::export_omitted_counts,
         snapshot_static_html,

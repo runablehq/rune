@@ -97,6 +97,10 @@ define_objc_type! {
     pub struct AVAssetTrack;
 }
 define_objc_type! {
+    /// Opaque `AVAssetTrackSegment` instance.
+    pub struct AVAssetTrackSegment;
+}
+define_objc_type! {
     /// Opaque `AVAssetImageGenerator` instance.
     pub struct AVAssetImageGenerator;
 }
@@ -131,6 +135,15 @@ define_objc_type! {
 define_objc_type! {
     /// Opaque `AVPlayer` instance (access on the main thread).
     pub struct AVPlayer;
+}
+define_objc_type! {
+    /// Opaque `AVQueuePlayer` instance (subclass of [`AVPlayer`]; access on the main thread).
+    pub struct AVQueuePlayer;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVPlayerLooper` instance (access on the main thread; unavailable on `watchos`).
+    pub struct AVPlayerLooper;
 }
 define_objc_type! {
     /// Opaque `AVPlayerItem` instance (access on the main thread).
@@ -172,6 +185,7 @@ define_objc_type! {
 
 impl_objc_deref!(AVURLAsset => AVAsset);
 impl_objc_deref!(AVAssetReaderTrackOutput => AVAssetReaderOutput);
+impl_objc_deref!(AVQueuePlayer => AVPlayer);
 impl_objc_deref!(AVPlayerItemVideoOutput => AVPlayerItemOutput);
 #[cfg(all(feature = "quartz-core", not(target_os = "watchos")))]
 impl_objc_deref!(AVPlayerLayer => CALayer);
@@ -180,6 +194,8 @@ impl_objc_deref!(AVPlayerLayer => CALayer);
 impl_objc_deref!(AVAsset => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetTrack => NSObject);
+#[cfg(feature = "foundation")]
+impl_objc_deref!(AVAssetTrackSegment => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetImageGenerator => NSObject);
 #[cfg(feature = "foundation")]
@@ -196,6 +212,8 @@ impl_objc_deref!(AVAssetResourceLoadingContentInformationRequest => NSObject);
 impl_objc_deref!(AVAssetResourceLoadingDataRequest => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayer => NSObject);
+#[cfg(all(feature = "foundation", not(target_os = "watchos")))]
+impl_objc_deref!(AVPlayerLooper => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayerItem => NSObject);
 #[cfg(feature = "foundation")]
@@ -219,6 +237,7 @@ unsafe extern "C" {
     pub static AVMediaTypeTimecode: *const AnyObject;
     pub static AVMediaTypeMetadata: *const AnyObject;
     pub static AVMediaTypeMuxed: *const AnyObject;
+    pub static AVMediaCharacteristicContainsAlphaChannel: *const AnyObject;
 
     pub static AVURLAssetPreferPreciseDurationAndTimingKey: *const AnyObject;
     pub static AVURLAssetReferenceRestrictionsKey: *const AnyObject;

@@ -98,11 +98,13 @@ fn ancestors_plain(rt: &RuntimeCore, parent: Option<usize>) -> bool {
             || !an.vis.blend_mode().is_normal()
             || !an.vis.layer_filter().is_linear()
             || an.vis.layer_mips()
+            || an.vis.layer_isolated()
             || !an.vis.cutouts.is_empty()
             || an.vis.cold.get().is_some_and(|vc| {
                 vc.shader.is_some()
                     || vc.mask.is_some()
                     || vc.motion_blur.is_some()
+                    || vc.render_effect.is_some()
                     || (vc.brightness - 1.0).abs() > 1e-6
                     || vc.color_matrix.is_some()
             })
@@ -142,6 +144,7 @@ fn node_is_plain_fill_leaf(rt: &RuntimeCore, n: &Node, node_id: NodeId) -> bool 
         && n.vis.blend_mode().is_normal()
         && n.vis.layer_filter().is_linear()
         && !n.vis.layer_mips()
+        && !n.vis.layer_isolated()
         && n.vis.cutouts.is_empty()
         && n.vis.gradient.is_none()
         && n.vis.radial.is_none()
@@ -166,6 +169,7 @@ fn node_is_plain_fill_leaf(rt: &RuntimeCore, n: &Node, node_id: NodeId) -> bool 
             vc.shader.is_none()
                 && vc.mask.is_none()
                 && vc.motion_blur.is_none()
+                && vc.render_effect.is_none()
                 && vc.dot_cycle.is_none()
                 && vc.group_fill.is_none()
                 && vc.web_image.is_none()
@@ -261,7 +265,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         if dup_or_multi {
             continue;
         }
-        let Some(&i) = rt.tree.node_index.get(&node_id) else {
+        let Some(i) = rt.tree.slot_of_id(node_id) else {
             continue;
         };
         if i == app_root
@@ -283,7 +287,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         };
         let rec_inst = rec.inst(&k.rec_extras);
         if rec.id != node_id
-            || rec.end as usize != i + 1
+            || !rec.is_leaf()
             || rec.capture_slot() != 0
             || rec.has_marker()
             || rec.epoch != n.epoch
@@ -301,8 +305,8 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         {
             continue;
         }
-        if rt.scene.exact_rest(node_id).is_some()
-            || !rt.scene.presented(node_id).is_some_and(|p| {
+        if rt.scene_exact_rest(node_id).is_some()
+            || !rt.scene_presented_at(i, node_id).is_some_and(|p| {
                 p.phase == rune_motion::Phase::Present
                     && p.blur == 0.0
                     && p.mask.is_none()
@@ -453,7 +457,7 @@ pub(super) fn apply_single(
     }
     if need_inval {
         invalidate_keep_chain(
-            &rt.tree.nodes,
+            &rt.tree,
             &mut rt.paint.keep.or_insert().recs,
             node,
             node + 1,

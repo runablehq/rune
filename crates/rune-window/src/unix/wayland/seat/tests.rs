@@ -7,6 +7,7 @@ use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase};
+use crate::keyboard::ModifiersState;
 use crate::window::WindowId;
 
 use super::super::shm::checked_shm_layout;
@@ -16,8 +17,14 @@ use super::super::state::reset_pinch_for_window;
 use super::axis::{AxisFrame, PendingAxisFrame, translate_axis_frame};
 #[cfg(feature = "wayland-full")]
 use super::gestures::{PinchGestureData, PinchState};
-use super::keyboard::{evdev_to_xkb_keycode, should_clear_keyboard_focus};
-use super::pointer::{should_clear_pointer_surface, wayland_button_to_mouse};
+use super::keyboard::{
+    enter_modifiers_update, evdev_to_xkb_keycode, keymap_modifiers_update,
+    should_clear_keyboard_focus,
+};
+use super::pointer::{
+    record_pointer_button, should_clear_pointer_surface, take_held_pointer_buttons,
+    wayland_button_to_mouse,
+};
 
 #[test]
 fn checked_shm_layout_rejects_non_positive_overflow_and_short_buffers() {
@@ -152,10 +159,10 @@ fn axis_frame_saturates_drops_non_finite_and_sanitizes_scale_factor() {
         vertical: AxisFrame { absolute: 1.0, ..AxisFrame::default() },
         source: Some(AxisSource::Continuous),
     };
-    assert_eq!(
-        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap().2,
-        MouseScrollSource::Touchpad,
-    );
+    let (cont_delta, _, cont_src) =
+        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap();
+    assert_eq!(cont_delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2.5)));
+    assert_eq!(cont_src, MouseScrollSource::Touchpad);
 
     let mut finger_v120_phase = TouchPhase::Ended;
     let finger_v120 = PendingAxisFrame {
@@ -206,4 +213,53 @@ fn wayland_button_to_mouse_maps_side_extra_back_and_forward() {
     assert_eq!(wayland_button_to_mouse(0x115), MouseButton::Forward);
     assert_eq!(wayland_button_to_mouse(0x116), MouseButton::Back);
     assert_eq!(wayland_button_to_mouse(0x117), MouseButton::Other(0x117));
+}
+
+#[test]
+fn keyboard_modifier_sync_across_leave_enter_and_keymap_reload() {
+    let empty = ModifiersState::empty();
+    let ctrl = ModifiersState::CONTROL;
+
+    // Leave clears cached modifiers; re-entering while XKB still holds Ctrl re-emits Ctrl.
+    let mut cached = empty;
+    let mut pending = false;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert_eq!(cached, ctrl);
+    assert!(!pending);
+
+    // Re-entering with matching empty modifiers emits nothing.
+    cached = empty;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, empty), None);
+
+    // Keymap reload while focused emits only when effective modifiers actually change.
+    cached = ModifiersState::ALT_GRAPH;
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), Some(empty));
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), None);
+
+    // Keymap reload while unfocused marks pending; subsequent Enter delivers the updated state.
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, ctrl, false), None);
+    assert!(pending);
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert!(!pending);
+}
+
+#[test]
+fn held_pointer_buttons_track_and_drain_on_capture_loss() {
+    let mut held = Vec::new();
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x111, true);
+    assert_eq!(held, vec![0x110, 0x111]);
+
+    record_pointer_button(&mut held, 0x110, false);
+    assert_eq!(held, vec![0x111]);
+    assert!(take_held_pointer_buttons(&mut held));
+    assert!(held.is_empty());
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, false);
+    assert!(!take_held_pointer_buttons(&mut held));
 }

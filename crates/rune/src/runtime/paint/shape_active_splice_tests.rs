@@ -14,7 +14,7 @@ use crate::runtime::types::Node;
 use crate::window::Presented;
 use crate::{
     Color, Cx, El, Env, GrowthSpec, Ime, Key, KeyEvent, Live, LiveRev, LiveShape, LiveText, Mods,
-    Pixels, RetainedLayerId, RetainedLayerSpec, Runtime, ScrollSpec, Shape, TextEdit, TextStyle,
+    Pixels, Runtime, ScrollSpec, Shape, TextEdit, TextStyle,
     Tx, canvas_live, canvas_with_live, col, el, row, text, text_input,
 };
 
@@ -60,7 +60,14 @@ fn assert_bit_identical<S: 'static>(actual: &Runtime<S>, expected: &Runtime<S>, 
     assert_eq!(actual.core().marks, expected.core().marks, "{label}: marks differ");
     assert_eq!(actual.core().surfaces.len(), expected.core().surfaces.len(), "{label}: surface count differs");
     assert_eq!(actual.core().hit.hits, expected.core().hit.hits, "{label}: hits differ");
-    assert_eq!(actual.core().paint.drawn, expected.core().paint.drawn, "{label}: drawn rects differ");
+    assert_eq!(actual.core().tree.live_len(), expected.core().tree.live_len(), "{label}: live node count differs");
+    for (idx, ((sa, _), (sb, _))) in actual.core().tree.walk_nodes().zip(expected.core().tree.walk_nodes()).enumerate() {
+        assert_eq!(
+            actual.core().paint.drawn[sa],
+            expected.core().paint.drawn[sb],
+            "{label}: drawn rect[{idx}] differs (slots {sa} vs {sb})",
+        );
+    }
 }
 
 #[test]
@@ -138,7 +145,7 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     let mut presented = None;
     Presented::record(&mut presented, &rt, &cfg, false);
     let build0 = rt.core().tree.build_gen;
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
 
     // 1. Consecutive fixed-length LiveShape + LiveRev updates splice in place without full build().
     for phase in 1..=3u32 {
@@ -185,14 +192,14 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
     assert_bit_identical(&rt, &make_fresh(next_ls5, 3, 2), "Live fallback with dirty passive");
 
-    // 4. Variable-length active update (4 -> 6 bars) fails closed BEFORE mutating anything.
+    // 4. Variable-length active update (4 -> 6 bars) splices in place with bit parity.
     let grown_ls = fixed_bars(6, 6, 180.0, 28.0, BAR_A, Shape::new());
     assert!(ls.set(grown_ls.clone()));
     let build_before_varlen = rt.core().tree.build_gen;
     assert!(!rt.frame(1.0 / 60.0));
-    assert_eq!(rt.core().tree.build_gen, build_before_varlen + 1, "length delta must fail closed");
-    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
-    assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length fallback");
+    assert_eq!(rt.core().tree.build_gen, build_before_varlen, "length delta should splice in place");
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 5);
+    assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length active splice");
 
     // 5. Subsequent PaintKeep strict_check verifies zero bookkeeping drift after splices.
     #[cfg(debug_assertions)]
@@ -563,15 +570,13 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
     // B. Raised, retained, cached, rotated, opacity-isolated, blurred, and element-shader scenes
     //    must ALL fail closed to full build() and match fresh bit-for-bit.
     #[derive(Clone, Copy)]
-    enum Hazard { Raised, Retained, Cached, Rotated, Opacity, Blurred }
-    for hazard in [Hazard::Raised, Hazard::Retained, Hazard::Cached, Hazard::Rotated, Hazard::Opacity, Hazard::Blurred] {
+    enum Hazard { Raised, Cached, Rotated, Opacity, Blurred }
+    for hazard in [Hazard::Raised, Hazard::Cached, Hazard::Rotated, Hazard::Opacity, Hazard::Blurred] {
         struct HzSt { ls: LiveShape, hazard: Hazard }
         fn hz_view(st: &HzSt, _: &mut Cx<HzSt>) -> El {
             let leaf = canvas_live(&st.ls).key("hz").size(120.0, 24.0);
             let wrapped = match st.hazard {
                 Hazard::Raised => leaf.raise(),
-                Hazard::Retained => col().key("ret").size(120.0, 24.0).child(leaf)
-                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(901))),
                 Hazard::Cached => col().key("cache").cache().size(120.0, 24.0).child(leaf),
                 Hazard::Rotated => leaf.rotate(0.25),
                 Hazard::Opacity => leaf.opacity(0.6),
@@ -584,7 +589,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         hrt.core_mut().track_marks = true;
         hrt.frame(0.0);
         let cache_sig0 = matches!(hazard, Hazard::Cached).then(|| {
-            let cid = hrt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+            let cid = hrt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
             let sig = hrt.core().paint.node_caches.or_init()[&cid].signature;
             hrt.core_mut().text.atlas.resident_caches.insert(cid.0, sig);
             (cid, sig)

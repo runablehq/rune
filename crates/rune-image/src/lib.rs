@@ -211,7 +211,7 @@ mod svg {
         max_side: u32,
         limits: ImageLimits,
         fonts: Vec<Arc<[u8]>>,
-        fallback_family: Option<Box<str>>,
+        fallback_family: Option<Box<str>>, reject_dropped_text: bool,
     }
 
     impl SvgRasterOptions {
@@ -220,7 +220,7 @@ mod svg {
                 max_side,
                 limits: ImageLimits::new(),
                 fonts: Vec::new(),
-                fallback_family: None,
+                fallback_family: None, reject_dropped_text: false,
             }
         }
 
@@ -237,10 +237,8 @@ mod svg {
             self
         }
 
-        pub fn limits(mut self, limits: ImageLimits) -> Self {
-            self.limits = limits;
-            self
-        }
+        pub fn limits(mut self, limits: ImageLimits) -> Self { self.limits = limits; self }
+        pub fn reject_dropped_text(mut self, reject: bool) -> Self { self.reject_dropped_text = reject; self }
     }
 
     #[cold]
@@ -334,6 +332,14 @@ mod webp {
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
+#[cfg(feature = "runtime")]
+pub use avif::avif_sequences_available;
+#[cfg(not(feature = "runtime"))]
+/// Returns `false` when `rune-image`'s `runtime` feature is disabled.
+#[inline]
+pub fn avif_sequences_available() -> bool {
+    false
+}
 #[doc(hidden)]
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
@@ -344,6 +350,10 @@ pub use color_info::{
 };
 pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
+#[cfg(feature = "png")]
+pub use decode::ColorSpaceConversion;
+#[cfg(feature = "png")]
+pub use decode::PngDecodeOptions;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
@@ -353,6 +363,10 @@ pub use decode::png_rgba_bytes;
 pub use decode::png_rgba_bytes_srgb;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_limits;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_options;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
@@ -371,7 +385,7 @@ pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
 pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
 };
-pub use heif::{HeifError, heif_available, heif_release};
+pub use heif::{HeifError, heif_available, heif_release, heif_sequences_available};
 pub use image::Image;
 pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
@@ -460,7 +474,7 @@ use mips::mip_chain;
 #[cfg(all(
     test,
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png")
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
 ))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;

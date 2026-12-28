@@ -112,8 +112,10 @@ impl Host {
     /// resources (`release_compositor_gpu`), clears `gpu_pool` if pointing at the failed GPU,
     /// stops pacing/timers/redraws, and cancels active input state without hiding the window.
     #[doc(hidden)] pub fn enter_terminal_gpu_loss(&mut self) {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         self.reset_minimized_gpu();
+        self.reset_hidden_surface();
         if let Some(reason) = self.terminal_loss.reason() {
             self.shared.set_window_error(Some(reason));
         }
@@ -218,31 +220,46 @@ impl Host {
     /// is still healthy (`!gpu.is_lost() && !latch.is_failed()`) and only the surface failed.
     /// Keeps the exact same `Gpu`, `DeviceKey`, and `Renderer` without calling
     /// `release_compositor_gpu()`. Latches permanently if recreation or `configure_checked` fails.
-    #[allow(unsafe_code)]
     #[doc(hidden)] pub fn recreate_surface_same_device(&mut self) -> bool {
+        match self.try_recreate_surface_same_device(false) {
+            SameDeviceRecreate::Recreated => true,
+            SameDeviceRecreate::Cancelled | SameDeviceRecreate::Suspended => false,
+            SameDeviceRecreate::Failed(kind, msg) => {
+                self.latch_loss_latch(kind, msg);
+                false
+            }
+        }
+    }
+
+    /// Recreates `Win::surface` on the existing `Gpu` and `Renderer` without latching terminal
+    /// failure, so both `GpuLossPolicy::Terminal` recovery and intentional macOS
+    /// `release_surface_when_hidden` restores share one path.
+    #[allow(unsafe_code)]
+    pub(super) fn try_recreate_surface_same_device(&mut self, preserve_prime: bool) -> SameDeviceRecreate {
+        #[cfg(not(target_os = "macos"))]
+        let _ = preserve_prime;
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         if self.poll_gpu_loss() {
-            return false;
+            return SameDeviceRecreate::Cancelled;
         }
         let (minimized, raw_inner) = self.win.as_ref().map_or((false, (0, 0)), |w| {
             let s = w.window.inner_size();
             (w.minimized(), (s.width, s.height))
         });
         match crate::window::host::create::recovery_gate(self.life.finished(), self.win.is_some(), minimized, raw_inner) {
-            crate::window::host::create::RecoveryGate::Cancelled => return false,
+            crate::window::host::create::RecoveryGate::Cancelled => return SameDeviceRecreate::Cancelled,
             crate::window::host::create::RecoveryGate::Suspended => {
                 if let Some(w) = self.win.as_mut() { w.surface_ok = false; w.backoff_step(BackoffEvent::Lapsed); }
-                return false;
+                return SameDeviceRecreate::Suspended;
             }
             crate::window::host::create::RecoveryGate::Proceed => {}
         }
         let (Some(w), Some((gpu, _))) = (self.win.as_mut(), self.gpu.as_ref()) else {
-            self.latch_loss_latch(GpuFailureKind::DeviceLost, "the GPU device is gone");
-            return false;
+            return SameDeviceRecreate::Failed(GpuFailureKind::DeviceLost, "the GPU device is gone".to_owned());
         };
         if gpu.is_lost() {
-            self.latch_loss_latch(GpuFailureKind::DeviceLost, "the GPU device was lost");
-            return false;
+            return SameDeviceRecreate::Failed(GpuFailureKind::DeviceLost, "the GPU device was lost".to_owned());
         }
         let window = w.window.clone();
         w.reset_wayland_hdr10(self.app.rt_mut());
@@ -269,15 +286,16 @@ impl Host {
             invalid.then(|| w.native.mode.handover().map(crate::platform::win32::dcomp_handover::Handover::topmost)).flatten()
         };
         #[cfg(target_os = "macos")]
-        w.native.slot_wake.detach_surface(w.surface.as_ref());
+        {
+            w.native.slot_wake.detach_surface(w.surface.as_ref());
+            w.native.present = None;
+        }
         drop(w.surface.take());
         self.frame_presented.reset();
         let mut discarded_after_presented = Vec::new();
         self.after_presented.on_surface_replaced(&mut discarded_after_presented);
         #[cfg(target_os = "macos")]
-        if !self.app.rt().has_pending_present_confirmations()
-            && let Some(log) = w.native.present_log.as_ref()
-        {
+        if let Some(log) = w.native.present_log.as_ref() {
             log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
@@ -307,8 +325,11 @@ impl Host {
         let surface = match surface_res {
             Ok(s) => s,
             Err(err) => {
-                self.latch_loss_latch(GpuFailureKind::SurfaceFailed, format!("could not recreate surface: {err}"));
-                return false;
+                w.surface_ok = false;
+                if !discarded_after_presented.is_empty() {
+                    self.deliver_window_after_presented(discarded_after_presented);
+                }
+                return SameDeviceRecreate::Failed(GpuFailureKind::SurfaceFailed, format!("could not recreate surface: {err}"));
             }
         };
         if !discarded_after_presented.is_empty() {
@@ -333,22 +354,33 @@ impl Host {
         };
         let transparent = self.options.transparent;
         let client_frame = self.client_frame(&window);
-        let setup = || -> Result<rune_gpu::SurfaceConfiguration, SurfaceSetupError> {
+        let setup = || -> Result<_, SurfaceSetupError> {
             let Some((gpu, _)) = self.gpu.as_ref() else {
                 return Err(SurfaceSetupError::unsupported("the GPU device is gone"));
             };
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (config, ()) = configure_surface(
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let mut wl_color = None;
+            let (config, launch_drawables) = configure_surface(
                 gpu, &surface, size, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
+                    #[cfg(target_os = "macos")]
+                    let launch_drawables = crate::window::surface::LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                    { wl_color = crate::window::surface::wayland_color::prepare_surface_color(&window, &surface, &gpu.adapter, config); }
+                    #[cfg(target_os = "macos")]
+                    return Ok(launch_drawables);
+                    #[cfg(not(target_os = "macos"))]
                     Ok(())
                 },
                 || "the window's GPU surface refused its configuration".to_owned(),
             )?;
-            Ok(config)
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            crate::window::surface::wayland_color::finish_surface_color(&window, wl_color);
+            Ok((config, launch_drawables))
         };
-        let config = match setup() {
+        let configured = match setup() {
             Ok(cfg) => {
                 self.meter.configured();
                 cfg
@@ -360,13 +392,17 @@ impl Host {
                 } else {
                     GpuFailureKind::SurfaceFailed
                 };
-                self.latch_loss_latch(kind, err.message);
-                return false;
+                if let Some(w) = self.win.as_mut() { w.surface_ok = false; }
+                return SameDeviceRecreate::Failed(kind, err.message);
             }
         };
+        #[cfg(target_os = "macos")]
+        let (config, launch_drawables) = configured;
+        #[cfg(not(target_os = "macos"))]
+        let (config, ()) = configured;
         if self.poll_gpu_loss() {
             drop(surface);
-            return false;
+            return SameDeviceRecreate::Cancelled;
         }
         let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
         if effective_srgb_blend != srgb_blend {
@@ -383,7 +419,7 @@ impl Host {
         let present = self.win.as_ref()
             .and_then(|w| w.native.present_log.clone())
             .and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
-        let Some(w) = self.win.as_mut() else { return false };
+        let Some(w) = self.win.as_mut() else { return SameDeviceRecreate::Cancelled };
         w.surface = Some(surface);
         w.config = config;
         #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
@@ -411,10 +447,19 @@ impl Host {
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        { w.native.present = present; if !preserve_prime { w.native.prime.stop(); } w.native.launch_drawables = launch_drawables; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        self.reset_hidden_surface();
         self.sync_window_backdrop(true);
-        true
+        SameDeviceRecreate::Recreated
     }
+}
+
+/// Outcome of [`Host::try_recreate_surface_same_device`].
+pub(super) enum SameDeviceRecreate {
+    Recreated,
+    Cancelled,
+    Suspended,
+    Failed(GpuFailureKind, String),
 }
 
 /// Pure policy decision for `Host::replace_lost_surface` (testable without a window).
@@ -497,9 +542,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease_for_drop();
-        self.shutdown_retained_present();
+        self.shutdown_stall_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();

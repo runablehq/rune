@@ -29,7 +29,6 @@ fn ready_playing_control(now: Instant, rate: f32, time: f64, duration: f64) -> C
         settle: Settle::Still,
         shown_at: time,
         has_shown: true,
-        starved: false,
         cursor: FrameCursor::OffBoundary,
     };
     c

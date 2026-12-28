@@ -463,6 +463,73 @@ fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
 }
 
 #[test]
+fn select_text_span_restores_backward_and_cross_node_selections() {
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            let style = crate::TextStyle::new(14.0, 400.0);
+            crate::col()
+                .size(320.0, 160.0)
+                .child(
+                    crate::col()
+                        .key("doc")
+                        .selection_group(true)
+                        .child(crate::text("First paragraph").key("p0").font(style).selectable(true))
+                        .child(crate::text("Second paragraph").key("p1").font(style).selectable(true))
+                        .child(crate::text("café").key("p2").font(style).selectable(true)),
+                )
+                .child(crate::text("Outside").key("outside").font(style).selectable(true))
+        },
+        (320.0, 160.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Backward selection within one text node.
+    rt.update(|_, tx| tx.select_text_span("p0", 15, "p0", 6));
+    rt.frame(0.016);
+    let sel = rt.selection().expect("single-node backward selection");
+    assert!(sel.backward());
+    assert_eq!(sel.texts().len(), 1);
+    assert_eq!(sel.texts()[0].key(), Some("p0"));
+    assert_eq!(sel.texts()[0].range(), 6..15);
+    assert_eq!(sel.text(), "paragraph");
+
+    // Backward selection across two nodes in the same selection_group.
+    rt.update(|_, tx| tx.select_text_span("p1", 6, "p0", 6));
+    rt.frame(0.016);
+    let sel = rt.selection().expect("cross-node backward selection");
+    assert!(sel.backward());
+    assert_eq!(sel.texts().len(), 2);
+    assert_eq!(sel.texts()[0].key(), Some("p0"));
+    assert_eq!(sel.texts()[0].range(), 6..15);
+    assert_eq!(sel.texts()[1].key(), Some("p1"));
+    assert_eq!(sel.texts()[1].range(), 0..6);
+    assert_eq!(sel.text(), "paragraph\nSecond");
+    assert_eq!(rt.copy_text().as_deref(), Some("paragraph\nSecond"));
+
+    // Forward selection across two nodes preserves backward() == false.
+    rt.update(|_, tx| tx.select_text_span("p0", 6, "p1", 6));
+    rt.frame(0.016);
+    let sel = rt.selection().expect("cross-node forward selection");
+    assert!(!sel.backward());
+    assert_eq!(sel.text(), "paragraph\nSecond");
+
+    // Endpoints outside the same selection_group are ignored, keeping the active selection.
+    rt.update(|_, tx| tx.select_text_span("p0", 0, "outside", 4));
+    rt.frame(0.016);
+    assert_eq!(rt.selection().expect("unchanged selection").text(), "paragraph\nSecond");
+
+    // Offsets clamp to UTF-8 character boundaries and text length.
+    rt.update(|_, tx| tx.select_text_span("p2", 99, "p2", 4));
+    rt.frame(0.016);
+    let sel = rt.selection().expect("clamped backward selection");
+    assert!(sel.backward());
+    assert_eq!(sel.texts()[0].range(), 3..5);
+    assert_eq!(sel.text(), "é");
+}
+
+#[test]
 fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     use super::phase::TextSel;
     use super::virtual_selection::EndRef;
@@ -489,9 +556,9 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     rt.frame(0.0);
     let core = rt.core_mut();
     assert!(core.tree.built);
-    let g = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("grp")).unwrap();
-    let a = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
-    let b = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let g = core.tree.find_slot(|n| n.key.as_deref() == Some("grp")).unwrap();
+    let a = core.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
+    let b = core.tree.find_slot(|n| n.key.as_deref() == Some("b")).unwrap();
     let b_id = core.tree.node(b).id;
     let a_box = core.shown_box(a).expect("a visible");
     let b_box = core.shown_box(b).expect("b visible");
@@ -510,7 +577,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     // Snap opacity to 0.0 and drain via `scene.frame()` without spatial touch or `build()`.
     let touch_before = core.scene.store().touch_seq();
     let any_before = core.scene.store().any_touch_seq();
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 0.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 0.0);
     core.scene.frame();
     assert_eq!(core.scene.store().active_len(), 0);
     assert!(!core.scene.has_pending_present());
@@ -521,7 +588,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(hidden_cached, Some((a, "top line".len())));
 
     // Restore opacity to 1.0 and drain via `scene.frame()`; cache must see `b` again.
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 1.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 1.0);
     core.scene.frame();
     assert!(!core.scene.has_pending_present());
     let restored_cached = core.group_point(g, anchor, x, y);
@@ -529,7 +596,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(restored_cached.map(|(j, _)| j), Some(b));
 
     // Installing a `ModalScope` without bumping tree/commit gens must bypass the cache.
-    let mut members = vec![false; core.tree.nodes.len()].into_boxed_slice();
+    let mut members = vec![false; core.tree.live_len()].into_boxed_slice();
     members[a] = true;
     core.kbd.set_modal_scope(Some(crate::runtime::input::focus::ModalScope {
         layers: Vec::new(),

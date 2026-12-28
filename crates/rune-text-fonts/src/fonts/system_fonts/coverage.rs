@@ -1,13 +1,14 @@
 //! Font family resolution, glyph coverage checks, and script cache keys.
 
 mod load;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+mod scratch;
 
 use std::rc::Rc;
 
 use crate::fonts::css::FontFamilyName;
 
-use crate::fonts::blob::FontBlob as Blob;
-use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
+use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection as Collection};
 use crate::fonts::active_ids::NnbspCovKey;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 #[cfg(any(
@@ -64,7 +65,7 @@ pub fn push_named_ids<'a>(
 pub struct FamilyCoverage {
     ids: Rc<[FamilyId]>,
     resolved: usize,
-    faces: Vec<(Blob, CharmapIndex)>,
+    faces: Vec<FaceInfo>,
     attributes: Attributes,
 }
 
@@ -92,9 +93,7 @@ impl FamilyCoverage {
             let id = self.ids[self.resolved];
             self.resolved += 1;
             let start = self.faces.len();
-            for face in fonts.matching_faces(id, self.attributes) {
-                self.faces.push((face.blob().clone(), face.charmap_index()));
-            }
+            self.faces.extend(fonts.matching_faces(id, self.attributes));
             if faces_cover(&self.faces[start..], ch) {
                 return true;
             }
@@ -109,10 +108,14 @@ fn non_emoji(list: &[&'static str], emoji: Option<&str>) -> impl Iterator<Item =
     list.iter().copied().filter(keep)
 }
 
-fn faces_cover(faces: &[(Blob, CharmapIndex)], ch: char) -> bool {
-    faces
-        .iter()
-        .any(|(blob, cmap)| cmap.charmap(blob.as_ref()).is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0)))
+fn faces_cover(faces: &[FaceInfo], ch: char) -> bool {
+    faces.iter().any(|face| {
+        face.allows_char(ch)
+            && face
+                .charmap_index()
+                .charmap(face.blob().as_ref())
+                .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
+    })
 }
 
 fn get_active_family_ids(
@@ -421,6 +424,7 @@ impl FontState {
     }
 
     /// Explicit (symbol- and math-tail-free) `FamilyId`s for an inline [`rune_text_types::SpanFamily`].
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
     pub(super) fn span_explicit_family_ids(&mut self, slot: (&str, &str), family: &rune_text_types::SpanFamily) -> Vec<FamilyId> {
         match family {
             rune_text_types::SpanFamily::Sans => self.active_family_ids_inner(slot, rune_core::tok::Family::Sans, false, false),
@@ -437,7 +441,9 @@ impl FontState {
     }
 }
 
-/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
+/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`,
+/// appending `Hani` when `chars` contains `Common`-script CJK punctuation, symbols, or
+/// fullwidth forms without any explicit CJK script letter.
 #[cfg(any(
     target_os = "android",
     all(unix, not(target_vendor = "apple"), not(target_os = "android")),
@@ -445,17 +451,24 @@ impl FontState {
 ))]
 pub fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
     let mut scripts: Vec<[u8; 4]> = Vec::new();
+    let mut has_cjk_script = false;
+    let mut has_cjk_common = false;
     for &ch in chars {
         let script = rune_unicode::script(ch);
         if script.is_neutral() {
+            has_cjk_common |= crate::fonts::script_fonts::is_cjk_common_char(ch, script);
             continue;
         }
+        has_cjk_script |= script.is_cjk();
         let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
             continue;
         };
         if !scripts.contains(&bytes) {
             scripts.push(bytes);
         }
+    }
+    if has_cjk_common && !has_cjk_script {
+        scripts.push(*b"Hani");
     }
     scripts
 }

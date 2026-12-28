@@ -36,8 +36,8 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
         let ok = |id: NodeId| {
-            self.tree.node_index.get(&id).copied()
-                .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i))
+            self.tree.slot_of_id(id)
+                .filter(|&i| self.tree.is_alive(i) && !self.subtree_exiting(i) && self.allowed(i))
         };
         let start = match at {
             None => None,
@@ -60,7 +60,7 @@ impl RuntimeCore {
             if self.allowed(i) && !self.subtree_exiting(i) { chain.push(i); }
             cur = self.tree.node(i).parent();
         }
-        if root < self.tree.nodes.len() && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
+        if self.tree.is_alive(root) && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
             chain.push(root);
         }
         chain
@@ -86,6 +86,9 @@ impl RuntimeCore {
             DragPayload::PathsAndText(paths) => {
                 self.path_target_in_chain(chain, states, paths).or_else(|| self.text_target_in_chain(chain))
             }
+            DragPayload::Offer(mimes) => self.offer_target_in_chain(chain).or_else(|| {
+                super::offer::pick_plain_text_mime(mimes).and_then(|_| self.text_target_in_chain(chain))
+            }),
         }
     }
 
@@ -95,6 +98,11 @@ impl RuntimeCore {
             DragPayload::OpaqueHandles => true,
             DragPayload::PathsAndText(paths) if !paths.is_empty() => true,
             DragPayload::Text | DragPayload::PathsAndText(_) => self.text_target_in_chain(chain).is_some(),
+            DragPayload::Offer(mimes) => {
+                self.offer_target_in_chain(chain).is_some()
+                    || (super::offer::pick_plain_text_mime(mimes).is_some()
+                        && self.text_target_in_chain(chain).is_some())
+            }
         }
     }
 
@@ -143,11 +151,22 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
+        self.evaluate_target_feedback_with_mimes(states, target, id, paths, &[], at, meta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn evaluate_target_feedback_with_mimes(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], mimes: &[String], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
+        self.evaluate_target_feedback_with_offer(states, target, id, paths, mimes, self.ready_uri_preview(id), at, meta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_target_feedback_with_offer(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], mimes: &[String], uri_list: Option<&[u8]>, at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
         let Some(t) = target else { return DropFeedback::none() };
         let Some(drop) = self.drop_spec(t.i) else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.node(t.i).path, at);
-            let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed };
+            let uri_list = uri_list.filter(|b| drop.preview_uri_list_bytes > 0 && b.len() <= drop.preview_uri_list_bytes);
+            let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed, mimes, uri_list };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = t.accepted()
@@ -192,6 +211,15 @@ impl RuntimeCore {
                     None
                 }
             }
+            DragPayload::Offer(mimes) => {
+                if self.offer_target_in_chain(&chain).is_none()
+                    && super::offer::pick_plain_text_mime(mimes).is_some()
+                {
+                    self.input_text_drop_target_in_chain(&chain)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         let target_info = if text_input_target.is_some() {
@@ -221,7 +249,10 @@ impl RuntimeCore {
             DropFeedback::new(op)
         } else {
             self.edit.text_drag.set_external_caret(None);
-            self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta)
+            if let (DragPayload::Offer(mimes), Some(t)) = (payload, target_info.as_ref()) {
+                self.maybe_request_uri_preview(id, t.i, mimes);
+            }
+            self.evaluate_target_feedback_with_mimes(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), payload.mimes_slice(), at, meta)
         };
         let observes_within = self.payload_observes_within(&chain, payload);
         let within = if observes_within { self.chain_drop_cbs(&chain, |d| d.on_hover_within.clone()) } else { Vec::new() };

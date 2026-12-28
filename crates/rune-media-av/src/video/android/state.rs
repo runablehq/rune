@@ -6,10 +6,15 @@
 
 use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, Meta};
-use super::bridge::{AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec};
-use super::yuv::{
-    Yuv420Planes, rgba8_to_bgra_frame, validate_frame_dimensions, yuv420_888_to_bgra_frame,
+use super::bridge::{
+    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
+    AndroidSourceSpec,
 };
+use super::yuv::{
+    Yuv420Planes, rgba8_to_bgra_frame, rgba8_to_bgra_pooled, validate_frame_dimensions,
+    yuv420_888_to_bgra_frame, yuv420_888_to_bgra_pooled,
+};
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use crate::native_surface::{ByteFrame, Orient};
 use rune_core::time::Instant;
 use std::path::Path;
@@ -269,14 +274,13 @@ pub(crate) fn meta_from_status(
     Ok(Meta { duration, size, frame, sound: status.has_audio })
 }
 
-/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated [`ByteFrame`],
-/// display [`Orient`], and presentation timestamp in seconds.
-pub(crate) fn decode_frame_to_byte_frame(
-    frame: AndroidDecodedFrame,
-) -> Result<(ByteFrame, Orient, f64), String> {
-    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
-    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
-    let byte_frame = match &frame.pixels {
+enum DecodedPixels<'a> {
+    Yuv(Yuv420Planes<'a>),
+    Rgba(&'a [u8], usize),
+}
+
+fn decoded_pixels(frame: &AndroidDecodedFrame) -> DecodedPixels<'_> {
+    match &frame.pixels {
         AndroidFramePixels::Yuv420 {
             y,
             y_row_stride,
@@ -286,28 +290,55 @@ pub(crate) fn decode_frame_to_byte_frame(
             v,
             v_row_stride,
             v_pixel_stride,
-        } => {
-            let planes = Yuv420Planes {
-                width: frame.width,
-                height: frame.height,
-                y,
-                y_row_stride: *y_row_stride,
-                u,
-                u_row_stride: *u_row_stride,
-                u_pixel_stride: *u_pixel_stride,
-                v,
-                v_row_stride: *v_row_stride,
-                v_pixel_stride: *v_pixel_stride,
-                full_range: frame.full_range,
-                matrix: frame.color.matrix,
-            };
-            yuv420_888_to_bgra_frame(&planes, frame.color)?
-        }
-        AndroidFramePixels::Rgba8 { data, row_stride } => {
-            rgba8_to_bgra_frame(frame.width, frame.height, data, *row_stride, frame.color)?
+        } => DecodedPixels::Yuv(Yuv420Planes {
+            width: frame.width,
+            height: frame.height,
+            y,
+            y_row_stride: *y_row_stride,
+            u,
+            u_row_stride: *u_row_stride,
+            u_pixel_stride: *u_pixel_stride,
+            v,
+            v_row_stride: *v_row_stride,
+            v_pixel_stride: *v_pixel_stride,
+            full_range: frame.full_range,
+            matrix: frame.color.matrix,
+        }),
+        AndroidFramePixels::Rgba8 { data, row_stride } => DecodedPixels::Rgba(data, *row_stride),
+    }
+}
+
+/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated [`ByteFrame`],
+/// display [`Orient`], and presentation timestamp in seconds.
+pub(crate) fn decode_frame_to_byte_frame(
+    frame: AndroidDecodedFrame,
+) -> Result<(ByteFrame, Orient, f64), String> {
+    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
+    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
+    let byte_frame = match decoded_pixels(&frame) {
+        DecodedPixels::Yuv(planes) => yuv420_888_to_bgra_frame(&planes, frame.color)?,
+        DecodedPixels::Rgba(data, row_stride) => {
+            rgba8_to_bgra_frame(frame.width, frame.height, data, row_stride, frame.color)?
         }
     };
     Ok((byte_frame, orient, pts))
+}
+
+/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated
+/// [`PooledByteFrame`] backed by `pool`, display [`Orient`], and presentation timestamp in seconds.
+pub(crate) fn decode_frame_to_pooled_frame(
+    frame: AndroidDecodedFrame,
+    pool: &PlaneBufferPool,
+) -> Result<(PooledByteFrame, Orient, f64), String> {
+    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
+    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
+    let pooled = match decoded_pixels(&frame) {
+        DecodedPixels::Yuv(planes) => yuv420_888_to_bgra_pooled(&planes, frame.color, pool)?,
+        DecodedPixels::Rgba(data, row_stride) => {
+            rgba8_to_bgra_pooled(frame.width, frame.height, data, row_stride, frame.color, pool)?
+        }
+    };
+    Ok((pooled, orient, pts))
 }
 
 /// Explicit JNI playback session lifecycle state machine.
@@ -471,6 +502,8 @@ pub(crate) fn step_jni_session(
 /// Abstract host for one Android playback session, implemented by the JNI session wrapper on
 /// Android and by a mock host in cross-platform unit tests.
 pub(crate) trait AndroidMediaHost {
+    type Frame;
+
     fn has_session(&self) -> bool;
     fn start_session(
         &mut self,
@@ -491,8 +524,14 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
-    fn take_frame(&mut self) -> Option<Result<(ByteFrame, Orient, f64), String>>;
-    fn push_frame(&mut self, frame: ByteFrame, orient: Orient, frame_id: u64) -> Result<(), String>;
+    fn buffering(&self) -> bool {
+        false
+    }
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        AndroidAudioFocusState::Active
+    }
+    fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
+    fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
 
 fn carry_effects(
@@ -575,6 +614,8 @@ pub(crate) fn run_android_turn(
         c.open(Ok(meta));
     }
 
+    super::focus::sync_audio_focus(c, host);
+
     let eff = step(c, Event::Reconcile { now });
     carry_effects(c, host, eff);
 
@@ -627,7 +668,61 @@ pub(crate) fn run_android_turn(
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);
 
+    let next_buffering = c.playing() && !c.failed() && !c.ended() && host.buffering();
+    if c.buffering != next_buffering {
+        c.buffering = next_buffering;
+        c.generation = c.generation.wrapping_add(1);
+    }
+
     c.active() && !c.failed()
+}
+
+/// Applies an Activity `onStop` background pause to `Control` alongside pausing the native
+/// Android session (`targetRate = 0f`).
+///
+/// Mirrors `web::state::playback::apply_play_error`'s externally-triggered pause:
+/// - snapshots `live_position_us` into `Control.time` (clamped to `duration`) while live position
+///   reads are still active and no seek is pending, so `Player::time()` does not jump backwards
+///   once `Stage::Ready.rate` is cleared;
+/// - steps `Event::Pause` and bumps `Control.generation` when playback was active so
+///   `Shared::settle(true)` notifies the app's waker and windows;
+/// - zeroes `Stage::Ready.rate` (even if `Run` was already `Paused` before a turn reconciled
+///   `SetRate(0.0)`) so a subsequent `play()` before the next turn re-emits `Effect::SetRate`
+///   instead of leaving the native session paused at `0f`.
+///
+/// Returns `true` when playback transitioned from playing to paused.
+pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i64>) -> bool {
+    if c.live()
+        && !c.is_seeking()
+        && !c.failed()
+        && !c.ended()
+        && let Some(current) = live_position_us.and_then(us_to_secs)
+    {
+        c.time = clamp_pts(current, c.duration);
+    }
+    let was_playing = c.playing();
+    if was_playing {
+        let _ = step(c, Event::Pause);
+        c.generation = c.generation.wrapping_add(1);
+    } else {
+        c.focus_interrupted = false;
+        c.play_pending_focus_sync = false;
+        c.buffering = false;
+    }
+    if let Stage::Ready { rate, .. } = &mut c.stage {
+        *rate = 0.0;
+    }
+    was_playing
+}
+
+/// Whether an Android player should be paused when the hosting `Activity` enters `onStop`.
+///
+/// Audio players that opted into `Player::set_background_playback(true)` stay untouched; video
+/// players and default audio players always pause.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_pause_for_background(c: &Control) -> bool {
+    !(c.kind == Kind::Audio && c.background_playback)
 }
 
 /// Computes the next wake deadline for an Android video clip so paused clips sleep indefinitely

@@ -92,6 +92,7 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) sync_layers_cpu_gauge: fn(&mut Layers, usize),
     pub(crate) bump_image_page_content_targets: fn(&mut Layers, usize),
     pub(crate) invalidate_caches_for_image_page: fn(&mut Layers, usize),
+    pub(crate) invalidate_caches_for_image_rect: fn(&mut Layers, usize, [u32; 4]),
     pub(crate) prune_stale_image_bindings: fn(&mut Layers, &mut PageBindings),
     pub(crate) prune_stale_glyph_bindings: fn(&mut Layers, &mut PageBindings),
     pub(crate) clear_images_targets: fn(&mut Layers),
@@ -211,6 +212,7 @@ fn register_layer_isolation_cold() {
             sync_layers_cpu_gauge: Layers::sync_cpu_gauge_impl,
             bump_image_page_content_targets: Layers::bump_image_page_content_targets_impl,
             invalidate_caches_for_image_page: Layers::invalidate_caches_for_image_page_impl,
+            invalidate_caches_for_image_rect: Layers::invalidate_caches_for_image_rect_impl,
             prune_stale_image_bindings: Layers::prune_stale_image_bindings_impl,
             prune_stale_glyph_bindings: Layers::prune_stale_glyph_bindings_impl,
             clear_images_targets: Layers::clear_images_targets_impl,
@@ -626,6 +628,7 @@ pub(crate) fn ensure_shader_layer_pipelines(
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
                         || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
                         || !l.filter.is_linear()
                         || l.mips)
             }),
@@ -638,6 +641,8 @@ pub(crate) fn ensure_shader_layer_pipelines(
             l.scroll_fade_blur = None;
             l.drop_shadow = None;
             l.drop_shadow_reach = [0.0; 4];
+            l.render_effect = None;
+            l.render_effect_reach = [0.0; 4];
             l.filter = crate::LayerFilter::Linear;
             l.mips = false;
         }

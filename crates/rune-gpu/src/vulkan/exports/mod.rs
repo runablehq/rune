@@ -3,11 +3,15 @@
 
 pub mod command;
 pub mod descriptors;
+mod external_sync;
 pub mod resources;
 pub(crate) mod scratch;
 mod shader;
 pub mod surface;
 
+pub use external_sync::{
+    ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
+};
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
 use core::fmt;
@@ -23,7 +27,7 @@ pub use raw_window_handle as rwh;
 
 pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
-    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
+    AdapterInfo, AllocatorReport, Backend, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
     ErrorFilter, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
@@ -73,6 +77,7 @@ static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Instance {
     id: DeviceKey,
     raw: Option<VulkanInstance>,
+    init_error: Option<Arc<str>>,
 }
 impl PartialEq for Instance {
     fn eq(&self, other: &Self) -> bool { self.id == other.id }
@@ -94,12 +99,31 @@ impl Default for Instance {
 impl Instance {
     #[must_use]
     pub fn new(desc: InstanceDescriptor) -> Self {
-        let raw = if desc.backends.contains(Backends::VULKAN) {
-            VulkanInstance::new(desc.flags).ok()
+        let (raw, init_error) = if desc.backends.contains(Backends::VULKAN) {
+            match VulkanInstance::new(desc.flags) {
+                Ok(inst) => (Some(inst), None),
+                Err(err) if err.is_permanent_absence() => (None, None),
+                Err(err) => (None, Some(Arc::from(err.to_string()))),
+            }
         } else {
-            None
+            (None, None)
         };
-        Self { id: DeviceKey::next(), raw }
+        Self { id: DeviceKey::next(), raw, init_error }
+    }
+
+    /// Whether this instance is free of a cached transient initialization error.
+    ///
+    /// Returns `false` when `VulkanInstance::new` failed transiently (`init_error.is_some()`) so
+    /// `health::cached_instance_unlocked` retries instance creation instead of replaying the error.
+    #[inline]
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.init_error.is_none()
+    }
+
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    pub(crate) fn with_init_error_for_test(err: &str) -> Self {
+        Self { id: DeviceKey::next(), raw: None, init_error: Some(Arc::from(err)) }
     }
 
     #[must_use]
@@ -134,7 +158,13 @@ impl Instance {
         options: &RequestAdapterOptions<&Surface<'_>>,
     ) -> Ready<Result<Adapter, RequestAdapterError>> {
         let Some(inst) = &self.raw else {
-            return ready(Err(not_found_error(Backends::empty(), Backends::empty())));
+            return ready(Err(match &self.init_error {
+                Some(err) => RequestAdapterError::ProbeFailed {
+                    backend: Backend::Vulkan,
+                    message: err.to_string(),
+                },
+                None => not_found_error(Backends::empty(), Backends::empty()),
+            }));
         };
         let res = match options.compatible_surface {
             Some(s) => s
@@ -142,10 +172,7 @@ impl Instance {
                 .unwrap_or(Ok(None)),
             None => inst.request_adapter(options.power_preference, None),
         };
-        match res {
-            Ok(Some(adapter)) => ready(Ok(Adapter(adapter))),
-            Ok(None) | Err(_) => ready(Err(not_found_error(Backends::VULKAN, Backends::VULKAN))),
-        }
+        ready(classify_vulkan_request_adapter(res).map(Adapter))
     }
 
     pub fn create_surface<'window>(
@@ -211,6 +238,22 @@ impl Instance {
     }
 }
 
+pub(crate) fn classify_vulkan_request_adapter<A>(
+    res: Result<Option<A>, VulkanError>,
+) -> Result<A, RequestAdapterError> {
+    match res {
+        Ok(Some(adapter)) => Ok(adapter),
+        Ok(None) => Err(not_found_error(Backends::VULKAN, Backends::VULKAN)),
+        Err(err) if err.is_permanent_absence() => {
+            Err(not_found_error(Backends::empty(), Backends::empty()))
+        }
+        Err(err) => Err(RequestAdapterError::ProbeFailed {
+            backend: Backend::Vulkan,
+            message: err.to_string(),
+        }),
+    }
+}
+
 fn not_found_error(active: Backends, no_adapter: Backends) -> RequestAdapterError {
     RequestAdapterError::NotFound {
         active_backends: active,
@@ -247,11 +290,22 @@ impl Adapter {
     #[must_use] pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
         self.0.pipeline_cache_props()
     }
+    /// Returns Linux DRM primary/render node `(major, minor)` IDs from `VK_EXT_physical_device_drm`
+    /// without opening a logical device (`None` off Linux, below Vulkan 1.1, or without the extension).
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> {
+        self.0.drm_node_ids()
+    }
 
     pub fn request_device(
         &self,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
+        let unsupported = desc.required_features - self.0.features();
+        if !unsupported.is_empty() {
+            return ready(Err(RequestDeviceError::from_message(format!(
+                "Vulkan device does not support required features: {unsupported:?}",
+            ))));
+        }
         match self.0.open(desc) {
             Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
@@ -282,21 +336,29 @@ impl core::hash::Hash for Device {
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
+    /// True only on hardware `VK_ERROR_DEVICE_LOST`, not after logical `destroy()` (unlike [`Self::is_lost`]).
+    #[inline] #[must_use] pub fn is_hardware_lost(&self) -> bool { self.0.is_hardware_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.0.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info() }
+    /// Returns the loader `vkGetInstanceProcAddr` Rune used; valid only while this `Device` (and its `Instance`/`libvulkan`) stays alive.
+    #[must_use] pub fn raw_vk_get_instance_proc_addr(&self) -> vk::PFN_vkGetInstanceProcAddr { self.0.raw_vk_get_instance_proc_addr() }
     #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { self.0.raw_vk_instance() }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.0.raw_physical_device() }
     #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { self.0.raw_vk_device() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.0.graphics_queue_family() }
+    #[must_use] pub fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> { Some(self.0.raw_vk_get_instance_proc_addr()) }
     #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { Some(self.0.raw_vk_instance()) }
     #[must_use] pub fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { Some(self.0.raw_physical_device()) }
     #[must_use] pub fn try_raw_vk_device(&self) -> Option<&vk::Device> { Some(self.0.raw_vk_device()) }
     #[must_use] pub fn try_graphics_queue_family(&self) -> Option<u32> { Some(self.0.graphics_queue_family()) }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.0.instance_api_version() }
+    #[must_use] pub fn raw_vk_device_api_version(&self) -> u32 { self.0.raw_vk_device_api_version() }
+    #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.0.uses_timeline_semaphore() }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.0.has_queue_family_foreign() }
     #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.0.has_external_semaphore_fd() }
+    #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.0.has_external_fence_fd() }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.0.has_external_memory_dma_buf() }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.0.has_image_drm_format_modifier() }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.0.has_android_hardware_buffer() }

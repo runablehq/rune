@@ -77,26 +77,11 @@ impl Shared {
         }
     }
 
-    pub(super) fn is_waiting(&self) -> bool {
-        playback_enabled() && backend::is_waiting(self)
-    }
-
-    /// Counts a change of `is_waiting` as news, so views reading it re-run.
-    fn note_waiting(&self) {
-        let waiting = self.is_waiting();
-        let mut c = lock(&self.ctl);
-        if c.waiting != waiting {
-            c.waiting = waiting;
-            c.generation += 1;
-        }
-    }
-
     /// Tell the app's waker (and, outside a frame, the windows) that the state changed.
     /// Call with no locks held.
     pub(super) fn settle(&self, windows: bool) {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         self.sync_text_tracks();
-        self.note_waiting();
         let generation = lock(&self.ctl).generation;
         self.waker.tell(generation);
         if self.notified.swap(generation, Ordering::AcqRel) != generation && windows {
@@ -233,7 +218,6 @@ impl Shared {
             self.sync_text_tracks();
             self.clamp_due_for_text_tracks(due, active)
         };
-        self.note_waiting();
         let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
             let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
@@ -381,6 +365,8 @@ pub(crate) struct Control {
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
+    /// Allows an audio player to keep playing when the hosting Android `Activity` enters `onStop`.
+    pub(crate) background_playback: bool,
     pub muted: bool,
     pub volume: f32,
     pub output_device: Option<String>,
@@ -392,6 +378,31 @@ pub(crate) struct Control {
     /// and paused across `Loading -> Ready` if rejected before metadata arrives); cleared on
     /// `play`, `pause`, `seek`/`seek_fast`, or terminal failure. Always `false` off web.
     pub(crate) autoplay_blocked: bool,
+    /// Set on Android while playback is paused due to `AUDIOFOCUS_LOSS_TRANSIENT` so an explicit
+    /// `pause()` cancels auto-resume on `AUDIOFOCUS_GAIN`. Cleared on `play`, `pause`, `step`,
+    /// failure, release, or parking. Always `false` off Android.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) focus_interrupted: bool,
+    /// Set by an explicit `Event::Play` until the next Android audio-focus sync consumes it, so an
+    /// earlier unconsumed native focus loss cannot overwrite a newer `play()` call before the next
+    /// frame pull. Cleared on `pause`, `step`, failure, release, parking, or end.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) play_pending_focus_sync: bool,
+    /// Set while active playback is stalled waiting for source bytes (or for the player item to
+    /// finish loading). Cleared on pause, step, end, failure, release, or parking.
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) buffering: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -416,11 +427,34 @@ pub(crate) struct Control {
     /// The poster attempt started for a paused seek, until its frame lands or is overtaken.
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
-    /// `is_waiting` as of the last news.
-    pub(super) waiting: bool,
     pub(super) frame_id: u64,
     /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
     pub(super) shown: Option<(i64, u32)>,
+}
+
+impl Control {
+    /// Mirrors a backend's buffering signal into [`Self::buffering`] for active playback, bumping
+    /// `generation` on a change so `set_waker` and views drawing the clip wake while `state()`
+    /// stays `Playing`.
+    #[cfg_attr(
+        not(any(
+            target_os = "linux",
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn sync_buffering(&mut self, waiting: bool) -> bool {
+        let next = self.playing() && !self.failed() && !self.ended() && waiting;
+        if self.buffering != next {
+            self.buffering = next;
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for Control {
@@ -431,12 +465,16 @@ impl Default for Control {
             live_stream: false,
             rate: 1.0,
             looping: false,
+            background_playback: false,
             muted: true,
             volume: 1.0,
             output_device: None,
             output_generation: 0,
             preloaded: false,
             autoplay_blocked: false,
+            focus_interrupted: false,
+            play_pending_focus_sync: false,
+            buffering: false,
             pending: None,
             time: 0.0,
             presented: None,
@@ -450,7 +488,6 @@ impl Default for Control {
             poster_at: None,
             poster_seeking: None,
             generation: 0,
-            waiting: false,
             frame_id: 0,
             shown: None,
         }

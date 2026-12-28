@@ -510,6 +510,8 @@ impl ImageAtlas {
         &mut self,
         pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) -> Vec<RelocatedSlot> {
+        self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)
@@ -544,9 +546,15 @@ impl ImageAtlas {
     #[inline(never)]
     fn rest_unseen_impl(&mut self) {
         if !self.gpu_budget_active() {
-            let _cleared = self.clear();
+            let mut saved = std::mem::take(&mut self.shown_cached);
+            saved.retain(|e| e.2.strong_count() > 0);
+            let _cleared = self.clear_defer_reloads();
+            self.shown_cached = saved;
+            self.shrink_sparse_tables();
             return;
         }
+        self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)
@@ -645,7 +653,10 @@ impl ImageAtlas {
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
-                if !matches!(s.exposure, crate::slots::SlotExposure::Settled { on_screen: false }) {
+                if !drop_all_unmanaged
+                    && !crate::pixels::gpu_only_notify_suppressed()
+                    && !matches!(s.exposure, crate::slots::SlotExposure::Settled { on_screen: false })
+                {
                     Self::collect_gpu_only_reload(s, &mut reloads);
                 }
             }

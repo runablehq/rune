@@ -284,9 +284,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         let pending_latency = self.stage_display_frame_latency();
         #[cfg(target_os = "macos")]
-        if self.win.as_ref().is_some_and(|l| (l.window.scale_factor() as f32 - self.app.rt().window_scale()).abs() > f32::EPSILON) {
-            self.revoke_metal_pose_lease();
-        }
+        if self.win.as_ref().is_some_and(|l| (l.window.scale_factor() as f32 - self.app.rt().window_scale()).abs() > f32::EPSILON) { self.revoke_stall_present(); }
         #[cfg(target_os = "macos")]
         let mut resized = false;
         let Some(l) = self.win.as_mut() else { return };
@@ -380,8 +378,7 @@ impl Host {
         size: winit::dpi::PhysicalSize<u32>,
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] display_changed: bool,
     ) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
+        self.revoke_stall_present();
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
@@ -430,6 +427,13 @@ impl Host {
         let was_live = app.rt().live_visible();
         let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !minimized;
         app.set_live_visible(now_live);
+        #[cfg(target_os = "windows")]
+        if !now_live {
+            let hidden_size = minimized || size.width == 0 || size.height == 0;
+            app.rt_mut().set_draws_while_covered(
+                crate::window::win32::look::win_draws_while_covered(self.life, l, hidden_size),
+            );
+        }
         // Restored where no occlusion event says so (Windows): as uncovering does, the
         // first frame paints the settled state of what changed meanwhile.
         let restored = !was_live && app.rt().live_visible();
@@ -572,8 +576,7 @@ impl Host {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     #[doc(hidden)] pub fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
+        self.revoke_stall_present();
         #[cfg(target_os = "linux")]
         if !self.wayland {
             crate::platform::text_scale::refresh_x11_dpi();

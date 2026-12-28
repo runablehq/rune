@@ -74,8 +74,6 @@ use super::*;
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
-    #[doc(hidden)] pub retained_conflict: bool,
-    #[doc(hidden)] pub retained_capture_counts: [usize; 7],
     /// The node paint last reached, and how many instances it had drawn by then.
     #[doc(hidden)] pub opened: (usize, usize),
     /// The sliding window whose subtree paints now.
@@ -192,7 +190,7 @@ impl SlotLookup {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, render_effect_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -289,14 +287,14 @@ fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
         || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
-        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
 }
 
 #[inline]
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
         || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips)
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips || c.layer_isolated)
 }
 
 impl SavedInst {
@@ -395,12 +393,12 @@ impl Slot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target { return; }
-        let n = &nodes[self.node];
+        let n = tree.node(self.node);
         if n.key.is_some() || n.trace_name.is_some() { out.push(self.node); }
         for &(child, _, _) in &self.descendants {
-            let m = &nodes[child];
+            let m = tree.node(child);
             if m.key.is_some() || m.trace_name.is_some() { out.push(child); }
         }
     }
@@ -527,7 +525,7 @@ impl CyclePaint {
         self.offset_plan_scratch.track_updates.clear(); self.offset_plan_scratch.live_updates.clear();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
-        self.mixed = false; self.retained_conflict = false; self.retained_capture_counts = [0; 7];
+        self.mixed = false;
         std::mem::swap(&mut self.anchors, &mut self.next_anchors);
         self.next_anchors.clear(); self.anchor = None;
     }

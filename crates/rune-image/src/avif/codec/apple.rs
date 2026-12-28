@@ -14,6 +14,9 @@ use super::super::color::{ColorTransform, NclxColor};
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{DecodedAvif, codec_unavailable, invalid};
+use prem::strip_prem_iref;
+
+mod prem;
 use crate::{ColorGamut, ImageError, ImageLimits, MAX_ALLOC};
 use rune_objc::cf::{CFEqual, CFGetTypeID, CFNumberGetTypeID, CFRelease};
 use rune_objc::{
@@ -29,6 +32,8 @@ const BITMAP_INFO_RGBAF32_PREMUL: u32 =
     1 | (1 << 8) | if cfg!(target_endian = "big") { 4 << 12 } else { 2 << 12 };
 /// `kCGBlendModeCopy` from `CoreGraphics/CGContext.h`.
 const K_CG_BLEND_MODE_COPY: i32 = 17;
+/// Maximum rows rasterized per `RGBA32F` strip when applying an explicit [`ColorTransform`].
+const F32_STRIP_ROWS: usize = 64;
 /// `CGImageAlphaInfo` and `CGBitmapInfo` constants from `CoreGraphics/CGImage.h`.
 const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
 const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
@@ -222,8 +227,12 @@ impl CgContext {
     }
 
     fn draw_image(&self, width: usize, height: usize, image: &CgImage) {
+        self.draw_image_at(0.0, width, height, image);
+    }
+
+    fn draw_image_at(&self, origin_y: CGFloat, width: usize, height: usize, image: &CgImage) {
         let rect = CGRect::new(
-            CGPoint::new(0.0, 0.0),
+            CGPoint::new(0.0, origin_y),
             CGSize::new(width as CGFloat, height as CGFloat),
         );
         // SAFETY: `self.0` is a live `CGBitmapContext` and `image` is a live `CGImageRef`.
@@ -245,27 +254,34 @@ impl Drop for CgContext {
     }
 }
 
-fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        // SAFETY: `CGImageSourceCopyTypeIdentifiers` returns a `+1` retained `CFArrayRef` or NULL.
-        let Some(types) = (unsafe { CfRef::from_create_rule(CGImageSourceCopyTypeIdentifiers()) })
-        else {
-            return false;
-        };
-        let target = CFString::from_str("public.avif");
-        for i in 0..types.len() {
-            if let Some(entry) = types.get_raw(i)
-                && !entry.is_null()
-            {
-                // SAFETY: Both `entry` (from `types`) and `target` are live non-null CF objects.
-                if unsafe { CFEqual(entry, target.as_type_ref()) != 0 } {
-                    return true;
-                }
+fn has_type_identifier(uti: &str) -> bool {
+    // SAFETY: `CGImageSourceCopyTypeIdentifiers` returns a `+1` retained `CFArrayRef` or NULL.
+    let Some(types) = (unsafe { CfRef::from_create_rule(CGImageSourceCopyTypeIdentifiers()) })
+    else {
+        return false;
+    };
+    let target = CFString::from_str(uti);
+    for i in 0..types.len() {
+        if let Some(entry) = types.get_raw(i)
+            && !entry.is_null()
+        {
+            // SAFETY: Both `entry` (from `types`) and `target` are live non-null CF objects.
+            if unsafe { CFEqual(entry, target.as_type_ref()) != 0 } {
+                return true;
             }
         }
-        false
-    })
+    }
+    false
+}
+
+fn is_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| has_type_identifier("public.avif"))
+}
+
+pub(super) fn sequences_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| has_type_identifier("public.avis"))
 }
 
 fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
@@ -309,9 +325,10 @@ fn open_image_source(bytes: &[u8]) -> Result<(CfOwned, usize), ImageError> {
 /// `CoreGraphics` does not double-premultiply RGB. When `retag_raw_rgb` is `true` (embedded ICC,
 /// preserved sRGB-transfer Display P3/BT.2020, or an explicit `transform` for
 /// PQ/HLG/linear/BT.709), 3-component RGB images are re-tagged as sRGB so ColorSync leaves raw
-/// code values intact. When `transform` is `Some`, samples are drawn into a 32-bit float RGBA
-/// context (when within `limits.max_alloc()`), unpremultiplied in float, and passed through the
-/// shared `ColorTransform` before 8-bit quantization.
+/// code values intact. When `transform` is `Some`, samples are rasterized in reusable
+/// `F32_STRIP_ROWS`-row `RGBA32F` strips (when the strip plus RGBA8 output fit within
+/// `limits.max_alloc()`), unpremultiplied in float, and passed through the shared `ColorTransform`
+/// before 8-bit quantization.
 pub(super) fn decode_avif(
     bytes: &[u8],
     limits: ImageLimits,
@@ -355,9 +372,82 @@ pub(super) fn decode_avif(
     // SAFETY: `source` is live with `count > 0`.
     let primary = unsafe { CGImageSourceGetPrimaryImageIndex(source.as_ptr()) };
     let index = if primary < count { primary } else { 0 };
+    decode_image_at_index(&source, index, limits, stripped_prem, retag_raw_rgb, transform)
+}
 
-    // Validate primary header dimensions before decoding pixels so direct `decode_avif` calls stay
-    // bounded even when preflight is bypassed.
+/// Multi-frame `ImageIO` decoder for pre-validated animated AVIF (`avis`) sequences.
+pub(super) struct AppleSequenceDecoder {
+    source: CfOwned,
+    count: usize,
+    stripped_prem: bool,
+}
+
+impl AppleSequenceDecoder {
+    pub(super) fn open(
+        bytes: &[u8],
+        limits: ImageLimits,
+        premultiplied_alpha: bool,
+    ) -> Result<Self, ImageError> {
+        if bytes.is_empty() {
+            return Err(invalid("empty AVIF input"));
+        }
+        let max_encoded = limits.max_encoded_bytes().min(MAX_ENCODED_BYTES as u64) as usize;
+        if bytes.len() > max_encoded {
+            return Err(too_large());
+        }
+        if !sequences_available() {
+            return Err(codec_unavailable(
+                "ImageIO does not support animated AVIF on this OS version",
+            ));
+        }
+        let (source, count) = open_image_source(bytes)?;
+        let (source, count, stripped_prem) = if count == 0 {
+            drop(source);
+            let retry = if premultiplied_alpha {
+                strip_prem_iref(bytes, max_encoded)
+                    .and_then(|stripped| open_image_source(&stripped).ok())
+                    .filter(|(_, retry_count)| *retry_count > 0)
+            } else {
+                None
+            };
+            let Some((retry_source, retry_count)) = retry else {
+                return Err(invalid("AVIF sequence contains no images"));
+            };
+            (retry_source, retry_count, true)
+        } else {
+            (source, count, false)
+        };
+        Ok(Self { source, count, stripped_prem })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn decode_frame(
+        &self,
+        index: usize,
+        limits: ImageLimits,
+        retag_raw_rgb: bool,
+        transform: Option<ColorTransform>,
+    ) -> Result<DecodedAvif, ImageError> {
+        if index >= self.count {
+            return Err(invalid("AVIF sequence frame index out of range"));
+        }
+        decode_image_at_index(&self.source, index, limits, self.stripped_prem, retag_raw_rgb, transform)
+    }
+}
+
+fn decode_image_at_index(
+    source: &CfOwned,
+    index: usize,
+    limits: ImageLimits,
+    stripped_prem: bool,
+    retag_raw_rgb: bool,
+    transform: Option<ColorTransform>,
+) -> Result<DecodedAvif, ImageError> {
+    // Validate frame header dimensions before decoding pixels so direct calls stay bounded even
+    // when preflight is bypassed.
     // SAFETY: `source` is live and `index < count`; returns NULL or a `+1` retained `CFDictionary`.
     let props = unsafe {
         CfRef::from_create_rule(CGImageSourceCopyPropertiesAtIndex(
@@ -462,7 +552,6 @@ pub(super) fn decode_avif(
             &draw_image,
             width as usize,
             height as usize,
-            byte_len,
             limits,
             &color_space,
             has_alpha,
@@ -519,61 +608,79 @@ pub(super) fn decode_avif(
     })
 }
 
+/// Quartz (bottom-left origin) `CGRect.origin.y` that maps top-down image row `y0` onto row `0`
+/// of a `CGBitmapContext` with height `ctx_h` when drawing an image of height `height` at 1:1 scale.
+fn f32_strip_origin_y(ctx_h: usize, height: usize, y0: usize) -> isize {
+    ctx_h as isize + y0 as isize - height as isize
+}
+
 fn try_draw_transformed_f32(
     draw_image: &CgImage,
     width: usize,
     height: usize,
-    byte_len: usize,
     limits: ImageLimits,
     color_space: &CgColorSpace,
     has_alpha: bool,
     transform: ColorTransform,
 ) -> Option<Vec<u8>> {
+    let strip_cap = height.min(F32_STRIP_ROWS);
+    let row_f32 = width.checked_mul(4)?;
+    let byte_len = row_f32.checked_mul(height)?;
     let bytes_per_row = width.checked_mul(16)?;
-    let f32_len = byte_len;
-    let f32_bytes = f32_len.checked_mul(4)?;
-    if f32_bytes > isize::MAX as usize
-        || f32_bytes
+    let strip_f32 = row_f32.checked_mul(strip_cap)?;
+    let strip_bytes = bytes_per_row.checked_mul(strip_cap)?;
+    if strip_bytes > isize::MAX as usize
+        || strip_bytes
             .checked_add(byte_len)
             .is_none_or(|n| (n as u64) > limits.max_alloc())
     {
         return None;
     }
     let mut samples = Vec::new();
-    samples.try_reserve_exact(f32_len).ok()?;
-    samples.resize(f32_len, 0.0f32);
-    {
-        // SAFETY: `samples` holds `f32_len == height * bytes_per_row / 4` initialized `f32`
-        // elements (4-byte aligned), stays exclusively owned while `ctx` lives, and `ctx` drops
-        // at the end of this block.
-        let ctx = unsafe {
-            CgContext::bitmap(
-                samples.as_mut_ptr().cast::<c_void>(),
-                width,
-                height,
-                32,
-                bytes_per_row,
-                color_space,
-                BITMAP_INFO_RGBAF32_PREMUL,
-            )
-        }?;
-        ctx.draw_image(width, height, draw_image);
-    }
+    samples.try_reserve_exact(strip_f32).ok()?;
+    samples.resize(strip_f32, 0.0f32);
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(byte_len).ok()?;
-    pixels.resize(byte_len, 0);
-    for (src, dst) in samples
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(pixels.as_chunks_mut::<4>().0)
-    {
-        *dst = if has_alpha {
-            transform.map_premul_f32_to_rgba8([src[0], src[1], src[2]], src[3])
+    let mut y0 = 0usize;
+    while y0 < height {
+        let band_h = (height - y0).min(strip_cap);
+        let band_f32 = row_f32 * band_h;
+        if y0 > 0 {
+            samples[..band_f32].fill(0.0);
+        }
+        let origin_y = f32_strip_origin_y(band_h, height, y0);
+        {
+            // SAFETY: `samples` holds `strip_f32 >= band_h * bytes_per_row / 4` initialized `f32`
+            // elements (4-byte aligned), stays exclusively owned and unaccessed while `ctx` lives,
+            // and `ctx` drops before `samples` is read or cleared for the next strip.
+            let ctx = unsafe {
+                CgContext::bitmap(
+                    samples.as_mut_ptr().cast::<c_void>(),
+                    width,
+                    band_h,
+                    32,
+                    bytes_per_row,
+                    color_space,
+                    BITMAP_INFO_RGBAF32_PREMUL,
+                )
+            }?;
+            ctx.draw_image_at(origin_y as CGFloat, width, height, draw_image);
+        }
+        let band = samples[..band_f32].as_chunks::<4>().0;
+        if has_alpha {
+            for src in band {
+                pixels.extend_from_slice(&transform.map_premul_f32_to_rgba8(
+                    [src[0], src[1], src[2]],
+                    src[3],
+                ));
+            }
         } else {
-            let [r, g, b] = transform.map_rgb_to_srgb_u8([src[0], src[1], src[2]]);
-            [r, g, b, 255]
-        };
+            for src in band {
+                let [r, g, b] = transform.map_rgb_to_srgb_u8([src[0], src[1], src[2]]);
+                pixels.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        y0 += band_h;
     }
     Some(pixels)
 }
@@ -620,117 +727,6 @@ fn retag_premultiplied_alpha(image: CgImage, w: usize, h: usize) -> Result<CgIma
         .ok_or_else(|| invalid("CoreGraphics failed to re-tag premultiplied AVIF alpha"))
 }
 
-fn read_box_header(bytes: &[u8], pos: usize, limit: usize) -> Option<(usize, usize, [u8; 4])> {
-    let head_end = pos.checked_add(8)?;
-    if head_end > limit {
-        return None;
-    }
-    let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
-    let kind: [u8; 4] = bytes[pos + 4..head_end].try_into().ok()?;
-    let (hdr, end) = match size32 {
-        0 => (8, limit),
-        1 => {
-            let large_end = pos.checked_add(16)?;
-            if large_end > limit {
-                return None;
-            }
-            let size = usize::try_from(u64::from_be_bytes(
-                bytes[head_end..large_end].try_into().ok()?,
-            ))
-            .ok()?;
-            if size < 16 {
-                return None;
-            }
-            (16, pos.checked_add(size)?)
-        }
-        n => {
-            let size = usize::try_from(n).ok()?;
-            if size < 8 {
-                return None;
-            }
-            (8, pos.checked_add(size)?)
-        }
-    };
-    (end <= limit).then_some((hdr, end, kind))
-}
-
-/// Removes `prem` entries from the first `meta` box's `iref` and fills the reclaimed bytes right
-/// after `iref` with a `free` box of the exact same length so `meta`'s size and every `iloc` and
-/// `mdat` byte offset stay unchanged. Returns `None` when `bytes` exceeds
-/// `max_bytes.min(MAX_ENCODED_BYTES)`.
-fn strip_prem_iref(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if bytes.len() > max_bytes.min(MAX_ENCODED_BYTES) {
-        return None;
-    }
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let (meta_hdr, meta_end, kind) = read_box_header(bytes, pos, bytes.len())?;
-        if kind != *b"meta" {
-            pos = meta_end;
-            continue;
-        }
-        let mut cpos = pos.checked_add(meta_hdr)?.checked_add(4)?;
-        if cpos > meta_end {
-            return None;
-        }
-        while cpos < meta_end {
-            let (iref_hdr, iref_end, ckind) = read_box_header(bytes, cpos, meta_end)?;
-            if ckind != *b"iref" {
-                cpos = iref_end;
-                continue;
-            }
-            let body_start = cpos.checked_add(iref_hdr)?.checked_add(4)?;
-            if body_start > iref_end {
-                return None;
-            }
-            let mut kept = Vec::new();
-            let mut removed = 0usize;
-            let mut rpos = body_start;
-            while rpos < iref_end {
-                let (_, rend, rkind) = read_box_header(bytes, rpos, iref_end)?;
-                if rkind == *b"prem" {
-                    removed = removed.checked_add(rend - rpos)?;
-                } else {
-                    kept.push(rpos..rend);
-                }
-                rpos = rend;
-            }
-            if removed < 8 {
-                return None;
-            }
-            let new_iref_size = (iref_end - cpos).checked_sub(removed)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(bytes.len()).ok()?;
-            out.extend_from_slice(bytes);
-            if iref_hdr == 8 {
-                let sz32 = u32::try_from(new_iref_size).ok()?;
-                out[cpos..cpos + 4].copy_from_slice(&sz32.to_be_bytes());
-            } else {
-                out[cpos + 8..cpos + 16].copy_from_slice(&(new_iref_size as u64).to_be_bytes());
-            }
-            let mut wpos = body_start;
-            for range in kept {
-                let len = range.len();
-                out[wpos..wpos + len].copy_from_slice(&bytes[range]);
-                wpos += len;
-            }
-            if let Ok(rem32) = u32::try_from(removed) {
-                out[wpos..wpos + 4].copy_from_slice(&rem32.to_be_bytes());
-                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
-                out[wpos + 8..iref_end].fill(0);
-            } else {
-                out[wpos..wpos + 4].copy_from_slice(&1u32.to_be_bytes());
-                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
-                out[wpos + 8..wpos + 16].copy_from_slice(&(removed as u64).to_be_bytes());
-                out[wpos + 16..iref_end].fill(0);
-            }
-            return Some(out);
-        }
-        return None;
-    }
-    None
-}
-
 #[cfg(test)]
 #[deny(unsafe_code)]
 mod tests {
@@ -755,5 +751,27 @@ mod tests {
         assert_eq!(&stripped[12..16], &20u32.to_be_bytes());
         assert_eq!(&stripped[24..32], &meta[24..32]);
         assert_eq!(&stripped[32..40], &[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
+    }
+
+    #[test]
+    fn f32_strip_origin_maps_every_band_top_down() {
+        for h in [1usize, 2, 63, 64, 65, 100, 128, 129, 200, 2160] {
+            let cap = h.min(F32_STRIP_ROWS);
+            let (mut y0, mut mapped) = (0usize, Vec::with_capacity(h));
+            while y0 < h {
+                let band_h = (h - y0).min(cap);
+                let oy = f32_strip_origin_y(band_h, h, y0);
+                assert!(oy <= 0, "h={h} y0={y0}");
+                mapped.extend((0..band_h).map(|r| (r as isize + oy + h as isize - band_h as isize) as usize));
+                y0 += band_h;
+            }
+            assert_eq!(mapped, (0..h).collect::<Vec<_>>(), "h={h}");
+        }
+        assert_eq!(f32_strip_origin_y(64, 100, 0), -36);
+        assert_eq!((f32_strip_origin_y(36, 100, 64), f32_strip_origin_y(64, 100, 64)), (0, 28));
+        assert_eq!(F32_STRIP_ROWS, 64);
+        let fits = |w: u64, h: u64| w * h.min(F32_STRIP_ROWS as u64) * 16 + w * h * 4 <= MAX_ALLOC;
+        assert!(fits(3840, 2160) && fits(4000, 3000) && fits(4500, 3000) && fits(8192, 7936));
+        assert!(!fits(8192, 8192));
     }
 }

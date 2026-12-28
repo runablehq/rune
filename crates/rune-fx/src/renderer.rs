@@ -9,6 +9,7 @@ use rune_gpu::util::DeviceExt;
 
 #[path = "blur.rs"]
 mod blur;
+pub(crate) mod draw;
 #[path = "renderer_prepare.rs"]
 mod prepare;
 
@@ -68,15 +69,22 @@ struct Prepared {
 pub(crate) const BLUR_SLOTS: usize = 256;
 pub(crate) const BLUR_STATIC_ONE_SLOT: usize = 0;
 pub(crate) const BLUR_STATIC_ZERO_SLOT: usize = 1;
+/// Slot layout inside `FxRenderer::uniforms`: `0` = `Globals`, `1..5` = `backdrop_encoding[0..4]`,
+/// `5` = static blur `1.0`, `6` = static blur `0.0`.
+pub(super) const FX_BACKDROP_ENCODING_SLOT: u64 = 1;
+pub(super) const FX_BLUR_ONE_SLOT: u64 = 5;
+const FX_UNIFORM_SLOTS: u64 = 7;
+pub(super) const BACKDROP_ENCODINGS: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
 
 /// Explicit backing state for the backdrop-blur crossfade weight uniform (`@binding(3)`).
 ///
-/// Defers the 64 KiB `BLUR_SLOTS` buffer until a fractional crossfade (`frac ∉ {0.0, 1.0}`)
-/// actually draws; renderers without frosted layers allocate nothing, and exact-mip/zero
-/// crossfades share a 512 B two-slot constant buffer (slot 0 = `1.0`, slot 1 = `0.0`).
+/// `Static` borrows the pre-populated `[1.0, 0.0]` slots (`FX_BLUR_ONE_SLOT..`) inside
+/// `FxRenderer::uniforms` with no separate GPU buffer; the `BLUR_SLOTS` dynamic pool (`64 KiB` at
+/// `256 B` alignment) is deferred until a fractional crossfade (`frac ∉ {0.0, 1.0}`) actually
+/// draws. `Unallocated` tracks renderers before their first surviving frosted layer.
 pub(super) enum BlurUniforms {
     Unallocated,
-    Static(rune_gpu::Buffer),
+    Static,
     Pool(rune_gpu::Buffer),
 }
 
@@ -87,38 +95,31 @@ impl BlurUniforms {
     }
 
     #[inline]
-    pub(super) fn buffer(&self) -> Option<&rune_gpu::Buffer> {
+    pub(super) fn binding<'a>(&'a self, slab: &'a rune_gpu::Buffer, u_stride: u64) -> (&'a rune_gpu::Buffer, u64) {
         match self {
-            Self::Unallocated => None,
-            Self::Static(buf) | Self::Pool(buf) => Some(buf),
+            Self::Pool(buf) => (buf, 0),
+            Self::Unallocated | Self::Static => (slab, FX_BLUR_ONE_SLOT * u_stride),
         }
     }
 
-    /// Ensures at least the 512 B static constant buffer (`[1.0, 0.0]`) exists without downgrading
-    /// an already-allocated 64 KiB pool.
-    pub(super) fn ensure_static(&mut self, device: &rune_gpu::Device) -> &rune_gpu::Buffer {
+    /// Marks the blur uniform path active on `slab`'s static `[1.0, 0.0]` slots without allocating
+    /// a separate buffer or downgrading an already-allocated dynamic pool.
+    pub(super) fn ensure_static<'a>(&'a mut self, slab: &'a rune_gpu::Buffer, u_stride: u64) -> (&'a rune_gpu::Buffer, u64) {
         if matches!(self, Self::Unallocated) {
-            let mut bytes = [0u8; 512];
-            bytes[..4].copy_from_slice(&1.0f32.to_ne_bytes());
-            let buf = device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
-                label: Some("fx blur static params"),
-                contents: &bytes,
-                usage: rune_gpu::BufferUsages::UNIFORM,
-            });
-            *self = Self::Static(buf);
+            *self = Self::Static;
         }
-        self.buffer().expect("blur uniform buffer")
+        self.binding(slab, u_stride)
     }
 
-    /// Promotes to the 64 KiB `BLUR_SLOTS` dynamic uniform pool on first fractional crossfade.
-    /// Returns `true` when the buffer was newly allocated and blur bind groups must be rebound.
-    pub(super) fn ensure_pool(&mut self, device: &rune_gpu::Device) -> bool {
+    /// Promotes to the `BLUR_SLOTS` dynamic uniform pool (`64 KiB` at `256 B` alignment) on first
+    /// fractional crossfade. Returns `true` when newly allocated and blur bind groups must rebind.
+    pub(super) fn ensure_pool(&mut self, device: &rune_gpu::Device, u_stride: u64) -> bool {
         if self.is_pool() {
             return false;
         }
         let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("fx blur params"),
-            size: (BLUR_SLOTS * 256) as u64,
+            size: BLUR_SLOTS as u64 * u_stride,
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
@@ -198,7 +199,7 @@ pub(crate) fn fx1(
     device: &rune_gpu::Device,
     bgl: &rune_gpu::BindGroupLayout,
     sampler: &rune_gpu::Sampler,
-    encoding: &[rune_gpu::Buffer; 4],
+    uniforms: (&rune_gpu::Buffer, u64),
     views: [&rune_gpu::TextureView; 3],
     enc: usize,
 ) -> usize {
@@ -212,7 +213,14 @@ pub(crate) fn fx1(
                 rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(views[1]) },
                 rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::Sampler(sampler) },
                 rune_gpu::BindGroupEntry { binding: 3, resource: rune_gpu::BindingResource::TextureView(views[2]) },
-                rune_gpu::BindGroupEntry { binding: 4, resource: encoding[enc].as_entire_binding() },
+                rune_gpu::BindGroupEntry {
+                    binding: 4,
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                        buffer: uniforms.0,
+                        offset: (FX_BACKDROP_ENCODING_SLOT + enc as u64) * uniforms.1,
+                        size: rune_gpu::BufferSize::new(16),
+                    }),
+                },
             ],
         });
         ((views.map(Clone::clone), enc), bg)
@@ -226,9 +234,9 @@ pub struct FxRenderer {
     srgb: Option<bool>,
     bgl0: rune_gpu::BindGroupLayout,
     bgl1: rune_gpu::BindGroupLayout,
-    backdrop_encoding: [rune_gpu::Buffer; 4],
+    uniforms: rune_gpu::Buffer,
+    u_stride: u64,
     bg0: Option<rune_gpu::BindGroup>,
-    globals: rune_gpu::Buffer,
     insts: rune_staging::GrowBuffer,
     xforms: rune_staging::GrowBuffer,
     sampler: rune_gpu::Sampler,
@@ -239,6 +247,7 @@ pub struct FxRenderer {
     prepared: Vec<Option<Prepared>>,
     scratch: Vec<[u32; 64]>,
     scratch_xf: Vec<[f32; 4]>,
+    lightning: crate::cpu::LightningScratch,
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: rune_gpu::BindGroupLayout,
@@ -266,6 +275,9 @@ pub struct FxRenderer {
 }
 
 const INST_SIZE: usize = std::mem::size_of::<InstRaw>();
+const INITIAL_INSTS: usize = 64;
+const XFORM_SIZE: usize = std::mem::size_of::<[f32; 4]>();
+const INITIAL_XFORMS: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -293,7 +305,7 @@ impl Globals {
 /// cold, outlined tail of [`FxRenderer::with_pipeline_cache`].
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn storage_buffers_unsupported(allowed: u32) -> ! {
     panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed })
 }
@@ -331,10 +343,12 @@ impl FxRenderer {
         crate::dxbc::register_builtin_library();
         crate::spv::register_builtin_library();
         let pipeline_cache = pipeline_cache.cloned();
-        let allowed = device.limits().max_storage_buffers_per_shader_stage;
+        let limits = device.limits();
+        let allowed = limits.max_storage_buffers_per_shader_stage;
         if allowed < crate::support::FRAGMENT_STORAGE_BUFFERS {
             storage_buffers_unsupported(allowed);
         }
+        let u_stride = u64::from(limits.min_uniform_buffer_offset_alignment.max(256)).next_power_of_two();
         let entry = |binding, visibility, ty| rune_gpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
         let vf = rune_gpu::ShaderStages::VERTEX_FRAGMENT;
         let fr = rune_gpu::ShaderStages::FRAGMENT;
@@ -379,19 +393,19 @@ impl FxRenderer {
             bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
             immediate_size: 0,
         });
-        let backdrop_encoding = [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(encoded, present)| {
-            device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
-                label: Some("fx backdrop encoding"),
-                contents: bytemuck::cast_slice(&[encoded, present, 0.0, 0.0]),
-                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            })
-        });
         let pipes = Pipes::new(device, layout, format, pipeline_cache.clone());
-        let globals = device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("fx globals"),
-            size: std::mem::size_of::<Globals>() as u64,
+        let stride = u_stride as usize;
+        let mut init = vec![0u8; FX_UNIFORM_SLOTS as usize * stride];
+        for (idx, (encoded, present)) in BACKDROP_ENCODINGS.into_iter().enumerate() {
+            let off = (FX_BACKDROP_ENCODING_SLOT as usize + idx) * stride;
+            init[off..off + 16].copy_from_slice(bytemuck::cast_slice(&[encoded, present, 0.0, 0.0]));
+        }
+        let blur_one = FX_BLUR_ONE_SLOT as usize * stride;
+        init[blur_one..blur_one + 16].copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]));
+        let uniforms = device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
+            label: Some("fx uniforms"),
+            contents: &init,
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("fx linear"),
@@ -453,11 +467,11 @@ impl FxRenderer {
             srgb: None,
             bgl0,
             bgl1,
-            backdrop_encoding,
+            uniforms,
+            u_stride,
             bg0: None,
-            globals,
-            insts: rune_staging::GrowBuffer::new(device, "fx insts", storage_usage, INST_SIZE, 64, 256),
-            xforms: rune_staging::GrowBuffer::new(device, "fx xforms", storage_usage, 16, 4096, 256),
+            insts: rune_staging::GrowBuffer::new(device, "fx insts", storage_usage, INST_SIZE, INITIAL_INSTS, 256),
+            xforms: rune_staging::GrowBuffer::new(device, "fx xforms", storage_usage, XFORM_SIZE, INITIAL_XFORMS, 256),
             sampler,
             dummy,
             binds: BindSet::new(),
@@ -465,6 +479,7 @@ impl FxRenderer {
             prepared: Vec::new(),
             scratch: Vec::new(),
             scratch_xf: Vec::new(),
+            lightning: crate::cpu::LightningScratch::default(),
             mip,
             mip_bgl,
             blur: None,
@@ -533,8 +548,21 @@ impl FxRenderer {
     }
 
     #[cfg(test)]
+    /// Whether the blur path is bound (shared slab's static slots or the lazy dynamic pool).
     pub(crate) const fn has_blur_uniform_buffer(&self) -> bool {
         !matches!(self.blur_uniforms, BlurUniforms::Unallocated)
+    }
+
+    /// GPU and CPU `(insts, xforms, scratch, scratch_xf)` capacities. For tests.
+    #[doc(hidden)]
+    pub fn buffer_capacities(&self) -> (usize, usize, usize, usize) {
+        (self.insts.capacity(), self.xforms.capacity(), self.scratch.capacity(), self.scratch_xf.capacity())
+    }
+
+    /// The group-0 bind group (`uniforms`, `insts`, `xforms`); `None` before the first `prepare`. For tests.
+    #[doc(hidden)]
+    pub fn frame_bind_group(&self) -> Option<&rune_gpu::BindGroup> {
+        self.bg0.as_ref()
     }
 
     /// The upload staging's counters; `None` before the first `prepare`. For tests.
@@ -623,44 +651,6 @@ impl FxRenderer {
         Some(self.binds.get(p.bind))
     }
 
-    /// Draw one prepared layer (no-op when it was culled).
-    pub fn draw_layer(&self, pass: &mut rune_gpu::RenderPass<'_>, layer: usize) {
-        self.draw_layer_in(pass, self.format, [0.0; 2], layer);
-    }
-
-    /// `draw_layer` into a pass whose target has `format` (the renderer's own, or one from
-    /// `add_format`) and whose top-left pixel sits at `origin` in window device pixels: zero for
-    /// the frame target, `rune::render::EffectSite::origin` inside an isolated layer. Effects are
-    /// shaded in window coordinates; the viewport is shifted so they land in that target, so they
-    /// take the layer's opacity, blur and clip when it composites. Resets the viewport after.
-    pub fn draw_layer_in(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, origin: [f32; 2], layer: usize) {
-        if self.viewport[0] == 0 || self.viewport[1] == 0 || !origin[0].is_finite() || !origin[1].is_finite() {
-            return;
-        }
-        let Some(Some(p)) = self.prepared.get(layer) else { return };
-        let target = self.pipes.target(format).expect("FxRenderer::add_format first");
-        let shifted = origin != [0.0; 2];
-        if shifted {
-            pass.set_viewport(-origin[0], -origin[1], self.viewport[0] as f32, self.viewport[1] as f32, 0.0, 1.0);
-        }
-        pass.set_pipeline(self.pipes.get(target, p.kind, blend_index(p.blend)));
-        pass.set_bind_group(0, self.bg0.as_ref().unwrap(), &[]);
-        pass.set_bind_group(1, self.binds.get(p.bind), &[]);
-        pass.draw(0..4, p.instance..p.instance + 1);
-        if shifted {
-            pass.set_viewport(0.0, 0.0, self.viewport[0] as f32, self.viewport[1] as f32, 0.0, 1.0);
-        }
-    }
-
-    /// Draw every prepared layer with `place` in order.
-    pub fn draw_all(&self, pass: &mut rune_gpu::RenderPass<'_>, layers: &[FxLayer], place: Option<Place>) {
-        for (i, l) in layers.iter().enumerate() {
-            if place.is_none_or(|p| p == l.place) {
-                self.draw_layer(pass, i);
-            }
-        }
-    }
-
     /// Bind a per-slot `backdrop` (`EffectSite::backdrop`) to `layer`. `blur_backdrop` calls this
     /// automatically, so call it directly only when drawing a backdrop layer without `blur_backdrop`.
     /// Uses the encoding chosen at `prepare` (`FxSlot::backdrop_srgb`); when prepared without
@@ -675,7 +665,7 @@ impl FxRenderer {
             &self.dummy
         };
         let enc = 2 | usize::from(p.backdrop_srgb);
-        let bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, &self.backdrop_encoding, [backdrop, &src, blurred], enc);
+        let bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, (&self.uniforms, self.u_stride), [backdrop, &src, blurred], enc);
         self.prepared[layer].as_mut().unwrap().bind = bind;
     }
 

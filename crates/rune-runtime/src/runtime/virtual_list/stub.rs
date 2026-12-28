@@ -31,8 +31,34 @@ type Scrolls = HashMap<NodeId, ScrollState>;
 type PathIds = HashMap<NodePath, NodeId>;
 type VL = VirtualList;
 
+/// Warns when a virtualized container is flattened with the `virtual-list` feature disabled.
+#[cold]
+#[inline(never)]
+pub(crate) fn warn_feature_disabled(path: &str, el: &El, virtual_items: bool) {
+    let lazy = virtual_items || el.cold.virtual_rows.is_some();
+    #[cfg(debug_assertions)]
+    {
+        let site = if virtual_items {
+            el.cold.virtual_items_source
+        } else {
+            el.cold.virtual_source
+        };
+        crate::runtime::tooling_hooks::virtual_list_feature_disabled(path, site, lazy);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        crate::runtime::tooling_hooks::warn_virtual_list_disabled_once(path, lazy);
+    }
+}
+
 #[doc(hidden)] pub mod enclosing_growth {
     use super::{MotionState, Node, Tx, VL, types};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    #[doc(hidden)] pub struct EnclosingGrowthProjection {
+        #[doc(hidden)] pub unsettled: bool,
+        #[doc(hidden)] pub dy: f64,
+    }
 
     #[derive(Clone, Copy)]
     pub enum TreeGrowthMode<'a> {
@@ -74,20 +100,49 @@ type VL = VirtualList;
         (0.0, false)
     }
 
-    pub fn has_unsettled_enclosing_growth_for_cert(
-        _: &[Node],
+    #[doc(hidden)] pub fn project_in_tree_state(
+        _: &types::TreeState,
         _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: &MotionState,
-    ) -> bool {
-        false
+        _: TreeGrowthMode<'_>,
+    ) -> EnclosingGrowthProjection {
+        EnclosingGrowthProjection::default()
+    }
+
+    #[doc(hidden)] pub fn at_in_tree_state(
+        _: &types::TreeState,
+        _: types::NodeGeom<'_>,
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
+    }
+
+    #[doc(hidden)] pub fn locate_in_tree_state(
+        _: &types::TreeState,
+        _: types::NodeGeom<'_>,
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &mut VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
     }
 }
 
 #[doc(hidden)]
 pub mod window {
-    use super::{MotionState, Node, NodeIndex, VL};
+    use super::{MotionState, Node, NodeIndex, VL, types};
 
     #[inline]
     #[doc(hidden)]
@@ -95,6 +150,19 @@ pub mod window {
         _: &mut VL,
         _: Option<usize>,
         _: &[Node],
+        _: &NodeIndex,
+        _: Option<&MotionState>,
+        _: f64,
+        _: bool,
+    ) {
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn extend_for_active_growth_tree(
+        _: &mut VL,
+        _: Option<usize>,
+        _: &types::TreeState,
         _: &NodeIndex,
         _: Option<&MotionState>,
         _: f64,
@@ -123,7 +191,7 @@ pub mod window {
     #[doc(hidden)] pub use crate::runtime::motion::reorder::Reorder;
 
     pub mod handoff {
-        use super::super::{Grows, Node, NodeId, NodeIndex, Scrolls};
+        use super::super::{Grows, NodeId, Scrolls};
         use rune_motion::Scene;
 
         #[derive(Clone, Copy, Debug, Default)]
@@ -141,9 +209,8 @@ pub mod window {
                 &mut self,
                 _: &mut Grows,
                 _: &mut Scene,
-                _: &[Node],
-                _: crate::runtime::types::NodeGeom<'_>,
-                _: &NodeIndex,
+                _: &mut crate::runtime::types::TreeState,
+                _: &rune_layout::LayoutEngine,
                 _: &mut Scrolls,
             ) -> bool {
                 false
@@ -169,7 +236,7 @@ pub mod window {
     use std::ops::Deref;
     use std::rc::Rc;
 
-    use super::{El, HashMap, HashSet, KeyDiagnostics, Node, NodeIndex, PathIds};
+    use super::{El, HashMap, HashSet, KeyDiagnostics, types};
     use crate::VirtualItems;
     use crate::el::el;
 
@@ -210,8 +277,7 @@ pub mod window {
     pub struct ItemsPlan {
         pub path: String,
         pub old_idx: usize,
-        pub subtree_end: usize,
-        pub mounted_items: HashMap<ItemKey, (usize, usize)>,
+        pub mounted_items: HashMap<ItemKey, usize>,
         pub next_mounted: Vec<ItemKey>,
         pub source: Rc<dyn VirtualItems>,
         pub built_items: Vec<(usize, El)>,
@@ -245,9 +311,7 @@ pub mod window {
         }
         #[doc(hidden)] pub fn plan_remounts(
             &mut self,
-            _: &[Node],
-            _: &PathIds,
-            _: &NodeIndex,
+            _: &types::TreeState,
             _: Option<&str>,
             _: &mut KeyDiagnostics,
             _: &mut HashSet<String>,
@@ -332,7 +396,6 @@ impl Measurement<'_> {
     #[inline]
     #[doc(hidden)] pub fn measure_virtuals_matching(
         &mut self,
-        _: &[Node],
         _: &crate::runtime::LayoutEngine,
         _: bool,
         _: Option<&Tx>,
@@ -390,7 +453,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn live_tail(
         &self,
-        _: &[Node],
+        _: &types::OldTreeView<'_>,
         _: types::NodeGeom<'_>,
         _: types::NodeGeom<'_>,
         _: usize,
@@ -403,7 +466,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn join_live_rows(
         &self,
         _: &mut Stack,
-        _: &[Node],
+        _: &types::OldTreeView<'_>,
         _: types::NodeGeom<'_>,
         _: &[usize],
         _: &VL,
