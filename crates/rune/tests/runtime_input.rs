@@ -257,6 +257,8 @@ pub mod runtime {
             mod tracked_tests;
             #[path = "input/focus/type_select_tests.rs"]
             mod type_select_tests;
+            #[path = "input/focus/mounted_redirect_tests.rs"]
+            mod mounted_redirect_tests;
             #[path = "input/focus/virtual_group_tests.rs"]
             mod virtual_group_tests;
             #[doc(hidden)]
@@ -475,6 +477,8 @@ pub mod runtime {
             use crate::runtime::types::TreeState;
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::input::long_press::*;
+            #[path = "input/long_press_key_tests.rs"]
+            mod key_tests;
             #[path = "input/long_press_pointer_kinds_tests.rs"]
             mod pointer_kinds_tests;
             #[path = "input/long_press_tests.rs"]

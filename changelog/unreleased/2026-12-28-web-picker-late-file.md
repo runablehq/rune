@@ -1,1 +1,0 @@
-- Fix a picked file being lost on web. `Tx::pick_file` and `Tx::pick_files` answered a cancel when the file arrived more than 300 ms after the window regained focus, which macOS's closing dialog can take. The picker now waits for the browser's own `change` or `cancel` event (Chrome 113, Firefox 91, Safari 16.4).
