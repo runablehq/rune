@@ -2,14 +2,14 @@
 
 use super::super::super::phases::LOAD_PATIENCE;
 use super::super::super::{Kind, Shared};
-use super::super::abi::GstApi;
+use super::super::abi::{GstApi, GstState};
 use super::super::ffi::BusEvent;
 use super::super::lifecycle::{
     BUS_DRAIN_BATCH_LIMIT, MIN_STALL_WAIT, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction,
     PrerollWatch, can_retry_stalled_preroll, drain_bus_bounded, is_buffering_percent,
     stall_threshold,
 };
-use super::super::state::{ResolvedSource, is_start_seek};
+use super::super::state::{ResolvedSource, is_start_seek, secs_to_gst_ns};
 use super::worker::{WorkerRun, fail_worker};
 use super::{GstPipeline, SeekCmd, WorkerChannel};
 use crate::lock::lock;
@@ -27,7 +27,195 @@ pub(super) fn notify_buffering(weak: &Weak<Shared>, ch: &WorkerChannel) {
     }
 }
 
+/// Per-pipeline audio-track state owned by the Linux GStreamer worker thread.
+#[derive(Default)]
+pub(super) struct WorkerAudioTracks {
+    streams: super::super::ffi::GstStreamInfo,
+    has_collection: bool,
+    legacy_published: bool,
+    applied_gen: u64,
+    active: Option<u64>,
+}
+
+impl super::WorkerHandle {
+    /// Forwards the latest `Player::select_audio_track` request to the worker thread.
+    pub(in crate::video::linux) fn sync_audio_track(&self, requested: Option<u64>, req_gen: u64) {
+        let next = requested.map(|id| (id, req_gen));
+        let mut s = lock(&self.channel.state);
+        if s.want_audio_track == next {
+            return;
+        }
+        s.want_audio_track = next;
+        s.cmd_gen = s.cmd_gen.wrapping_add(1);
+        self.channel.cv.notify_one();
+    }
+}
+
 impl WorkerRun {
+    /// Records a `playbin3` `stream-collection` update, publishes selectable audio tracks, and
+    /// re-applies any preserved track selection.
+    pub(super) fn on_stream_collection(
+        &mut self,
+        streams: super::super::ffi::GstStreamInfo,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only || pipe.paired.is_some() {
+            return;
+        }
+        let tracks: Vec<_> = streams.audio.iter().map(|(info, _)| info.clone()).collect();
+        let active = self
+            .audio_tracks
+            .active
+            .filter(|&id| tracks.iter().any(|t| t.id == id))
+            .or_else(|| tracks.iter().find(|t| t.is_default).map(|t| t.id))
+            .or_else(|| tracks.first().map(|t| t.id));
+        self.audio_tracks.streams = streams;
+        self.audio_tracks.has_collection = true;
+        self.audio_tracks.active = active;
+        crate::video::audio_track::publish(weak, tracks, active);
+        let want = lock(&ch.state).want_audio_track;
+        if let Some((want_id, req_gen)) = want
+            && Some(want_id) != active
+        {
+            self.audio_tracks.applied_gen = req_gen.wrapping_sub(1);
+            self.sync_audio_track(pipe, ch, weak);
+        }
+    }
+
+    /// Publishes legacy `playbin` `n-audio` tracks once preroll completes if no
+    /// `stream-collection` message arrived.
+    pub(super) fn publish_legacy_audio_tracks(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only
+            || pipe.paired.is_some()
+            || pipe.used_playbin3
+            || self.audio_tracks.has_collection
+            || self.audio_tracks.legacy_published
+        {
+            return;
+        }
+        self.audio_tracks.legacy_published = true;
+        let (tracks, active) = super::super::ffi::legacy_playbin_tracks(pipe.playbin());
+        if tracks.is_empty() {
+            return;
+        }
+        self.audio_tracks.active = active;
+        crate::video::audio_track::publish(weak, tracks, active);
+        self.sync_audio_track(pipe, ch, weak);
+    }
+
+    /// Applies any pending `Player::select_audio_track` request on `pipe`.
+    pub(super) fn sync_audio_track(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only || pipe.paired.is_some() {
+            return;
+        }
+        let Some((id, req_gen)) = lock(&ch.state).want_audio_track else { return };
+        if req_gen == self.audio_tracks.applied_gen {
+            return;
+        }
+        self.audio_tracks.applied_gen = req_gen;
+        let ok = if self.audio_tracks.has_collection {
+            if let Some((_, audio_sid)) =
+                self.audio_tracks.streams.audio.iter().find(|(t, _)| t.id == id)
+            {
+                let mut ids = Vec::with_capacity(2);
+                if self.kind == Kind::Video
+                    && let Some(vid) = self.audio_tracks.streams.video_id.as_deref()
+                {
+                    ids.push(vid);
+                }
+                ids.push(audio_sid.as_str());
+                super::super::ffi::send_select_streams(pipe.playbin(), &ids)
+            } else {
+                false
+            }
+        } else if !pipe.used_playbin3
+            && let Ok(idx) = i32::try_from(id)
+            && pipe.playbin().has_property(c"current-audio")
+        {
+            pipe.playbin().set_int_prop(c"current-audio", idx);
+            true
+        } else {
+            false
+        };
+        if ok {
+            self.audio_tracks.active = Some(id);
+        }
+        crate::video::audio_track::publish_active(weak, self.audio_tracks.active);
+    }
+    /// Executes a flushing seek and returns whether GStreamer accepted it.
+    pub(super) fn execute_seek(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        seek: SeekCmd,
+        want_playing: bool,
+        allow_retry: bool,
+    ) -> bool {
+        self.eos = false;
+        self.reset_stall(ch, false);
+        let hold_zero = self.kind == Kind::Video && is_start_seek(seek.at, seek.restart);
+        // Pause before a start-of-clip flushing seek while Playing so GStreamer prerolls the
+        // exact post-flush `pts == 0` sample instead of advancing to frame 1/2 before redraw.
+        if hold_zero && self.applied_playing {
+            let _ret = pipe.playbin().set_state(GstState::Paused);
+            self.applied_playing = false;
+        }
+        let ok = pipe.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
+        if ok {
+            self.applied_rate = seek.rate;
+            self.seeking = true;
+            self.paused_since = None;
+            self.unanswered_seek.arm(seek, allow_retry && self.kind == Kind::Video);
+            if hold_zero {
+                let mut s = lock(&ch.state);
+                s.seeking = true;
+                s.first_frame_hold.arm();
+            } else {
+                if !allow_retry {
+                    lock(&ch.state).seeking = true;
+                }
+                let play_after = seek.restart || want_playing;
+                if play_after != self.applied_playing {
+                    let target = if play_after { GstState::Playing } else { GstState::Paused };
+                    let _ret = pipe.playbin().set_state(target);
+                    self.applied_playing = play_after;
+                }
+            }
+        } else {
+            let mut s = lock(&ch.state);
+            s.seeking = false;
+            s.first_frame_hold.clear();
+            self.seeking = false;
+            self.unanswered_seek.clear();
+        }
+        ok
+    }
+
+    /// Retries an unanswered video seek once unless a newer seek is already pending.
+    pub(super) fn retry_seek(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        seek: SeekCmd,
+    ) -> bool {
+        let (want_playing, superseded) = {
+            let s = lock(&ch.state);
+            (s.want_playing, s.pending_seek.is_some())
+        };
+        !superseded && self.execute_seek(pipe, ch, seek, want_playing, false)
+    }
     pub(super) fn sync_audio_props(
         &mut self,
         pipe: &GstPipeline,
@@ -38,11 +226,11 @@ impl WorkerRun {
             return;
         }
         if want_muted != self.applied_muted {
-            pipe.playbin().set_bool_prop(c"mute", want_muted);
+            pipe.audio_control().set_bool_prop(c"mute", want_muted);
             self.applied_muted = want_muted;
         }
         if (want_volume - self.applied_volume).abs() > 1e-4 {
-            pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
+            pipe.audio_control().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
             self.applied_volume = want_volume;
         }
     }
@@ -201,9 +389,9 @@ impl WorkerRun {
         playbin_choice: PlaybinChoice,
         fresh_preroll_at: Option<Instant>,
     ) -> Result<GstPipeline, String> {
-        let fresh = GstPipeline::start_live(
-            api, resolved, headers, self.kind, self.video_only, want_muted, want_volume,
-            !self.dmabuf_disabled, output_device.as_deref(), playbin_choice,
+        let fresh = super::paired::start_live_or_paired(
+            api, resolved, headers, self.audio.as_ref(), self.kind, self.video_only, want_muted,
+            want_volume, !self.dmabuf_disabled, output_device.as_deref(), playbin_choice,
         )?;
         self.applied_muted = want_muted;
         self.applied_volume = want_volume;
@@ -211,10 +399,12 @@ impl WorkerRun {
         self.applied_playing = false;
         self.applied_rate = 1.0;
         self.seeking = false;
+        self.unanswered_seek.clear();
         self.awaiting_cpu_replacement = false;
         self.eos = false;
         self.paused_since = None;
         self.stream_has_audio = None;
+        self.audio_tracks = WorkerAudioTracks::default();
         self.has_audio = !self.video_only;
         self.prerolling_unpark = self.ready;
         self.stall.reset();
@@ -266,6 +456,10 @@ impl WorkerRun {
     ) -> bool {
         if !self.is_prerolling() {
             return true;
+        }
+        if let Some(err) = pipe.as_ref().and_then(|p| p.paired.as_ref()).and_then(|p| p.missing_track_error()) {
+            fail_worker(ch, weak, self.kind, err.to_owned());
+            return false;
         }
         let Some(action) = self.preroll.as_mut().map(|w| w.poll(rune_core::time::now())) else {
             return true;

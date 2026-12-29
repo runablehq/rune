@@ -735,7 +735,8 @@ pub use platform::ios;
 pub use platform::languages::system_languages;
 #[cfg(feature = "full-runtime")]
 pub use platform::preferences::{
-    Appearance, SystemContrast, last_appearance, leave_preferences_to_app, set_caret_blink_timeout,
+    Appearance, CaretBlinkRate, SystemContrast, last_appearance, leave_preferences_to_app,
+    set_caret_blink_rate, set_caret_blink_timeout,
 };
 #[cfg(feature = "full-runtime")]
 pub use platform::promote_launch_qos;
@@ -900,13 +901,13 @@ pub use rune_media_av::{
     AudioInputFeeder, AudioInputState, AudioInputStream, AudioLoopBounds, AudioMixerOutput,
     AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
     AudioPosition, AudioPushError, AudioRenderCallback,
-    AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
-    CallbackPcmSource, Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, ClockError, ClockMode,
+    AudioRenderInfo, AudioTrackInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
+    CallbackPcmSource, Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, Chapter, ClockError, ClockMode,
     DEFAULT_FALLBACK_GOP_WINDOW, DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket,
     DecodedThumbnail, FakeAudioDevices, FakeAudioDevicesGuard, FakeCamera, FakeCameraGuard,
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,
     FrameRingCache, GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession,
-    GopIndex, GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaAction, MediaArtwork,
+    GopIndex, GopRange, KeyframeEntry, Level, LiveSegmentFormat, LiveSegmentWriter, LiveStreamError, LiveStreamWriter, MAX_THUMBNAIL_DIMENSION, MediaAction, MediaArtwork,
     MediaCommand, MediaCustomAction, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaRequest,
     MediaSession, MediaSessionConfig, MediaSessionError, MediaSource, MediaStream, MicPermission,
     MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer, NeighborWindow,
@@ -917,13 +918,15 @@ pub use rune_media_av::{
     ScreenTarget, ScrubDirection, ScrubError,
     SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
     ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
-    StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,
+    StripSampleCallback, StripSampleEvent, StripScopeId, SubtitleAlign, SubtitleBorderStyle,
+    SubtitleCue, SubtitleFade, SubtitleMargins, SubtitlePosition, SubtitleRun, SubtitleStyle,
+    Thumbnail, ThumbnailAssetId,
     ThumbnailCacheBudget, ThumbnailCacheInsert, ThumbnailCacheKey, ThumbnailCacheStats,
     ThumbnailLayout, ThumbnailPoolConfig, ThumbnailPoolStats, ThumbnailPrecision, ThumbnailQuality,
     ThumbnailRequest, ThumbnailSample, ThumbnailSizeMode, ThumbnailSizeSpec, ThumbnailSlotState,
     ThumbnailStripCache, ThumbnailStripError, ThumbnailStripHandle, ThumbnailStripPool,
     ThumbnailStripRequest, Thumbnails, TimelineClip, TimestampTarget, TokenResolution, TrackConfig,
-    TrackHandle, TrackId as AudioTrackId, TrackRole, Video, Voice, VoiceError, VoiceEvent,
+    TrackHandle, TrackId as AudioTrackId, TrackRole, TrackSource, Video, Voice, VoiceError, VoiceEvent,
     VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan, WaveformBin,
     WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel, WaveformMipmap,
     WaveformProgress, WaveformState, WindowStreamConfig, list_audio_input_devices,
