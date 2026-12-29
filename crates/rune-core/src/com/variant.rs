@@ -246,23 +246,26 @@ impl PropVariant {
         }
     }
 
-    /// Reads a `VT_LPWSTR` or one-element `VT_VECTOR | VT_LPWSTR` `PROPVARIANT` into a UTF-8
-    /// `String`. Velopack stores a shortcut's `PKEY_AppUserModel_ID` in the vector form.
+    /// Reads a `VT_LPWSTR` `PROPVARIANT`, or the first element of a non-empty
+    /// `VT_VECTOR | VT_LPWSTR` (`0x101f`), into a UTF-8 `String`.
+    ///
+    /// Some Windows installers (such as Velopack via `InitPropVariantFromStringVector`) store
+    /// single-valued string properties like `PKEY_AppUserModel_ID` as a one-element
+    /// `VT_VECTOR | VT_LPWSTR`.
     pub fn as_wide_string(&self) -> Option<String> {
         const VT_VECTOR_LPWSTR: VARENUM = VT_VECTOR | VT_LPWSTR;
-        // SAFETY: Each match arm reads only the union member corresponding to `vt`, the vector's
-        // element pointer is read only when non-null with one element, and the string pointer is
-        // checked for null before scanning to NUL.
+        // SAFETY: Each arm checks `vt` before reading the matching union member, and verifies
+        // non-zero `cElems` and non-null pointers before dereferencing or scanning to NUL.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
             let p = match inner.vt {
                 VT_LPWSTR => inner.Anonymous.pwszVal,
                 VT_VECTOR_LPWSTR => {
-                    let list = inner.Anonymous.calpwstr;
-                    if list.cElems != 1 || list.pElems.is_null() {
+                    let vec = inner.Anonymous.calpwstr;
+                    if vec.cElems == 0 || vec.pElems.is_null() {
                         return None;
                     }
-                    *list.pElems
+                    *vec.pElems
                 }
                 _ => return None,
             };
