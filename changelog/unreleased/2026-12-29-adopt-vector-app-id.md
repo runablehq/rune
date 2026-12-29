@@ -1,1 +1,0 @@
-- Keep the `AppUserModelID` of a Velopack shortcut when `rune-update` adopts the install on Windows: `PropVariant::as_wide_string` now also reads the one-element string list Velopack stores it as, so the ID is no longer replaced with the app's default.
