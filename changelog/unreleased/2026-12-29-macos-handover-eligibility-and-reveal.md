@@ -1,0 +1,1 @@
+- Fix the macOS live update handover for apps with a menu bar icon and for windows opened with `WindowOptions::defer_first_present`: status bar and floating windows no longer count against the single-window rule, and a held window is revealed beneath the outgoing one at its exact frame, without the opening zoom and without taking focus from another app.

@@ -344,6 +344,10 @@ impl Host {
         }
         for effect in self.first_present.step(crate::window::state::FirstPresentEvent::Release) {
             let crate::window::state::FirstPresentEffect::Reveal { focus } = effect;
+            // A handover orders the window beneath the outgoing one; promotion then restores focus
+            // only if the outgoing app was active.
+            #[cfg(target_os = "macos")]
+            let focus = focus && !crate::platform::macos::handover::has_pending_placement();
             if self.win.is_some() && !self.life.shown() {
                 let reveal = crate::window::state::first_present_reveal(focus, self.wayland);
                 self.reveal(event_loop, reveal, None);

@@ -13,7 +13,7 @@ use std::time::Duration;
 use rune_core::handover::{HandoverHost, HandoverWindow, PromoteSignal};
 use rune_objc::app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use rune_objc::foundation::NSThread;
 use rune_objc::{
@@ -126,10 +126,13 @@ pub fn apply_incoming_placement(window: &Window) -> bool {
             },
         };
         ns.set_frame(frame, false);
+        // The window replaces one already on screen, so AppKit's opening zoom would show as a jump.
+        ns.set_animation_behavior(NSWindowAnimationBehavior::None);
         ns.order_window(NSWindowOrderingMode::Below, anchor);
         if !ns.is_visible() {
             ns.order_front(None);
         }
+        ns.set_animation_behavior(NSWindowAnimationBehavior::Default);
         let target = IncomingTarget {
             old_pid,
             was_active: placement.was_active,
@@ -227,7 +230,6 @@ fn prepare_on_main() -> Option<HandoverWindow> {
         let app = unsafe { NSApplication::shared_application() };
         let was_active = app.is_active();
         let windows = app.windows();
-        let panel_cls = class!(NSPanel);
         let mut candidates = Vec::new();
         for idx in 0..windows.count() {
             let Some(raw) = windows.object_at_index(idx) else {
@@ -238,9 +240,7 @@ fn prepare_on_main() -> Option<HandoverWindow> {
             if !win.is_visible() && !win.is_miniaturized() {
                 continue;
             }
-            // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
-            let is_panel: BOOL = unsafe { msg_send![&win, isKindOfClass: panel_cls] };
-            if from_objc_bool(is_panel) || win.parent_window().is_some() {
+            if !is_ordinary(&win) {
                 continue;
             }
             let frame = win.frame();
@@ -305,18 +305,25 @@ fn find_window_by_number(app: &NSApplication, number: isize) -> Option<Retained<
     None
 }
 
+/// Whether `win` is a top-level app window at the normal level. AppKit also lists an
+/// `NSStatusBarWindow` per menu bar item in `NSApplication.windows`; those, floating utility
+/// windows, panels, and child windows never count against the single-window rule.
+fn is_ordinary(win: &NSWindow) -> bool {
+    let panel_cls = class!(NSPanel);
+    // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
+    let is_panel: BOOL = unsafe { msg_send![win, isKindOfClass: panel_cls] };
+    !from_objc_bool(is_panel) && win.level() == 0 && win.parent_window().is_none()
+}
+
 fn first_visible_ordinary_window(app: &NSApplication) -> Option<Retained<NSWindow>> {
     let windows = app.windows();
-    let panel_cls = class!(NSPanel);
     for idx in 0..windows.count() {
         let Some(raw) = windows.object_at_index(idx) else {
             continue;
         };
         // SAFETY: `NSApplication.windows` contains only `NSWindow` instances.
         let win: Retained<NSWindow> = unsafe { raw.cast() };
-        // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
-        let is_panel: BOOL = unsafe { msg_send![&win, isKindOfClass: panel_cls] };
-        if win.is_visible() && !from_objc_bool(is_panel) && win.parent_window().is_none() {
+        if win.is_visible() && is_ordinary(&win) {
             return Some(win);
         }
     }
