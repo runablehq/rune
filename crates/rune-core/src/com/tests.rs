@@ -18,10 +18,13 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use rune_win32::Win32::System::Com::CoTaskMemAlloc;
+use rune_win32::Win32::System::Com::StructuredStorage::{CALPWSTR, PROPVARIANT};
 use rune_win32::Win32::System::Variant::{
     VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CLSID, VT_EMPTY, VT_I4, VT_I8, VT_LPWSTR, VT_R8,
-    VT_UNKNOWN,
+    VT_UNKNOWN, VT_VECTOR,
 };
+use rune_win32::core::PWSTR;
 
 #[test]
 fn guid_layout_and_conversion() {
@@ -326,6 +329,20 @@ fn prop_variant_round_trip() {
     let pv_str = PropVariant::from_wide("AppUserModelID.Rune").expect("VT_LPWSTR");
     assert_eq!(pv_str.vt(), VT_LPWSTR);
     assert_eq!(pv_str.as_wide_string().as_deref(), Some("AppUserModelID.Rune"));
+
+    // SAFETY: The element array and its string are `CoTaskMemAlloc` memory that the adopting
+    // `PropVariant` frees through `PropVariantClear`.
+    let pv_list = unsafe {
+        let elems = CoTaskMemAlloc(size_of::<PWSTR>()).cast::<PWSTR>();
+        assert!(!elems.is_null());
+        let text = PropVariant::from_wide("velopack.Rune").expect("VT_LPWSTR").into_raw();
+        elems.write(text.Anonymous.Anonymous.Anonymous.pwszVal);
+        let mut raw = PROPVARIANT::default();
+        raw.Anonymous.Anonymous.vt = VT_VECTOR | VT_LPWSTR;
+        raw.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR { cElems: 1, pElems: elems };
+        PropVariant::from_raw(raw)
+    };
+    assert_eq!(pv_list.as_wide_string().as_deref(), Some("velopack.Rune"));
 
     let pv_i64 = PropVariant::from_i64(-999_999_999_999);
     assert_eq!(pv_i64.vt(), VT_I8);
