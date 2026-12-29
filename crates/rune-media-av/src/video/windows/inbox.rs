@@ -33,6 +33,8 @@ pub(super) struct Inbox {
     pub sound: Option<f32>,
     /// Requested WASAPI render endpoint ID, or `None` to follow the system default output.
     pub output_device: Option<String>,
+    /// Pending audio stream index requested via `Player::select_audio_track`.
+    pub audio_track: Option<u64>,
     pub stop: bool,
     /// When a frame last drew the clip.
     pub touched: Option<Instant>,
@@ -52,11 +54,39 @@ pub(super) struct Inbox {
 
 pub(super) enum News {
     Opened(Facts),
+    /// Embedded container chapters parsed on the decoder thread.
+    Chapters(Vec<crate::video::Chapter>),
+    /// Selectable audio streams discovered on the opened `IMFSourceReader`.
+    AudioTracks {
+        tracks: Vec<crate::video::AudioTrackInfo>,
+        active: Option<u64>,
+    },
+    /// Confirmed (or rolled-back) active audio stream after a switch request.
+    AudioTrackSelected(Option<u64>),
     /// Audio stream failed mid-playback on a video clip; video continues silently.
     AudioLost,
     Failed(String),
     /// Let go after `PARK` undrawn.
     Parked,
+}
+
+/// Pushes `News::Opened`, discovered audio tracks, and any embedded chapters on the decoder thread.
+pub(super) fn push_opened(
+    pipe: &Pipe,
+    facts: Facts,
+    source: &crate::video::MediaSource,
+    reader: &super::mf::Reader,
+) {
+    let chapters = crate::video::chapters::read_source_chapters(source);
+    let (tracks, active) = super::mf::list_audio_tracks(reader);
+    let mut inbox = pipe.lock();
+    inbox.news.push(News::Opened(facts));
+    if !tracks.is_empty() {
+        inbox.news.push(News::AudioTracks { tracks, active });
+    }
+    if !chapters.is_empty() {
+        inbox.news.push(News::Chapters(chapters));
+    }
 }
 
 pub(super) struct Decoded {
@@ -146,11 +176,14 @@ impl Inbox {
 pub(super) struct Pipe {
     inbox: Mutex<Inbox>,
     wake: Condvar,
+    /// Cancels in-flight blocking reads on live [`MediaStream`](crate::video::MediaStream) sources
+    /// when the player drops.
+    pub(super) cancel: crate::video::ReadCancel,
 }
 
 impl Pipe {
     pub(super) fn new(inbox: Inbox) -> Arc<Pipe> {
-        Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new() })
+        Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new(), cancel: crate::video::ReadCancel::new() })
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Inbox> {
         lock(&self.inbox)

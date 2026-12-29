@@ -136,7 +136,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
 
 /// Fast, side-effect-free syntax validation run when a [`Player`](super::super::Player) is
 /// constructed. Never touches the filesystem or loads GStreamer.
-pub(super) fn validate_source_syntax(
+pub(in crate::video) fn validate_source_syntax(
     source: &MediaSource,
     headers: &[(String, String)],
 ) -> Result<(), String> {
@@ -156,6 +156,7 @@ pub(super) fn validate_source_syntax(
         }
         MediaSource::Url(url) => validate_url(url).map(|_| ()),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() { return Err("segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Linux".into()); }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -269,6 +270,7 @@ pub(super) fn resolve_source_for_open(
         MediaSource::File(path) => path_to_file_uri(path).map(ResolvedSource::Uri),
         MediaSource::Url(url) => validate_url(url).map(ResolvedSource::Uri),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() { return Err("segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Linux".into()); }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }

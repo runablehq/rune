@@ -104,6 +104,7 @@ impl Port for Av<'_> {
         let (mut objects, is_local) = create_player(
             &shared.source,
             &shared.headers,
+            shared.audio.as_ref(),
             shared.kind,
             &self.native.decoded,
             mtm,
@@ -191,6 +192,12 @@ impl Port for Av<'_> {
 
     fn alive(&self) -> bool {
         self.native.player.as_ref().is_some_and(|p| p.objects.is_some())
+    }
+
+    fn sync_audio_tracks(&mut self, c: &mut crate::video::Control) {
+        let Some(p) = self.native.player.as_mut() else { return };
+        let Some(o) = p.objects.as_ref() else { return };
+        super::audio_tracks::sync(o, &mut p.audio_tracks_read, &mut p.applied_audio_track_gen, c);
     }
 
     fn set_muted(&mut self, muted: bool) {
