@@ -8,7 +8,7 @@ use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
 use super::source::{MediaSource, MediaStream};
-use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
+use super::{BACKEND, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 use std::path::PathBuf;
@@ -193,7 +193,11 @@ impl Player {
     ///   HTTP headers and remote HLS `.m3u8` legs fail immediately, matching [`Player::request`]).
     /// - **Linux:** single-clock GStreamer `GstPipeline` with two `uridecodebin` legs (preserving
     ///   the local-only `autoplug-select` guard for `MediaStream` legs).
-    /// - **Android / web:** fail immediately in [`PlayerState::Failed`].
+    /// - **Android:** dual `MediaExtractor` / `MediaCodec` legs sharing one `AudioTrack` clock and
+    ///   transport, with per-leg HTTP headers and finite `MediaStream` legs (API 23+ for
+    ///   `MediaStream`; HLS `.m3u8` legs fail immediately, and containers/codecs are those
+    ///   supported by the device's `MediaExtractor` and `MediaCodec`).
+    /// - **Web:** fails immediately in [`PlayerState::Failed`].
     pub fn tracks(
         video: impl Into<super::TrackSource>,
         audio: impl Into<super::TrackSource>,
@@ -254,7 +258,7 @@ impl Player {
             backend::created(&shared);
         }
         if kind == Kind::Audio && !playback_enabled() {
-            HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
+            super::register_headless_audio(&shared);
         }
         Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
     }
@@ -485,6 +489,13 @@ impl Player {
     /// ```
     pub fn presented_time(&self) -> Option<f64> {
         backend::presented_time(&self.shared)
+    }
+    /// Delivery path of the most recently presented video frame (last-frame semantics).
+    ///
+    /// Returns `None` before the first frame is presented, for audio-only players, or on backends
+    /// that do not yet report a decode path.
+    pub fn decode_path(&self) -> Option<super::DecodePath> {
+        (self.shared.kind == Kind::Video).then(|| lock(&self.shared.ctl).decode_path).flatten()
     }
     /// Length in seconds, once loaded.
     pub fn duration(&self) -> Option<f64> {
