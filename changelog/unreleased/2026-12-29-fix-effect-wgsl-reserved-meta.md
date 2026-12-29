@@ -1,0 +1,1 @@
+- Fix browser WebGPU dropping every frame that draws a render effect, a paint shader or a custom grade with history: their WGSL named a uniform field `meta`, a reserved word Chrome rejects, so `El::grayscale` on a picture left the whole canvas blank.

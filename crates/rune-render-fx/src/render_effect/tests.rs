@@ -389,3 +389,20 @@ fn gpu_render_effect_tile_modes_compose_blend_and_in_place() {
     pool.release();
     assert_eq!(pass.aux_bytes(), 0);
 }
+
+/// Browser WebGPU rejects a whole shader that names a field `meta`, a WGSL reserved word the
+/// native compiler accepts, and then drops every frame that draws it.
+#[test]
+fn runtime_wgsl_never_names_the_reserved_word_meta() {
+    use crate::paint_shader::wgsl as paint;
+    for (name, src) in [
+        ("paint_shader common", paint::COMMON_WGSL),
+        ("paint_shader body", paint::BODY_WGSL),
+        ("render_effect body", super::wgsl::BODY_WGSL),
+    ] {
+        let reserved = src
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "meta");
+        assert!(!reserved, "{name}: `meta` is a reserved WGSL word");
+    }
+}

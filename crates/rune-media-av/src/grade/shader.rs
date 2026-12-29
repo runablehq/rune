@@ -652,7 +652,7 @@ fn grade_output_size() -> vec2<f32> {
             r#"
 struct TemporalUniforms {
     timing: vec4<f32>,
-    meta: vec4<u32>,
+    history_meta: vec4<u32>,
 };
 @group(0) @binding(4) var t_prev: texture_2d<f32>;
 @group(0) @binding(5) var t_prev2: texture_2d<f32>;
@@ -664,7 +664,7 @@ fn grade_sample_prev2(uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(t_prev2, s_lin, uv, 0.0);
 }
 fn grade_frame_index() -> u32 {
-    return u_temporal.meta.x;
+    return u_temporal.history_meta.x;
 }
 fn grade_pts() -> f32 {
     return u_temporal.timing.x;
@@ -681,9 +681,9 @@ fn grade_phase() -> f32 {
 "#,
         );
         if depth == 1 {
-            out.push_str("fn grade_history_count() -> u32 { return min(u_temporal.meta.y, 1u); }\n");
+            out.push_str("fn grade_history_count() -> u32 { return min(u_temporal.history_meta.y, 1u); }\n");
         } else {
-            out.push_str("fn grade_history_count() -> u32 { return u_temporal.meta.y; }\n");
+            out.push_str("fn grade_history_count() -> u32 { return u_temporal.history_meta.y; }\n");
         }
     }
     out.push_str(&custom.wgsl);
