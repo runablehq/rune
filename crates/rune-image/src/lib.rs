@@ -74,6 +74,11 @@ mod heif;
 #[cfg(not(all(feature = "runtime", any(test, all(feature = "heif", any(unix, windows))))))]
 #[path = "heif/stub.rs"]
 mod heif;
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), any(test, all(feature = "webm", any(unix, windows)))))]
+mod webm;
+#[cfg(not(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), any(test, all(feature = "webm", any(unix, windows))))))]
+#[path = "webm/stub.rs"]
+mod webm;
 #[cfg(all(feature = "runtime", feature = "icc"))]
 mod icc;
 #[cfg(all(feature = "runtime", not(feature = "icc")))]
@@ -330,7 +335,7 @@ mod webp {
     }
 }
 
-pub use animated::AnimationControl;
+pub use animated::{AnimatedRgba, AnimationControl};
 pub use app_icon::app_icon_rgba;
 #[cfg(feature = "runtime")]
 pub use avif::avif_sequences_available;
@@ -386,6 +391,7 @@ pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
 };
 pub use heif::{HeifError, heif_available, heif_release, heif_sequences_available};
+pub use webm::{WebmError, webm_available, webm_release};
 pub use image::Image;
 pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
@@ -408,7 +414,7 @@ pub use png_encode::encode_png_rgba8;
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
-pub use readback::FrameRgba;
+pub use readback::{FrameRgba, FrameRgbaIter};
 pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
 #[doc(hidden)]
 pub use residency::{
@@ -433,6 +439,9 @@ pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use svg::{SvgRasterOptions, svg_rgba_with_options};
+#[cfg(feature = "svg-text")]
+#[doc(hidden)]
+pub use svg::{SvgFontFallbackFn, SvgSharedFontBytes};
 #[cfg(feature = "svg")]
 #[doc(hidden)]
 pub mod native_svg {
@@ -474,7 +483,7 @@ use mips::mip_chain;
 #[cfg(all(
     test,
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
 ))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;

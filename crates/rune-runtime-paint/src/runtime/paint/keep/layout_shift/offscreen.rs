@@ -173,7 +173,7 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && pcold.cover == [0.0; 2]
         && pcold.pressed == 0.0
         && pcold.press_to.is_none()
-        && !pcold.group_hidden
+        && !pcold.group_hidden && !pcold.target_opacity_hidden
         && pcold.still == (1.0, [0.0; 2], [0.0; 2])
         && pcold.held == (1.0, [0.0; 2], [0.0; 2])
         && pcold.scale_target == 1.0
@@ -333,7 +333,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             { bail!(d); }
             let (parent, plain_geom, mut box_sz) = (n.parent(), n.geom_flags.0 == 0 && !n.deferred_offscreen(), None);
             let (p_rect, snapped_edges) = if d == 0 {
-                let op_ok = if is_plain_icon && n.vis.opacity <= 0.0 { p0.opacity == 0.0 } else { p0.opacity == 1.0 };
+                let op_ok = if is_plain_icon && n.vis.opacity <= 0.0 { p0.opacity == 0.0 } else { p0.opacity == 1.0 && n.vis.opacity > 0.001 };
                 if raw_blur != 0.0 || !op_ok || !p0.mask.is_none() || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0 || p0.phase != rune_motion::Phase::Present { bail!(d); }
                 if p0.opacity == 0.0 { zero_op_count += 1; }
                 if push && !origins.top_is(i) { origins.warm_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), i, n.id, parent, saved_len); }
@@ -355,7 +355,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 zero_op_count += 1;
                 (sp.rect, [sp.rect.x, sp.rect.y, f32::NAN, f32::NAN])
             } else {
-                let Some(e) = origins.get_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), j, n.id, parent, push, saved_len) else { bail!(d); };
+                if n.vis.opacity <= 0.001 { bail!(d); } let Some(e) = origins.get_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), j, n.id, parent, push, saved_len) else { bail!(d); };
                 (rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e)
             };
             if (row_h >= 0.0 && row_h.to_bits() != p_rect.h.to_bits())
@@ -746,30 +746,30 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! {
-    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_deferred_cull_skip_range(start: usize, end: usize) {
-    DEFERRED_CULL_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    DEFERRED_CULL_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_deferred_cull_skip_ranges() -> Vec<(usize, usize)> {
-    DEFERRED_CULL_SKIP_RANGES.with(std::cell::RefCell::take)
+    DEFERRED_CULL_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 /// Patches cached `k.drawn[o][2]` (plus `k.prev_shift[o].cull[2]` / `bounds[2]`) in place for

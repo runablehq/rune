@@ -387,6 +387,7 @@ impl RuneApplicationDelegate {
         // SAFETY: AppKit invokes `applicationDidFinishLaunching:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
         if self.ivars().panic_info.is_panicking() { stop_app_immediately(&app); return; }
+        super::hooks::invoke_did_finish_launching_handler();
 
         if let Some(policy) = self.ivars().activation_policy {
             let _ = app.set_activation_policy(policy);
@@ -656,6 +657,14 @@ impl RuneApplicationDelegate {
         }
         if !self.ivars().event_handler.ready() || !self.is_running() {
             return;
+        }
+        if !self.exiting() {
+            let now = time::now();
+            if let Some(hold_until) = super::drag::manual_drag_hold_until(now) {
+                self.ivars().start_time.set(Some(now));
+                self.ivars().waker.borrow_mut().start_at(Some(hold_until));
+                return;
+            }
         }
 
         self.handle_event(Event::UserEvent(()));

@@ -217,7 +217,7 @@ impl Running {
         true
     }
 
-    fn apply_scroll(&mut self, y: f32) -> bool {
+    pub(in crate::platform::web) fn apply_scroll(&mut self, y: f32, window: &Window) -> bool {
         let (moved, hover) = {
             let rt = self.app.rt_mut();
             let before = rt.page_scroll_y();
@@ -230,6 +230,7 @@ impl Running {
         if let Some((x, y)) = hover {
             self.app.pointer_move(x, y);
         }
+        let _ = self.sync_occluded_document_band(window);
         moved
     }
 
@@ -274,7 +275,7 @@ impl Running {
             }
             FAST_SCROLL => {
                 self.frame_touch.mark_full();
-                self.apply_scroll(x)
+                self.apply_scroll(x, window)
             }
             FAST_TOUCH_HANDLE_DRAG => self.apply_touch_handle_drag(x, y, window),
             FAST_TOUCH_HOLD_CONFIRM => self.apply_touch_hold_confirm(arg0, window),
@@ -631,6 +632,7 @@ impl Running {
                     if self.resume_if_laid_out(window) {
                         self.frame_touch.mark_full();
                     }
+                    self.sync_occluded_document_scroll(window);
                     self.ensure_webgpu_surface_configured();
                     let focused = event["focused"].as_bool().unwrap_or_else(|| self.document_has_focus());
                     self.on_window_focus_changed(focused, crate::time::Instant::now());
@@ -729,7 +731,7 @@ impl Running {
             Some("secondary_browser") => { self.app.rt_mut().secondary_abandon(); return false; }
             // The page scrolled: draw the band in view, and hover what is now under the pointer.
             // The redraw that follows the event draws it; nothing commits.
-            Some("scroll") => return self.apply_scroll(event["y"].as_f64().unwrap_or(0.0) as f32),
+            Some("scroll") => return self.apply_scroll(event["y"].as_f64().unwrap_or(0.0) as f32, window),
             // A page's horizontal viewport scrolled natively, by the browser's own compositor.
             Some("scroll_x") => {
                 let path = event["path"].as_str().unwrap_or_default();
@@ -747,8 +749,13 @@ impl Running {
                 let dx_pages = event["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy_pages = event["dy"].as_f64().unwrap_or(0.0) as f32;
                 let shift = !self.input.is_mac && mods.shift && !mods.ctrl;
+                let raw_pt = event["x"].as_f64().zip(event["y"].as_f64()).map(|(x, y)| (x as f32, y as f32));
+                let Ok(point) = self.resolve_wheel_point(raw_pt) else {
+                    if !self.input.fit_height { sync_wheel(&self.input.handle, false); }
+                    return false;
+                };
                 let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_at(self.app.rt_mut(), input, self.input.document, self.input.fit_height, None, point);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if redraw { self.frame_touch.mark_wheel(); }
                 return redraw;
