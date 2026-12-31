@@ -967,3 +967,23 @@ fn web_key_native_view_routes_keymap_and_escape_without_stealing_typing() {
     assert!(rt.core_mut().take_key_consumed());
     assert!(!rt.state.modal_open);
 }
+
+#[test]
+fn under_view_in_a_scroll_is_recorded_without_under_support() {
+    use crate::{NativeViewPlacement, native_view::NativeViewTestExt};
+    let view = |s: &NativeView, _: &mut Cx<NativeView>| {
+        let slot = el().size(120.0, 80.0).native_view_with_placement(s, NativeViewPlacement::Under);
+        let rows = col().w_full().child(el().size(200.0, 40.0)).child(slot).child(el().size(200.0, 200.0));
+        col().size(200.0, 100.0).scroll(ScrollSpec::default()).child(rows)
+    };
+    let mut rt = Runtime::new(NativeView::new(), view, (200.0, 100.0), test_env(1.0));
+    rt.core_mut().paint.set_suppress_under_punch(true);
+    rt.frame(0.0);
+    assert_eq!(rt.native_views().len(), 1, "an opaque host still places the view");
+    assert_eq!(rt.native_views()[0].rect, [0.0, 40.0, 120.0, 80.0]);
+
+    rt.wheel(50.0, 50.0, -30.0);
+    rt.frame(0.016);
+    assert_eq!(rt.native_views().len(), 1, "the view stays placed after a scroll");
+    assert_eq!(rt.native_views()[0].rect, [0.0, 10.0, 120.0, 80.0]);
+}
