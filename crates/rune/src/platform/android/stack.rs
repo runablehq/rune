@@ -40,7 +40,10 @@ use super::surface::{AndroidSurface, ChoreographerTarget};
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
+mod keyboard;
 mod lifecycle;
+#[cfg(target_os = "android")]
+mod pay;
 pub(crate) mod render_error;
 mod saved_state;
 mod shutdown;
@@ -86,6 +89,8 @@ pub(crate) struct PageStack {
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
     pending_presence_owner: Option<(u64, usize)>,
+    #[cfg(target_os = "android")]
+    pending_payment_owner: Option<(u64, usize)>,
     active_share: Option<(u64, usize, crate::share::Reply)>,
     pub(crate) render_fallback: render_error::RenderFallbackState,
 }
@@ -107,6 +112,8 @@ impl PageStack {
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
             pending_presence_owner: None,
+            #[cfg(target_os = "android")]
+            pending_payment_owner: None,
             active_share: None,
             render_fallback: render_error::RenderFallbackState::default(),
         }
@@ -158,6 +165,7 @@ impl PageStack {
         self.env.keyboard_inset = points;
         self.sync_top_env();
     }
+
 
     pub(crate) fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         self.env.display_features = if features.is_empty() { None } else { Some(std::rc::Rc::from(features)) };

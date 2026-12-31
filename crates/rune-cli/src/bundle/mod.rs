@@ -13,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod dmg;
 pub mod linux;
+mod linux_config;
 pub mod macos;
 pub mod nested_sign;
 pub mod pipeline;
@@ -32,6 +33,8 @@ mod msix_tests;
 mod nested_sign_tests;
 #[cfg(test)]
 mod privileged_updater_tests;
+#[cfg(test)]
+mod target_dir_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

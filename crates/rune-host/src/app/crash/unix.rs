@@ -6,12 +6,19 @@
 //!   inside the signal handler.
 //! - Loaded modules and build IDs are snapshotted at install time (and refreshed once on first GPU
 //!   device creation) into an immutable `ModuleSnapshot` published via `AtomicPtr` and never freed.
+//!   Libraries loaded later are resolved via a bounded lock-free atomic table updated by public
+//!   dyld add/remove callbacks on macOS, and via raw `/proc/self/maps` reads plus self-pipe ELF
+//!   inspection on Linux.
 //! - Frame-pointer chains are read through a pre-opened non-blocking self-pipe (`write` + `read`,
 //!   both POSIX async-signal-safe) so an unmapped or corrupted frame pointer returns `EFAULT`
 //!   instead of triggering a nested `SIGSEGV`.
-//! - The report is formatted into a static buffer (not on the `sigaltstack`) and written with
-//!   `open` / `write` / `close` to a pre-resolved per-launch path, then the prior handler is
-//!   restored and chained.
+//! - The report and captured PC list are stored in static buffers (not on the `sigaltstack`) and
+//!   written with `open` / `write` / `close` to a pre-resolved per-launch path, then the prior
+//!   handler is restored and chained.
+//! - Handlers are installed with `SA_NODEFER | SA_RESETHAND` (and prior handlers are invoked with
+//!   the same guard) so a nested fault inside a handler—such as a stack overflow on a non-Rust
+//!   thread without a `sigaltstack`—terminates immediately instead of leaving the synchronous
+//!   signal blocked and spinning at 100% CPU on macOS.
 
 #![allow(unsafe_code)]
 
@@ -24,8 +31,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicUsize;
 
-use super::format::{MAX_FRAMES, ModuleSnapshot, REPORT_BUF_LEN, RawCrash, write_report};
+use super::format::{
+    MAX_FRAMES, ModuleEntry, ModuleSnapshot, REPORT_BUF_LEN, RawCrash, write_report_with,
+};
+#[cfg(target_os = "linux")]
+use super::format::LateModuleCache;
 use super::modules_unix::snapshot_modules;
+#[cfg(target_os = "macos")]
+use super::modules_unix::{find_dynamic_module, register_image_callbacks};
+#[cfg(target_os = "linux")]
+use super::modules_unix::lookup_proc_maps;
 use super::{CrashKind, current_backend, current_frame_stage};
 
 const SIGNALS: [libc::c_int; 6] = [
@@ -62,6 +77,9 @@ static PROBE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static REPORT_PATH: SyncCell<[u8; MAX_PATH_LEN]> = SyncCell(UnsafeCell::new([0u8; MAX_PATH_LEN]));
 static REPORT_BUF: SyncCell<[u8; REPORT_BUF_LEN]> =
     SyncCell(UnsafeCell::new([0u8; REPORT_BUF_LEN]));
+static PCS_BUF: SyncCell<[usize; MAX_FRAMES]> = SyncCell(UnsafeCell::new([0usize; MAX_FRAMES]));
+#[cfg(target_os = "linux")]
+static LATE_CACHE: SyncCell<LateModuleCache> = SyncCell(UnsafeCell::new(LateModuleCache::new()));
 static PREV_ACTIONS: SyncCell<[libc::sigaction; SIGNALS.len()]> = SyncCell(UnsafeCell::new(
     // SAFETY: `libc::sigaction` is a plain C struct where all-zero bytes represent `SIG_DFL`
     // with an empty mask and zero flags.
@@ -111,6 +129,8 @@ pub(super) fn install(report_path: &Path) -> bool {
 
     open_probe_pipe();
     publish_modules();
+    #[cfg(target_os = "macos")]
+    register_image_callbacks();
     install_alt_stack();
 
     for (idx, &sig) in SIGNALS.iter().enumerate() {
@@ -119,7 +139,12 @@ pub(super) fn install(report_path: &Path) -> bool {
         unsafe {
             let mut new_act: libc::sigaction = core::mem::zeroed();
             libc::sigemptyset(&mut new_act.sa_mask);
-            new_act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            // `SA_NODEFER | SA_RESETHAND` ensures a nested fault inside `signal_handler` (for
+            // example on a non-Rust thread with no `sigaltstack` whose stack is nearly exhausted)
+            // hits `SIG_DFL` and terminates instead of retrying the faulting instruction forever
+            // while the signal is masked on macOS.
+            new_act.sa_flags =
+                libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER | libc::SA_RESETHAND;
             new_act.sa_sigaction = signal_handler as *const () as usize;
             let prev_ptr = (*PREV_ACTIONS.0.get()).as_mut_ptr().add(idx);
             libc::sigaction(sig, &new_act, prev_ptr);
@@ -143,6 +168,16 @@ fn publish_modules() {
     // Intentionally never freed so a concurrent signal handler on any thread can safely read an
     // earlier snapshot without locks or hazard pointers (called at most twice per process).
     let _prev = MODULES.swap(Box::into_raw(snapshot), Ordering::AcqRel);
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn snapshot_contains_base(base: usize) -> bool {
+    let ptr = MODULES.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `MODULES` only ever stores leaked, immutable `ModuleSnapshot` pointers.
+    unsafe { (*ptr).contains_base(base) }
 }
 
 fn open_probe_pipe() {
@@ -222,8 +257,10 @@ unsafe extern "C" fn signal_handler(
             let addr = unsafe { (*info).si_addr() } as usize as u64;
             (addr != 0).then_some(addr)
         };
-        let mut pcs = [0usize; MAX_FRAMES];
-        let pc_count = capture_frames(ucontext, &mut pcs);
+        // SAFETY: `SIGNAL_HANDLED` CAS grants exclusive, non-reentrant access to `PCS_BUF` and
+        // keeps the 512-byte frame array off a potentially exhausted thread stack.
+        let pcs = unsafe { &mut *PCS_BUF.0.get() };
+        let pc_count = capture_frames(ucontext, pcs);
         write_report_file(CrashKind::Signal(sig), fault_address, &pcs[..pc_count]);
     }
 
@@ -278,7 +315,27 @@ fn write_report_file(kind: CrashKind, fault_address: Option<u64>, pcs: &[usize])
     // POSIX async-signal-safe.
     unsafe {
         let buf = &mut *REPORT_BUF.0.get();
-        let len = write_report(buf, &raw);
+        #[cfg(target_os = "macos")]
+        let len = write_report_with(buf, &raw, |pc| -> Option<ModuleEntry> {
+            // Prefer the live dyld table so a newly loaded image reusing an unloaded address wins.
+            find_dynamic_module(pc).or_else(|| raw.modules.and_then(|m| m.find(pc)).copied())
+        });
+        #[cfg(target_os = "linux")]
+        let len = {
+            let cache = &mut *LATE_CACHE.0.get();
+            cache.clear();
+            write_report_with(buf, &raw, |pc| -> Option<ModuleEntry> {
+                if let Some(entry) = raw.modules.and_then(|m| m.find(pc)).copied() {
+                    return Some(entry);
+                }
+                if let Some(entry) = cache.find(pc) {
+                    return Some(entry);
+                }
+                let entry = lookup_proc_maps(pc, probe_read)?;
+                cache.insert(entry);
+                Some(entry)
+            })
+        };
         let path_ptr = (*REPORT_PATH.0.get()).as_ptr().cast::<libc::c_char>();
         let fd = libc::open(
             path_ptr,
@@ -332,28 +389,64 @@ unsafe fn chain_previous(
     };
     // SAFETY: `PREV_ACTIONS[idx]` was populated synchronously during `install` and is read-only.
     let prev = unsafe { (*PREV_ACTIONS.0.get())[idx] };
-    // SAFETY: Restores the previous action before forwarding or re-raising.
-    unsafe {
-        libc::sigaction(sig, &prev, ptr::null_mut());
-    }
-
     let handler = prev.sa_sigaction;
-    if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
-        if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+    if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+        let prev_resethand = (prev.sa_flags & libc::SA_RESETHAND) != 0;
+        // SAFETY: If `prev` requested `SA_RESETHAND`, leave `SIG_DFL` installed to match kernel
+        // delivery semantics. Otherwise keep `sig` unmasked and one-shot while `prev` runs so a
+        // nested fault inside the chained handler (e.g. on an overflowed stack without a
+        // `sigaltstack`) terminates instead of blocking `sig` and spinning on macOS.
+        unsafe {
+            if prev_resethand {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                libc::sigemptyset(&mut dfl.sa_mask);
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigaction(sig, &dfl, ptr::null_mut());
+            } else {
+                let mut guarded = prev;
+                libc::sigdelset(&mut guarded.sa_mask, sig);
+                guarded.sa_flags |= libc::SA_NODEFER | libc::SA_RESETHAND;
+                libc::sigaction(sig, &guarded, ptr::null_mut());
+            }
+        }
+
+        if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
             // SAFETY: `SA_SIGINFO` was set on `prev`, so `sa_sigaction` is a 3-arg signal handler.
             let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut c_void) =
                 unsafe { core::mem::transmute(handler) };
             // SAFETY: Forward the kernel-provided signal arguments to the prior handler.
             unsafe { f(sig, info, ucontext) };
-            return;
+        } else {
+            // SAFETY: Without `SA_SIGINFO`, a non-default/non-ignore `sa_sigaction` is a 1-arg
+            // handler.
+            let f: unsafe extern "C" fn(libc::c_int) = unsafe { core::mem::transmute(handler) };
+            // SAFETY: Forward `sig` to the prior handler.
+            unsafe { f(sig) };
         }
-    } else if handler == libc::SIG_IGN {
+
+        // If a non-one-shot prior handler returned without changing the disposition (such as a
+        // recoverable fault handler), restore its original flags and mask. Handlers like Rust's
+        // stack-overflow handler that reset `sig` to `SIG_DFL` before returning stay untouched.
+        if !prev_resethand {
+            // SAFETY: `sigaction` is async-signal-safe and `current` is a valid local struct.
+            unsafe {
+                let mut current: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, ptr::null(), &mut current) == 0
+                    && current.sa_sigaction == handler
+                {
+                    libc::sigaction(sig, &prev, ptr::null_mut());
+                }
+            }
+        }
         return;
-    } else if handler != libc::SIG_DFL {
-        // SAFETY: Without `SA_SIGINFO`, a non-default/non-ignore `sa_sigaction` is a 1-arg handler.
-        let f: unsafe extern "C" fn(libc::c_int) = unsafe { core::mem::transmute(handler) };
-        // SAFETY: Forward `sig` to the prior handler.
-        unsafe { f(sig) };
+    }
+
+    // SAFETY: Restores the previous `SIG_DFL` or `SIG_IGN` disposition before returning or
+    // re-raising.
+    unsafe {
+        libc::sigaction(sig, &prev, ptr::null_mut());
+    }
+    if handler == libc::SIG_IGN {
         return;
     }
 
@@ -381,36 +474,57 @@ fn strip_pc(addr: usize) -> usize {
     }
 }
 
-fn read_frame_pair(fp: usize) -> Option<(usize, usize)> {
-    if fp == 0 || fp % core::mem::align_of::<usize>() != 0 {
-        return None;
+/// Reads `dst.len()` bytes from `addr` through the pre-opened non-blocking self-pipe so unmapped
+/// addresses fail with `EFAULT` instead of raising a nested `SIGSEGV`.
+///
+/// Must only be called by the single thread holding `SIGNAL_HANDLED` / `WRITING`.
+fn probe_read(addr: usize, dst: &mut [u8]) -> bool {
+    if addr == 0 || dst.is_empty() {
+        return false;
     }
     let rfd = PROBE_READ_FD.load(Ordering::Acquire);
     let wfd = PROBE_WRITE_FD.load(Ordering::Acquire);
     if rfd < 0 || wfd < 0 {
-        return None;
+        return false;
     }
-    let bytes = 2 * core::mem::size_of::<usize>();
-    // SAFETY: Writing `fp` into a pipe asks the kernel to validate user-space readability and
-    // return `EFAULT` on unmapped memory instead of faulting the process.
-    let wrote = unsafe { libc::write(wfd, fp as *const c_void, bytes) };
-    if wrote != bytes as isize {
-        if wrote > 0 {
-            let mut drain = [0u8; 16];
-            // SAFETY: Drain any partial bytes written so the pipe stays empty.
-            unsafe {
-                libc::read(rfd, drain.as_mut_ptr().cast::<c_void>(), wrote as usize);
-            }
+    let mut off = 0usize;
+    while off < dst.len() {
+        // Stay well under POSIX `PIPE_BUF` (512) so each write is atomic on an empty pipe.
+        let chunk = (dst.len() - off).min(256);
+        let Some(src) = addr.checked_add(off) else {
+            return false;
+        };
+        // SAFETY: Writing `src` into a pipe asks the kernel to validate user-space readability and
+        // return `EFAULT` on unmapped memory instead of faulting the process.
+        let wrote = unsafe { libc::write(wfd, src as *const c_void, chunk) };
+        if wrote <= 0 {
+            return false;
         }
+        let wrote = wrote as usize;
+        // SAFETY: Read back the exact `wrote` bytes just written so the pipe stays empty.
+        let read = unsafe { libc::read(rfd, dst[off..].as_mut_ptr().cast::<c_void>(), wrote) };
+        if read != wrote as isize || wrote != chunk {
+            return false;
+        }
+        off += chunk;
+    }
+    true
+}
+
+fn read_frame_pair(fp: usize) -> Option<(usize, usize)> {
+    const WORD: usize = core::mem::size_of::<usize>();
+    if fp == 0 || fp % core::mem::align_of::<usize>() != 0 {
         return None;
     }
-    let mut pair = [0usize; 2];
-    // SAFETY: Read back the exact `bytes` just written into the pipe.
-    let read = unsafe { libc::read(rfd, pair.as_mut_ptr().cast::<c_void>(), bytes) };
-    if read != bytes as isize {
+    let mut buf = [0u8; 2 * WORD];
+    if !probe_read(fp, &mut buf) {
         return None;
     }
-    Some((pair[0], pair[1]))
+    let mut first = [0u8; WORD];
+    let mut second = [0u8; WORD];
+    first.copy_from_slice(&buf[..WORD]);
+    second.copy_from_slice(&buf[WORD..]);
+    Some((usize::from_ne_bytes(first), usize::from_ne_bytes(second)))
 }
 
 fn capture_frames(ucontext: *mut c_void, out: &mut [usize; MAX_FRAMES]) -> usize {

@@ -18,6 +18,7 @@ fn fx_step(acc: u64, word: u64) -> u64 {
     nodes_gen: u64,
     node_count: usize,
     build_gen: u64,
+    text_fill_gen: u64,
     live_paint_text_gen: u64,
     live_layout_gen: u64,
     composition_gen: u64,
@@ -94,6 +95,7 @@ impl RuntimeCore {
             && prev.nodes_gen == self.tree.nodes_gen()
             && prev.node_count == self.tree.live_len()
             && prev.build_gen == self.tree.build_gen
+            && prev.text_fill_gen == self.tree.text_fill_gen
             && prev.live_layout_gen == self.frame.live_layout_gen
             && prev.composition_gen == self.edit.composition_gen
             && prev.touch_selection_rev == self.edit.touch_selection_rev
@@ -280,6 +282,7 @@ impl RuntimeCore {
             nodes_gen: self.tree.nodes_gen(),
             node_count: self.tree.live_len(),
             build_gen: self.tree.build_gen,
+            text_fill_gen: self.tree.text_fill_gen,
             live_paint_text_gen: self.frame.live_paint_text_gen,
             live_layout_gen: self.frame.live_layout_gen,
             composition_gen: self.edit.composition_gen,
@@ -317,7 +320,9 @@ impl RuntimeCore {
             bh.write_u64(self.edit.caret_blink.paint_stamp());
         }
         self.paint.native_carets.hash(&mut bh);
-        self.caret_blink_eligible().hash(&mut bh);
+        let blink_eligible = self.caret_blink_eligible();
+        blink_eligible.hash(&mut bh);
+        (blink_eligible && !self.reduced_motion).hash(&mut bh);
         self.caret_window_focused().hash(&mut bh);
         if let Some(timing) = self.host.system_caret_blink {
             let (on, off) = timing.as_secs_pair();

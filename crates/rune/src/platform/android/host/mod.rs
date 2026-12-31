@@ -44,16 +44,16 @@ mod selection;
 mod signals;
 mod touch;
 
-pub use self::jni::jni_on_load;
+pub use self::jni::{jni_on_load, jni_on_load_with_options};
 #[cfg(test)]
 pub(super) use self::first_frame::FirstFrameLatch;
 #[cfg(test)]
-pub(super) use self::ime::{PendingImeState, PendingImeSync};
+pub(super) use self::ime::{PendingImeState, PendingImeSync, encode_ime_dismiss_command};
 #[cfg(feature = "accessibility")]
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
-    deliver_share_result_from_jni, deliver_user_presence_from_jni,
+    deliver_payment_from_jni, deliver_share_result_from_jni, deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -74,6 +74,7 @@ pub(super) struct ViewBridge {
     perform_haptic: jmethodID,
     set_ime_state: jmethodID,
     update_ime_selection: jmethodID,
+    control_ime_dismiss: jmethodID,
     schedule_a11y_wake_after: jmethodID,
     cancel_a11y_wake: jmethodID,
     api_level: i32,
@@ -81,6 +82,7 @@ pub(super) struct ViewBridge {
     pub(super) start_photo_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
     pub(super) start_share: jmethodID,
+    pub(super) start_auth_session: jmethodID,
     pub(super) open_document: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
@@ -107,10 +109,7 @@ impl ViewBridge {
             let get_class = (**env).GetObjectClass?;
             let new_global = (**env).NewGlobalRef?;
             let cls = get_class(env, view);
-            if cls.is_null() {
-                jni_clear_exception(env);
-                return None;
-            }
+            if cls.is_null() { jni_clear_exception(env); return None; }
             // `method_id` clears each failed lookup's exception before the next lookup runs.
             let get_method = |name: &CStr, sig: &CStr| bridge::method_id(env, cls, name, sig);
             let schedule_frame = get_method(c"scheduleFrame", c"()V");
@@ -146,30 +145,30 @@ impl ViewBridge {
                 return None;
             }
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
+            let open_in_app = get_method(c"openInAppBrowser", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
             let get_app_widget = get_method(c"getAppWidget", c"()Ldev/rune/RuneAppWidget;");
-            let request_spell_check =
-                get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
-            let update_selection_ui =
-                get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
+            let request_spell_check = get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
+            let update_selection_ui = get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
             let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
             let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
-            let set_back_gesture_intercept =
-                get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
+            let set_back_gesture_intercept = get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
+            let control_ime_dismiss = get_method(c"controlImeDismiss", c"(II)V");
             let set_device_signal_mask = signals::lookup_method(env, cls);
             let set_color_scheme = get_method(c"setColorScheme", c"(I)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let start_photo_pick = get_method(c"startPhotoPick", c"(JII)V");
             let start_share = super::share::jni::lookup_method(env, cls);
+            let start_auth_session = super::auth::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             let cancel_wake_timer = get_method(c"cancelWakeTimer", c"()V");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
-            if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
+            if !open_url.is_null() { bridge::set_link_target(env, view, open_url, open_in_app); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
             if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
@@ -179,10 +178,7 @@ impl ViewBridge {
             bridge::capture_application_context(env, view);
             super::dirs::capture_from_view(env, view);
             let global = new_global(env, view);
-            if global.is_null() {
-                jni_clear_exception(env);
-                return None;
-            }
+            if global.is_null() { jni_clear_exception(env); return None; }
             let api_level = super::haptics::read_sdk_int(env);
             Some(Self {
                 obj: global,
@@ -194,6 +190,7 @@ impl ViewBridge {
                 perform_haptic,
                 set_ime_state,
                 update_ime_selection,
+                control_ime_dismiss,
                 schedule_a11y_wake_after,
                 cancel_a11y_wake,
                 api_level,
@@ -201,6 +198,7 @@ impl ViewBridge {
                 start_photo_pick,
                 start_user_presence,
                 start_share,
+                start_auth_session,
                 open_document,
                 update_selection_ui,
                 set_surface_translucent,
@@ -253,10 +251,12 @@ impl Host {
             crate::video::enable_playback();
             super::media_jni::install();
         }
+        let interactive_kb = bridge.api_level >= 30 && !bridge.control_ime_dismiss.is_null();
         let bridge = Arc::new(Mutex::new(Some(bridge)));
         let wake_bridge = Arc::clone(&bridge);
         let waker: Waker = Arc::new(move || post_wake_from_any_thread(&wake_bridge));
         let mut stack = PageStack::new(waker.clone());
+        stack.set_interactive_keyboard_supported(interactive_kb);
         stack.render_fallback.set_mode(render_error::default_render_mode());
         #[cfg(feature = "accessibility")]
         let a11y = crate::a11y::android::Adapter::new(waker.clone());
@@ -693,19 +693,20 @@ pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
 #[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
-    if super::prewarm::should_auto_prewarm(
+    let want_prewarm = super::prewarm::should_auto_prewarm(
         app.cpu_first,
         cached_cpu_first_env(),
         app.gpu.is_some(),
-    ) {
-        crate::platform::embed::prewarm();
-    }
+    );
     inspect::set_explicit_endpoint(inspect_endpoint);
     let key = app.primary_window_key().to_owned();
     let (specs, render_mode) = render_error::resolve_render_mode_for_initial_specs(
         vec![WindowSpec::from_app(key, app).into()],
         None,
     );
+    if want_prewarm {
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
+    }
     install_initial_specs(specs, render_mode);
     Ok(())
 }
@@ -737,7 +738,7 @@ pub(crate) fn run_windows(
     let (specs, render_mode) =
         render_error::resolve_render_mode_for_initial_specs(specs, render_policy);
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
-        crate::platform::embed::prewarm();
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(specs, render_mode);

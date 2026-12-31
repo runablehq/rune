@@ -13,7 +13,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via Rune's owned `rune-a11y` Android JNI bridge (`jni-sys`).
   - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
   - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
-  - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
+  - `logcat.rs`: forwards Rust panics (`E/Rune`) and any `stdout`/`stderr` descriptor pointing at `/dev/null` (`I/Rune`) to Android logcat, leaving live host streams untouched (and supporting `rune::android_main!(start, redirect_stdio = false)` to opt out unconditionally).
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.
@@ -28,6 +28,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
   - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
+  - `RuneNotifications` / `RuneNotificationPayload`: AndroidX-free helper (`RuneNotifications.tapIntent(context, activity, id, info)`) that builds an explicit, immutable `PendingIntent` routing notification taps from an app-owned Kotlin/Java service (such as `FirebaseMessagingService`) into `rune_notify::on_click` without loading the Rust `.so` or creating a `RuneView`.
   - `RuneDeviceSignals`: opt-in, AndroidX-free listener helper for `App::on_shake` (`SensorManager` `TYPE_ACCELEROMETER` at `SENSOR_DELAY_UI`, registered only while subscribed and resumed, unregistered on pause/stop/teardown) and `App::on_screenshot` (Android 14+ / API 34+ `Activity.registerScreenCaptureCallback`, registered only while subscribed, started, and `android.permission.DETECT_SCREEN_CAPTURE` is granted; no-op on older API levels or when the permission is omitted).
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
@@ -45,6 +46,9 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
     - **API 26–27**: `KeyguardManager.createConfirmDeviceCredentialIntent` when `allow_device_credential` is `true`; biometric-only requests return `UserPresenceError::Unavailable` instead of silently downgrading.
   - Active `BiometricPrompt` requests cancel on `onPause()` and `onDestroy()` (pending API 26–28 `KeyguardManager` activity results survive the pause caused by launching the system credential screen and cancel on `onDestroy()`). Results are request-id fenced on both sides.
   - Embedding hosts with their own `Activity` set `RuneView.onUserPresence` and deliver answers via `deliverUserPresenceSuccess`, `deliverUserPresenceCancelled`, `deliverUserPresenceUnavailable`, `deliverUserPresenceNotEnrolled`, `deliverUserPresenceLockedOut`, `deliverUserPresenceFailed`, or `onUserPresenceActivityResult`.
+- **Google Pay payment sheet (`Tx::pay`, opt-in `pay` feature)**:
+  - AndroidX-free, AAR-free reflection helper (`RunePayment`) wired automatically by `RuneActivity` (`REQUEST_CODE_PAYMENT = 0x5268`, retaining launched sheets across configuration changes). Resolves `com.google.android.gms:play-services-wallet` only when the host app bundles it, runs `PaymentsClient.isReadyToPay` then `loadPaymentData` via `AutoResolveHelper`, and returns only `paymentMethodData.tokenizationData.token` in `PaymentResult::Paid`.
+  - Embedding hosts with their own `Activity` can override `RuneView.onPayment` and reply via `deliverPaymentPaid`, `deliverPaymentCancelled`, or `deliverPaymentFailed`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.
@@ -242,6 +246,21 @@ Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTI
 - **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
 - **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
 - **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
+### Notifications from an app-owned push service (`RuneNotifications`)
+
+When a Kotlin or Java service (such as `FirebaseMessagingService`) posts a notification before the Rust library is loaded, build its content `PendingIntent` with `dev.rune.RuneNotifications.tapIntent` so taps reach `rune_notify::on_click` with the same `id` and `info` on both cold and warm starts:
+
+```kotlin
+val contentIntent = RuneNotifications.tapIntent(
+    context = this,
+    activity = RuneActivity::class.java,
+    id = messageId,
+    info = mapOf("session" to sessionId),
+)
+```
+
+`tapIntent` loads no native library, targets `activity` explicitly inside `context`'s own package with `FLAG_UPDATE_CURRENT | FLAG_IMMUTABLE` (API 23+) and `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_SINGLE_TOP | FLAG_ACTIVITY_CLEAR_TOP`, sets `Intent.setIdentifier(id)` on API 29+, and attaches a unique UUID deduplication nonce. It throws `IllegalArgumentException` if `info` exceeds 256 entries, the encoded payload exceeds 64 KiB of UTF-8, or any string contains an unpaired UTF-16 surrogate.
 
 ### Home screen widgets (`AppWidgetProvider`)
 

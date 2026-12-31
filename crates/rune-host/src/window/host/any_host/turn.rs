@@ -204,10 +204,12 @@ impl Host {
         self.shutdown_stall_present();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
+        self.app.clear_menu_focus();
+        self.peer_guard = None;
         self.native_handle.mark_closed(None);
         self.app.close_shared();
         // Once: a window that already closed ran its hook then.
-        if !self.closes() { return; }
+        if !self.closes() && !self.retired_app_owner { return; }
         self.recover_wake.disconnect();
         self.life.finish();
         if !self.closed_for_quit_cleanup {
@@ -217,7 +219,9 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -239,7 +243,9 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
     }
 
     #[doc(hidden)] pub fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -266,7 +272,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn reopen_in_turn(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
+        if !self.started || self.life.finished() || self.poll_gpu_loss() || self.retired_app_owner { return; }
         self.open(event_loop, None);
         self.shell(event_loop);
         // winit's focus does nothing while the window is still deminiaturizing.
@@ -531,7 +537,9 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+            self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
             self.app.rt_mut().refuse_user_presence();
+            self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
         }
         self.hidden_input(event_loop);
         #[cfg(target_os = "macos")]

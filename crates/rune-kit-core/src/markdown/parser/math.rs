@@ -269,10 +269,10 @@ impl Math {
                 } else if shown.as_bytes().contains(&0) {
                     // `rune-markdown` replaces `\0` with `U+FFFD` (CommonMark §2.3); match after
                     // the same replacement so masked delimiter bytes never leak via `t`.
-                    if shown.replace('\0', "\u{FFFD}") == &**t {
+                    if shown.replace('\0', "\u{FFFD}") == **t {
                         r.start
                     } else if let Some(rest) = shown.strip_prefix('\\')
-                        && rest.replace('\0', "\u{FFFD}") == &**t
+                        && rest.replace('\0', "\u{FFFD}") == **t
                     {
                         r.start + 1
                     } else {
@@ -552,8 +552,8 @@ fn display_at(s: &[u8], i: usize, end: usize) -> Option<usize> {
 }
 
 /// `$…$` at `i`: opened before a non-space and not after an ASCII letter or digit, closed on the
-/// same line after a non-space and not before an ASCII word byte (`[A-Za-z0-9_]`, or only `[0-9]`
-/// when `allow_suffix` is set), with no `$` between. Its end.
+/// same line after a non-space and not before an ASCII word byte or shell-expansion opener
+/// (`[A-Za-z0-9_({]`, or only `[0-9]` when `allow_suffix` is set), with no `$` between. Its end.
 fn inline_at(s: &[u8], i: usize, end: usize, allow_suffix: bool) -> Option<usize> {
     let end = end.min(s.len());
     if i >= end || s[i] != b'$' || (i > 0 && s[i - 1].is_ascii_alphanumeric()) {
@@ -579,7 +579,7 @@ fn inline_at(s: &[u8], i: usize, end: usize, allow_suffix: bool) -> Option<usize
             }
             b'$' => {
                 let blocked = s.get(j + 1).filter(|_| j + 1 < end).is_some_and(|&c| {
-                    if allow_suffix { c.is_ascii_digit() } else { c.is_ascii_alphanumeric() || c == b'_' }
+                    if allow_suffix { c.is_ascii_digit() } else { c.is_ascii_alphanumeric() || matches!(c, b'_' | b'(' | b'{') }
                 });
                 return (solid && !blocked).then_some(j + 1);
             }
@@ -595,3 +595,5 @@ fn inline_at(s: &[u8], i: usize, end: usize, allow_suffix: bool) -> Option<usize
 #[cfg(test)]
 #[path = "math_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod shell_tests;

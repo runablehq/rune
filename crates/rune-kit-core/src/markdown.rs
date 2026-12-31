@@ -259,6 +259,7 @@ pub struct Markdown {
     inline_text: Option<inline_text::InlineTextWire>,
     inline_text_key: Option<u64>,
     selectable: bool,
+    drag_selection: bool,
     word_at: Option<LinkWire>,
     copy_source: bool,
     copy_source_with: Option<source_map::CopySourceWithFn>,
@@ -522,7 +523,7 @@ impl Markdown {
             style_digest.1,
             renderer_gen,
             (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
-            u64::from(alerts) | (u64::from(details) << 1) | (u64::from(html_breaks) << 2) | (u64::from(footnotes) << 3) | (u64::from(self.word_break as u8) << 8),
+            u64::from(alerts) | (u64::from(details) << 1) | (u64::from(html_breaks) << 2) | (u64::from(footnotes) << 3) | (u64::from(self.drag_selection) << 4) | (u64::from(self.word_break as u8) << 8),
         ];
         let mut buf = [0u8; 64];
         for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
@@ -586,9 +587,10 @@ impl Markdown {
             || self.windowed
             || self.streaming
             || self.stream_key.is_some();
+        let need_src_owner = self.selectable && (self.copy_source || self.copy_source_with.is_some());
         let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) = self.prepare_document(
             src_ref,
-            self.selectable && self.copy_source && borrowed_src.is_some(),
+            need_src_owner && borrowed_src.is_some(),
             need_meta,
         );
         let has_meta = meta.len() == blocks.len();
@@ -622,7 +624,7 @@ impl Markdown {
         } else {
             None
         };
-        let copy_src = if self.selectable && self.copy_source {
+        let src_owner = if need_src_owner {
             let owned_src = std::mem::take(&mut self.src);
             Some(Rc::new(match (borrowed_src, copy_snap) {
                 (_, Some(owner)) => owner,
@@ -632,6 +634,7 @@ impl Markdown {
         } else {
             None
         };
+        let copy_src = if self.copy_source { src_owner.clone() } else { None };
         let trailing_last_line = RefCell::new(self.trailing_last_line.take());
         let r = Renderer {
             trailing_last_line,
@@ -691,12 +694,7 @@ impl Markdown {
                 rendered_keys(blocks.len(), &keys)
             };
             let smap = copy_with.as_ref().map(|_| {
-                let map_rc = if virtual_blocks {
-                    Rc::new(maps.as_slice().to_vec())
-                } else {
-                    Rc::clone(&maps)
-                };
-                MarkdownSourceMap::from_parts(map_rc, names.clone(), chunked, virtual_blocks)
+                MarkdownSourceMap::from_parts(src_owner.clone(), &blocks, &maps, names.clone(), chunked, virtual_blocks)
             });
             if virtual_blocks {
                 // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.

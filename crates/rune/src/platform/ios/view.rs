@@ -38,9 +38,11 @@ mod bridge;
 mod context_menu;
 mod drag_drop;
 mod inspect;
+mod keyboard_dismiss;
 mod large_content;
 mod lifecycle;
 mod lookup;
+mod modals;
 mod pointer;
 mod scale;
 #[cfg(test)]
@@ -67,8 +69,11 @@ pub(super) use selection::{
     handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
     handle_motion_ended, handle_shake_choice,
 };
-use step::ActiveModalPicker;
-pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
+use modals::ActiveModalPicker;
+pub(super) use modals::deliver_file_dialog_answer;
+#[cfg(feature = "pay")]
+pub(super) use modals::deliver_payment_answer;
+pub(super) use step::step_view_retained;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
@@ -90,6 +95,8 @@ pub(super) struct ViewInner {
     network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
+    #[cfg(feature = "pay")]
+    active_payment: Option<super::pay::ActivePayment>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
     pub(super) text_sessions: SessionManager,
     pub(super) field_touch: FieldTouchState,
@@ -108,6 +115,7 @@ struct ViewCell {
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
     trackpad_host: RefCell<trackpad::TrackpadHost>,
+    keyboard_dismiss_host: RefCell<keyboard_dismiss::KeyboardDismissHost>,
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
     drag_drop_host: RefCell<drag_drop::DragDropHost>,
     large_content_host: RefCell<large_content::LargeContentHost>,
@@ -392,6 +400,10 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching indirect-only trackpad scroll, pinch, and
     // rotation recognizers (iPhone Mirroring / iPadOS) when supported on the running OS.
     let trackpad_host = unsafe { trackpad::TrackpadHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching the public-API `UIScrollView` interactive
+    // keyboard-dismiss pan recognizer to the live `RuneView`.
+    let keyboard_dismiss_host =
+        unsafe { keyboard_dismiss::KeyboardDismissHost::attach(&view, Arc::clone(&slot), frame) };
     // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
     let context_menu_host =
         unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
@@ -433,6 +445,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             network_monitor,
             scroll_top,
             active_picker: None,
+            #[cfg(feature = "pay")]
+            active_payment: None,
             security_scopes: SecurityScopeTracker::default(),
             text_sessions: SessionManager::default(),
             field_touch: FieldTouchState::default(),
@@ -444,6 +458,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
         trackpad_host: RefCell::new(trackpad_host),
+        keyboard_dismiss_host: RefCell::new(keyboard_dismiss_host),
         context_menu_host: RefCell::new(context_menu_host),
         drag_drop_host: RefCell::new(drag_drop_host),
         large_content_host: RefCell::new(large_content_host),

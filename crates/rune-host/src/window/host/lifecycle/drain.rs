@@ -54,6 +54,7 @@ impl Host {
         let answered = self.app.popup_answer(&mut self.popup)
             | self.file_dialog.answer_core(self.app.rt_mut())
             | self.app.rt_mut().take_share_answers()
+            | self.app.rt_mut().take_auth_session_answers()
             | self.app.rt_mut().take_open_with_results()
             | self.app.rt_mut().take_trash_answers();
         let producer_only = !(clipboard || captured || answered);
@@ -133,23 +134,27 @@ impl Host {
         if let Some(scheme) = requests.color_scheme {
             self.set_app_color_scheme(scheme);
         }
-        let shows = matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)))
-            || (requests.release_first_present && self.first_present.is_held());
+        let retired = self.retired_app_owner;
+        let shows = !retired
+            && (matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)))
+                || (requests.release_first_present && self.first_present.is_held()));
         let polled = wake && !quiet && self.poll_hidden(event_loop, shows);
-        if let Some(position) = requests.position { self.set_position(event_loop, position); }
-        if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
-        if let Some(place) = requests.place { self.place(event_loop, place); }
-        if let Some(request) = requests.window {
-            self.native_handle.record_host_visibility_applied(&request);
-            self.window_request(event_loop, request);
-        }
-        if requests.release_first_present {
-            self.release_first_present(event_loop);
-        }
-        if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
-        // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
-        if requests.activation == Some(Activation::Minimize) {
-            self.app.rt_mut().minimize_step(MinimizeEvent::Asked);
+        if !retired {
+            if let Some(position) = requests.position { self.set_position(event_loop, position); }
+            if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
+            if let Some(place) = requests.place { self.place(event_loop, place); }
+            if let Some(request) = requests.window {
+                self.native_handle.record_host_visibility_applied(&request);
+                self.window_request(event_loop, request);
+            }
+            if requests.release_first_present {
+                self.release_first_present(event_loop);
+            }
+            if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
+            // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
+            if requests.activation == Some(Activation::Minimize) {
+                self.app.rt_mut().minimize_step(MinimizeEvent::Asked);
+            }
         }
         self.shell(event_loop);
         let offscreen = (wake && self.win.is_some() && !self.life.finished() && !event_loop.exiting())
@@ -352,6 +357,13 @@ impl Host {
                     && self.win.as_ref().is_some_and(|w| {
                         crate::platform::macos::handover::can_apply_incoming_placement(&w.window)
                     }),
+            );
+            #[cfg(target_os = "windows")]
+            let focus = crate::platform::win32::handover::first_present_focus(
+                focus,
+                self.win.as_ref().is_some_and(|w| {
+                    crate::platform::win32::handover::is_incoming_window(&w.window)
+                }),
             );
             if self.win.is_some() && !self.life.shown() {
                 let reveal = crate::window::state::first_present_reveal(focus, self.wayland);

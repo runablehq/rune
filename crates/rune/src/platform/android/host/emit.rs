@@ -17,7 +17,7 @@ use crate::platform::android::haptics;
 use crate::platform::android::machine::{self, Effect, Event, Surface};
 use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
 use crate::platform::android::presence::{PresenceRequest, PresenceStep};
-use crate::platform::android::presence_jni;
+use crate::platform::android::{pay_jni, presence_jni};
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::selection_jni;
 use crate::platform::android::share::{self, ShareRequest};
@@ -199,6 +199,8 @@ pub(super) fn dispatch_with_target(
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut pending_shares: Vec<(Arc<Mutex<Option<ViewBridge>>>, ShareRequest)> = Vec::new();
+    let mut pending_auth = None;
+    let mut pending_payments = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
@@ -537,9 +539,11 @@ pub(super) fn dispatch_with_target(
                         if let PresenceStep::Start(req) = presence_step {
                             pending_presences.push((Arc::clone(&host.bridge), req));
                         }
-                        if let Some(req) = share_req {
-                            pending_shares.push((Arc::clone(&host.bridge), req));
+                        if let Some(req) = share_req { pending_shares.push((Arc::clone(&host.bridge), req)); }
+                        if pending_auth.is_none() {
+                            pending_auth = host.stack.take_auth_session().map(|s| (Arc::clone(&host.bridge), s));
                         }
+                        if let Some(plan) = host.stack.take_pending_payment(&mut needs_redraw) { pending_payments.push((Arc::clone(&host.bridge), plan)); }
                         let now = host.now_secs();
                         let snap = host.stack.selection_snapshot();
                         let menu = host.stack.take_text_menu(snap.is_some_and(|s| s.can_select_all));
@@ -678,17 +682,16 @@ pub(super) fn dispatch_with_target(
             }
         }
         if !shutdown && !host.state.detached {
-            if pending_exclude_from_capture.is_none() {
-                pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
-            }
+            if pending_exclude_from_capture.is_none() { pending_exclude_from_capture = host.take_exclude_from_capture_sync(env); }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
             pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
-            if pending_render_error.is_none() {
-                pending_render_error = host.take_render_error_notify(env);
-            }
+            if pending_render_error.is_none() { pending_render_error = host.take_render_error_notify(env); }
+            let scale = host.current_scale();
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+            unsafe { pending_ime.record_dismiss_from_stack(env, &host.bridge, &mut host.stack, scale) };
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -758,6 +761,10 @@ pub(super) fn dispatch_with_target(
             deliver_share_result_from_jni(env, ptr::null_mut(), id, Err(err));
         }
     }
+    if let Some((bridge, shown)) = pending_auth {
+        crate::platform::android::auth::jni::start_auth_session(env, &bridge, shown);
+    }
+    pay_jni::flush_pending(env, pending_payments);
     consumed_back
 }
 

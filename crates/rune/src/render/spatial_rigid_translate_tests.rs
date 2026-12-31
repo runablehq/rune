@@ -510,7 +510,7 @@ fn rigid_translate_damage_and_scroll_blit_exclusion() {
 
         let card_id = node_id_of(&rt, "card");
         set_scroll(&mut rt, "vp", 20.0);
-        rt.core_mut().scene.land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
+        rt.core_mut().scene_land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
         rt.core_mut().scene.present();
         assert!(!rt.core_mut().try_spatial_pure_scroll(1.0));
     });
@@ -786,14 +786,18 @@ fn live_offset_spring_glides_with_outline_and_stays_closed_for_atlas_text() {
         let e = rt.core().paint.spatial.entries[usize::from(sid)];
         assert!(e.outline_glide && e.snap_int == [false, false]);
 
-        // Atlas-mask mode (`FontSmoothing::On`) stays closed while gliding so sub-pixel phases stay intact.
+        // Atlas-mask mode (`FontSmoothing::On`) promotes with whole-pixel snapping (matching scroll)
+        // so glyphs keep their exact rasterized phase and stay eligible for off-thread stall redraw.
         let mut atlas = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
         atlas.set_font_smoothing(crate::FontSmoothing::On);
         atlas.frame(0.0);
         atlas.state.off.set([0.0, -40.0]);
         atlas.frame(1.0 / 60.0);
         atlas.frame(1.0 / 60.0);
-        assert!(entry_sid_of(&atlas, "list").is_none(), "atlas-mask gliding live_offset must stay closed");
+        let (asid, akind, _) = entry_sid_of(&atlas, "list").expect("atlas-mask gliding live_offset opens snapped scope");
+        assert_eq!(akind, SpatialKind::RigidTranslate);
+        let ae = atlas.core().paint.spatial.entries[usize::from(asid)];
+        assert!(!ae.outline_glide && ae.snap_int == [true, true]);
     });
 }
 

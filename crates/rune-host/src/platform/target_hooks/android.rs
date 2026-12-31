@@ -94,6 +94,7 @@ impl<S: 'static> AndroidDrawTarget for TypedAndroidDrawTarget<'_, S> {
     fn core_mut(&mut self) -> Option<&mut RuntimeCore>;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn has_compositor(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -180,6 +181,7 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
         if let Some(rt) = &mut self.rt { rt.with_driver(f); }
     }
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features()) }
 
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool {
@@ -673,7 +675,6 @@ impl ErasedAndroidPage {
             )
         ))]
         let inspect_deny_input = spec.options.is_inspect_input_denied();
-        let color_scheme = spec.color_scheme;
         let inhibit_shortcuts = spec.inhibit_shortcuts;
         handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let on_close_request = spec.on_close_request;
@@ -686,6 +687,7 @@ impl ErasedAndroidPage {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as OnWindow);
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
         let present_mode = match (spec.present_mode, spec.vsync) {
             (Some(mode), _) => Some(mode),
             (None, Some(_)) => None,

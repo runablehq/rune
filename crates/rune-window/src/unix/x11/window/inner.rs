@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use rune_x11::{
     self as x11, ReplyError,
-    properties::{AspectRatio, WmSizeHints, WmSizeHintsSpecification},
     sync, xinput,
     xproto::{self, ConfigureWindowAux, EventMask, InputFocus, PropMode},
 };
@@ -28,8 +27,8 @@ use crate::window::{
 use super::super::connection::XConnection;
 use super::super::cursor::{X11CursorCache, free_cursor};
 use super::super::hints::{
-    adjust_size_for_dpi, dpi_normal_hints, pack_net_wm_icon,
-    set_motif_decorations, window_type_atom,
+    adjust_size_for_dpi, build_normal_hints, initial_x11_position, move_to_fullscreen_monitor,
+    pack_net_wm_icon, set_motif_decorations, window_type_atom,
 };
 use super::super::sync_counter::SyncCounter;
 use super::super::xim::ImeRequest;
@@ -55,6 +54,7 @@ pub(crate) struct X11WindowState {
     pub(crate) parent: xproto::Window,
     pub(crate) inner_size: PhysicalSize<u32>,
     pub(crate) inner_position: PhysicalPosition<i32>,
+    pub(crate) initial_position: Option<(i32, i32)>,
     pub(crate) scale_factor: f64,
     pub(crate) title: String,
     pub(crate) resizable: bool,
@@ -74,6 +74,7 @@ pub(crate) struct X11WindowState {
     pub(crate) cursor_visible: bool,
     pub(crate) transient_cursor: Option<xproto::Cursor>,
     pub(crate) cursor_grab: CursorGrabMode,
+    pub(crate) locked_cursor_pos: Option<(i16, i16)>,
 }
 
 /// Shared inner X11 window owned by both [`X11Window`] and the event loop's window map.
@@ -90,7 +91,7 @@ pub(crate) struct X11WindowInner {
     pub(crate) dnd_feedback_managed: AtomicBool,
     pub(crate) dnd_feedback: crate::platform::x11::X11DndFeedbackState,
     pub(crate) dnd_hover_root: AtomicU64,
-    pub(crate) dnd_drop_root: AtomicU64,
+    pub(crate) dnd_drop_root: AtomicU64, pub(crate) last_press_serial: AtomicU64,
     pub(crate) dnd_offer_reading: AtomicBool, pub(crate) dnd_offer: Mutex<crate::platform::x11::X11DndOfferChannel>,
     pub(crate) sync_counter: Mutex<Option<SyncCounter>>,
     pub(crate) ime_tx: Sender<ImeRequest>,
@@ -131,13 +132,8 @@ impl X11WindowInner {
             .unwrap_or_else(|| PhysicalSize::new(800, 600));
         let width = phys_size.width.max(1).min(u16::MAX as u32) as u16;
         let height = phys_size.height.max(1).min(u16::MAX as u32) as u16;
-        let (x, y) = attrs
-            .position
-            .map(|p| {
-                let pp = p.to_physical::<i32>(scale_factor);
-                (pp.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16, pp.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
-            })
-            .unwrap_or((0, 0));
+        let initial_pos = initial_x11_position(attrs.position, attrs.fullscreen.as_ref(), scale_factor);
+        let (x, y) = initial_pos.unwrap_or((0, 0));
 
         let xwindow = xcb.generate_id().map_err(|e| {
             free_cmap();
@@ -274,6 +270,7 @@ impl X11WindowInner {
                 parent,
                 inner_size: PhysicalSize::new(u32::from(width), u32::from(height)),
                 inner_position: PhysicalPosition::new(i32::from(x), i32::from(y)),
+                initial_position: initial_pos.map(|(ix, iy)| (i32::from(ix), i32::from(iy))),
                 scale_factor,
                 title: attrs.title.clone(),
                 resizable: attrs.resizable,
@@ -293,6 +290,7 @@ impl X11WindowInner {
                 cursor_visible: true,
                 transient_cursor: None,
                 cursor_grab: CursorGrabMode::None,
+                locked_cursor_pos: None,
             }),
             wm_state_changed: AtomicBool::new(false),
             hidden_state: AtomicU8::new(0),
@@ -300,7 +298,7 @@ impl X11WindowInner {
             dnd_feedback_managed: AtomicBool::new(false),
             dnd_feedback: crate::platform::x11::X11DndFeedbackState::default(),
             dnd_hover_root: AtomicU64::new(0),
-            dnd_drop_root: AtomicU64::new(0),
+            dnd_drop_root: AtomicU64::new(0), last_press_serial: AtomicU64::new(0),
             dnd_offer_reading: AtomicBool::new(false), dnd_offer: Mutex::default(),
             sync_counter: Mutex::new(sync_counter),
             ime_tx,
@@ -360,33 +358,7 @@ impl X11WindowInner {
     }
 
     pub(crate) fn apply_normal_hints(&self) {
-        let st = self.state.lock().unwrap();
-        let mut hints = WmSizeHints::new();
-        let width = i32::try_from(st.inner_size.width).unwrap_or(i32::MAX);
-        let height = i32::try_from(st.inner_size.height).unwrap_or(i32::MAX);
-        if st.resizable {
-            let computed = dpi_normal_hints(
-                st.max_inner_size.map(clamp_hint_size),
-                st.min_inner_size.map(clamp_hint_size),
-                st.resize_increments.map(clamp_hint_size),
-                st.base_size.map(clamp_hint_size),
-                st.scale_factor,
-            );
-            hints.min_size = computed.min_size;
-            hints.max_size = computed.max_size;
-            hints.size_increment = computed.size_increment;
-            hints.base_size = computed.base_size;
-        } else {
-            let sz = (width, height);
-            hints.min_size = Some(sz);
-            hints.max_size = Some(sz);
-        }
-        hints.aspect = st.aspect_ratio.map(|(numerator, denominator)| {
-            let pair = AspectRatio { numerator, denominator };
-            (pair, pair)
-        });
-        hints.size = Some((WmSizeHintsSpecification::ProgramSpecified, width, height));
-        drop(st);
+        let hints = build_normal_hints(&self.state.lock().unwrap_or_else(|e| e.into_inner()));
         hints.set_normal_hints(self.xconn.xcb(), self.xwindow).ok();
     }
 
@@ -509,6 +481,11 @@ impl X11WindowInner {
     }
 
     pub(crate) fn apply_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+        let (pos, size) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.inner_position, st.inner_size)
+        };
+        move_to_fullscreen_monitor(self.xconn.xcb(), self.xwindow, fullscreen.as_ref(), pos, size);
         let atoms = self.xconn.atoms();
         self.send_net_wm_state(
             u32::from(fullscreen.is_some()),

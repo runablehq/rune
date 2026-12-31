@@ -62,7 +62,7 @@ extern "C" {
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = takeWheelMeta)]
-    fn take_wheel_meta(handle: &JsValue, expected_dx: f64, expected_dy: f64, out: &mut [f64]) -> bool;
+    fn take_wheel_meta(handle: &JsValue, expected_dx: f64, expected_dy: f64, out: &mut [f64], expected_mode: u8) -> bool;
     #[wasm_bindgen(js_name = syncGesture)]
     fn sync_gesture(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncKey)]
@@ -115,6 +115,7 @@ extern "C" {
 pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
     rt.set_touch_hold_policy(web_math::web_touch_hold_policy(supports_live_touch_context_menu()));
     rt.set_autoscroll_enabled(web_math::web_autoscroll_enabled_from_hint(&navigator_platform_hint()));
+    rt.set_interactive_keyboard_mode(crate::runtime::InteractiveKeyboardMode::FallbackOnDrag);
 }
 
 /// How the canvas sits in the page.
@@ -180,17 +181,23 @@ pub(super) struct Bridge {
     warmup_waiter: Option<web_math::input_warmup::WaiterId>,
 }
 
-/// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
-/// `(-deltaX, -deltaY)` matches `(expected_dx, expected_dy)`.
+/// Consumes the raw browser `WheelEvent` metadata and canvas-relative CSS-pixel pointer position
+/// queued in `bridge.js` whose `deltaMode` and logical `(-deltaX, -deltaY)` match.
 pub(super) fn take_web_wheel_meta(
     handle: &JsValue,
+    expected_mode: u8,
     expected_dx: f64,
     expected_dy: f64,
-) -> Option<crate::input::host_events::WebWheelMeta> {
-    let mut buf = [f64::NAN; 5];
-    take_wheel_meta(handle, expected_dx, expected_dy, &mut buf)
-        .then(|| crate::input::host_events::decode_web_wheel_meta(&buf))
-        .flatten()
+) -> (Option<crate::input::host_events::WebWheelMeta>, Option<(f32, f32)>) {
+    let mut buf = [f64::NAN; 7];
+    if !take_wheel_meta(handle, expected_dx, expected_dy, &mut buf, expected_mode) {
+        return (None, None);
+    }
+    let meta = (expected_mode == 0)
+        .then(|| crate::input::host_events::decode_web_wheel_meta(&[buf[0], buf[1], buf[2], buf[3], buf[4]]))
+        .flatten();
+    let point = (buf[5].is_finite() && buf[6].is_finite()).then_some((buf[5] as f32, buf[6] as f32));
+    (meta, point)
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.

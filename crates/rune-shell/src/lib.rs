@@ -30,6 +30,7 @@ extern crate rune_window as winit;
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub(crate) use rune_host::*;
 
+pub mod auth_session;
 pub mod clipboard;
 pub mod credentials;
 #[cfg(feature = "desktop-shell")]
@@ -191,7 +192,7 @@ pub(crate) use rune_host::render::{
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_host::runtime::{Cx, Env, Occluder, Runtime, Waker};
+pub(crate) use rune_host::runtime::{Cx, Env, Occluder, Runtime, TouchPhase, Waker};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use rune_host::window::spec::MacColorSpace;
