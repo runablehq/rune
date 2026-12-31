@@ -264,7 +264,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         // OS-hosted native views need exact window-space frames and viewport clips every scroll
         // frame, so spill enclosing spatial scopes instead of deferring translation to the GPU.
         if self.paint.spatial.has_open() {
-            if !self.paint.suppress_under_punch() {
+            if !self.paint.nested_pass {
                 #[cfg(debug_assertions)]
                 {
                     let id = self.tree.node(i).id;

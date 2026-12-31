@@ -1,0 +1,1 @@
+- Web, Windows & Linux (`rune-runtime-paint`): place native views and DOM-backed web images that sit inside a scroll on opaque surfaces, such as the web CPU Canvas 2D fallback, where they were never recorded and stayed missing; drag previews and subtree captures still skip the spill.

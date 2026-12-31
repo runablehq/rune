@@ -72,6 +72,9 @@ use super::*;
     /// still recording them in `native_views` (CPU-boot / pre-alpha-rebind frames on Windows,
     /// and isolated drag-preview passes). Defaults to `false`.
     #[doc(hidden)] pub suppress_under_punch: bool,
+    /// A drag preview or isolated subtree capture is painting. It has no spatial retry pass, so
+    /// native views and web images skip instead of spilling the scroll scope around them.
+    #[doc(hidden)] pub nested_pass: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     #[doc(hidden)] pub videos_active: bool,
     /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
@@ -371,6 +374,7 @@ impl PaintState {
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
             suppress_under_punch: false,
+            nested_pass: false,
             videos_active: false,
             video_decode_ms: 0.0,
             shader_clocks_active: false,
